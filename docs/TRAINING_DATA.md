@@ -18,6 +18,7 @@ AETHERSCAN_EXTRA_BINDS=/datag ./utils/run_container.sh sh -c '
     --cadences-per-band 2 --channels-per-cadence 2 \
     --random-per-channel 5 --hits-per-channel 5 --seed 466 \
     --workers 2 --read-timeout-s 60 \
+    --pfb-cache-dir "$AETHERSCAN_DATA_PATH/cache/pfb" \
     --exclude-targets HIP13402 --exclude-groups AGBT16A_999_212
 '
 ```
@@ -46,15 +47,22 @@ the compiler samples distinct coarse channels, up to the number available.
 target and every observation header's `source_name`. Target matching folds case and removes
 whitespace, underscores and hyphens. `--exclude-groups` matches partition column values after
 trimming and folding case. Each unmatched entry is logged and listed in the manifest.
-Target entries still unmatched after sampling are checked against the remaining catalog
-headers. The manifest reports header read failures during this check.
+After publishing the sampled shards, the compiler checks still-unmatched target entries
+against the catalog headers, skipping cadences whose six headers were already checked in
+the invocation. It stops as soon as all targets match. The manifest reports header read
+failures during this check.
 
 ## Stamps and provenance
 
 Each coarse-channel read takes the first `data.time_bins` rows of polarization 0. The
 compiler uses shared geometry validation and the production detection window, step, DC
-interpolation and bandpass correction. PFB response generation is serialized and shared
-across workers. Its first use for a geometry incurs inference's full-band FFT workspace.
+interpolation and bandpass correction. PFB responses are mapped from inference's
+`{data_path}/cache/pfb/` by default. Use `--pfb-cache-dir` to supply a different directory
+containing inference-generated responses. The compiler checks shape, dtype and finiteness
+and uses a valid cached array directly. A missing or invalid entry triggers one generation
+at a time, with an INFO message giving the geometry and FFT length before each calculation.
+Cold generation can still need inference's full-band FFT workspace. Inference verifies
+cached values against its computed response.
 
 Random stamp centres are uniform across the sampled coarse channel. Hit stamp centres are
 the **start bins** of windows that strictly exceed the ON k² threshold (default 512).
@@ -98,7 +106,8 @@ The compiler fsyncs shard files and directories before registering them. Resume 
 recorded hashes, rebuilding missing or corrupt shards. The tool version, catalog hash and
 content-changing settings must match. Worker count, timeout, retries, paths and git
 commit are recorded per invocation. Relative observation paths resolve against the
-working directory of the original invocation.
+working directory of the original invocation. The PFB cache directory is recorded per
+invocation and can change on resume.
 
 For the smoke run, check that the manifest is complete, that the exclusions matched or
 are listed as unmatched, and that there are up to two shards per band from distinct
@@ -107,7 +116,9 @@ cadence. Check the hashes and compare a CSV row and array row against the listed
 slice. For hits, check that `hit_window_start == start_fine_channel + 2048` and
 `hit_observation` is ON. Check that crossing stamps have valid file bounds and fewer
 `k2_windows` than interior stamps. Rerun and confirm healthy shards retain their hashes
-and modification times.
+and modification times. With the survey cache populated, expect shards to appear without
+a `Generating PFB response` message. If that message appears, check the reported geometry
+and cache directory.
 
 ## Splitting by partition group
 

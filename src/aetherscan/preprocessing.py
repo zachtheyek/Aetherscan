@@ -42,7 +42,12 @@ from aetherscan.display_tag import display_tag
 from aetherscan.logger import init_worker_logging
 from aetherscan.manager import get_manager
 from aetherscan.normalization import normalize_for_inference
-from aetherscan.pfb import edge_mid_band_slices, equalize_passband, gen_coarse_channel_response
+from aetherscan.pfb import (
+    edge_mid_band_slices,
+    ensure_pfb_response,
+    equalize_passband,
+    gen_coarse_channel_response,
+)
 from aetherscan.run_state import inference_config_fingerprint, preprocessing_config_fingerprint
 
 logger = logging.getLogger(__name__)
@@ -2709,49 +2714,13 @@ class DataPreprocessor:
     def _ensure_pfb_response_file(
         self, fine_per_coarse: int, num_coarse_channels: int, taps_per_channel: int
     ) -> str:
-        """
-        Compute the PFB passband response in the parent process and persist it to a
-        deterministic sidecar .npy under {data_path}/cache/pfb/, returning its path.
-
-        The heavy work (an ~n_chans-point FFT) runs exactly once per parameter combination in
-        the parent — gen_coarse_channel_response is process-cached and the file is reused when
-        its content matches — while pool workers receive only the path and read the ~8 MB
-        array (see _pfb_flatten_bandpass). The file is content-addressed by its parameters, so
-        stale-run leftovers are impossible; a corrupt or mismatched file is rewritten. Writes
-        are atomic (tmp + os.replace), matching the stamp-extraction pattern.
-        """
-        # NOTE: deliberately NOT memoized (#298 considered and rejected it): the per-cadence
-        # np.load + np.array_equal round trip (~15 ms) is what makes the documented
-        # "a corrupt or mismatched sidecar is transparently rewritten" contract hold
-        # WITHIN a run, and the saving is sub-noise against a multi-minute cadence.
-        response = gen_coarse_channel_response(
-            fine_per_coarse, num_coarse_channels, taps_per_channel
+        """Return the strictly verified PFB cache file for inference workers."""
+        path, _ = ensure_pfb_response(
+            os.path.join(self.config.data_path, "cache", "pfb"),
+            fine_per_coarse,
+            num_coarse_channels,
+            taps_per_channel,
         )
-
-        cache_dir = os.path.join(self.config.data_path, "cache", "pfb")
-        os.makedirs(cache_dir, exist_ok=True)
-        path = os.path.join(
-            cache_dir,
-            f"pfb_response_w{fine_per_coarse}_c{num_coarse_channels}_t{taps_per_channel}.npy",
-        )
-
-        if os.path.exists(path):
-            try:
-                existing = np.load(path)
-                if np.array_equal(existing, response):
-                    return path
-                logger.warning(f"PFB response cache {path} does not match; rewriting")
-            except Exception as e:
-                logger.warning(f"PFB response cache {path} unreadable ({e}); rewriting")
-
-        # Per-writer tmp name (pid + uuid) so two runs sharing this data_path don't clobber
-        # each other's in-progress write on a single shared "{path}.tmp"; os.replace stays
-        # atomic and the content is deterministic, so whichever writer lands last is harmless.
-        tmp_path = f"{path}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
-        with open(tmp_path, "wb") as f:
-            np.save(f, response)
-        os.replace(tmp_path, path)
-        logger.info(f"Wrote PFB response cache: {path}")
         return path
 
     @staticmethod

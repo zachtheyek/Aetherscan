@@ -26,6 +26,9 @@ def main() -> None:
     parser.add_argument("--exclude-groups", nargs="+", action="extend", default=[])
     parser.add_argument("--partition-by", default="Session", help="Partition group catalog column")
     parser.add_argument("--stratify-by", default="Band", help="Partition stratum catalog column")
+    parser.add_argument(
+        "--pfb-cache-dir", help="PFB response cache directory (default: data path/cache/pfb)"
+    )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--workers", type=int, default=min(8, os.cpu_count() or 1))
     parser.add_argument("--read-timeout-s", type=float, default=60)
