@@ -24,9 +24,9 @@ experiment could resolve a review objection, the audit ran it and cites the resu
 
 **What works.** The unit suite passed in the release container (1,333 tests). The pipeline ran
 end to end on a fresh clone and image, including the default path that downloads the released
-weights, which are byte-identical to the ones the science runs used. Preprocessing and
+weights, which are byte-identical to the ones used in the September runs. Preprocessing and
 deterministic scores reproduced exactly four months on and across interrupted and relaunched
-runs; the same cadence on one and on five GPUs gave the same candidates. The three science runs
+runs; the same cadence on one and on five GPUs gave the same candidates. The September runs
 were internally consistent (the manifests agreed with the results and no silent row loss
 occurred).
 
@@ -35,18 +35,21 @@ occurred).
 1. **The deployed pipeline recovers almost none of the signals it was built to find (sections
    1.1–1.4).** Two independent gates cause this; both are measured and both can be opened
    without retraining.
-   - *Decision rule.* With the v1.2.0 weights, "mean of 32 Monte-Carlo scores above 0.99" passed
-     0.8% of clean ON-only synthetic signals on held-out backgrounds. The same model's
-     deterministic score passed 79%, and the v1.1.0 weights passed 80% under the Monte-Carlo
-     rule. The retrain contracted the latent space, so the same sampling noise was about four
-     times larger relative to the latent spread. The rule was not revalidated.
+   - *Decision rule.* In the held-out synthetic test (40,000 cadences per class), the v1.2.0
+     production rule (mean of 32 Monte-Carlo scores above 0.99) passed 0.97% of clean ON-only
+     cadences. The deterministic score above 0.99 passed 77.9%. In the release comparison on
+     30,000 matched clean cadences, the production rule passed 0.84% with v1.2.0 and 79.8% with
+     v1.1.0. At the same cutoff, the deterministic score passed 78.6% with v1.2.0. In the
+     posterior measurement on 12,000 matched cadences, the sampling noise was about four
+     times larger relative to the latent spread with v1.2.0. The rule was not revalidated.
    - *Energy detection.* At the inherited threshold of 2048, the pilot proposed no injected
-     signal below harness SNR 50 at any tested width in the four sampled bands. At 512, a signal
-     at SNR 20 got a stamp 91% of the time. In a separate cost test, 512 produced 1.45 times the
-     stamps and took 3% more wall time.
-   - *Together.* Threshold 512 with the deterministic score above 0.99 recovered 84% of
-     training-range signals at harness SNR 20 at quiet locations. The deployed pipeline
-     recovered 0% at SNR 20 and 3–11% at SNR 50–200.
+     signal below harness SNR 50 at any tested width in the four sampled bands. In the
+     lower-threshold end-to-end harness test (3,600 injections at 12 locations), threshold 512
+     produced a covering stamp for 91.5% of training-range signals at harness SNR 20. In a
+     separate cost test, 512 produced 1.45 times the stamps and took 3% more wall time.
+   - *Together.* In that lower-threshold test, threshold 512 with the deterministic score
+     above 0.99 recovered 84% of training-range signals at harness SNR 20. Under the deployed
+     settings, the main pilot recovered 0% at SNR 20 and 2.6–10.6% at SNR 50–200.
    - *Consequence.* The survey's result (10 candidates, all interference) and "0 of 8 MLc
      candidates recovered" say little about the model; they mostly reflect these two gates.
 2. **Near-threshold candidate verdicts depend on a cadence's position in the catalog (1.2).**
@@ -62,9 +65,11 @@ occurred).
    sampled "true double" cadences. Recorded drift and width are 8 times smaller than the
    rendered values. The generator omits zero drift, and the model rarely passed narrow,
    slowly drifting injections.
-5. **The pipeline assumes archive geometry (section 3).** It mis-tiled 2,622 files (all of
-   2016) with a different channel width and scored one cadence whose files used two frequency
-   grids. It drops 704 multi-node groups (#434) and rejects 15-row files.
+5. **The pipeline assumes archive geometry (section 3).** The header census found 2,622
+   archive files from the 2016 AGBT16A sessions with 1,033,216 fine channels per coarse
+   channel. In the September runs, 416 of the Ma catalog's 786 cadences were mis-tiled.
+   The audit found one mixed-grid cadence scored as if aligned and 704 multi-node groups
+   skipped in the galaxy catalog (#434). The pipeline also rejects 15-row files.
 6. **Runs cannot be stopped, resumed or trusted to have written everything (section 4):**
    signals leave inference hung and training running; a failed database transaction loses rows
    while reporting success; inference cannot resume its tag; the dashboard listens on all
@@ -131,13 +136,14 @@ statement.
   noise was therefore about four times larger relative to the latent spread (0.17 vs 0.04)
   and moved the forest's features much further. The retrain changed the curriculum (SNR 1–100
   easing to 1–10 over 50 rounds, against 10–50 easing to 10–20 over 10) and left the thresholds
-  untouched; the link between that change and the contraction is likely but untested. Tested by
-  intervention:
-  multiplying sigma by 0.25 in the MC step alone lifted v1.2.0's clean recall from 0.7% to 73%
-  (78% deterministic), and multiplying v1.1.0's by 4 dropped it from 80% to 29%. The sampling
+  untouched; the link between that change and the contraction is likely but untested. In a
+  separate sigma-scaling test (3,000 clean ON-only cadences per release on held-out
+  backgrounds, over the three SNR ranges common to both releases), multiplying sigma by 0.25
+  in the MC step alone lifted v1.2.0's recall from 0.7% at its usual noise to 73% (78%
+  deterministic). Multiplying v1.1.0's sigma by 4 dropped recall from 80% to 29%. The sampling
   noise was the main cause. The two forests also differed. At four times its usual noise,
-  v1.1.0 still did better than v1.2.0 at its usual noise. All three science runs loaded
-  v1.2.0 (verified in their logs).
+  v1.1.0 still did better than v1.2.0 at its usual noise. The September runs loaded v1.2.0
+  (verified in their logs).
 - Rules compared without retraining (same data; queue = fraction of 99,803 real survey
   snippets passing, scaled to the survey's 17.7M; order of magnitude only):
 
@@ -155,9 +161,10 @@ statement.
 ### 1.2 Candidate verdicts near the threshold are not reproducible (F-40) — HIGH
 
 The MC seed is keyed on a cadence's position in the catalog. Re-running the 350-cadence subset
-with identical weights, stamps and code changed 3 of the 8 NGC1172 candidates (2 lost, 1 new);
-the same real stamp scored 0.9908 in the survey and 0.9875 in the injection harness.
-Deterministic scores were identical in all 332 cadences.
+with identical weights, stamps and code changed 3 of the 8 NGC1172 candidates (2 lost, 1 new),
+while deterministic scores were identical in all 332 cadences that were scored (of the 350,
+17 had no energy-detection hit and one failed on a corrupt file). The same real stamp scored 0.9908 in the survey and 0.9875 in the injection
+harness.
 
 Measured at scale in the injection harness: 4,656 identical injections (12 locations in four
 cadences) scored under three seed keys. Energy detection and both screen scores were identical
@@ -346,14 +353,14 @@ needs a retrain that holds out plates of the same targets.
 
 | ID | Sev | Finding | Evidence |
 |---|---|---|---|
-| F-02 | HIGH | Every file is tiled at 1,048,576 fine channels per coarse channel with no header check. 2,622 archive files (all 2016 "AGBT16A" sessions) have 1,033,216: 416 of the Ma catalog's 786 cadences were mis-tiled in September, including 5 of the 6 cadences hosting the eight MLc candidates. Rerun at the right width (416 cadences, 13.1 h): PFB-mismatch warnings 422 -> 8; a median of 735 fewer stamps per cadence (the un-removed DC spikes: 256 channels x 3 overlap stamps); 6 candidates vs 5, all in GNSS/GPS bands. Re-probe of the eight MLc locations under both widths: identical energy-detection statistic, screen and MC values, so September's location-level scorecard needs no tiling caveat. | header census, rerun and measurement |
+| F-02 | HIGH | Every file is tiled at 1,048,576 fine channels per coarse channel with no header check. 2,622 archive files (all 2016 "AGBT16A" sessions) have 1,033,216: 416 of the Ma catalog's 786 cadences were mis-tiled in the September runs, including 5 of the 6 cadences hosting the eight MLc candidates. Rerun at the right width (416 cadences, 13.1 h): PFB-mismatch warnings 422 -> 8; a median of 735 fewer stamps per cadence (the un-removed DC spikes: 256 channels x 3 overlap stamps); 6 candidates vs 5, all in GNSS/GPS bands. Re-probe of the eight MLc locations under both widths: identical energy-detection statistic, screen and MC values, so the location-level scorecard from the September runs needs no tiling caveat. | header census, rerun and measurement |
 | F-09 | HIGH | The frequency grid comes from the first ON file only. One real cadence (HIP102101, AGBT17B_999_04) has files 1–2 and 3–6 on grids 325 MHz apart; it was scored as if aligned (22,795 stamps). | header census, run logs and database (read-only) |
 | F-01 | HIGH | #434: 704 unique multi-node groups in the galaxy catalog are dropped (1,680 valid streams). | catalog census |
 | F-22 | MED | Cadence identity is unstable: `cadence_id` is an INTEGER column (non-integer ids stored as NULL: 1,409 warnings, one candidate row); 51 of 332 cadences get a different `cadence_key` depending on which `Frequency` row comes first. | run logs, database (read-only) and reproduction |
 | F-26 | MED | A cadence is dropped if any file has fewer than 16 time rows: 15 cadences have six 15-row files. 134 files have 32 rows and only the first 16 are read (F-27). | header census and code reading |
 | F-10 | MED | Nothing binds encoder, forest and config to one training run. | code reading |
-| F-31 | MED | A checkout behind the latest release silently serves the previous release's weights: among the blpc3 runs with config snapshots, two science runs used v1.2.0 and the other runs used v1.1.0, including one on 2026-12-08. The third science run lacked a snapshot. Its log confirmed v1.2.0 (section 1.1). | 19 config snapshots and run logs |
-| F-05 | HIGH, latent | When the load-time filter rejects a row, later `snippet_index` values no longer match the stamp file: figures, sidecars and frequency labels use the wrong stamp and the stored frequency becomes NULL. Did not fire in any science run (0 rejections logged). | reproduction and run logs |
+| F-31 | MED | A checkout behind the latest release silently serves the previous release's weights: among the blpc3 runs with config snapshots, two of the September runs used v1.2.0 and the other runs used v1.1.0, including one on 2026-12-08. The other September run lacked a snapshot. Its log confirmed v1.2.0 (section 1.1). | 19 config snapshots and run logs |
+| F-05 | HIGH, latent | When the load-time filter rejects a row, later `snippet_index` values no longer match the stamp file: figures, sidecars and frequency labels use the wrong stamp and the stored frequency becomes NULL. Did not fire in the September runs (0 rejections logged). | reproduction and run logs |
 | F-25 | — | Six cadences fail on corrupt (bitshuffle) archive files. | run logs |
 | F-28 | LOW | `/mask` is ignored; it is all zeros in a 40-file sample of this archive. | header census, mask sampling and code reading |
 
@@ -365,7 +372,7 @@ needs a retrain that holds out plates of the same targets.
 |---|---|---|---|
 | F-13 | HIGH | SIGINT and SIGTERM do not stop an inference run (3 of 3): cleanup finishes in ~13 s, then the process hangs until SIGKILL. A clean exit would also have reported status 0. | reproduction, run logs and code reading |
 | F-42 | HIGH | Training ignores SIGTERM: after cleanup closes the DB and logger it keeps training and checkpointing; the next round's stats are lost while the manifest marks it complete. | reproduction and run logs |
-| F-06 | HIGH, latent | A failed DB transaction loses rows while `flush()` and `mark_superseded()` return success; manifest and candidates then disagree. Did not fire in the science runs; one `mark_superseded` timeout warning did occur (F-23). | reproduction and run logs |
+| F-06 | HIGH, latent | A failed DB transaction loses rows while `flush()` and `mark_superseded()` return success; manifest and candidates then disagree. Did not fire in the September runs; one `mark_superseded` timeout warning did occur (F-23). | reproduction and run logs |
 | F-11 | MED | Inference cannot resume its tag from a new process (`--load-tag` is train-only; docs say otherwise). A relaunch does reproduce the uninterrupted results exactly and reuses finished stamps. | code reading and reproduction |
 | F-43 | MED | An interrupted run leaves multi-GB `*.tmp.npy` files, swept only after 24 h (one is sitting in the production cache, F-32). | reproduction and cache inspection |
 | F-44 | MED | `utils/kill_pipeline.sh` selects by `-m aetherscan.main` node-wide. | code reading |
@@ -411,8 +418,8 @@ the same as success. Minimal fix: `os._exit(128 + signum)` after cleanup.
 - **Fresh install path:** pull + image build + first start took 8 min 02 s. The container ships
   h5py 3.10 while `pyproject.toml` declares 3.11 (F-29). Inference with no model paths resolved
   release v1.2.0, downloaded the weights without a token and completed (2 cadences, 2 min 31 s).
-  The published encoder and forest were byte-identical (sha256) to the files the science runs
-  loaded. A benign Hugging Face notice is logged at ERROR (F-51).
+  The published encoder and forest were byte-identical (sha256) to the files loaded in the
+  September runs. A benign Hugging Face notice is logged at ERROR (F-51).
 - **README CLI reference and pre-commit:** the reference matched the generated help text
   exactly. Every pre-commit hook checked on master passed.
 
@@ -478,6 +485,9 @@ Per item:
 | [#463](https://github.com/zachtheyek/Aetherscan/issues/463) | Signals and shutdown | F-13, F-42 |
 | [#464](https://github.com/zachtheyek/Aetherscan/issues/464) | Cluster integration suite | F-30 |
 | [#465](https://github.com/zachtheyek/Aetherscan/issues/465) | Dashboard binding | F-38 |
+
+[Known Issues](../../KNOWN_ISSUES.md) covers findings that change what a v1.2.0 user gets or
+what they need to do when running the release or interpreting its results.
 
 The remaining findings are tracked in
 [#445](https://github.com/zachtheyek/Aetherscan/issues/445).

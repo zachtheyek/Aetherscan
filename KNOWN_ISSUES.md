@@ -727,8 +727,9 @@ The energy detector uses a default statistic threshold of 2048.
 
 ### Impact
 
-**High.** The detector proposed no injection below harness SNR 50 at the quiet locations in the
-pilot.
+**High.** The detector proposed no injection below harness SNR 50 (the injection tool's
+per-pixel signal-to-noise ratio at native resolution) at the quiet locations in the pilot.
+See the audit section linked below for the conversion to training SNR.
 
 ### Workaround
 
@@ -774,8 +775,8 @@ for candidates present in both. The database has no corresponding score for a re
 
 ### Symptom
 
-89.8% of the encoder's validation noise rows per round and 34.6% of the forest's are exact
-copies of training rows.
+The validation and test scores shown after training include data from backgrounds used to
+fit the model.
 
 ### Cause
 
@@ -783,8 +784,9 @@ The generator draws backgrounds with replacement and splits the generated data b
 
 ### Impact
 
-**High.** Stored evaluation metrics use training backgrounds. The audit did not isolate how much
-this changed the metrics.
+**High.** The stored metrics cannot serve as independent checks of model performance.
+89.8% of the encoder's validation noise rows per round and 34.6% of the forest's are exact
+copies of training rows. The audit did not isolate how much this changed the metrics.
 
 ### Workaround
 
@@ -866,7 +868,8 @@ The generator omits zero drift and provides little coverage of slow drifts.
 
 ### Workaround
 
-Use a search validated for that drift range when near-stationary signals matter.
+v1.2.0 has no workaround. Use a search validated for that drift range when near-stationary
+signals matter.
 
 ### Status
 
@@ -1039,7 +1042,7 @@ run Streamlit directly with the packaged `aetherscan/dashboard.py` file and bind
 
 ```sh
 python -m streamlit run /path/to/aetherscan/dashboard.py --server.address 127.0.0.1 \
-  -- --db-path /path/to/aetherscan.db --tag YOUR_RUN_TAG
+  --server.headless true -- --db-path /path/to/aetherscan.db --tag YOUR_RUN_TAG
 ```
 
 Use the `dashboard.py` file alongside the installed `aetherscan` package's `__init__.py`. In a
@@ -1079,6 +1082,130 @@ training smoke took 17 min 47 s and used 144 GB peak memory.
 
 **Open.** Tracked in [#464](https://github.com/zachtheyek/Aetherscan/issues/464).
 [Audit section 5](docs/audits/2026-12-pre-roadmap-audit.md#5-tests-ci-benchmarks-documentation).
+
+---
+
+## 34. Training and Inference Use Different Normalisation Scopes
+
+### Symptom
+
+The same inputs can produce different scores under the training and inference preprocessing
+paths.
+
+### Cause
+
+Training log-normalises each observation separately. Inference log-normalises the entire
+cadence together.
+
+### Impact
+
+**High.** The two scopes change the relative power seen by the model across the ON and OFF
+panels. The audit measured changes in clean-signal recall and the screen's false-positive
+rate on held-out backgrounds.
+
+### Workaround
+
+v1.2.0 has no workaround to make the two paths use the same normalisation scope. Use
+inference-mode results when assessing how the released pipeline behaves.
+
+### Status
+
+**Open.** Tracked in [#453](https://github.com/zachtheyek/Aetherscan/issues/453).
+[Audit section 1.5](docs/audits/2026-12-pre-roadmap-audit.md#15-training-and-inference-normalise-differently-f-03--mediumhigh-secondary).
+
+---
+
+## 35. Catalog Inference Skips Multi-Node Cadence Groups
+
+### Symptom
+
+The run logs flag cadence groups with the wrong observation count and skip them. This can
+happen even when the catalog contains a complete set of observations for each node.
+
+### Cause
+
+The default grouping columns omit the observing node. Rows for multiple nodes can land in
+one group, which the pipeline rejects because it expects six observations.
+
+### Impact
+
+**High.** The audit found 704 unique multi-node groups skipped in the galaxy catalog,
+representing 1,680 valid streams.
+
+### Workaround
+
+Add a `Node` column to the catalog and populate it with the node for each observation. Add
+it to the existing `--cadence-group-by-cols` list. For the default grouping, pass
+`--cadence-group-by-cols Target Session Band 'Cadence ID' Frequency Node`. Keep the
+observations in cadence order, and check that each node group is a complete six-observation
+cadence.
+
+### Status
+
+**Open.** Tracked in [#434](https://github.com/zachtheyek/Aetherscan/issues/434).
+[Audit section 3](docs/audits/2026-12-pre-roadmap-audit.md#3-data-geometry-and-provenance).
+
+---
+
+## 36. Catalog Inference Can Fail on a Missing Test Array
+
+### Symptom
+
+An inference run with `--inference-files` can fail validation with a missing `--test-files`
+array, even when the CSV and all its observations are available.
+
+### Cause
+
+The CLI checks that the test-array path exists before dispatching to the catalog loader.
+The catalog loader gets its inputs from the CSV.
+
+### Impact
+
+**Moderate.** A fresh install without the default test array can fail before processing
+any catalog data.
+
+### Workaround
+
+Keep `--inference-files` and pass `--test-files /path/to/existing.npy` with an absolute path
+to any existing `.npy` file. In catalog mode, v1.2.0 checks that the test file exists and
+does not read its contents.
+
+### Status
+
+**Open.** Tracked in [#475](https://github.com/zachtheyek/Aetherscan/issues/475).
+[Audit section 4](docs/audits/2026-12-pre-roadmap-audit.md#4-operations-and-robustness).
+
+---
+
+## 37. Interrupted Inference Can Leave Large Temporary Stamp Files
+
+### Symptom
+
+After an interrupted inference run, multi-gigabyte `*.tmp.npy` files can remain in
+`{data_path}/cache/stamps/ed_<hash12>/` or the directory set by `--preprocess-output-dir`.
+
+### Cause
+
+Workers write a temporary stamp array next to its final path. The pipeline publishes the
+finished array by renaming it after extraction completes. An interruption before the rename
+can leave the temporary array behind.
+
+### Impact
+
+**Moderate.** Abandoned arrays can consume disk space after the run ends. A later extraction
+of the same cadence for the same cache entry sweeps those files once they are older than
+24 hours.
+
+### Workaround
+
+Delete only `*.tmp.npy` files confirmed to be abandoned after the creating run and its
+extraction workers have stopped. If the cache is shared, check for writers on other nodes
+before removing anything. Leave completed stamp arrays in place.
+
+### Status
+
+**Open.** Tracked in [#472](https://github.com/zachtheyek/Aetherscan/issues/472).
+[Audit section 4](docs/audits/2026-12-pre-roadmap-audit.md#4-operations-and-robustness).
 
 ---
 
