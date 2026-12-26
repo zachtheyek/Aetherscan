@@ -18,6 +18,8 @@ experiment could resolve a review objection, the audit ran it and cites the resu
   Section 1.3 explains the conversion to training SNR.
 - **The September runs** are the three science runs of August–September 2026 (survey, recovery,
   Ma rerun).
+- **Finding IDs** (`F-nn`) were assigned as the audit proceeded. Numbers 17–19 were never used,
+  and the numbering stayed as assigned.
 
 ---
 
@@ -62,7 +64,7 @@ occurred).
    a training plate in all 50 rounds; 90% of the encoder's validation noise rows and 35% of the
    forest's are byte-identical copies of training rows. Stored metrics cannot be used to choose
    or compare models.
-4. **The training-set generator has three defects (section 2).** Tracks crossed in 18–20% of
+4. **The training-data generator has defects (sections 2 and 1.4).** Tracks crossed in 18–20% of
    sampled "true double" cadences. Recorded drift and width are 8 times smaller than the
    rendered values. The generator omits zero drift, and the model rarely passed narrow,
    slowly drifting injections.
@@ -120,9 +122,9 @@ statement.
   classes, on training backgrounds).
 - Consequence: every "recovered / not recovered" statement made so far with the 0.99 rule
   (including 0 of 8 MLc) is a statement about this rule more than about the model.
-- **It came in with the v1.2.0 retrain (F-48).** Same test with the v1.1.0 weights
-  (`train_20260729_152426`), compared on the 30,000 clean cadences in the three SNR ranges both
-  runs share (matched subtype, SNR and background row): clean recall through the production rule
+- **F-48 (CRITICAL).** The drop came with the v1.2.0 retrain. The test compared it with the
+  v1.1.0 weights (`train_20260729_152426`) on 30,000 clean cadences in the three shared SNR
+  ranges (matched subtype, SNR and background row). Clean recall through the production rule was
   **79.8%** (v1.2.0: **0.84%**), 11 synthetic false positives in 60,000 (v1.2.0: 0). On the
   deterministic score the two models had similar clean recall (80.7% vs 78.6% at 0.99) and
   v1.2.0 had far fewer false positives (0 vs 47 at 0.99; 0 vs 1,315 at 0.9, all ranges). For
@@ -195,7 +197,7 @@ is about 0.13, so harness 50 is about 46, inside the range, and energy detection
 27% of those. Either way the front end passes little that lies inside the classifier's training
 distribution.
 
-The lower-threshold analysis (F-50) counted injections with at least one covering window above
+**F-50 (HIGH).** The lower-threshold analysis counted injections with a covering window above
 the threshold. The statistic recorded in the pilot matched the proposal decision at 2048 on
 all 40,572 rows. Production then merges hits. The audit measured end-to-end recovery at 512 and
 128 separately because the window statistic alone cannot predict which hits survive merging.
@@ -251,11 +253,16 @@ false-candidate queue on real data under a deterministic rule
 ([#447](https://github.com/zachtheyek/Aetherscan/issues/447),
 [#451](https://github.com/zachtheyek/Aetherscan/issues/451)).
 
-### 1.4 End-to-end recovery on real data (F-37, F-47, F-49) — HIGH
+| ID | Sev | Finding | Evidence |
+|---|---|---|---|
+| F-34 | LOW | With the audited window settings, the last 128 fine bins of each coarse channel are never tested by energy detection (window range is exclusive). | reproduction |
+| F-53 | LOW–MED | In the one-cadence physical-injection test, 26 of 1,312 distinct stamp starts were emitted twice. The baseline without injections duplicated 1 of 98 distinct starts. Each copy got its own Monte-Carlo draws, giving the same start another chance to pass the threshold. | physical-injection test stamp records |
 
-Same pilot, signals in the training range of width and drift (width 20–500 Hz, |drift| 0.05–6
-Hz/s, drawn independently; training couples width to drift and renders in model pixels, so only
-the parameter ranges match), ON only:
+### 1.4 End-to-end recovery on real data
+
+**F-37 (HIGH).** End-to-end recovery in the pilot was low for ON-only signals in the training
+range of width and drift (width 20–500 Hz, |drift| 0.05–6 Hz/s, drawn independently). Training
+couples width to drift and renders in model pixels, so only the parameter ranges match.
 
 | harness SNR | energy detection proposes | end-to-end candidate | classifier alone: screen > 0.5 | classifier alone: MC mean > 0.99 |
 |---|---|---|---|---|
@@ -275,10 +282,10 @@ the parameter ranges match), ON only:
   from 816 positive injections each.
 - Fixed-width grid: never above 7.5% end to end in any width x SNR cell; 0% for 2.79 Hz tones at
   every SNR up to 500.
-- Slow drifters (|drift| <= 0.1 Hz/s) rarely passed even the screen (4–8% for narrow signals;
-  87–100% from 1 Hz/s). Training contains no zero drift (F-04).
+- **F-47 (MED).** Slow drifters (|drift| <= 0.1 Hz/s) rarely passed even the screen (4–8% for
+  narrow signals; 87–100% from 1 Hz/s). Training contains no zero drift (F-04).
 - The rule rejected the all-six control (0 candidates of 3,036).
-- **F-49.** Pure-noise quiet locations sometimes scored high on the deterministic screen
+- **F-49 (MED).** Pure-noise quiet locations sometimes scored high on the deterministic screen
   (5 of 187 tried above 0.5).
 - The pilot used quiet, correctly tiled locations away from channel edges and the DC bin, with
   the signal centred on a fine channel (46 of 187 tried). One saturated cadence accounted for
@@ -343,11 +350,10 @@ needs a retrain that holds out plates of the same targets.
 
 ## 2. Training-data generator
 
-| ID | Finding | Evidence |
-|---|---|---|
-| F-08 | 18–20% of accepted "true double" cadences sampled in round 1, chunk 1 had rendered tracks that crossed inside an ON panel (19.7% counting the continuous crossing time, 18.4% requiring two sampled rows of the same panel to bracket it). The gate tests a time-reversed line with slope noise, so its verdict is nearly uninformative; the fix must test the rendered tracks, noise included. The DB's `slope_pixel`/`y_intercept` describe the gate line, not the rendered track. | measurement and independent NumPy reproduction |
-| F-04 | setigen frames use the raw 2.79 Hz bin width on data already averaged x8, so recorded drift and width are 8x smaller than rendered: the generator's draws span \|drift\| 0.013–6.5 Hz/s (median 1.9) and width 0.7–509 Hz (median 236 Hz), never zero drift (ranges of the draws before the "true double" gate, which selects on direction and start). The near-zero clamp is dead code; the width law has a literal 18.0 (config says 18.25 s); 0.64% of signals are narrower than a pixel. | measurement and code reading |
-| F-34 | The last 128 fine bins of each coarse channel are never tested by energy detection (window range is exclusive). | reproduction |
+| ID | Sev | Finding | Evidence |
+|---|---|---|---|
+| F-08 | HIGH | 18–20% of accepted "true double" cadences sampled in round 1, chunk 1 had rendered tracks that crossed inside an ON panel (19.7% counting the continuous crossing time, 18.4% requiring two sampled rows of the same panel to bracket it). The gate tests a time-reversed line with slope noise, so its verdict is nearly uninformative; the fix must test the rendered tracks, noise included. The DB's `slope_pixel`/`y_intercept` describe the gate line, not the rendered track. | measurement and independent NumPy reproduction |
+| F-04 | HIGH | setigen frames use the raw 2.79 Hz bin width on data already averaged x8, so recorded drift and width are 8x smaller than rendered: the generator's draws span \|drift\| 0.013–6.5 Hz/s (median 1.9) and width 0.7–509 Hz (median 236 Hz), never zero drift (ranges of the draws before the "true double" gate, which selects on direction and start). The near-zero clamp is dead code; the width law has a literal 18.0 (config says 18.25 s); 0.64% of signals are narrower than a pixel. | measurement and code reading |
 
 ---
 
@@ -359,11 +365,11 @@ needs a retrain that holds out plates of the same targets.
 | F-09 | HIGH | The frequency grid comes from the first ON file only. One real cadence (HIP102101, AGBT17B_999_04) has files 1–2 and 3–6 on grids 325 MHz apart; it was scored as if aligned (22,795 stamps). | header census, run logs and database (read-only) |
 | F-01 | HIGH | #434: 704 unique multi-node groups in the galaxy catalog are dropped (1,680 valid streams). | catalog census |
 | F-22 | MED | Cadence identity is unstable: `cadence_id` is an INTEGER column (non-integer ids stored as NULL: 1,409 warnings, one candidate row); 51 of 332 cadences get a different `cadence_key` depending on which `Frequency` row comes first. | run logs, database (read-only) and reproduction |
-| F-26 | MED | A cadence is dropped if any file has fewer than 16 time rows: 15 cadences have six 15-row files. 134 files have 32 rows and only the first 16 are read (F-27). | header census and code reading |
+| F-26 | MED | A cadence is dropped if any file has fewer than 16 time rows: 15 cadences have six 15-row files. | header census and code reading |
+| F-27 | LOW | 134 files have 32 time rows and only the first 16 are read. | header census and code reading |
 | F-10 | MED | Nothing binds encoder, forest and config to one training run. | code reading |
 | F-31 | MED | A checkout behind the latest release silently serves the previous release's weights: among the blpc3 runs with config snapshots, two of the September runs used v1.2.0 and the other runs used v1.1.0, including one on 2026-12-08. The third September run lacked a snapshot. Its log confirmed v1.2.0 (section 1.1). | 19 config snapshots and run logs |
 | F-05 | HIGH, latent | When the load-time filter rejects a row, later `snippet_index` values no longer match the stamp file: figures, sidecars and frequency labels use the wrong stamp and the stored frequency becomes NULL. Did not fire in the September runs (0 rejections logged). | reproduction and run logs |
-| F-25 | — | Six cadences fail on corrupt (bitshuffle) archive files. | run logs |
 | F-28 | LOW | `/mask` is ignored; it is all zeros in a 40-file sample of this archive. | header census, mask sampling and code reading |
 
 ---
@@ -374,16 +380,21 @@ needs a retrain that holds out plates of the same targets.
 |---|---|---|---|
 | F-13 | HIGH | SIGINT and SIGTERM do not stop an inference run (3 of 3): cleanup finishes in ~13 s, then the process hangs until SIGKILL. A clean exit would also have reported status 0. | reproduction, run logs and code reading |
 | F-42 | HIGH | Training ignores SIGTERM: after cleanup closes the DB and logger it keeps training and checkpointing; the next round's stats are lost while the manifest marks it complete. | reproduction and run logs |
-| F-06 | HIGH, latent | A failed DB transaction loses rows while `flush()` and `mark_superseded()` return success; manifest and candidates then disagree. Did not fire in the September runs; one `mark_superseded` timeout warning did occur (F-23). | reproduction and run logs |
+| F-06 | HIGH, latent | A failed DB transaction loses rows while `flush()` and `mark_superseded()` return success; manifest and candidates then disagree. Did not fire in the September runs. | reproduction and run logs |
+| F-23 | MED | A `mark_superseded()` timeout can produce only a warning. One such warning occurred in the September runs. | run logs |
 | F-11 | MED | Inference cannot resume its tag from a new process (`--load-tag` is train-only; docs say otherwise). A relaunch does reproduce the uninterrupted results exactly and reuses finished stamps. | code reading and reproduction |
-| F-43 | MED | An interrupted run leaves multi-GB `*.tmp.npy` files, swept only after 24 h (one is sitting in the production cache, F-32). | reproduction and cache inspection |
+| F-43 | MED | An interrupted run leaves multi-GB `*.tmp.npy` files, swept only after 24 h. | reproduction and cache inspection |
+| F-32 | LOW | The audit found one abandoned extraction temporary in the production stamp cache. | cache inspection |
 | F-44 | MED | `utils/kill_pipeline.sh` selects by `-m aetherscan.main` node-wide. | code reading |
 | F-12 | MED | Catalog-mode inference fails if the unused default test array is absent (breaks fresh installs elsewhere). | reproduction and code reading |
+| F-25 | not rated | Six cadences failed on corrupt (bitshuffle) archive files, an archive defect outside the pipeline code. A preprocessing read failure is logged and leaves the cadence out of the run manifest. | run logs and code reading |
 | F-38 | MED, security | The auto-launched dashboard listens on all interfaces (`*:8501`), unauthenticated, on every run. | socket inspection (`ss -ltnp`) |
 | F-21 | MED | The per-band plot is skipped on full-catalog and on warm-cache runs. | run logs |
 | F-52 | LOW | The manifest counts scores above the cutoff in float64, while the candidate decision compares in float32. A score equal to `float32(0.99)` can count toward the manifest's `n_above_threshold` without qualifying as a candidate. | physical-injection test and database (read-only) |
-| F-53 | LOW–MED | In the one-cadence physical-injection test, 26 of 1,312 distinct stamp starts were emitted twice. The baseline without injections duplicated 1 of 98 distinct starts. Each copy got its own Monte-Carlo draws, giving the same start another chance to pass the threshold. | physical-injection test stamp records |
-| F-20, F-24, F-33, F-45 | LOW | Monitor thread does not stop cleanly (every run); pool terminate escalates to SIGKILL; write paths are validated after the 4.5-minute background load; producer pool respawns workers after shared memory is unlinked. | run logs and reproduction |
+| F-20 | LOW | The monitor thread did not stop cleanly in the September runs. | run logs |
+| F-24 | LOW | An energy-detection pool termination timeout escalated to SIGKILL at shutdown. | run logs |
+| F-33 | LOW | Training write paths are validated after the 4.5-minute background load. | reproduction |
+| F-45 | LOW | In one interrupted training run, producer workers respawned after shared memory had been unlinked (166 tracebacks). The audit also found `sem.loky-*` entries in `/dev/shm` after that run. | interrupted training log and shared-memory directory inspection |
 | F-39 | LOW | The training smoke emitted 14 Matplotlib `tight_layout` warnings and 9 colour-override warnings. The random forest plotting stage took about 9 minutes even at smoke scale. | training smoke logs and stage timings |
 
 Root cause: the handler's only exit is `sys.exit(0)`, which fails differently in the two modes.
@@ -398,32 +409,34 @@ the same as success. Minimal fix: `os._exit(128 + signum)` after cleanup.
 ## 5. Tests, CI, benchmarks, documentation
 
 - **Unit suite: green** (1,333 passed in the v1.2.0 container, real TensorFlow).
-- **Cluster integration suite: broken (F-30).** `test_train_smoke` passes a `--save-tag` the CLI
-  has rejected since #272; `test_inference_smoke` and `test_model_behavior` skip for want of a
-  `test_v17` model that exists nowhere; un-skipped, the inference smoke fails on a plain-tag
-  config filename. Run by hand, the pipeline itself works end to end (training smoke 17 min 47
-  s, 144 GB peak; inference on 2 cadences).
+- **F-30 (HIGH).** The cluster integration suite is broken. `test_train_smoke` passes a
+  `--save-tag` the CLI has rejected since #272. `test_inference_smoke` and `test_model_behavior`
+  skip because the `test_v17` model is unavailable. When run, the inference smoke fails on a
+  plain-tag config filename. The hand-run pipeline worked end to end (training smoke 17 min
+  47 s, 144 GB peak; inference on 2 cadences).
 - **Reproducibility of preprocessing and pass 1: confirmed** four months on, on a fresh clone
   and image (identical stamp counts and deterministic scores for 332 cadences; byte-identical
   stamps after every interrupted-and-relaunched case; cache fingerprint unchanged).
-- **Benchmarks (F-14, F-41).** The rerun reproduced the baselines except for `bench_injection`
+- **F-14 (LOW).** The benchmark rerun reproduced the baselines except for `bench_injection`
   (5.8 -> 19.6/s). It added baselines for RF on blpc3, the injection index, DB index shapes
-  (the new index was slower for three training queries), and bf16 (+13.5%). The 5-GPU arms
-  of `bench_gpu.py` aborted in NCCL. July's 5-GPU input-step
+  (the new index was slower for three training queries), and bf16 (+13.5%). July's 5-GPU input-step
   number reproduced (12,245 vs 12,317 cadences/s, three repeats), so there is no regression
   there. `TF_GPU_THREAD_MODE` had no measurable effect over three interleaved repeats (7,219 vs
   7,259 cadences/s); the A/B the docs list as pending can be closed as "no effect".
-- **Probe utility (F-35):** unseeded (identical runs differ in the third decimal) and falls back
-  to spline with only a warning when the PFB cache file is missing.
-- **Scheduled CI (F-15).** Three scheduled workflows remain disabled for inactivity. Before
+- **F-41 (LOW).** The 5-GPU arms of `bench_gpu.py` aborted in NCCL.
+- **F-35 (MED).** The probe utility leaves TensorFlow unseeded (identical runs differ in the
+  third decimal) and falls back to spline with only a warning when the PFB cache file is missing.
+- **F-15 (not rated).** Three scheduled workflows remain disabled for inactivity. Before
   that they failed in ~2 s (credential or quota) or hit a 20-minute timeout.
-- **Docs (F-16):** 32 drift findings from the read-only audit, plus `ARCHITECTURE.md` placing
-  round data under the output path (it is under the data path).
-- **Fresh install path:** pull + image build + first start took 8 min 02 s. The container ships
-  h5py 3.10 while `pyproject.toml` declares 3.11 (F-29). Inference with no model paths resolved
-  release v1.2.0, downloaded the weights without a token and completed (2 cadences, 2 min 31 s).
-  The published encoder and forest were byte-identical (sha256) to the files loaded in the
-  September runs. A benign Hugging Face notice is logged at ERROR (F-51).
+- **F-16 (not rated).** The read-only audit found 32 instances of documentation drift. It also
+  found that `ARCHITECTURE.md` places round data under the output path. The code uses the data
+  path.
+- **Fresh install path:** pull + image build + first start took 8 min 02 s. Inference with no
+  model paths resolved release v1.2.0, downloaded the weights without a token and completed
+  (2 cadences, 2 min 31 s). The published encoder and forest were byte-identical (sha256) to the
+  files loaded in the September runs.
+- **F-29 (LOW).** The container ships h5py 3.10 while `pyproject.toml` declares 3.11.
+- **F-51 (LOW).** A benign Hugging Face notice is logged at ERROR.
 - **README CLI reference and pre-commit:** the reference matched the generated help text
   exactly. Every pre-commit hook checked on master passed.
 
@@ -517,7 +530,8 @@ Per item:
 
 [Known Issues](../../KNOWN_ISSUES.md) covers audit findings rated Moderate or higher that affect
 use or verification of the published release, plus Low findings that affect science coverage,
-result interpretation, safe recovery, or whether a reported error indicates failure.
+result interpretation, safe recovery, or whether a reported error indicates failure, and
+unrated archive defects that leave gaps in catalog coverage.
 
 The findings without an issue row above (F-24, F-28, and F-49) are tracked in
 [#445](https://github.com/zachtheyek/Aetherscan/issues/445).

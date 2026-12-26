@@ -274,13 +274,17 @@ When no main process is found, `kill_pipeline.sh` sweeps
 trees left behind by an ungraceful main-process death, and reaps any that are
 still alive.
 
-A forced kill skips `ResourceManager` cleanup and can leave two kinds of file in `/dev/shm`:
-`psm_*` segments (the pipeline's shared memory) and `sem.loky-*` semaphores (from joblib's
-executor, pulled in through scikit-learn; harmless). The audit also observed an interrupted
-training run respawn producer workers after shared memory had been unlinked, leaving such
-semaphores behind. After the affected run and its workers have stopped, list the directory
-(`ls -l /dev/shm`) and remove only the files you own and can attribute to that run. Other
-runs on the same node use the same prefixes, so never remove by pattern.
+A forced kill skips `ResourceManager` cleanup. Leftovers in `/dev/shm` can include `psm_*`
+segments from the pipeline's shared memory, `sem.mp-*` semaphores from multiprocessing
+queues and locks, and `sem.loky-*` semaphores from joblib-backed stages that use loky.
+
+In one interrupted training run, producer workers respawned after shared memory had been
+unlinked, and the log contained 166 tracebacks. The audit also found `sem.loky-*` entries in
+`/dev/shm` after that run.
+
+After the affected run and its workers have stopped, list the directory (`ls -l /dev/shm`)
+and remove only files you own and can attribute to that run. Other runs on the same node use
+the same prefixes, so never remove by pattern.
 
 ### Status
 
@@ -700,8 +704,12 @@ as per-snippet result rows.
 
 ### Status
 
-**Open.** Tracked in [#447](https://github.com/zachtheyek/Aetherscan/issues/447).
+**Open.** Tracked in [#447](https://github.com/zachtheyek/Aetherscan/issues/447), with the
+training-time check in [#448](https://github.com/zachtheyek/Aetherscan/issues/448).
+The pure-noise screening result is tracked separately in
+[#445](https://github.com/zachtheyek/Aetherscan/issues/445).
 [Audit section 1.1](docs/audits/2026-12-pre-roadmap-audit.md#11-the-final-decision-rule-rejects-clean-signals-f-36--critical).
+[Audit section 1.4](docs/audits/2026-12-pre-roadmap-audit.md#14-end-to-end-recovery-on-real-data).
 
 ---
 
@@ -730,7 +738,8 @@ review load on representative data. The final decision rule still applies.
 
 ### Status
 
-**Open.** Tracked in [#451](https://github.com/zachtheyek/Aetherscan/issues/451).
+**Open.** Tracked in [#451](https://github.com/zachtheyek/Aetherscan/issues/451), with the
+injection-recovery follow-up in [#452](https://github.com/zachtheyek/Aetherscan/issues/452).
 [Audit section 1.3](docs/audits/2026-12-pre-roadmap-audit.md#13-energy-detection-passes-few-signals-in-the-training-brightness-range-f-46--high).
 
 ---
@@ -789,7 +798,8 @@ it separately. A proper split requires #450.
 
 ### Status
 
-**Open.** Tracked in [#450](https://github.com/zachtheyek/Aetherscan/issues/450).
+**Open.** Tracked in [#450](https://github.com/zachtheyek/Aetherscan/issues/450), with
+related evaluation work in [#448](https://github.com/zachtheyek/Aetherscan/issues/448).
 [Audit section 1.6](docs/audits/2026-12-pre-roadmap-audit.md#16-validation-data-is-not-independent-of-training-data-f-07--high).
 
 ---
@@ -815,7 +825,9 @@ Check drift and width on the rendered track before using the metadata as physica
 
 ### Status
 
-**Open.** Tracked in [#454](https://github.com/zachtheyek/Aetherscan/issues/454).
+**Open.** Tracked in [#454](https://github.com/zachtheyek/Aetherscan/issues/454), with
+related drift coverage in [#456](https://github.com/zachtheyek/Aetherscan/issues/456)
+and the signal-model follow-up in [#460](https://github.com/zachtheyek/Aetherscan/issues/460).
 [Audit section 2](docs/audits/2026-12-pre-roadmap-audit.md#2-training-data-generator).
 
 ---
@@ -843,7 +855,8 @@ example.
 
 ### Status
 
-**Open.** Tracked in [#455](https://github.com/zachtheyek/Aetherscan/issues/455).
+**Open.** Tracked in [#455](https://github.com/zachtheyek/Aetherscan/issues/455), with the
+signal-model follow-up in [#460](https://github.com/zachtheyek/Aetherscan/issues/460).
 [Audit section 2](docs/audits/2026-12-pre-roadmap-audit.md#2-training-data-generator).
 
 ---
@@ -869,8 +882,11 @@ signals matter.
 
 ### Status
 
-**Open.** Tracked in [#456](https://github.com/zachtheyek/Aetherscan/issues/456).
-[Audit section 1.4](docs/audits/2026-12-pre-roadmap-audit.md#14-end-to-end-recovery-on-real-data-f-37-f-47-f-49--high).
+**Open.** Tracked in [#456](https://github.com/zachtheyek/Aetherscan/issues/456). Related
+work covers injection recovery ([#452](https://github.com/zachtheyek/Aetherscan/issues/452)),
+generator units ([#454](https://github.com/zachtheyek/Aetherscan/issues/454)), and the signal
+model ([#460](https://github.com/zachtheyek/Aetherscan/issues/460)).
+[Audit section 1.4](docs/audits/2026-12-pre-roadmap-audit.md#14-end-to-end-recovery-on-real-data).
 
 ---
 
@@ -958,7 +974,9 @@ checkpoints before reusing interrupted output.
 
 ### Status
 
-**Open.** Tracked in [#463](https://github.com/zachtheyek/Aetherscan/issues/463).
+**Open.** Signal handling is tracked in [#463](https://github.com/zachtheyek/Aetherscan/issues/463).
+Process selection in the kill script is tracked in
+[#473](https://github.com/zachtheyek/Aetherscan/issues/473).
 [Audit section 4](docs/audits/2026-12-pre-roadmap-audit.md#4-operations-and-robustness).
 
 ---
@@ -982,12 +1000,14 @@ The writer can log and swallow a database error, then clear the buffer.
 Check logs for database errors or timeouts and reconcile persisted rows with the run manifest
 before trusting completion or deleting inputs. Check whether a `mark_superseded()` timeout
 left stale rows active. A score exactly at the float32 threshold can count toward the
-manifest's `n_above_threshold` without meeting the candidate rule (F-52). That count
+manifest's `n_above_threshold` without meeting the candidate rule (audit finding F-52). That count
 difference alone does not indicate a lost write. Rerun affected work if rows are missing.
 
 ### Status
 
-**Open.** Tracked in [#462](https://github.com/zachtheyek/Aetherscan/issues/462).
+**Open.** Write failures and timeouts are tracked in
+[#462](https://github.com/zachtheyek/Aetherscan/issues/462). The threshold-count difference is
+tracked separately in [#481](https://github.com/zachtheyek/Aetherscan/issues/481).
 [Audit section 4](docs/audits/2026-12-pre-roadmap-audit.md#4-operations-and-robustness).
 
 ---
@@ -1150,7 +1170,8 @@ cadence.
 
 ### Status
 
-**Open.** Tracked in [#434](https://github.com/zachtheyek/Aetherscan/issues/434).
+**Open.** Tracked in [#434](https://github.com/zachtheyek/Aetherscan/issues/434), with related
+catalog-compiler work in [#484](https://github.com/zachtheyek/Aetherscan/issues/484).
 [Audit section 3](docs/audits/2026-12-pre-roadmap-audit.md#3-data-geometry-and-provenance).
 
 ---
@@ -1252,7 +1273,10 @@ the same model release or training run.
 
 ### Status
 
-**Open.** Tracked in [#474](https://github.com/zachtheyek/Aetherscan/issues/474).
+**Open.** Weight selection is tracked in [#474](https://github.com/zachtheyek/Aetherscan/issues/474).
+The measured decision-rule change is tracked in
+[#447](https://github.com/zachtheyek/Aetherscan/issues/447) and the training-time check in
+[#448](https://github.com/zachtheyek/Aetherscan/issues/448).
 [Audit section 3](docs/audits/2026-12-pre-roadmap-audit.md#3-data-geometry-and-provenance).
 
 ---
@@ -1287,7 +1311,8 @@ cadences by their ordered observation files.
 
 ### Status
 
-**Open.** Tracked in [#470](https://github.com/zachtheyek/Aetherscan/issues/470).
+**Open.** Tracked in [#470](https://github.com/zachtheyek/Aetherscan/issues/470), with related
+multi-node grouping work in [#434](https://github.com/zachtheyek/Aetherscan/issues/434).
 [Audit section 3](docs/audits/2026-12-pre-roadmap-audit.md#3-data-geometry-and-provenance).
 
 ---
@@ -1374,7 +1399,7 @@ channel edge.
 ### Status
 
 **Open.** Tracked in [#481](https://github.com/zachtheyek/Aetherscan/issues/481).
-[Audit section 2](docs/audits/2026-12-pre-roadmap-audit.md#2-training-data-generator).
+[Audit section 1.3](docs/audits/2026-12-pre-roadmap-audit.md#13-energy-detection-passes-few-signals-in-the-training-brightness-range-f-46--high).
 
 ---
 
@@ -1409,7 +1434,7 @@ Grouping the results leaves the extra scoring trials in the original run.
 ### Status
 
 **Open.** Tracked in [#481](https://github.com/zachtheyek/Aetherscan/issues/481).
-[Audit section 4](docs/audits/2026-12-pre-roadmap-audit.md#4-operations-and-robustness).
+[Audit section 1.3](docs/audits/2026-12-pre-roadmap-audit.md#13-energy-detection-passes-few-signals-in-the-training-brightness-range-f-46--high).
 
 ---
 
@@ -1466,6 +1491,38 @@ stamps. Use the new run tag when checking completion or collecting results.
 ### Status
 
 **Open.** Tracked in [#471](https://github.com/zachtheyek/Aetherscan/issues/471).
+[Audit section 4](docs/audits/2026-12-pre-roadmap-audit.md#4-operations-and-robustness).
+
+---
+
+## 46. An Unreadable Archive File Can Leave a Gap in Catalog Coverage
+
+### Symptom
+
+A cadence fails preprocessing if one of its archive files cannot be read. The run can
+continue and finish successfully without that cadence. The log records an ERROR in the
+form `Failed to process cadence <key>: <error>`.
+
+### Cause
+
+The preprocessing handler catches the read error and skips the cadence before writing a
+row to the cadence manifest.
+
+### Impact
+
+**Not rated.** The audit treated corrupt archive files as an input defect. A successful
+run can still leave part of the catalog unprocessed.
+
+### Workaround
+
+Compare the number of cadences in the catalog with the manifest rows for the run's tag,
+excluding superseded rows, to spot coverage gaps. Search for `Failed to process cadence`
+in the log to identify failed reads. Other skips, such as cadences with no stamps, can
+also leave no manifest row.
+
+### Status
+
+**Open.** Tracked in [#484](https://github.com/zachtheyek/Aetherscan/issues/484).
 [Audit section 4](docs/audits/2026-12-pre-roadmap-audit.md#4-operations-and-robustness).
 
 ---
