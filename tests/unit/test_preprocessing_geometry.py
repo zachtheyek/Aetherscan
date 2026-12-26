@@ -21,7 +21,11 @@ from aetherscan.preprocessing import (
     PendingCadence,
     log_cadence_geometry,
 )
-from aetherscan.run_state import inference_config_fingerprint, preprocessing_config_fingerprint
+from aetherscan.run_state import (
+    _CADENCE_GRID_POLICY_VERSION,
+    inference_config_fingerprint,
+    preprocessing_config_fingerprint,
+)
 
 _BANDWIDTH_MHZ = 2.9296875
 
@@ -198,9 +202,10 @@ def test_bandwidth_participates_in_the_stamp_fingerprint():
     assert preprocessing_config_fingerprint(current) != before
 
 
-def test_band_end_policy_invalidates_previous_stamps_and_manifest():
+@pytest.mark.parametrize("old_version", range(1, _CADENCE_GRID_POLICY_VERSION))
+def test_grid_policy_version_invalidates_previous_stamps_and_manifest(old_version):
     config = {"inference": {"coarse_channel_width": None}, "data": {"time_bins": 16}}
-    old_payload = {"cadence_grid_policy_version": 3, **config}
+    old_payload = {"cadence_grid_policy_version": old_version, **config}
     previous = hashlib.sha256(json.dumps(old_payload, sort_keys=True).encode()).hexdigest()
     assert preprocessing_config_fingerprint(config) != previous
     assert inference_config_fingerprint(config) != previous
