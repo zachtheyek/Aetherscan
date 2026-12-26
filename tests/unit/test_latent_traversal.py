@@ -8,9 +8,10 @@ import os
 
 import numpy as np
 import pytest
+from matplotlib import pyplot as plt
 
 from aetherscan.config import LEGACY_NORMALIZATION, get_config
-from aetherscan.data_generation import log_norm
+from aetherscan.normalization import log_norm
 from aetherscan.train import (
     TrainingPipeline,
     build_traversal_latents,
@@ -243,3 +244,32 @@ def test_traversal_inverts_robust_parameters():
     output, inverted = unpreprocess_traversal_panels(normalized[None], tuple(params[0]), 2, mode)
     assert inverted
     np.testing.assert_allclose(output[0], np.repeat(power, 2, axis=-1), rtol=2e-6)
+
+
+def test_saturated_robust_traversal_keeps_a_finite_colour_range(monkeypatch):
+    mode = "observation_robust_log"
+    near_one = np.nextafter(np.float32(1), np.float32(0))
+    decoded = np.array(
+        [[[[0, 0.35, 0.5, 1, near_one, np.nan]]], [[[1, 1, 1, 1, 1, 1]]]], dtype=np.float32
+    )
+    pipeline = TrainingPipeline.__new__(TrainingPipeline)
+    colour_ranges = []
+
+    def capture_figure(fig, *_args, **_kwargs):
+        colour_ranges.extend(ax.images[0].get_clim() for ax in fig.axes)
+        plt.close(fig)
+
+    monkeypatch.setattr(pipeline, "_save_traversal_figure", capture_figure)
+    with np.errstate(all="raise"):
+        panels, inverted = unpreprocess_traversal_panels(decoded, (1.0, 4.0), 1, mode)
+        pipeline._render_traversal_waterfalls(
+            panels, [0], [1, 1], "Synthetic", "test", "", "test_v1", None, "test"
+        )
+
+    assert inverted and np.isfinite(panels).all()
+    assert panels[0, 0, 0, 3] == panels[0, 0, 0, 4] == panels[0, 0, 0, 2] > panels[0, 0, 0, 1]
+    assert panels[0, 0, 0, 5] == 0
+    assert len(colour_ranges) == 2
+    for lower, upper in colour_ranges:
+        assert np.isfinite([lower, upper]).all()
+        assert lower < upper

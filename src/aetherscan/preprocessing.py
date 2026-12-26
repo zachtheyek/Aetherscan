@@ -306,7 +306,8 @@ def _lognorm_worker(args: tuple[int, str]) -> np.ndarray | None:
 def _log_norm_chunk_vectorized(
     chunk: np.ndarray, normalization: str
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Apply the worker's validity rule and normalize the remaining stamps in one batch.
+    """Normalize valid stamps in one batch, pinned bit for bit against
+    `_lognorm_worker` by `TestLogNormChunkVectorized`.
 
     The negative-value rule (#400) is load-bearing in both paths. A pixel below the
     log epsilon's negative bound becomes NaN, and observation_robust_log's median

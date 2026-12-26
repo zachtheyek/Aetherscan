@@ -609,14 +609,26 @@ def unpreprocess_traversal_panels(
     are available, invert the selected transform. Otherwise panels stay in normalized space.
     Nearest-neighbor repetition restores the frequency axis to pre-downsample bins.
 
+    For a robust decode, each row uses the largest finite, unsaturated power in the float32
+    source range as its display ceiling. With no usable positive power, use the noise floor.
+
     Returns (display_panels, inverted) — `inverted` says whether the log-norm inversion was
     applied (drives the figures' intensity-scale caption).
     """
     panels = np.asarray(panels)
     inverted = False
     if lognorm_params is not None and lognorm_params[1] > 0:
+        decoded = panels
         panels = invert(normalization, panels, lognorm_params)
         inverted = True
+        if normalization == "observation_robust_log":
+            power_limit = float(np.finfo(np.float32).max)
+            noise_floor = np.exp(min(lognorm_params[0], np.log(power_limit)))
+            for decoded_row, row in zip(decoded, panels, strict=True):
+                usable = (decoded_row < 1) & np.isfinite(row) & (row <= power_limit)
+                ceiling = row.max(where=usable, initial=0) or noise_floor
+                np.nan_to_num(row, copy=False, nan=0, posinf=ceiling, neginf=0)
+                np.minimum(row, ceiling, out=row)
     if downsample_factor > 1:
         panels = np.repeat(panels, downsample_factor, axis=-1)
     return panels, inverted
@@ -6100,6 +6112,8 @@ class TrainingPipeline:
             vmax = float(panels[d].max())
             if vmax <= vmin:
                 vmax = vmin + 1e-12
+                if vmax == vmin:
+                    vmin = float(np.nextafter(vmin, -np.inf))
             for s in range(num_steps):
                 ax = axes[d][s]
                 ax.imshow(

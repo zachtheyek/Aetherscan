@@ -11,7 +11,13 @@ import pytest
 
 from aetherscan import data_generation, normalization, preprocessing
 from aetherscan.config import LEGACY_NORMALIZATION, get_config
-from aetherscan.normalization import TRANSFORM_VERSIONS, TRANSFORMS, invert, normalize
+from aetherscan.normalization import (
+    TRANSFORM_VERSIONS,
+    TRANSFORMS,
+    invert,
+    normalize,
+    normalize_for_training,
+)
 
 _NAMES = ("observation_minmax_log", "cadence_minmax_log", "observation_robust_log")
 
@@ -111,6 +117,27 @@ def test_legacy_inverse_broadcasts_observation_pairs():
         minimum, span = pairs[index]
         expected[index] = np.exp(values[index] * span + minimum)
     np.testing.assert_array_equal(invert("legacy_split", values, pairs), expected)
+
+
+@pytest.mark.parametrize("mode", (*_NAMES, LEGACY_NORMALIZATION))
+def test_inverse_of_saturated_decode_is_finite(mode):
+    power = np.array([[[0, np.finfo(np.float32).max]]], dtype=np.float32)
+    _, params = normalize_for_training(mode, power)
+    decoded = np.array([[[0, 1]]], dtype=np.float32)
+    with np.errstate(all="raise"):
+        restored = invert(mode, decoded, params)
+    assert np.isfinite(restored).all()
+    assert restored[0, 0, 1] > restored[0, 0, 0]
+
+
+@pytest.mark.parametrize("mode", _NAMES)
+def test_named_inverse_clips_decodes_to_the_forward_domain(mode):
+    power = np.array([[[1, 3, 9, 27]]], dtype=np.float32)
+    _, params = normalize(mode, power)
+    decoded = np.array([[[-1, 0, 1, 2]]], dtype=np.float32)
+    with np.errstate(all="raise"):
+        restored = invert(mode, decoded, params)
+        np.testing.assert_array_equal(restored, invert(mode, decoded.clip(0, 1), params))
 
 
 @pytest.fixture

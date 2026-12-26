@@ -135,21 +135,35 @@ def normalize_for_inference(mode: str, cadence: np.ndarray, *, inplace: bool = F
     return normalize(name, cadence, inplace=inplace)[0]
 
 
+def _finite_exp(log_power: np.ndarray) -> np.ndarray:
+    # log(max) can round up in the working dtype, so leave one ulp before exponentiating.
+    limit = np.log(np.finfo(log_power.dtype).max)
+    return np.exp(np.minimum(log_power, np.nextafter(limit, limit.dtype.type(-np.inf))))
+
+
 def invert(
     name: str, normalised: np.ndarray, params: np.ndarray | tuple[float, float]
 ) -> np.ndarray:
-    """Recover approximate linear power for display; clipped robust values lose information."""
+    """Recover approximate linear power, bounding named decodes and exponent overflow."""
     legacy = name == LEGACY_NORMALIZATION
     if legacy and np.ndim(params) == 1:
         # Preserve the historical traversal's epsilon-shifted display intensities.
         minimum, span = params
-        return np.exp(normalised * span + minimum)
+        return _finite_exp(normalised * span + minimum)
 
     if not legacy and name not in TRANSFORMS:
         raise KeyError(name)
     pairs = np.asarray(params, dtype=None if legacy else np.float32)
     center, scale = pairs[..., 0, None, None], pairs[..., 1, None, None]
     if name == "observation_robust_log":
-        normalised = np.float32(3) * np.sinh(normalised * (_C_LO + _C_HI) - _C_LO)
-    linear = np.exp(normalised * scale + center)
+        decoded = np.clip(np.asarray(normalised, dtype=np.float64), 0, 1)
+        z = 3 * np.sinh(decoded * float(_C_LO + _C_HI) - float(_C_LO))
+        # Below the epsilon floor the inverse is zero, so skip underflow in exp.
+        log_power = z * scale + center
+        floor = np.log(_EPSILON)
+        linear = _finite_exp(np.maximum(log_power, floor))
+        return np.where(log_power <= floor, 0, linear - _EPSILON)
+    if not legacy:
+        normalised = np.clip(normalised, 0, 1)
+    linear = _finite_exp(normalised * scale + center)
     return linear if legacy else np.maximum(linear - np.float32(_EPSILON), 0)

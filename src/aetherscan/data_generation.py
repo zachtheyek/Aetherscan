@@ -512,7 +512,7 @@ def create_true_single(
     # STAGE B: Post-injection, pre-normalization
     stats_b = _compute_intensity_stats(cadence)
 
-    # Keep the ETI injection on ON observations only.
+    # The OFFs come from data, untouched because _inject_drawn_signal returns a copy.
     raw = cadence.reshape(n_obs, n_time, width_bin)
     raw[1::2] = data.reshape(raw.shape)[1::2]
     final, lognorm_params = normalize_for_training(normalization, raw)
@@ -648,7 +648,7 @@ def create_true_double(
     # STAGE B: Post-injection, pre-normalization (after both injections)
     stats_b = _compute_intensity_stats(cadence_2)
 
-    # Keep the ETI injection on ON observations only.
+    # The OFFs come from cadence_1, untouched because _inject_drawn_signal returns a copy.
     raw = cadence_2.reshape(n_obs, n_time, width_bin)
     raw[1::2] = cadence_1.reshape(raw.shape)[1::2]
     final, lognorm_params = normalize_for_training(normalization, raw)

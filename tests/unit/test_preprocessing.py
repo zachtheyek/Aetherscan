@@ -21,9 +21,9 @@ from scipy import stats
 from skimage.transform import downscale_local_mean
 
 from aetherscan.config import LEGACY_NORMALIZATION, get_config
-from aetherscan.data_generation import log_norm
 from aetherscan.db import get_machine_name
 from aetherscan.display_tag import display_tag
+from aetherscan.normalization import log_norm
 from aetherscan.pfb import edge_mid_power_ratio, equalize_passband, gen_coarse_channel_response
 from aetherscan.preprocessing import (
     ED_STAT_HIST_EDGES,
