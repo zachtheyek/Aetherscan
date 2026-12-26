@@ -457,6 +457,80 @@ def test_shared_files_round_robin_and_duplicate(catalog, tmp_path):
     assert all(str(path) in str(conflict.value) for path in a[:4])
 
 
+def test_unmatched_exclusion_only_opens_sampled_cadences(catalog, tmp_path, caplog, monkeypatch):
+    entries = []
+    for cadence in range(24):
+        paths = []
+        for observation, original in enumerate(catalog[1]["Alpha"]):
+            path = tmp_path / f"sample_{cadence}_{observation}.h5"
+            os.link(original, path)
+            paths.append(path)
+        entries.append((f"Target {cadence}", f"Group {cadence}", paths))
+    source = write_catalog(tmp_path / "many.csv", entries)
+    opens = Counter()
+    original_reader = backgrounds._observation_reader
+
+    @contextmanager
+    def watch_opens(*args):
+        with original_reader(*args) as read:
+
+            def tracked(path, selection=None):
+                opens[Path(path)] += 1
+                return read(path, selection)
+
+            yield tracked
+
+    monkeypatch.setattr(backgrounds, "_observation_reader", watch_opens)
+    out = tmp_path / "limited"
+    result = compile_fixture(
+        source,
+        out,
+        exclude_targets=["Not Found"],
+        channels_per_cadence=1,
+        random_per_channel=0,
+        hits_per_channel=1,
+    )
+    (shard,) = result["shards"]
+    sampled_paths = {target: paths for target, _, paths in entries}[shard["target"]]
+    assert opens == Counter(dict.fromkeys(sampled_paths, 2))  # Each header and one coarse channel.
+    assert result["complete"] and result["cadences_examined"] == 1
+    persisted = json.loads((out / "manifest.json").read_text())
+    assert persisted["complete"]
+    assert persisted["unmatched_exclusions"]["targets"] == ["Not Found"]
+    assert persisted["exclusion_match_scope"]["targets"] == (
+        "catalog targets and headers of cadences examined for sampling"
+    )
+    assert "Not Found" in caplog.text
+    assert (
+        "matched no catalog target and no header among the 1 cadence examined for sampling"
+        in caplog.text
+    )
+
+    # A version-2 manifest interrupted after shard publication can finalize with zero opens.
+    persisted["complete"] = False
+    del persisted["cadences_examined"]
+    del persisted["exclusion_match_scope"]
+    (out / "manifest.json").write_text(json.dumps(persisted))
+    opens.clear()
+    options = {
+        "exclude_targets": ["Not Found"],
+        "channels_per_cadence": 1,
+        "random_per_channel": 0,
+        "hits_per_channel": 1,
+    }
+    resumed = compile_fixture(source, out, **options)
+    assert resumed["complete"] and resumed["cadences_examined"] == 1
+    assert resumed["shards"] == result["shards"] and not opens
+
+    # An older completed run may have reported a match found only by the removed audit.
+    resumed["exclusion_audit_read_failures"] = 0
+    resumed["matched_targets"] = ["notfound"]
+    (out / "manifest.json").write_text(json.dumps(resumed))
+    restored = compile_fixture(source, out, **options)
+    assert restored["unmatched_exclusions"]["targets"] == ["Not Found"]
+    assert restored["cadences_examined"] == 1 and not opens
+
+
 def test_excluded_names_alias_header_and_group(catalog, tmp_path, caplog, monkeypatch):
     a, b = catalog[1]["Alpha"], catalog[1]["Beta"]
     sky = [tmp_path / f"sky{i}.h5" for i in range(6)]
@@ -502,9 +576,13 @@ def test_excluded_names_alias_header_and_group(catalog, tmp_path, caplog, monkey
         "Sky": "excluded_target",
         "Bright": "excluded_group",
     }
-    assert result["unmatched_exclusions"] == {"targets": ["Not Found"], "groups": ["absent"]}
+    assert result["unmatched_exclusions"] == {
+        "targets": ["Audit-Only", "Not Found"],
+        "groups": ["absent"],
+    }
     assert "Not Found" in caplog.text and "absent" in caplog.text
-    assert all(header_reads[path] == 1 for path in sky)
+    assert header_reads == Counter(dict.fromkeys(sky, 1))
+    assert result["cadences_examined"] == 1
 
 
 @pytest.mark.parametrize("coarse_count", [1, 2])
