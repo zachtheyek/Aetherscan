@@ -10,6 +10,7 @@ from unittest import mock
 
 import pytest
 
+from aetherscan.config import NORMALIZATION_CHOICES, get_config
 from aetherscan.run_state import (
     STAGE_FINAL_SAVE,
     STAGE_HF_UPLOAD,
@@ -27,6 +28,28 @@ from aetherscan.run_state import (
     run_state_path,
     save_run_state,
 )
+
+
+def test_normalization_fingerprints_match_master_by_default():
+    payload = get_config().to_dict()
+    training = "7230269267102af4330d54a7eef4a5d39e327b89eb5ce5c1cd75680496c27a4d"
+    inference = "dbe5196c97a09aa3d3e2e5a0c9a19fb319fdeb9f169f1e6755f7e8323fd6ddfd"
+    preprocessing = "7c3ba807087721c0153111a36e83398354c0b26f3c1209c54ef34084afd5847c"
+    assert config_fingerprint(payload) == training
+    assert inference_config_fingerprint(payload) == inference
+    assert preprocessing_config_fingerprint(payload) == preprocessing
+    payload["data"].pop("normalization")
+    assert config_fingerprint(payload) == training
+    assert inference_config_fingerprint(payload) == inference
+
+    training_hashes = {training}
+    inference_hashes = {inference}
+    for mode in NORMALIZATION_CHOICES[1:]:
+        payload["data"]["normalization"] = mode
+        training_hashes.add(config_fingerprint(payload))
+        inference_hashes.add(inference_config_fingerprint(payload))
+        assert preprocessing_config_fingerprint(payload) == preprocessing
+    assert len(training_hashes) == len(inference_hashes) == len(NORMALIZATION_CHOICES)
 
 
 class TestRunStatePath:

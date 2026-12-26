@@ -18,7 +18,12 @@ from math import gcd, lcm
 from typing import Any
 
 from aetherscan.candidate_triage import normalized_frequency_ranges
-from aetherscan.config import InferenceConfig, get_config
+from aetherscan.config import (
+    LEGACY_NORMALIZATION,
+    NORMALIZATION_CHOICES,
+    InferenceConfig,
+    get_config,
+)
 from aetherscan.run_state import (
     _INFERENCE_FINGERPRINT_DATA_KEYS,
     _INFERENCE_FINGERPRINT_EXCLUDE_INFERENCE_KEYS,
@@ -434,6 +439,12 @@ def _add_train_flags_to(parser):
     )
 
     # Data configuration
+    parser.add_argument(
+        "--normalization",
+        choices=NORMALIZATION_CHOICES,
+        default=None,
+        help="Model input normalization saved with the trained model (default: legacy_split)",
+    )
     parser.add_argument(
         "--num-observations",
         type=int,
@@ -1136,7 +1147,7 @@ def _add_inference_flags_to(parser):
 #   mc_draws, ED params — training certifies the threshold cascade against this specific
 #   model, so the artifact carrying its own science params is correct provenance) minus
 #   the artifact paths (host-local; CLI/HF-resolved).
-# - data: the stamp/encoder geometry keys the fingerprints use.
+# - data: stamp/encoder geometry and the model's normalization.
 _SAVED_CONFIG_SECTION_ALLOWLIST = frozenset({"beta_vae"})
 _SAVED_CONFIG_FIELD_ALLOWLIST: dict[str, frozenset[str]] = {
     "data": frozenset(_INFERENCE_FINGERPRINT_DATA_KEYS),
@@ -1158,6 +1169,9 @@ def apply_saved_config(config_path: str) -> None:
     Priority order for ALLOWLISTED fields ends up as:
 
         defaults  <  saved config  <  CLI args
+
+    Model normalization has no inference CLI override and defaults to legacy_split
+    when an older saved config omits it.
 
     Only the model-contract / result-affecting fields in _SAVED_CONFIG_FIELD_ALLOWLIST /
     _SAVED_CONFIG_SECTION_ALLOWLIST layer (#303); every other saved field — paths, gpu,
@@ -1182,6 +1196,16 @@ def apply_saved_config(config_path: str) -> None:
     config = get_config()
     if config is None:
         raise ValueError("get_config() returned None")
+
+    saved_data = saved.get("data")
+    normalization = (
+        saved_data.get("normalization", LEGACY_NORMALIZATION)
+        if isinstance(saved_data, dict)
+        else LEGACY_NORMALIZATION
+    )
+    if normalization not in NORMALIZATION_CHOICES:
+        raise ValueError(f"--config-path: invalid data.normalization {normalization!r}")
+    config.data.normalization = LEGACY_NORMALIZATION
 
     ignored_diffs: list[str] = []
     for key, value in saved.items():
@@ -1291,6 +1315,11 @@ def apply_args_to_config(args: argparse.Namespace) -> None:
         config.gpu.use_async_allocator = args.async_allocator
 
     # Data configuration
+    if (
+        getattr(args, "command", None) == "train"
+        and getattr(args, "normalization", None) is not None
+    ):
+        config.data.normalization = args.normalization
     if hasattr(args, "num_observations") and args.num_observations is not None:
         config.data.num_observations = args.num_observations
     if hasattr(args, "width_bin") and args.width_bin is not None:

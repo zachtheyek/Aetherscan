@@ -1221,3 +1221,25 @@ class TestReportExcludeFrequencyRangeValidation:
             _parse(["inference", self.FLAG, "1616", "1626.5", self.FLAG, "10", "5"]), None
         )
         assert any(e.field == "inference.report_exclude_frequency_ranges" for e in errors)
+
+
+def test_normalization_is_train_only_and_follows_saved_model(tmp_path):
+    config = get_config()
+    choice = "observation_robust_log"
+    assert config.data.normalization == "legacy_split"
+    apply_args_to_config(_parse(["train", "--normalization", choice]))
+    assert config.to_dict()["data"]["normalization"] == choice
+    with pytest.raises(SystemExit):
+        _parse(["inference", "--normalization", choice])
+
+    model = tmp_path / "model.json"
+    model.write_text(json.dumps({"data": {"normalization": choice}}))
+    apply_saved_config(str(model))
+    apply_args_to_config(_parse(["inference"]))
+    assert config.data.normalization == choice
+    model.write_text(json.dumps({"data": {}}))
+    apply_saved_config(str(model))
+    assert config.data.normalization == "legacy_split"
+    model.write_text(json.dumps({"data": {"normalization": "unknown"}}))
+    with pytest.raises(ValueError, match="normalization"):
+        apply_saved_config(str(model))

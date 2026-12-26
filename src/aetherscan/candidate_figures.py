@@ -31,7 +31,8 @@ from concurrent.futures import ProcessPoolExecutor
 import numpy as np
 from matplotlib.figure import Figure
 
-from aetherscan.data_generation import log_norm
+from aetherscan.config import LEGACY_NORMALIZATION
+from aetherscan.normalization import normalize_for_inference
 
 logger = logging.getLogger(__name__)
 
@@ -82,7 +83,9 @@ def _load_snippet_from_sidecar(npy_path: str, snippet_index: int) -> np.ndarray:
         return np.array(sidecar["stamps"][int(match[0])], dtype=np.float32)
 
 
-def load_display_cadence(npy_path: str, snippet_index: int) -> np.ndarray:
+def load_display_cadence(
+    npy_path: str, snippet_index: int, normalization: str = LEGACY_NORMALIZATION
+) -> np.ndarray:
     """Load one snippet's (num_obs, time_bins, width) stamp from its .npy — falling back
     to the candidate snippet sidecar when the .npy was pruned (#302) — and log-normalize
     it for display (the same transform the model input path applies)."""
@@ -93,7 +96,7 @@ def load_display_cadence(npy_path: str, snippet_index: int) -> np.ndarray:
     else:
         snippet = np.array(stamps[snippet_index], dtype=np.float32)
         del stamps
-    return log_norm(snippet)
+    return normalize_for_inference(normalization, snippet, inplace=True)
 
 
 def cadence_metadata_path(npy_path: str) -> str:
@@ -216,6 +219,7 @@ def render_candidate_figure(
     tag: str,
     plots_dir: str,
     freq_range_mhz: tuple[float, float] | None = None,
+    normalization: str = LEGACY_NORMALIZATION,
 ) -> str:
     """
     Build and save one candidate's figure (the long-standing inference.py stub): 6-panel
@@ -226,7 +230,7 @@ def render_candidate_figure(
     x-axis with the stamp's frequency span (callers precompute it from the metadata
     sidecar; the axis stays generic when None).
     """
-    snippet = load_display_cadence(str(row["npy_path"]), int(row["snippet_index"]))
+    snippet = load_display_cadence(str(row["npy_path"]), int(row["snippet_index"]), normalization)
     n_obs = snippet.shape[0]
 
     fig = Figure(figsize=(11, 7))
@@ -286,16 +290,23 @@ def _pin_worker_threads() -> None:
 def _render_task(args: tuple) -> tuple[int, str | None]:
     """Worker body: render one candidate with _viz_safe-style containment (a failed figure
     must degrade the suite, never abort the pool pass)."""
-    row, index, tag, plots_dir, freq_range_mhz = args
+    row, index, tag, plots_dir, freq_range_mhz, normalization = args
     try:
-        return index, render_candidate_figure(row, index, tag, plots_dir, freq_range_mhz)
+        return index, render_candidate_figure(
+            row, index, tag, plots_dir, freq_range_mhz, normalization
+        )
     except Exception as e:
         logger.error(f"Candidate figure {index} failed (suite continues without it): {e}")
         return index, None
 
 
 def render_candidate_figures(
-    rows: list[dict], tag: str, plots_dir: str, n_workers: int | None = None
+    rows: list[dict],
+    tag: str,
+    plots_dir: str,
+    n_workers: int | None = None,
+    *,
+    normalization: str = LEGACY_NORMALIZATION,
 ) -> list[tuple[int, str | None]]:
     """
     Render one figure per (row, index) pair — in index order in the returned list — across
@@ -306,7 +317,7 @@ def render_candidate_figures(
     workers stay pure.
     """
     tasks = [
-        (row, index, tag, plots_dir, candidate_frequency_range_mhz(row))
+        (row, index, tag, plots_dir, candidate_frequency_range_mhz(row), normalization)
         for index, row in enumerate(rows)
     ]
     if not tasks:

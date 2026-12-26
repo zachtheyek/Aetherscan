@@ -649,8 +649,9 @@ class TestProducerRfByteIdentity:
     breaks, producer pre-generation silently changes the RF training data relative to the
     documented in-process semantics."""
 
+    @pytest.mark.parametrize("normalization", ["legacy_split", "observation_robust_log"])
     def test_producer_rf_request_matches_in_process_generation(
-        self, tmp_path, monkeypatch, make_background_npy
+        self, tmp_path, monkeypatch, make_background_npy, normalization
     ):
         plate = np.load(make_background_npy("plate.npy", n_cadences=4, width_bin=_WIDTH_BIN))
         sentinel = 4  # num_training_rounds=3 + 1; any value shared by both sides works
@@ -665,6 +666,7 @@ class TestProducerRfByteIdentity:
             "task_size": 3,
             "freq_resolution": _FREQ_RES,
             "time_resolution": _TIME_RES,
+            "normalization": normalization,
         }
 
         # In-process reference: exactly the fallback's call shape (rf/ dir, paths
@@ -739,6 +741,7 @@ class TestProducerRfByteIdentity:
             "shapes",
             "dtypes",
             "array_dtype",
+            "normalization",
             "snr_base",
             "snr_range",
             "checksums",
@@ -1177,3 +1180,24 @@ class TestRoundDataProducerSpawnEndToEnd:
                 producer.shutdown()
             shm.close()
             shm.unlink()
+
+
+def test_normalization_manifest_gates_reuse(tmp_path):
+    paths = RoundDataPaths.for_round(str(tmp_path), 1)
+    manifest = _write_small_round(paths)
+    assert manifest["normalization"] == {"name": "legacy_split", "version": 1}
+    assert validate_done_manifest(paths, expected_normalization="legacy_split") is not None
+    assert validate_done_manifest(paths, expected_normalization="cadence_minmax_log") is None
+
+    manifest.pop("normalization")
+    write_done_manifest(paths, manifest)
+    assert validate_done_manifest(paths, expected_normalization="legacy_split") is not None
+    assert validate_done_manifest(paths, expected_normalization="cadence_minmax_log") is None
+
+    manifest["normalization"] = {"name": "cadence_minmax_log", "version": 1}
+    write_done_manifest(paths, manifest)
+    assert validate_done_manifest(paths, expected_normalization="cadence_minmax_log") is not None
+    assert validate_done_manifest(paths, expected_normalization="legacy_split") is None
+    manifest["normalization"]["version"] = 99
+    write_done_manifest(paths, manifest)
+    assert validate_done_manifest(paths, expected_normalization="cadence_minmax_log") is None

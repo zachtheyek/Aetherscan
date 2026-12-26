@@ -28,10 +28,12 @@ import setigen as stg
 from astropy import units as u
 from scipy import stats as scipy_stats
 
-from aetherscan.config import get_config
+from aetherscan.config import LEGACY_NORMALIZATION, NORMALIZATION_CHOICES, get_config
 from aetherscan.db import get_db
 from aetherscan.logger import init_worker_logging
 from aetherscan.manager import get_manager
+from aetherscan.normalization import log_norm as log_norm  # noqa: PLC0414
+from aetherscan.normalization import normalize_for_training
 from aetherscan.round_data import RoundDataPaths, build_manifest, write_done_manifest
 from aetherscan.seeding import STREAM_DATA_GEN, derive_rng
 
@@ -117,38 +119,6 @@ def _init_worker(shm_name, shape, dtype, log_queue=None):
 
     # Register SIGTERM handler for graceful cleanup on pool.terminate()
     signal.signal(signal.SIGTERM, cleanup_on_sigterm)
-
-
-def log_norm(
-    data: np.ndarray, return_params: bool = False
-) -> np.ndarray | tuple[np.ndarray, tuple[float, float]]:
-    """Log-transform `data` (with a 1e-10 epsilon), then shift and rescale into [0, 1].
-
-    With return_params=True, also returns the (min_log, range_log) normalization parameters,
-    which allow an approximate inversion back to linear intensity:
-    linear ≈ exp(normalized * range_log + min_log). Used by the latent-traversal plot to
-    display decoded reconstructions on a near-physical scale. The inversion is DISPLAY-ONLY
-    and never exact: (1) the upstream frequency downsampling is lossy and cannot be truly
-    undone, and (2) these params are per-observation, so the plot collapses them to a
-    per-class mean over the ON observations while a latent-traversal decode blends
-    observations. Do not treat inverted values as calibrated intensities.
-    """
-    # Add small epsilon to avoid log(0)
-    data = data + 1e-10
-
-    # Transform data into log-space
-    data = np.log(data)
-    # Shift data to be >= 0
-    min_log = float(data.min())
-    data = data - min_log
-    # Normalize data to [0, 1]
-    range_log = float(data.max())
-    if range_log > 0:
-        data = data / range_log
-
-    if return_params:
-        return data, (min_log, range_log)
-    return data
 
 
 # NOTE: not 100% sure how this function works. ported from Peter's code. comments added by Claude. assuming it works as intended?
@@ -423,12 +393,14 @@ def create_false(
     time_resolution: float,
     inject: bool = True,
     dynamic_range: float | None = None,
+    *,
+    normalization: str = LEGACY_NORMALIZATION,
 ) -> tuple[np.ndarray, dict]:
     """
     Create a false-class cadence and return (final, sample_info). final has shape
     (6, 16, width_bin); sample_info carries background_index, per-stage intensity_stats (A/B/C),
     signal_info (rfi_* keys when inject=True, empty otherwise), slope_was_clamped, and the
-    per-observation lognorm_params (shape (6, 2): (min_log, range_log) per observation).
+    per-observation normalization parameters (shape (6, 2)).
 
     When inject=True, a drifting RFI signal is injected into all 6 observations; when False, the
     background is log-normalized and returned as-is (Stage B = Stage A, signal_info empty).
@@ -437,10 +409,8 @@ def create_false(
     background_index = int(plate.shape[0] * random.random())
     base = plate[background_index, :, :, :]
 
-    # Initialize empty output array
     n_obs = plate.shape[1]
     n_time = plate.shape[2]
-    final = np.zeros((n_obs, n_time, width_bin))
 
     # STAGE A: Pre-injection, pre-normalization (raw background). Memoized per background on
     # the worker path (see _stage_a_stats) — same background, same stats, computed once.
@@ -448,10 +418,6 @@ def create_false(
 
     # Initialize signal info (will be populated if inject=True)
     signal_info = {}
-
-    # Per-observation log-norm parameters, recorded so the latent-traversal plot can
-    # approximately invert the normalization for display (see log_norm)
-    lognorm_params = np.zeros((n_obs, 2), dtype=np.float32)
 
     # Inject RFI into all 6 observations
     slope_was_clamped = False
@@ -474,19 +440,13 @@ def create_false(
         # STAGE B: Post-injection, pre-normalization
         stats_b = _compute_intensity_stats(cadence)
 
-        # Reshape stacked data back into original shape & log-normalize after signal injection
-        for i in range(n_obs):
-            final[i, :, :], lognorm_params[i] = log_norm(
-                cadence[i * n_time : (i + 1) * n_time, :], return_params=True
-            )
-
-    # Just return background. No signal injection
+        raw = cadence.reshape(n_obs, n_time, width_bin)
     else:
         # No injection: Stage B = Stage A, no signal_info
         stats_b = stats_a.copy()
-        # Log-normalize base background
-        for i in range(n_obs):
-            final[i, :, :], lognorm_params[i] = log_norm(base[i, :, :], return_params=True)
+        raw = base
+
+    final, lognorm_params = normalize_for_training(normalization, raw)
 
     # STAGE C: Post-injection, post-normalization
     stats_c = _compute_intensity_stats(final)
@@ -512,6 +472,8 @@ def create_true_single(
     time_resolution: float,
     inject: bool | None = None,
     dynamic_range: float | None = None,
+    *,
+    normalization: str = LEGACY_NORMALIZATION,
 ) -> tuple[np.ndarray, dict]:
     """
     Create a true-single-class cadence (ETI injected into ON observations only) and return
@@ -523,10 +485,8 @@ def create_true_single(
     background_index = int(plate.shape[0] * random.random())
     base = plate[background_index, :, :, :]
 
-    # Initialize empty output array
     n_obs = plate.shape[1]
     n_time = plate.shape[2]
-    final = np.zeros((n_obs, n_time, width_bin))
 
     # STAGE A: Pre-injection, pre-normalization (raw background). Memoized per background on
     # the worker path (see _stage_a_stats) — same background, same stats, computed once.
@@ -550,19 +510,10 @@ def create_true_single(
     # STAGE B: Post-injection, pre-normalization
     stats_b = _compute_intensity_stats(cadence)
 
-    # Reshape stacked data back into original shape & log-normalize after signal injection
-    lognorm_params = np.zeros((n_obs, 2), dtype=np.float32)
-    for i in range(n_obs):
-        if i % 2 == 0:
-            # ONs: injected signal
-            final[i, :, :], lognorm_params[i] = log_norm(
-                cadence[i * n_time : (i + 1) * n_time, :], return_params=True
-            )
-        else:
-            # OFFs: original background
-            final[i, :, :], lognorm_params[i] = log_norm(
-                data[i * n_time : (i + 1) * n_time, :], return_params=True
-            )
+    # Keep the ETI injection on ON observations only.
+    raw = cadence.reshape(n_obs, n_time, width_bin)
+    raw[1::2] = data.reshape(raw.shape)[1::2]
+    final, lognorm_params = normalize_for_training(normalization, raw)
 
     # STAGE C: Post-injection, post-normalization
     stats_c = _compute_intensity_stats(final)
@@ -593,6 +544,8 @@ def create_true_double(
     time_resolution: float,
     inject: bool | None = None,
     dynamic_range: float = 1,
+    *,
+    normalization: str = LEGACY_NORMALIZATION,
 ) -> tuple[np.ndarray, dict]:
     """
     Create a true-double-class cadence (non-intersecting ETI and RFI signals injected into
@@ -606,10 +559,8 @@ def create_true_double(
     background_index = int(plate.shape[0] * random.random())
     base = plate[background_index, :, :, :]
 
-    # Initialize empty output array
     n_obs = plate.shape[1]
     n_time = plate.shape[2]
-    final = np.zeros((n_obs, n_time, width_bin))
 
     # STAGE A: Pre-injection, pre-normalization (raw background). Memoized per background on
     # the worker path (see _stage_a_stats) — same background, same stats, computed once.
@@ -695,19 +646,10 @@ def create_true_double(
     # STAGE B: Post-injection, pre-normalization (after both injections)
     stats_b = _compute_intensity_stats(cadence_2)
 
-    # Reshape stacked data back into original shape & log-normalize after signal injection
-    lognorm_params = np.zeros((n_obs, 2), dtype=np.float32)
-    for i in range(n_obs):
-        if i % 2 == 0:
-            # ONs: 2 injected signals (ETI + RFI)
-            final[i, :, :], lognorm_params[i] = log_norm(
-                cadence_2[i * n_time : (i + 1) * n_time, :], return_params=True
-            )
-        else:
-            # OFFs: 1 injected signal (RFI only)
-            final[i, :, :], lognorm_params[i] = log_norm(
-                cadence_1[i * n_time : (i + 1) * n_time, :], return_params=True
-            )
+    # Keep the ETI injection on ON observations only.
+    raw = cadence_2.reshape(n_obs, n_time, width_bin)
+    raw[1::2] = cadence_1.reshape(raw.shape)[1::2]
+    final, lognorm_params = normalize_for_training(normalization, raw)
 
     # STAGE C: Post-injection, post-normalization
     stats_c = _compute_intensity_stats(final)
@@ -812,6 +754,7 @@ def build_segment_tasks(
     time_resolution: float,
     seed_rng: np.random.Generator,
     lognorm_path: str | None = None,
+    normalization: str = LEGACY_NORMALIZATION,
 ) -> list[tuple]:
     """
     Partition one segment into batched worker tasks of at most `task_size` cadences each.
@@ -842,6 +785,7 @@ def build_segment_tasks(
                 segment.dynamic_range,
                 seed,
                 lognorm_path,
+                normalization,
             )
         )
     return tasks
@@ -870,6 +814,7 @@ def _run_memmap_task(args: tuple, backgrounds: np.ndarray) -> tuple[float, list[
         dynamic_range,
         seed,
         lognorm_path,
+        normalization,
     ) = args
 
     task_start = time.time()
@@ -910,6 +855,7 @@ def _run_memmap_task(args: tuple, backgrounds: np.ndarray) -> tuple[float, list[
                 time_resolution=time_resolution,
                 inject=inject,
                 dynamic_range=dynamic_range,
+                normalization=normalization,
             )
             out[start_idx + i] = cadence
             # Log-norm params land in the sibling memmap, not the IPC stats payload (they're
@@ -1079,6 +1025,7 @@ def generate_round_to_memmap(
     stats_cb=None,
     progress_cb=None,
     array_dtype: str = "float32",
+    normalization: str = LEGACY_NORMALIZATION,
 ) -> dict:
     """
     Generate one round's triplet dataset straight into disk-backed .npy memmaps.
@@ -1088,7 +1035,7 @@ def generate_round_to_memmap(
     1/2 true_eti_rfi — each of shape (n_samples, num_observations, time_bins, width_bin)
     float32, laid out contiguously per chunk (see build_chunk_segments). Each array gets a
     sibling {name}_lognorm.npy of shape (n_samples, num_observations, 2) carrying the
-    per-observation (min_log, range_log) normalization parameters.
+    per-observation parameters of the selected normalization.
 
     Work is dispatched as one unified batched task list per chunk through a single pool.map
     barrier (instead of the old 8 sequential per-class barriers); workers write rows in-place
@@ -1111,6 +1058,8 @@ def generate_round_to_memmap(
         raise ValueError("backgrounds must be provided when no pool is given")
     if array_dtype not in ("float32", "float16"):
         raise ValueError(f"array_dtype must be 'float32' or 'float16', got {array_dtype!r}")
+    if normalization not in NORMALIZATION_CHOICES:
+        raise ValueError(f"Unknown normalization {normalization!r}")
 
     wall_start = time.time()
 
@@ -1128,9 +1077,8 @@ def generate_round_to_memmap(
         mm = np.lib.format.open_memmap(path, mode="w+", dtype=np.dtype(array_dtype), shape=shape)
         del mm  # Close immediately: creation only reserves the file; workers do the writing
 
-    # Sibling per-observation log-norm parameter arrays ((min_log, range_log) per obs —
-    # n_samples x num_observations x 2 float32, so MBs, not GBs, per array), recorded so the
-    # latent-traversal plot can approximately invert the normalization
+    # Each sibling sidecar records a pair of float32 parameters per observation for
+    # approximate display inversion in the latent-traversal plot.
     lognorm_paths = paths.lognorm_paths
     lognorm_shape = (n_samples, num_observations, 2)
     for path in lognorm_paths.values():
@@ -1179,6 +1127,7 @@ def generate_round_to_memmap(
                 time_resolution,
                 seed_rng,
                 lognorm_path=lognorm_paths[segment.array_name],
+                normalization=normalization,
             )
             tasks.extend(segment_tasks)
             task_owners.extend([segment_idx] * len(segment_tasks))
@@ -1259,6 +1208,7 @@ def generate_round_to_memmap(
         wall_time_s=time.time() - wall_start,
         chunk_count=n_chunks,
         array_dtype=array_dtype,
+        normalization=normalization,
     )
     write_done_manifest(paths, manifest)
 
@@ -1445,4 +1395,5 @@ class DataGenerator:
             seed=self.config.reproducibility.seed,
             stats_cb=_stats_cb,
             array_dtype=self.config.training.round_array_dtype,
+            normalization=self.config.data.normalization,
         )

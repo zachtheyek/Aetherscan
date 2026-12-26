@@ -20,6 +20,7 @@ from aetherscan.candidate_figures import (
     stamp_frequency_range_mhz,
     write_candidate_snippet_sidecar,
 )
+from aetherscan.normalization import normalize
 
 
 @pytest.fixture
@@ -90,6 +91,15 @@ class TestStampFrequencyRange:
 class TestCandidateSnippetSidecar:
     """#302: stamp-cache pruning deletes the .npy after scoring; candidate snippets are
     snapshotted into a .candidates.npz sidecar and load_display_cadence falls back to it."""
+
+    def test_saved_normalization_applies_before_and_after_pruning(self, candidate_rows):
+        path = candidate_rows(0)["npy_path"]
+        mode = "observation_robust_log"
+        expected, _ = normalize(mode, np.load(path)[0])
+        np.testing.assert_array_equal(load_display_cadence(path, 0, mode), expected)
+        write_candidate_snippet_sidecar(path, [0])
+        os.remove(path)
+        np.testing.assert_array_equal(load_display_cadence(path, 0, mode), expected)
 
     def test_round_trip_after_pruning(self, tmp_path):
         rng = np.random.default_rng(29)

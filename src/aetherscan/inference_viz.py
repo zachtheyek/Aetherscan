@@ -59,10 +59,10 @@ from aetherscan.candidate_triage import (
     triage_sort_rows,
 )
 from aetherscan.config import get_config
-from aetherscan.data_generation import log_norm
 from aetherscan.db import get_db, get_machine_name
 from aetherscan.display_tag import display_tag
 from aetherscan.logger import get_logger
+from aetherscan.normalization import normalize_for_inference
 from aetherscan.pfb import gen_coarse_channel_response
 from aetherscan.seeding import STREAM_INFERENCE_VIZ, derive_rng
 
@@ -954,7 +954,7 @@ def plot_stamp_gallery(
 
     for col, (record, idx, stat, freq, freq_range) in enumerate(selected):
         try:
-            snippet = load_display_cadence(record.npy_path, idx)
+            snippet = load_display_cadence(record.npy_path, idx, config.data.normalization)
         except Exception as e:
             pooled = (pixel_pool or {}).get((record.npy_path, idx))
             if pooled is None:
@@ -963,7 +963,7 @@ def plot_stamp_gallery(
                     axes[row][col].set_axis_off()
                 continue
             # Same display transform load_display_cadence applies to the raw stamp
-            snippet = log_norm(np.array(pooled, dtype=np.float32))
+            snippet = normalize_for_inference(config.data.normalization, pooled)
         draw_cadence_strip(
             [axes[row][col] for row in range(n_rows)],
             snippet,
@@ -1282,10 +1282,16 @@ def plot_candidate(row: dict, index: int) -> str | None:
     target / session / band, plus the 48-dim latent vector as a bar chart. Thin wrapper
     over the TF-free candidate_figures.render_candidate_figure (#298 I9 — the gallery path
     renders these across a forkserver pool; this in-process form serves direct callers)."""
-    tag = get_config().checkpoint.save_tag
+    config = get_config()
+    tag = config.checkpoint.save_tag
     display_tag_value = display_tag(tag, get_machine_name())
     save_path = render_candidate_figure(
-        row, index, display_tag_value, _plots_dir(tag), candidate_frequency_range_mhz(row)
+        row,
+        index,
+        display_tag_value,
+        _plots_dir(tag),
+        candidate_frequency_range_mhz(row),
+        config.data.normalization,
     )
     logger.info(f"Inference viz saved: {save_path}")
     _uploader.submit(save_path, f"Candidate {index} - ({display_tag_value})")
@@ -1336,7 +1342,9 @@ def plot_candidate_gallery() -> str | None:
         for r in reported_rows[:max_candidate_plots]
         if (r.get("npy_path"), r.get("snippet_index")) not in rendered_keys
     ]
-    rendered = render_candidate_figures(top_rows, display_tag_value, _plots_dir(tag))
+    rendered = render_candidate_figures(
+        top_rows, display_tag_value, _plots_dir(tag), normalization=config.data.normalization
+    )
     n_upload_excluded = 0
     for index, save_path in rendered:
         if save_path is None:
@@ -1371,7 +1379,9 @@ def plot_candidate_gallery() -> str | None:
     axes = fig.subplots(n_rows, n_cols, squeeze=False)
     for col, row in enumerate(gallery_rows):
         try:
-            snippet = load_display_cadence(str(row["npy_path"]), int(row["snippet_index"]))
+            snippet = load_display_cadence(
+                str(row["npy_path"]), int(row["snippet_index"]), config.data.normalization
+            )
         except Exception as e:
             logger.warning(f"Viz: failed to load candidate stamp ({e})")
             for r in range(n_rows):
