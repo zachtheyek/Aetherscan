@@ -304,6 +304,9 @@ also returns `(min_log, range_log)`, enabling the approximate inversion
 
 ## Signal injection (training side)
 
+This section describes the legacy generator. See [Signal model v2](#signal-model-v2) for the
+native-resolution model.
+
 Training data is synthetic: setigen injects drifting narrowband signals into real observed
 backgrounds ([`data_generation.py`](../src/aetherscan/data_generation.py)). The atom is
 `new_cadence(data, snr, ...)`, which injects **one** signal into a vertically stacked cadence
@@ -361,3 +364,86 @@ through the producer's `stats` channel and are written to `injection_stats` by t
 main-process drainer ([`TRAINING_PIPELINE.md`](TRAINING_PIPELINE.md)). The labels array
 mirrors `main`'s contiguous per-chunk layout, which is what the stratified train/val split
 keys on.
+
+## Signal model v2
+
+[`signal_model.py`](../src/aetherscan/signal_model.py) defines the physical model and renderer.
+A native stamp has six observations, 16 integration rows per observation, and 4096
+frequency channels. `StampGeometry` carries these counts, channel width `df_hz` (about
+2.79 Hz), row duration `dt_s` (about 18.25 s), and observation starts `obs_start_s` measured
+in seconds from the first start. Observation gaps run from the end of one observation
+to the start of the next. Channel centres increase as `fₖ = k · df`. Callers reverse
+descending-frequency arrays before using the renderer.
+
+`SignalParams` gives the line centre `f0_hz` at time zero relative to channel 0's centre,
+the linear drift `drift_hz_s`, the intrinsic Gaussian `fwhm_hz` (with a 10⁻⁹ Hz floor),
+the reference per-observation `snr`, one non-negative `panel_amplitude` per observation,
+and a `kind` label. The centre is `ν(t) = f0 + D · t`, where `D` is the drift rate.
+Every row starts at `tᵢᵣ = obs_start_s[i] + r · dt`, so the line moves through the gaps.
+`track_hz` and `track_channels` report both row endpoints.
+
+With `σ = FWHM / (2√(2 ln 2))`, let `G` be a unit-area Gaussian of standard deviation
+`σ`. The deposited power in each pixel is
+
+```text
+P[i,r,k] = panel_amplitude[i] · line_power / dt
+           · ∫₀ᵈᵗ ds ∫[fₖ−df/2, fₖ+df/2] df′ G(f′ − ν(tᵢᵣ + s); σ)
+```
+
+For an edge at offset `x` from the centre at the start of the row, define
+`z(x,s) = (x − D·s)/(σ√2)` and `F(z) = z·erf(z) + exp(−z²)/√π`. The frequency
+integral is `½ · [erf(z(x_hi,s)) − erf(z(x_lo,s))]`. Averaging in time replaces
+each edge's `erf` with `A(x)`.
+
+```text
+A(x) = σ√2 · [F(z(x,0)) − F(z(x,dt))] / (D·dt)   for D ≠ 0
+A(x) = erf(z(x,0))                               for D = 0
+```
+
+The renderer evaluates local channel windows out to eight Gaussian standard
+deviations, with a midpoint expansion for very small drift and a stable evaluation
+of the drift-box limit for very small width. An unresolved tone exactly on a channel
+boundary splits evenly at zero drift. With drift, the limiting channel profile is
+the overlap of the channel box and the swept frequency interval divided by the length
+of that interval. Power outside the stamp falls beyond its channel edges. The renderer
+preserves the per-row power of a fully in-band line to floating-point accuracy, and
+`fraction_in_band` measures the in-band fraction for each observation.
+
+For one observation, `snr = √n_rows · line_power / noise_std` at native resolution.
+Here `noise_std` is the standard deviation of the per-channel, per-row noise.
+`robust_noise_std` estimates it with up to five rounds of 3-sigma clipping around
+the median. The caller supplies a single reference noise level for the cadence
+(the mean robust noise of the ON observations for real data). This gives one line
+power, with each observation scaled by its panel factor. A stationary unresolved
+tone centred on a channel has per-row power `snr · noise_std / √n_rows`, the same
+as setigen's `get_intensity`. For comparisons with a broad setigen Gaussian sampled
+at channel centres, its peak level corresponds to
+`line_power ≈ level · σ√(2π) / df`.
+
+After averaging eight adjacent native channels, a row's brightest pixel has excess
+power `panel_amplitude · line_power · q / 8`, where `q` is the fraction of the row's
+line power in that eight-channel group. With equal independent native noise, the
+noise standard deviation falls by `√8`, giving peak-pixel S/N
+`panel_amplitude · q · snr / √(8 · n_rows)` when the observation has the reference
+noise. A narrow line fully contained in one group has `q ≈ 1`. Width, drift smearing,
+or crossing a group boundary can lower `q`. Correlated native noise requires the
+standard deviation of the averaged pixels.
+
+| Version 2 parameter | Default | Rationale |
+| --- | --- | --- |
+| Drift | 40% uniform in [−4, 4], 30% in [−1, 1], 30% in [−0.2, 0.2] Hz/s | The overlapping components concentrate draws near zero while retaining faster tracks in both directions. |
+| Intrinsic FWHM | Log-uniform in [1, 200] Hz | Sampling by decade covers unresolved tones and broader narrowband lines. |
+| Reference S/N | Log-uniform in [8, 150] | Sampling by decade covers weak and strong lines, with a configurable floor for the training curriculum. |
+| Synthetic observation gaps | Independent uniform draws in [20, 60] s | These gaps cover the central range seen in archive cadences. |
+| Start frequency | Uniform among starts with a margin of 3σ + 2 channels throughout the active span | This decouples start position from drift and keeps most line power away from the band edges. |
+| Drift attempts | Up to 100 component and drift draws if the track does not fit | A finite retry budget lets custom geometries surface impossible placements. |
+| ETI pattern | ON only, factors (1, 0, 1, 0, 1, 0) | This encodes a persistent signal visible only on target. |
+| All-panel RFI | 60% of RFI draws, independent factors uniform in [0.7, 1.3] | This represents interference that persists with varying strength across observations. |
+| Partial RFI | 25% of RFI draws, activation probability 0.5 per panel, active factors uniform in [0.7, 1.3] | This represents intermittent interference, with all-off and exact ON-only masks redrawn. |
+| Weak-OFF RFI | 15% of RFI draws, ON factors 1, common OFF factor uniform in [0.2, 0.6] | This represents interference weaker in OFF panels and raises reference S/N as needed to meet the OFF floor at the reference noise level. |
+
+The overlap check measures the fraction of shared active rows whose tracks approach
+within a given separation during the exposure. The model assumes constant amplitude
+within each observation, linear drift, and rectangular channels. Amplitude modulation,
+non-linear drift, broadband signals, polarisation, and the measured instrument channel
+response are outside this model.
