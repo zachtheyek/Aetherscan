@@ -10,6 +10,8 @@ is the native per-row, per-channel standard deviation. This is the matched
 de-Doppler S/N of an unresolved channel-centred tone and agrees with setigen's
 intensity convention for that case. A cadence uses one reference noise level
 and line power, scaled by the signal's amplitude in each observation.
+Injection draws default to matched-filter S/N measured after frequency
+averaging, then convert to the native line S/N needed to produce it.
 """
 
 from __future__ import annotations
@@ -17,7 +19,7 @@ from __future__ import annotations
 import logging
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields, replace
 from itertools import pairwise
 from typing import Any
 
@@ -86,12 +88,15 @@ class SignalParams:
     snr: float
     panel_amplitude: tuple[float, ...]
     kind: str
+    matched_snr: float = math.nan
 
     def __post_init__(self) -> None:
         if not all(map(math.isfinite, (self.f0_hz, self.drift_hz_s, self.fwhm_hz, self.snr))):
             raise ValueError("Signal parameters must be finite")
         if self.fwhm_hz < MIN_FWHM_HZ or self.snr < 0:
             raise ValueError(f"FWHM must be at least {MIN_FWHM_HZ:g} Hz and S/N non-negative")
+        if not (math.isnan(self.matched_snr) or 0 <= self.matched_snr < math.inf):
+            raise ValueError("Matched S/N must be finite and non-negative, or NaN")
         amplitude = tuple(self.panel_amplitude)
         if any(not math.isfinite(value) or value < 0 for value in amplitude):
             raise ValueError("Panel amplitudes must be finite and non-negative")
@@ -192,6 +197,30 @@ def fraction_in_band(params: SignalParams, geometry: StampGeometry) -> NDArray[n
     return np.clip((cdf[..., 1] - cdf[..., 0]).mean(axis=1), 0, 1)
 
 
+def _signal_windows(
+    params: SignalParams, geometry: StampGeometry, active: NDArray[np.intp]
+) -> tuple[NDArray[np.intp], NDArray[np.float64]]:
+    """Return native channel indices and unit-power pixel fractions for active rows."""
+    rows = np.arange(geometry.n_rows)
+    start_s = np.asarray(geometry.obs_start_s)[active, None] + geometry.dt_s * rows
+    drift_step = params.drift_hz_s * geometry.dt_s
+    low = params.f0_hz + params.drift_hz_s * start_s + min(0, drift_step)
+    smear = abs(drift_step)
+    sigma = params.fwhm_hz / _FWHM_PER_SIGMA
+    df = geometry.df_hz
+    padding = _TAIL_SIGMA * sigma
+
+    # Use a common window size but a separate first channel per active row.
+    first = np.floor((low - padding) / df + 0.5).clip(0, geometry.n_chan).astype(np.intp)
+    width = min(geometry.n_chan, math.ceil((smear + 2 * padding) / df) + 2)
+    edges = first[..., None] + np.arange(width + 1)
+    offsets = (edges - 0.5) * df - low[..., None]
+    cdf = _smeared_cdf(offsets, smear, sigma * math.sqrt(2))
+    power = cdf[..., 1:] - cdf[..., :-1]
+    np.maximum(power, 0, out=power)
+    return edges[..., :-1], power
+
+
 def add_signal(
     stamp: NDArray[np.float32] | NDArray[np.float64],
     params: SignalParams,
@@ -212,28 +241,11 @@ def add_signal(
     active = np.flatnonzero(amplitude)
     if active.size == 0:
         return
-    rows = np.arange(geometry.n_rows)
-    start_s = np.asarray(geometry.obs_start_s)[active, None] + geometry.dt_s * rows
-    drift_step = params.drift_hz_s * geometry.dt_s
-    low = params.f0_hz + params.drift_hz_s * start_s + min(0, drift_step)
-    smear = abs(drift_step)
-    sigma = params.fwhm_hz / _FWHM_PER_SIGMA
-    df = geometry.df_hz
-    padding = _TAIL_SIGMA * sigma
-
-    # Use a common window size but a separate first channel per active row.
-    first = np.floor((low - padding) / df + 0.5).clip(0, geometry.n_chan).astype(np.intp)
-    width = min(geometry.n_chan, math.ceil((smear + 2 * padding) / df) + 2)
-    edges = first[..., None] + np.arange(width + 1)
-    offsets = (edges - 0.5) * df - low[..., None]
-    cdf = _smeared_cdf(offsets, smear, sigma * math.sqrt(2))
-    power = cdf[..., 1:] - cdf[..., :-1]
-    np.maximum(power, 0, out=power)
+    channels, power = _signal_windows(params, geometry, active)
     power *= (amplitude[active] * line_power)[:, None, None]
-    channels = edges[..., :-1]
     obs_index = active[:, None, None]
-    row_index = rows[None, :, None]
-    if first.max() + width <= geometry.n_chan:
+    row_index = np.arange(geometry.n_rows)[None, :, None]
+    if channels[..., -1].max() < geometry.n_chan:
         if stamp.flags.c_contiguous:
             indices = (obs_index * geometry.n_rows + row_index) * geometry.n_chan + channels
             stamp.ravel()[indices] += power
@@ -254,6 +266,47 @@ def render_signal(
     return stamp
 
 
+def matched_snr_per_obs(
+    params: SignalParams, geometry: StampGeometry, noise_std: float = 1.0, downsample: int = 8
+) -> NDArray[np.float64]:
+    """Return matched S/N in each observation for independent native-pixel noise.
+
+    Groups begin at channel zero. Pixels outside the band contribute zero
+    signal, including in the last group if the factor does not divide the band.
+    """
+    _check_panels(params, geometry)
+    if not math.isfinite(noise_std) or noise_std <= 0:
+        raise ValueError("Noise standard deviation must be finite and positive")
+    if not isinstance(downsample, (int, np.integer)) or downsample < 1:
+        raise ValueError("Downsample factor must be a positive integer")
+    amplitude = np.asarray(params.panel_amplitude)
+    active = np.flatnonzero(amplitude)
+    snr = np.zeros(geometry.n_obs)
+    if active.size == 0 or params.snr == 0:
+        return snr
+
+    channels, power = _signal_windows(params, geometry, active)
+    if channels[..., -1].max() >= geometry.n_chan:
+        power[channels >= geometry.n_chan] = 0.0
+    if downsample != 1:
+        # Convert native indices to channel-zero-aligned groups, then pack each
+        # row's local groups into a distinct part of the histogram.
+        groups = channels // downsample
+        groups -= groups[..., :1]
+        groups_per_row = (power.shape[-1] + downsample - 2) // downsample + 1
+        row_shape = power.shape[:2]
+        groups += (groups_per_row * np.arange(math.prod(row_shape))).reshape(*row_shape, 1)
+        power = np.bincount(
+            groups.ravel(), weights=power.ravel(), minlength=math.prod(row_shape) * groups_per_row
+        ).reshape(*row_shape, groups_per_row)
+
+    # The reference noise cancels against the line-power conversion. The group
+    # sum and the noise of its mean leave an overall factor of 1/sqrt(downsample).
+    norm = np.linalg.norm(power, axis=(1, 2)) / math.sqrt(geometry.n_rows)
+    snr[active] = (params.snr / math.sqrt(downsample)) * (amplitude[active] * norm)
+    return snr
+
+
 @dataclass(frozen=True)
 class InjectionSpec:
     """Versioned distributions for synthetic narrowband signals and observation gaps."""
@@ -266,8 +319,8 @@ class InjectionSpec:
     )
     fwhm_min_hz: float = 1.0
     fwhm_max_hz: float = 200.0
-    snr_min: float = 8.0
-    snr_max: float = 150.0
+    snr_min: float = 3.5
+    snr_max: float = 300.0
     gap_min_s: float = 20.0
     gap_max_s: float = 60.0
     edge_margin_hz: float | None = None
@@ -276,10 +329,19 @@ class InjectionSpec:
     rfi_partial_on_probability: float = 0.5
     rfi_weak_off_range: tuple[float, float] = (0.2, 0.6)
     max_drift_attempts: int = 100
+    snr_definition: str = "matched"
+    matched_downsample: int = 8
 
     def __post_init__(self) -> None:
         if self.version != 2:
             raise ValueError("Unsupported injection spec version")
+        if self.snr_definition not in ("matched", "line"):
+            raise ValueError("S/N definition must be 'matched' or 'line'")
+        if (
+            not isinstance(self.matched_downsample, (int, np.integer))
+            or self.matched_downsample < 1
+        ):
+            raise ValueError("Matched downsample factor must be a positive integer")
         if not isinstance(self.max_drift_attempts, int) or self.max_drift_attempts < 1:
             raise ValueError("Maximum drift attempts must be a positive integer")
         if self.edge_margin_hz is not None and (
@@ -327,7 +389,14 @@ class InjectionSpec:
 
     @classmethod
     def from_dict(cls, values: Mapping[str, Any]) -> InjectionSpec:
-        """Load the spec, restoring tuples if its sequences came from JSON."""
+        """Load a complete stored spec, restoring any sequences from JSON to tuples."""
+        expected = {field.name for field in fields(cls)}
+        missing = expected - values.keys()
+        unknown = values.keys() - expected
+        if missing or unknown:
+            raise ValueError(
+                f"Invalid stored spec fields (missing {sorted(missing)}, unknown {sorted(unknown, key=str)})"
+            )
         return cls(**values)
 
     def draw_gaps(self, rng: np.random.Generator, n_obs: int = 6) -> tuple[float, ...]:
@@ -359,7 +428,8 @@ def draw_signal(
     until accepted, then one factor per active panel in order. Weak-OFF RFI
     draws one common OFF factor. ETI consumes no draws for its pattern.
     Each drift attempt draws a component index then one offset within its
-    bounds in Hz/s. Geometry already contains observation timing.
+    bounds in Hz/s. Geometry already contains observation timing. Matched S/N
+    calibration after placement does not consume any random draws.
     """
     if geometry.n_obs != len(_ON_ONLY):
         raise ValueError("The injection spec's panel patterns require six observations")
@@ -367,6 +437,7 @@ def draw_signal(
         raise ValueError("Signal family must be 'eti' or 'rfi'")
     fwhm = _log_uniform(rng, spec.fwhm_min_hz, spec.fwhm_max_hz)
     snr = _log_uniform(rng, spec.snr_min, spec.snr_max)
+    use_matched_snr = spec.snr_definition == "matched"
     amplitude = _ON_ONLY
     kind = "eti"
     if family == "rfi":
@@ -384,9 +455,10 @@ def draw_signal(
         else:
             weak = rng.uniform(*spec.rfi_weak_off_range)
             amplitude = (1.0, weak) * 3
-            snr = max(snr, spec.snr_min / weak)
-            if snr * weak < spec.snr_min:
-                snr = math.nextafter(snr, math.inf)
+            if not use_matched_snr:
+                snr = max(snr, spec.snr_min / weak)
+                if snr * weak < spec.snr_min:
+                    snr = math.nextafter(snr, math.inf)
 
     active = np.flatnonzero(amplitude)
     start = geometry.obs_start_s[active[0]]
@@ -404,8 +476,27 @@ def draw_signal(
         f0_min = band_low - min(drift * start, drift * end)
         f0_max = band_high - max(drift * start, drift * end)
         if f0_min <= f0_max:
-            return SignalParams(rng.uniform(f0_min, f0_max), drift, fwhm, snr, amplitude, kind)
-    raise ValueError(f"Signal track did not fit after {spec.max_drift_attempts} drift attempts")
+            f0 = rng.uniform(f0_min, f0_max)
+            break
+    else:
+        raise ValueError(f"Signal track did not fit after {spec.max_drift_attempts} drift attempts")
+
+    reference_snr = math.sqrt(spec.matched_downsample) if use_matched_snr else snr
+    params = SignalParams(f0, drift, fwhm, reference_snr, amplitude, kind)
+    matched = matched_snr_per_obs(params, geometry, downsample=spec.matched_downsample)
+    weak_off = kind == "rfi_weak_off"
+    mean_snr = float(matched[::2].mean() if weak_off else matched[active].mean())
+    if not use_matched_snr:
+        return replace(params, matched_snr=mean_snr)
+
+    line_snr = reference_snr * (snr / mean_snr)
+    if weak_off:
+        weakest_off = float(matched[1::2].min())
+        line_snr = max(line_snr, reference_snr * (spec.snr_min / weakest_off))
+        # Round upward if the round trip through the line units undershoots the floor.
+        while (line_snr / reference_snr) * weakest_off < spec.snr_min:
+            line_snr = math.nextafter(line_snr, math.inf)
+    return replace(params, snr=line_snr, matched_snr=(line_snr / reference_snr) * mean_snr)
 
 
 def tracks_coincide(
@@ -414,12 +505,17 @@ def tracks_coincide(
     geometry: StampGeometry,
     min_separation_hz: float,
     max_fraction: float,
+    *,
+    width_factor: float = 1.0,
 ) -> bool:
-    """Count shared rows whose centres approach within the threshold during the exposure."""
+    """Count rows where centres approach within the larger of the two separation limits."""
     _check_panels(a, geometry)
     _check_panels(b, geometry)
     if not math.isfinite(min_separation_hz) or min_separation_hz < 0 or not 0 <= max_fraction <= 1:
         raise ValueError("Require non-negative finite separation and a max fraction in [0, 1]")
+    if not math.isfinite(width_factor) or width_factor < 0:
+        raise ValueError("Width factor must be finite and non-negative")
+    threshold = max(min_separation_hz, width_factor * (a.fwhm_hz + b.fwhm_hz) / 2)
     shared = (np.asarray(a.panel_amplitude) > 0) & (np.asarray(b.panel_amplitude) > 0)
     if not shared.any():
         return False
@@ -428,4 +524,4 @@ def tracks_coincide(
     before = (a.f0_hz - b.f0_hz) + slope * start
     after = before + slope * geometry.dt_s
     separation = np.maximum(0, np.maximum(np.minimum(before, after), -np.maximum(before, after)))
-    return bool(np.mean(separation < min_separation_hz) > max_fraction)
+    return bool(np.mean(separation < threshold) > max_fraction)

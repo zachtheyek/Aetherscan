@@ -377,8 +377,9 @@ descending-frequency arrays before using the renderer.
 
 `SignalParams` gives the line centre `f0_hz` at time zero relative to channel 0's centre,
 the linear drift `drift_hz_s`, the intrinsic Gaussian `fwhm_hz` (with a 10⁻⁹ Hz floor),
-the reference per-observation `snr`, one non-negative `panel_amplitude` per observation,
-and a `kind` label. The centre is `ν(t) = f0 + D · t`, where `D` is the drift rate.
+the native line S/N `snr`, the recorded model-resolution `matched_snr`, one non-negative
+`panel_amplitude` per observation, and a `kind` label. The centre is `ν(t) = f0 + D · t`,
+where `D` is the drift rate.
 Every row starts at `tᵢᵣ = obs_start_s[i] + r · dt`, so the line moves through the gaps.
 `track_hz` and `track_channels` report both row endpoints.
 
@@ -409,16 +410,43 @@ of that interval. Power outside the stamp falls beyond its channel edges. The re
 preserves the per-row power of a fully in-band line to floating-point accuracy, and
 `fraction_in_band` measures the in-band fraction for each observation.
 
-For one observation, `snr = √n_rows · line_power / noise_std` at native resolution.
-Here `noise_std` is the standard deviation of the per-channel, per-row noise.
-`robust_noise_std` estimates it with up to five rounds of 3-sigma clipping around
-the median. The caller supplies a single reference noise level for the cadence
-(the mean robust noise of the ON observations for real data). This gives one line
-power, with each observation scaled by its panel factor. A stationary unresolved
-tone centred on a channel has per-row power `snr · noise_std / √n_rows`, the same
-as setigen's `get_intensity`. For comparisons with a broad setigen Gaussian sampled
-at channel centres, its peak level corresponds to
-`line_power ≈ level · σ√(2π) / df`.
+The native line S/N is `snr = √n_rows · line_power / noise_std`. For one unresolved,
+stationary, channel-centred tone with unit panel amplitude, this is the matched-filter
+S/N at native resolution. Its per-row power `snr · noise_std / √n_rows` agrees with
+setigen's `get_intensity`. For a broad setigen Gaussian sampled at channel centres,
+the peak level corresponds to `line_power ≈ level · σ√(2π) / df`. The cadence uses one
+reference noise level (the mean robust noise of the ON observations for real data).
+`robust_noise_std` estimates the native per-pixel deviation by applying up to five
+rounds of 3-sigma clipping around the median.
+
+At the classifier's frequency resolution, `matched_snr_per_obs` averages the unit-line-power
+template in groups of `d` adjacent channels aligned to channel 0. Let `t_d` be this
+averaged template including the panel factor. For independent native noise, the
+per-observation matched S/N is `line_power · √Σ(t_d²) / (noise_std / √d)`, summed over all
+rows and frequency groups. With `d = 1` it gives the native matched-filter S/N. With
+`d = 8`, an unresolved stationary channel-centred line with a unit panel factor
+has matched S/N `snr / √8`. Broader lines and drift smearing can lower this ratio.
+
+| Example line | Matched S/N after ×8 averaging divided by native line S/N |
+| --- | ---: |
+| 1 Hz FWHM, zero drift | 0.349 |
+| 1 Hz FWHM, 4 Hz/s drift | 0.171 |
+| 100 Hz FWHM | 0.135 |
+| 200 Hz FWHM | 0.096 |
+
+By default `snr_definition = "matched"`. The spec draws a target averaged over active
+observations and solves for the native line S/N with the same template. For weak-OFF
+RFI, the target and recorded value average the ON observations. The line power is
+raised if needed to bring every OFF observation up to `snr_min`, so the ON mean can
+exceed `snr_max`. With `snr_definition = "line"`, the spec draws native line S/N and
+applies the weak-OFF floor in native line units. Both modes record the achieved
+`matched_snr` at `matched_downsample`. Hand-constructed parameters default that field
+to NaN. Report recovery curves against the recorded matched S/N as well as the native
+line S/N.
+
+To replay the previous line-mode draws, use `snr_definition = "line"` with bounds
+`[8, 150]`. A stored spec must include every field, including its version and
+the two matched S/N settings.
 
 After averaging eight adjacent native channels, a row's brightest pixel has excess
 power `panel_amplitude · line_power · q / 8`, where `q` is the fraction of the row's
@@ -433,17 +461,32 @@ standard deviation of the averaged pixels.
 | --- | --- | --- |
 | Drift | 40% uniform in [−4, 4], 30% in [−1, 1], 30% in [−0.2, 0.2] Hz/s | The overlapping components concentrate draws near zero while retaining faster tracks in both directions. |
 | Intrinsic FWHM | Log-uniform in [1, 200] Hz | Sampling by decade covers unresolved tones and broader narrowband lines. |
-| Reference S/N | Log-uniform in [8, 150] | Sampling by decade covers weak and strong lines, with a configurable floor for the training curriculum. |
+| Matched S/N | Log-uniform in [3.5, 300] | Drawing at the classifier's resolution covers weak and strong lines with a configurable visibility floor. |
+| Matched frequency averaging | 8 adjacent channels | This matches the classifier's input resolution. |
 | Synthetic observation gaps | Independent uniform draws in [20, 60] s | These gaps cover the central range seen in archive cadences. |
-| Start frequency | Uniform among starts with a margin of 3σ + 2 channels throughout the active span | This decouples start position from drift and keeps most line power away from the band edges. |
+| Start frequency | Uniform among starts with a margin of 3σ + 2 channels throughout the active span | This keeps most line power away from the band edges. |
 | Drift attempts | Up to 100 component and drift draws if the track does not fit | A finite retry budget lets custom geometries surface impossible placements. |
 | ETI pattern | ON only, factors (1, 0, 1, 0, 1, 0) | This encodes a persistent signal visible only on target. |
 | All-panel RFI | 60% of RFI draws, independent factors uniform in [0.7, 1.3] | This represents interference that persists with varying strength across observations. |
 | Partial RFI | 25% of RFI draws, activation probability 0.5 per panel, active factors uniform in [0.7, 1.3] | This represents intermittent interference, with all-off and exact ON-only masks redrawn. |
-| Weak-OFF RFI | 15% of RFI draws, ON factors 1, common OFF factor uniform in [0.2, 0.6] | This represents interference weaker in OFF panels and raises reference S/N as needed to meet the OFF floor at the reference noise level. |
+| Weak-OFF RFI | 15% of RFI draws, ON factors 1, common OFF factor uniform in [0.2, 0.6] | The OFF floor keeps deliberately weaker interference visible in those panels. |
+
+The start-frequency rule conditions the accepted drift distribution on the track
+fitting the stamp. The default drifts fit the default 4096-channel stamp, so this
+has no effect there. Fast drifts are strongly under-represented on a 1024-channel
+stamp with the same timing and channel width. Narrow the drift mixture when using a
+narrower stamp.
+
+The partial RFI pattern deliberately includes signals in just one or two ON
+observations with no OFF detections. The search criterion is persistence across
+all three ON observations, as in Ma et al. (2023).
 
 The overlap check measures the fraction of shared active rows whose tracks approach
-within a given separation during the exposure. The model assumes constant amplitude
-within each observation, linear drift, and rectangular channels. Amplitude modulation,
-non-linear drift, broadband signals, polarisation, and the measured instrument channel
-response are outside this model.
+within the larger of the minimum separation and the width factor times the mean
+of the lines' intrinsic FWHMs. The channel response is modelled as a box. The instrument
+forms fine channels with an FFT of each coarse channel, so a stationary tone at a channel
+edge can have about 19% less peak power than the box model predicts at native resolution,
+with that power redistributed to neighbouring channels. The difference is a few per cent
+after ×8 averaging and matters when quoting native-resolution sensitivity. Amplitude
+modulation, non-linear drift, broadband signals, polarisation, and the measured instrument
+channel response are outside this model.

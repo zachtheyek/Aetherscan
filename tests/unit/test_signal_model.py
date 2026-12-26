@@ -11,7 +11,9 @@ from time import perf_counter, process_time
 
 import numpy as np
 import pytest
+from scipy.integrate import quad
 
+from aetherscan import signal_model
 from aetherscan.signal_model import (
     MIN_FWHM_HZ,
     InjectionSpec,
@@ -95,6 +97,42 @@ def test_small_drift_continuity() -> None:
         renders.append(render_signal(params, geometry, 1.0))
     np.testing.assert_allclose(renders[2], renders[3], atol=2e-12, rtol=0)
     np.testing.assert_allclose(renders[0], renders[1], atol=1e-12, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "drift_case", ["below_switch", "above_switch", "stationary", "sub_channel"]
+)
+def test_render_against_quadrature(drift_case: str) -> None:
+    geometry = StampGeometry(1, 2, 9, 1.0, 1.5, (0.0,))
+    width = 0.6
+    sigma = width / math.sqrt(8 * math.log(2))
+    switch = signal_model._SMALL_SMEAR * math.sqrt(2) * sigma / geometry.dt_s
+    drift = {
+        "below_switch": switch * 0.9999,
+        "above_switch": switch * 1.0001,
+        "stationary": 0.0,
+        "sub_channel": -0.4,
+    }[drift_case]
+    params = SignalParams(4.37, drift, width, 10.0, (1.0,), "test")
+    expected = np.empty((geometry.n_rows, geometry.n_chan))
+
+    def integrate_channel(t: float, channel: int) -> float:
+        centre = params.f0_hz + drift * t
+
+        def gaussian(f: float) -> float:
+            return math.exp(-0.5 * ((f - centre) / sigma) ** 2) / (sigma * math.sqrt(2 * math.pi))
+
+        return quad(gaussian, channel - 0.5, channel + 0.5, epsabs=1e-13)[0]
+
+    for row, channel in product(range(geometry.n_rows), range(geometry.n_chan)):
+        start = row * geometry.dt_s
+        integral = quad(
+            integrate_channel, start, start + geometry.dt_s, args=(channel,), epsabs=1e-13
+        )
+        expected[row, channel] = integral[0] / geometry.dt_s
+    np.testing.assert_allclose(
+        render_signal(params, geometry, 1.0)[0], expected, atol=1e-10, rtol=0
+    )
 
 
 def test_drift_mirror_symmetry(geometry: StampGeometry) -> None:
@@ -192,6 +230,33 @@ def test_snr_convention() -> None:
     assert np.linalg.norm(signal) == pytest.approx(snr, rel=1e-12)
 
 
+def test_matched_snr_unresolved_channel_centred() -> None:
+    geometry = StampGeometry(1, 16, 24, _DF, _DT, (0.0,))
+    params = SignalParams(10 * _DF, 0.0, MIN_FWHM_HZ, 38.0, (1.0,), "test")
+    assert math.isnan(params.matched_snr)
+    assert signal_model.matched_snr_per_obs(params, geometry)[0] == params.snr / math.sqrt(8)
+    assert signal_model.matched_snr_per_obs(params, geometry, downsample=1)[0] == params.snr
+
+
+@pytest.mark.parametrize("downsample", [1, 3, 8])
+@pytest.mark.parametrize(("f0_hz", "drift"), [(-1.0, 0.7), (33.2, 1.05), (300.0, -0.2)])
+def test_matched_snr_matches_dense_template(f0_hz: float, drift: float, downsample: int) -> None:
+    geometry = StampGeometry(3, 7, 35, 1.0, 1.5, (0.0, 12.0, 31.0))
+    params = SignalParams(f0_hz, drift, 2.1, 35.0, (0.8, 1.2, 0.0), "test")
+    noise_std = 2.7
+    line_power = line_power_for_snr(params.snr, noise_std, geometry.n_rows)
+    full = render_signal(params, geometry, line_power)
+    padded = np.pad(full, ((0, 0), (0, 0), (0, -geometry.n_chan % downsample)))
+    averaged = padded.reshape(geometry.n_obs, geometry.n_rows, -1, downsample).mean(axis=-1)
+    expected = np.linalg.norm(averaged, axis=(1, 2)) / (noise_std / math.sqrt(downsample))
+    np.testing.assert_allclose(
+        signal_model.matched_snr_per_obs(params, geometry, noise_std, downsample),
+        expected,
+        rtol=1e-13,
+        atol=1e-13,
+    )
+
+
 @pytest.mark.parametrize("outliers", [False, True])
 def test_robust_noise_std(outliers: bool) -> None:
     from astropy.stats import sigma_clipped_stats  # noqa: PLC0415
@@ -212,8 +277,10 @@ def test_spec_defaults_and_json_round_trip() -> None:
         "drift_mixture": ((0.4, -4.0, 4.0), (0.3, -1.0, 1.0), (0.3, -0.2, 0.2)),
         "fwhm_min_hz": 1.0,
         "fwhm_max_hz": 200.0,
-        "snr_min": 8.0,
-        "snr_max": 150.0,
+        "snr_min": 3.5,
+        "snr_max": 300.0,
+        "snr_definition": "matched",
+        "matched_downsample": 8,
         "gap_min_s": 20.0,
         "gap_max_s": 60.0,
         "edge_margin_hz": None,
@@ -234,6 +301,17 @@ def test_spec_defaults_and_json_round_trip() -> None:
     np.testing.assert_allclose(np.diff(starts), 16 * _DT + np.array(gaps))
 
 
+def test_stored_specs_require_exact_fields() -> None:
+    values = InjectionSpec().to_dict()
+    for key in values:
+        incomplete = values.copy()
+        incomplete.pop(key)
+        with pytest.raises(ValueError, match=key):
+            InjectionSpec.from_dict(incomplete)
+    with pytest.raises(ValueError, match="unexpected_field"):
+        InjectionSpec.from_dict({**values, "unexpected_field": None})
+
+
 @pytest.mark.parametrize(
     "overrides",
     [
@@ -242,8 +320,11 @@ def test_spec_defaults_and_json_round_trip() -> None:
         {"drift_mixture": ((0.7, -1.0, 1.0),)},
         {"drift_mixture": ((1.0, 1.0, -1.0),)},
         {"fwhm_min_hz": 0},
-        {"snr_max": 7.0},
+        {"snr_max": 3.0},
         {"snr_min": float("nan")},
+        {"snr_definition": "pixel"},
+        {"matched_downsample": 0},
+        {"matched_downsample": 1.5},
         {"gap_min_s": -1.0},
         {"edge_margin_hz": -1.0},
         {"rfi_probabilities": (1.0, 0.3, -0.3)},
@@ -285,7 +366,7 @@ def test_default_draw_distributions() -> None:
     assert np.mean(drift <= 0.2) == pytest.approx(0.3 + 0.3 * 0.2 + 0.4 * 0.2 / 4, abs=0.02)
     for values, low, high in (
         ([p.fwhm_hz for p in eta], 1.0, 200.0),
-        ([p.snr for p in eta], 8.0, 150.0),
+        ([p.matched_snr for p in eta], spec.snr_min, spec.snr_max),
     ):
         assert np.min(values) >= low and np.max(values) <= high
         quantiles = np.quantile(np.log(values), (0.25, 0.5, 0.75))
@@ -312,10 +393,10 @@ def test_default_draw_distributions() -> None:
             np.testing.assert_array_equal(amplitude[::2], 1)
             np.testing.assert_array_equal(amplitude[1::2], amplitude[1])
             assert 0.2 <= amplitude[1] <= 0.6
-            assert p.snr * amplitude[1] >= spec.snr_min
+            assert p.matched_snr >= spec.snr_min
         elif p.kind.startswith("rfi"):
             assert np.all((amplitude[active] >= 0.7) & (amplitude[active] <= 1.3))
-            assert spec.snr_min <= p.snr <= spec.snr_max
+            assert spec.snr_min <= p.matched_snr <= spec.snr_max
             assert not np.array_equal(active, _ON)
             if p.kind == "rfi_all":
                 assert np.all(active)
@@ -323,21 +404,65 @@ def test_default_draw_distributions() -> None:
     assert any(np.array_equal(np.array(p.panel_amplitude) > 0, (0, 1, 0, 1, 0, 1)) for p in rfi)
 
 
-def test_seeded_draw_sequence(geometry: StampGeometry) -> None:
+def test_matched_draw_bounds_and_recorded_snr(geometry: StampGeometry) -> None:
+    rng = np.random.default_rng(177)
+    spec = InjectionSpec(matched_downsample=4)
+    for family in ("eti", "rfi"):
+        for _ in range(100):
+            params = draw_signal(rng, spec, geometry, family)
+            matched = signal_model.matched_snr_per_obs(
+                params, geometry, downsample=spec.matched_downsample
+            )
+            if params.kind == "rfi_weak_off":
+                assert matched[1::2].min() >= spec.snr_min
+                recorded = matched[::2].mean()
+                assert recorded >= spec.snr_min
+            else:
+                recorded = matched[np.array(params.panel_amplitude) > 0].mean()
+                assert spec.snr_min <= recorded <= spec.snr_max
+            assert params.matched_snr == pytest.approx(recorded, rel=1e-13)
+
+
+@pytest.mark.parametrize(("downsample", "seed"), [(8, 17), (13, 109)])
+def test_matched_weak_off_may_raise_on_snr_above_max(
+    geometry: StampGeometry, downsample: int, seed: int
+) -> None:
+    spec = InjectionSpec(
+        snr_min=5.0, snr_max=5.0, rfi_probabilities=(0.0, 0.0, 1.0), matched_downsample=downsample
+    )
+    params = draw_signal(np.random.default_rng(seed), spec, geometry, "rfi")
+    matched = signal_model.matched_snr_per_obs(params, geometry, downsample=downsample)
+    assert matched[1::2].min() >= spec.snr_min
+    assert matched[1::2].min() == pytest.approx(spec.snr_min, rel=1e-13)
+    assert params.matched_snr == pytest.approx(matched[::2].mean(), rel=1e-13)
+    assert params.matched_snr > spec.snr_max
+
+
+@pytest.mark.parametrize("snr_definition", ["line", "matched"])
+def test_seeded_draw_sequence(geometry: StampGeometry, snr_definition: str) -> None:
     rng = np.random.default_rng(10)
     spec = InjectionSpec()
+    if snr_definition == "line":
+        spec = replace(spec, snr_definition="line", snr_min=8.0, snr_max=150.0)
     signals = [draw_signal(rng, spec, geometry, family) for family in ("eti", "rfi", "rfi", "rfi")]
     assert [p.kind for p in signals] == ["eti", "rfi_partial", "rfi_weak_off", "rfi_all"]
     np.testing.assert_allclose(
-        [(p.f0_hz, p.drift_hz_s, p.fwhm_hz, p.snr) for p in signals],
+        [(p.f0_hz, p.drift_hz_s, p.fwhm_hz) for p in signals],
         [
-            (5964.7636205037, -0.1402871508, 158.4121942909, 14.7051410785),
-            (1242.4007863139, 1.9646416884, 2.0547315328, 60.2884755203),
-            (3736.4399398438, 0.0071336854, 121.8848872021, 24.8041136814),
-            (7085.6885391848, -2.9056868041, 4.4656840661, 47.2451135771),
+            (5964.7636205037, -0.1402871508, 158.4121942909),
+            (1242.4007863139, 1.9646416884, 2.0547315328),
+            (3736.4399398438, 0.0071336854, 121.8848872021),
+            (7085.6885391848, -2.9056868041, 4.4656840661),
         ],
         atol=5e-11,
         rtol=0,
+    )
+    expected_line_snr = {
+        "line": (14.7051410785, 60.2884755203, 24.8041136814, 47.2451135771),
+        "matched": (81.7428294027, 246.9032955937, 88.3428987909, 249.5149079820),
+    }
+    np.testing.assert_allclose(
+        [p.snr for p in signals], expected_line_snr[snr_definition], atol=5e-11, rtol=0
     )
     np.testing.assert_allclose(
         [p.panel_amplitude for p in signals],
@@ -351,6 +476,17 @@ def test_seeded_draw_sequence(geometry: StampGeometry) -> None:
         rtol=0,
     )
     assert rng.random() == 0.38282466657040726
+    if snr_definition == "matched":
+        np.testing.assert_allclose(
+            [p.matched_snr for p in signals],
+            (8.8212074190, 75.1644049494, 10.8517997356, 51.9083613907),
+            atol=5e-11,
+            rtol=0,
+        )
+    for p in signals:
+        active = np.array(_ON if p.kind == "rfi_weak_off" else p.panel_amplitude) > 0
+        snr = signal_model.matched_snr_per_obs(p, geometry)[active].mean()
+        assert p.matched_snr == pytest.approx(snr, rel=1e-13)
 
 
 def test_drift_retries(geometry: StampGeometry) -> None:
@@ -368,23 +504,41 @@ def test_tracks_coincide() -> None:
     geometry = StampGeometry(2, 4, 30, 1.0, 1.0, (0.0, 10.0))
     a = SignalParams(15.0, 0.0, 1.0, 10.0, (1.0, 0.0), "test")
     assert tracks_coincide(a, replace(a, f0_hz=15.05), geometry, 0.1, 0.99)
-    assert not tracks_coincide(a, replace(a, f0_hz=15.125), geometry, 0.125, 0.0)
+    assert not tracks_coincide(a, replace(a, f0_hz=15.125), geometry, 0.125, 0.0, width_factor=0)
     assert not tracks_coincide(a, replace(a, panel_amplitude=(0.0, 1.0)), geometry, 1.0, 0.0)
     # Cross during just the first row, away from the row midpoint.
     b = replace(a, f0_hz=14.75, drift_hz_s=1.0, panel_amplitude=(1.0, 1.0))
-    assert tracks_coincide(a, b, geometry, 0.1, 0.24)
-    assert not tracks_coincide(a, b, geometry, 0.1, 0.25)
+    assert tracks_coincide(a, b, geometry, 0.1, 0.24, width_factor=0)
+    assert not tracks_coincide(a, b, geometry, 0.1, 0.25, width_factor=0)
+
+    # Mean FWHM is 4 Hz, so widths catch this 3 Hz separation.
+    wide = replace(a, f0_hz=18.0, fwhm_hz=7.0)
+    assert tracks_coincide(a, wide, geometry, 0.1, 0.99)
+    assert not tracks_coincide(a, wide, geometry, 0.1, 0.99, width_factor=0.75)
+    assert tracks_coincide(a, wide, geometry, 3.1, 0.99, width_factor=0)
 
 
 @pytest.mark.slow
-def test_render_throughput(
+def test_draw_and_render_throughput(
     geometry: StampGeometry, record_property: Callable[[str, float], None]
 ) -> None:
     rng = np.random.default_rng(460)
     spec = InjectionSpec()
     starts = observation_starts_from_gaps(spec.draw_gaps(rng), geometry.n_rows, geometry.dt_s)
     geometry = replace(geometry, obs_start_s=starts)
+    started = perf_counter()
+    cpu_started = process_time()
     params = [draw_signal(rng, spec, geometry, ("eti", "rfi")[i % 2]) for i in range(2000)]
+    draw_cpu_elapsed = process_time() - cpu_started
+    draw_elapsed = perf_counter() - started
+    record_property("draw_matched_signals_per_second", len(params) / draw_elapsed)
+    record_property("draw_matched_signals_per_cpu_second", len(params) / draw_cpu_elapsed)
+    print(  # noqa: T201
+        f"Drew {len(params)} matched signals in {draw_elapsed:.3f} s "
+        f"({len(params) / draw_elapsed:.0f} draws/s), using {draw_cpu_elapsed:.3f} CPU s "
+        f"({len(params) / draw_cpu_elapsed:.0f} draws/CPU s)"
+    )
+
     started = perf_counter()
     cpu_started = process_time()
     for p in params:
