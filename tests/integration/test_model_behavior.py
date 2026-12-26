@@ -8,15 +8,15 @@ signal strength, so this test generates synthetic cadences at a few controlled S
 same injection code the training pipeline uses (`data_generation.create_true_single` with
 `snr_range=0` pins the drawn SNR to `snr_base`), scores them in-process with the persisted
 VAE encoder + Random Forest, and asserts the mean P(true) is non-decreasing in SNR within a
-tolerance.
+tolerance. The gate scores without the probability calibrator. Inference applies it when the
+saved config marks it active.
 
 Unlike the two end-to-end smokes this does not subprocess `aetherscan.main` — it drives the
 generation and scoring seams directly (no config singleton, no DB). All TF/aetherscan imports
 are deferred into the test body so collecting this module never pulls TensorFlow into the
 pytest parent process.
 
-The tolerance is sized for a smoke-trained model and accounts for finite-cadence sampling
-and stochastic z for the legacy RF layout. Runs only on the cluster inside the NGC container:
+Runs only on the cluster inside the NGC container:
 
     ./utils/run_container.sh python -m pytest tests/integration/test_model_behavior.py -s -q
 """
@@ -36,6 +36,9 @@ _BACKGROUND_FILE = "real_filtered_LARGE_HIP110750.npy"  # first default train fi
 # Fixed resolution and SNR levels for the behavioral gate.
 _FREQ_RESOLUTION = 2.7939677238464355  # Hz
 _TIME_RESOLUTION = 18.25361108  # seconds
+# TODO: These SNR levels reflect the pre-#372 training defaults (SNR 10–50). Retune the
+# levels for the current 1–100 curriculum and revisit the tolerance and cadence count together.
+# Tighten the tolerance when gating a production model.
 _SNRS = (10.0, 20.0, 35.0, 50.0)
 _CADENCES_PER_SNR = 32
 # Allowed decrease in mean P(true) between consecutive SNR levels; absorbs sampling noise

@@ -289,12 +289,20 @@ resolved tag from the new config snapshot, and prints the on-disk model tag (for
 `test_blpc3_20261223_120759`). Inference prints the model tag and its own run tag. The model
 behavior test prints the model tag and the mean RF P(true) at each tested SNR.
 
-Set `AETHERSCAN_SMOKE_MODEL_TAG` to make the two consumers use a specific on-disk model
-tag. With that variable unset, they look for the newest `test_<machine>_<datetime>` tag
-by its timestamp. A complete bundle has regular files for the matching encoder and forest
-in `AETHERSCAN_MODEL_PATH` and a matching config JSON there or in `AETHERSCAN_OUTPUT_PATH`.
-Run `test_train_smoke.py` by itself with the wrapper above to produce a bundle for standalone
-consumer runs. The `AETHERSCAN_*` path variables override the wrapper's cluster defaults.
+Both consumers use the bundle produced by a successful training smoke in the same pytest
+session. If that training smoke fails, both skip and report the failure. For standalone
+consumer runs, set `AETHERSCAN_SMOKE_MODEL_TAG` to select a specific on-disk tag. With the
+variable unset, the consumers search for `test_<machine>_<datetime>` tags, newest first on
+the current machine, then newest first across the other machines. They print the selected
+tag and the reason it was chosen.
+
+A complete bundle has regular files for the matching encoder and forest in
+`AETHERSCAN_MODEL_PATH` and a matching config JSON there or in `AETHERSCAN_OUTPUT_PATH`.
+If the config marks probability calibration active, the bundle also requires
+`rf_calibrator_<tag>.joblib` beside the forest. Inference applies the active calibrator.
+The model behavior gate scores the forest's raw probabilities. Run `test_train_smoke.py` by
+itself with the wrapper above to produce a bundle for standalone consumer runs. The
+`AETHERSCAN_*` path variables override the wrapper's cluster defaults.
 
 Be a good citizen: check `nvidia-smi`/`htop` for other users' jobs first, and clean up
 `/dev/shm` and scratch artifacts afterwards.

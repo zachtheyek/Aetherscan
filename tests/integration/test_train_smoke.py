@@ -48,7 +48,7 @@ _SMOKE_FLAGS = [
 
 
 @pytest.mark.usefixtures("require_gpu")
-def test_train_smoke(cluster_paths, run_pipeline, saved_run_display_tag):
+def test_train_smoke(cluster_paths, run_pipeline, saved_run_display_tag, record_smoke_model):
     data_path, model_path, output_path = cluster_paths
     if not os.path.isdir(os.path.join(data_path, "training")):
         pytest.skip(f"training data not found under {data_path}")
@@ -60,13 +60,9 @@ def test_train_smoke(cluster_paths, run_pipeline, saved_run_display_tag):
     assert "Training completed successfully!" in proc.stdout
     tag = saved_run_display_tag(proc.stdout, output_path, "Training", "test")
 
-    # The snapshot supplies the tag above. Check the final models and the run-state manifest.
-    for artifact in (
-        f"vae_encoder_{tag}.keras",
-        f"vae_decoder_{tag}.keras",
-        f"random_forest_{tag}.joblib",
-    ):
-        assert os.path.isfile(os.path.join(model_path, artifact)), f"missing {artifact}"
+    # The encoder and forest are checked when publishing the bundle below.
+    decoder = os.path.join(model_path, f"vae_decoder_{tag}.keras")
+    assert os.path.isfile(decoder), f"missing decoder: {decoder}"
     manifest = run_state_path(output_path, tag)
     assert os.path.isfile(manifest), f"missing run-state manifest: {manifest}"
 
@@ -80,4 +76,5 @@ def test_train_smoke(cluster_paths, run_pipeline, saved_run_display_tag):
         artifact = f"vae_encoder_{display_tag(round_tag, gethostname())}.keras"
         assert os.path.isfile(os.path.join(checkpoints, artifact)), f"missing {artifact}"
 
+    record_smoke_model(tag)
     print(f"Training smoke passed. Model tag: {tag}")  # noqa: T201
