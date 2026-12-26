@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import csv
 import fcntl
 import hashlib
@@ -35,7 +34,16 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-TOOL_VERSION = 2
+TOOL_VERSION = 3
+_PLATE_CHECKS = (
+    "finite",
+    "non_negative",
+    "no_zero_observation",
+    "noise_std",
+    "start_times",
+    "tsamp",
+    "foff",
+)
 DEFAULT_FRACTIONS = {
     "train": 0.70,
     "validation": 0.15,
@@ -71,8 +79,6 @@ _FIELDS = [
     "near_edge",
 ]
 _READ_FAILURES = {"read_timeout", "read_error", "reader_crashed"}
-_CATALOG_SKIPS = {"duplicate_source", "excluded_group", "excluded_target", "observation_count"}
-_HEADER_EXCLUSION = "header source_name matches "
 _CATALOG_FIELDS = ("target", "session", "band", "cadence_id", "catalog_frequency")
 
 
@@ -336,10 +342,59 @@ def _finite_or_none(value):
     return value if math.isfinite(value) else None
 
 
+def _plate_noise(stamp: np.ndarray) -> tuple[str | None, list[float]]:
+    """Return why a plate is unusable (None when it is usable) and its noise per observation."""
+    from aetherscan.signal_model import robust_noise_std  # noqa: PLC0415
+
+    noise = []
+    for observation in stamp:
+        if not np.isfinite(observation).all():
+            return "finite", []
+        if observation.min() < 0:
+            return "non_negative", []
+        if observation.max() == 0:
+            return "no_zero_observation", []
+        std = robust_noise_std(observation)
+        if not math.isfinite(std) or std <= 0:
+            return "noise_std", []
+        noise.append(std)
+    return None, noise
+
+
+def _observation_starts(observations, time_bins):
+    from aetherscan.preprocessing import CadenceSkipError  # noqa: PLC0415
+
+    starts = []
+    previous_path, previous_end = "", 0.0
+    for path, header, _ in observations:
+        start = _finite_or_none(header.get("tstart"))
+        if start is None:
+            raise CadenceSkipError(
+                "invalid_observation", f"{path}: tstart is missing or not finite"
+            )
+        tsamp = _finite_or_none(header.get("tsamp"))
+        if tsamp is None or tsamp <= 0:
+            raise CadenceSkipError(
+                "invalid_observation", f"{path}: tsamp must be finite and positive"
+            )
+        if starts and start <= starts[-1]:
+            raise CadenceSkipError(
+                "invalid_observation",
+                f"{path}: tstart is not strictly increasing after {previous_path}",
+            )
+        if starts and start < previous_end:
+            raise CadenceSkipError(
+                "invalid_observation", f"{path}: observation overlaps {previous_path}"
+            )
+        starts.append(start)
+        previous_path = path
+        previous_end = start + time_bins * tsamp / 86400
+    return starts
+
+
 def _channel_stamps(read, paths, coarse, geometry, response, settings, args, rng):
     # Import only when compiling. The preprocessing module also houses runtime services.
     from aetherscan import preprocessing as prep  # noqa: PLC0415
-    from aetherscan.signal_model import robust_noise_std  # noqa: PLC0415
 
     width = geometry.coarse_channel_width
     stamp_width = settings["stamp_width"]
@@ -404,7 +459,6 @@ def _channel_stamps(read, paths, coarse, geometry, response, settings, args, rng
                 "k2_windows": hi - lo,
                 "max_k2_on": _finite_or_none(on_max[lo:hi].max(initial=-np.inf)),
                 "max_k2_all": _finite_or_none(all_max[lo:hi].max(initial=-np.inf)),
-                "noise_std": json.dumps([_finite_or_none(robust_noise_std(obs)) for obs in stamp]),
                 "covers_dc": any(start <= dc < stop or start <= dc - 1 < stop for dc in dc_bins),
                 "near_edge": min(start - base, base + width - stop) <= 0.05 * width,
             },
@@ -435,6 +489,7 @@ def _compile_cadence(paths, metadata, args, settings, scratch):
     csv_path = scratch / f"{stem}.csv"
     npy_path = scratch / f"{stem}.npy"
     counts = {"random": 0, "hit": 0}
+    rejected_plates = Counter()
     time_bins, stamp_width = settings["time_bins"], settings["stamp_width"]
     matched = set()
     excluded_targets = set(args["excluded_targets"])
@@ -452,7 +507,10 @@ def _compile_cadence(paths, metadata, args, settings, scratch):
                     if name in excluded_targets:
                         matched.add(name)
             if matched:
-                raise CadenceSkipError("excluded_target", f"{_HEADER_EXCLUSION}{sorted(matched)}")
+                raise CadenceSkipError(
+                    "excluded_target", f"header source_name matches {sorted(matched)}"
+                )
+            starts = _observation_starts(observations, time_bins)
             try:
                 geometry = resolve_cadence_geometry(
                     observations,
@@ -464,18 +522,18 @@ def _compile_cadence(paths, metadata, args, settings, scratch):
                 raise
             except (ValueError, TypeError, OverflowError) as exc:
                 raise CadenceSkipError("preprocessing_error", str(exc)) from exc
+            foff_hz = geometry.foff * 1e6
+            if not math.isfinite(foff_hz):
+                raise CadenceSkipError(
+                    "invalid_observation", f"{paths[0]}: foff is not finite in Hz"
+                )
             log_cadence_geometry(f"Background {metadata['source_id']}", geometry, paths, time_bins)
             provenance = {
                 **metadata,
                 "h5_paths": json.dumps(paths),
-                "foff_hz": geometry.foff * 1e6,
+                "foff_hz": foff_hz,
                 "tsamp_s": geometry.tsamp,
-                "observation_start_mjd": json.dumps(
-                    [
-                        _finite_or_none(header.get("tstart", math.nan))
-                        for _, header, _ in observations
-                    ]
-                ),
+                "observation_start_mjd": json.dumps(starts),
                 "rows_available": json.dumps(geometry.rows_available),
             }
             rng = _seeded_rng(args["seed"], source_id)
@@ -500,18 +558,23 @@ def _compile_cadence(paths, metadata, args, settings, scratch):
                     for stamp, row in _channel_stamps(
                         read, paths, coarse, geometry, response, settings, args, rng
                     ):
+                        reason, noise = _plate_noise(stamp)
+                        if reason is not None:
+                            rejected_plates[reason] += 1
+                            continue
                         stamp.tofile(raw)
                         counts[row["category"]] += 1
                         writer.writerow(
                             {
                                 **provenance,
                                 **row,
+                                "noise_std": json.dumps(noise),
                                 "plate_id": _digest(source_id, row["start_fine_channel"]),
                             }
                         )
             if not sum(counts.values()):
                 raise CadenceSkipError(
-                    "no_stamps", "no sampled stamp was in bounds or passed selection"
+                    "no_stamps", f"no usable stamps; rejected_plates={dict(rejected_plates)}"
                 )
             with npy_path.open("wb") as stream:
                 np.lib.format.write_array_header_2_0(
@@ -528,6 +591,8 @@ def _compile_cadence(paths, metadata, args, settings, scratch):
         csv_path.unlink(missing_ok=True)
         npy_path.unlink(missing_ok=True)
         skip = {"reason": exc.reason, "detail": str(exc)}
+        if rejected_plates:
+            skip["rejected_plates"] = dict(rejected_plates)
         if isinstance(exc, _ReadError):
             skip["path"] = exc.path
         return None, skip, matched
@@ -535,6 +600,7 @@ def _compile_cadence(paths, metadata, args, settings, scratch):
         {
             **metadata,
             "counts": counts,
+            "rejected_plates": dict(rejected_plates),
             "npy": npy_path.name,
             "csv": csv_path.name,
             "sha256": {path.name: _sha256(path) for path in (npy_path, csv_path)},
@@ -728,6 +794,19 @@ def _count_shard(manifest, shard):
     totals = manifest["counts"].setdefault(shard["band"], {"random": 0, "hit": 0})
     for category, count in shard["counts"].items():
         totals[category] += count
+    _count_rejections(manifest, shard)
+
+
+def _count_rejections(manifest, outcome):
+    totals = manifest["rejected_plates"]
+    for reason, count in outcome.get("rejected_plates", {}).items():
+        totals[reason] = totals.get(reason, 0) + count
+
+
+def _record_skips(manifest, skips):
+    manifest["skipped"].extend(skips)
+    for skip in skips:
+        _count_rejections(manifest, skip)
 
 
 def _report_exclusions(manifest, args):
@@ -777,26 +856,28 @@ def _run_compile(catalog, out_dir, args, settings):
     )
     identity = {
         "tool_version": TOOL_VERSION,
+        "plate_checks": {"version": 1, "checks": list(_PLATE_CHECKS)},
         "arguments": {key: args[key] for key in content_args},
         "settings": settings,
         "catalog_sha256": _sha256(catalog),
     }
     if manifest_path.exists():
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if manifest.get("tool_version", 0) < TOOL_VERSION or "plate_checks" not in manifest:
+            raise ValueError(
+                f"{out_dir} was written by an earlier compiler. A new output directory is needed."
+            )
         if any(manifest.get(key) != value for key, value in identity.items()):
             raise ValueError(
                 "Cannot resume with different content arguments, settings, catalog or version"
-            )
-        if "cadences_examined" not in manifest:
-            manifest["cadences_examined"] = len(manifest["shards"]) + sum(
-                skip["reason"] not in _CATALOG_SKIPS or skip["detail"].startswith(_HEADER_EXCLUSION)
-                for skip in manifest["skipped"]
             )
         shards = [s for s in manifest["shards"] if _check_shard(out_dir, s)]
         damaged = len(manifest["shards"]) - len(shards)
         if damaged:
             manifest["cadences_examined"] -= damaged
-            manifest.update(shards=shards, counts={}, complete=False)
+            manifest.update(shards=shards, counts={}, rejected_plates={}, complete=False)
+            for skip in manifest["skipped"]:
+                _count_rejections(manifest, skip)
             for shard in shards:
                 _count_shard(manifest, shard)
     else:
@@ -804,6 +885,7 @@ def _run_compile(catalog, out_dir, args, settings):
             **identity,
             "complete": False,
             "counts": {},
+            "rejected_plates": {},
             "skipped": [],
             "shards": [],
             "runs": [],
@@ -812,28 +894,17 @@ def _run_compile(catalog, out_dir, args, settings):
             "cadences_examined": 0,
         }
     manifest["runs"].append({**args, "git_commit": _git_commit()})
-    legacy_audit = "exclusion_audit_read_failures" in manifest
-    if not manifest["complete"] or legacy_audit:
-        plan, static_skips, target_matches, group_matches = _plan_catalog(
-            catalog, settings, args, manifest["input_base"]
-        )
-        if legacy_audit:
-            # Previously completed manifests also counted matches found outside sampling.
-            for skip in manifest["skipped"]:
-                if skip["detail"].startswith(_HEADER_EXCLUSION):
-                    target_matches.update(
-                        ast.literal_eval(skip["detail"][len(_HEADER_EXCLUSION) :])
-                    )
-            del manifest["exclusion_audit_read_failures"]
-        else:
-            target_matches.update(manifest["matched_targets"])
-        manifest["matched_targets"] = sorted(target_matches)
-        manifest["matched_groups"] = sorted(group_matches)
     if manifest["complete"]:
         _report_exclusions(manifest, args)
         _write_manifest(manifest_path, manifest)
         return manifest
 
+    plan, static_skips, target_matches, group_matches = _plan_catalog(
+        catalog, settings, args, manifest["input_base"]
+    )
+    target_matches.update(manifest["matched_targets"])
+    manifest["matched_targets"] = sorted(target_matches)
+    manifest["matched_groups"] = sorted(group_matches)
     done = {
         tuple(item[field] for field in _CATALOG_FIELDS)
         for item in [*manifest["shards"], *manifest["skipped"]]
@@ -879,10 +950,10 @@ def _run_compile(catalog, out_dir, args, settings):
                             )
                         continue
                     manifest["cadences_examined"] += 1 + len(read_failures)
-                    manifest["skipped"].extend(read_failures)
+                    _record_skips(manifest, read_failures)
                     read_failures.clear()
                     if skip is not None:
-                        manifest["skipped"].append({**metadata, **skip})
+                        _record_skips(manifest, [{**metadata, **skip}])
                     else:
                         _publish_shard(shard, scratch, out_dir)
                         manifest["shards"].append({**shard, "sampling_order": rank})
@@ -891,7 +962,7 @@ def _run_compile(catalog, out_dir, args, settings):
                         remaining -= 1
                     _write_manifest(manifest_path, manifest)
     manifest["cadences_examined"] += len(read_failures)
-    manifest["skipped"].extend(read_failures)
+    _record_skips(manifest, read_failures)
     _report_exclusions(manifest, args)
     manifest["complete"] = True
     _write_manifest(manifest_path, manifest)

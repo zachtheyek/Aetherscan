@@ -6,6 +6,7 @@ import csv
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 from collections import Counter
@@ -20,6 +21,7 @@ import pytest
 
 from aetherscan import backgrounds, pfb
 from aetherscan.pfb import equalize_passband, gen_coarse_channel_response
+from aetherscan.signal_model import robust_noise_std
 
 WIDTH = 8192
 STAMP = 4096
@@ -209,7 +211,7 @@ def test_compile_round_trip(catalog, tmp_path):
                     inside = (offsets >= start) & (offsets + 256 <= start + STAMP)
                     stats.append(np.nanmax(all_stats[coarse, obs][inside]))
                 assert int(row["k2_windows"]) == int(inside.sum())
-                assert len(json.loads(row["noise_std"])) == 6
+                assert json.loads(row["noise_std"]) == [robust_noise_std(obs) for obs in stamp]
                 stop = start + STAMP
                 centre = coarse * WIDTH + WIDTH // 2
                 assert (row["covers_dc"] == "True") == (
@@ -396,6 +398,53 @@ def test_partition_group_metadata(catalog, tmp_path):
     assert {shard["partition_group"] for shard in manifest["shards"]} == {"session"}
 
 
+def test_refuses_bad_timing(catalog, tmp_path, monkeypatch):
+    cases = {
+        "missing_start": (2, "tstart", None, "tstart"),
+        "nan_start": (2, "tstart", np.nan, "tstart"),
+        "out_of_order": (2, "tstart", 60000.0, "strictly increasing"),
+        "overlap": (2, "tstart", 60000.011, "overlap"),
+        "missing_tsamp": (2, "tsamp", None, "tsamp"),
+        "inf_tsamp": (2, "tsamp", np.inf, "tsamp"),
+        "zero_tsamp": (2, "tsamp", 0, "tsamp"),
+        "negative_tsamp": (0, "tsamp", -1, "tsamp"),
+        "bad_tsamp": (0, "tsamp", "invalid", "tsamp"),
+        "zero_foff": (2, "foff", 0, "frequency grid"),
+        "nan_foff": (2, "foff", np.nan, "frequency grid"),
+    }
+    entries = []
+    for name, (index, attr, value, _) in cases.items():
+        paths = []
+        for observation, original in enumerate(catalog[1]["Alpha"]):
+            path = tmp_path / f"{name}_{observation}.h5"
+            if observation == index:
+                shutil.copyfile(original, path)
+                with h5py.File(path, "r+") as hf:
+                    attrs = hf["data"].attrs
+                    if value is None:
+                        del attrs[attr]
+                    else:
+                        attrs[attr] = value
+            else:
+                os.link(original, path)
+            paths.append(path)
+        entries.append((name, "Group", paths))
+
+    source = write_catalog(tmp_path / "timing.csv", entries)
+
+    def unexpected_sampling(*args, **kwargs):
+        pytest.fail("an invalid cadence must be refused before sampling")
+
+    monkeypatch.setattr(backgrounds, "_channel_stamps", unexpected_sampling)
+    result = compile_fixture(source, tmp_path / "timing")
+    assert result["shards"] == []
+    skips = {skip["target"]: skip for skip in result["skipped"]}
+    for name, (index, _, _, problem) in cases.items():
+        assert skips[name]["reason"] == "invalid_observation"
+        assert f"{name}_{index}.h5" in skips[name]["detail"]
+        assert problem in skips[name]["detail"]
+
+
 def test_no_stamps_does_not_publish(catalog, tmp_path):
     manifest = compile_fixture(
         catalog, tmp_path / "no-stamps", random_per_channel=0, hit_threshold=1e9
@@ -405,6 +454,77 @@ def test_no_stamps_does_not_publish(catalog, tmp_path):
         "Alpha",
         "Beta",
     }
+
+
+@pytest.mark.parametrize("keep_usable", [True, False])
+def test_counts_unusable_plates(catalog, tmp_path, monkeypatch, keep_usable):
+    source = write_catalog(tmp_path / "pixels.csv", [("Alpha", "G", catalog[1]["Alpha"])])
+    out = tmp_path / "pixels"
+    starts = np.arange(5 if keep_usable else 4) * 128
+
+    class Draws:
+        def choice(self, width, count, *, replace):
+            assert not replace
+            return np.array([0]) if width == 2 else starts + STAMP // 2
+
+    monkeypatch.setattr(backgrounds, "_seeded_rng", lambda *args: Draws())
+    read_stamp = backgrounds._read_stamp
+
+    def corrupt_stamp(read, paths, raw, start, stop, base, time_bins):
+        stamp = read_stamp(read, paths, raw, start, stop, base, time_bins)
+        if start == starts[0]:
+            stamp[5, -1, -1] = np.nan
+        elif start == starts[1]:
+            stamp[5, -1, -1] = -1
+        elif start == starts[2]:
+            stamp[5] = 0
+        elif start == starts[3]:
+            stamp[5] = 1
+        return stamp
+
+    monkeypatch.setattr(backgrounds, "_read_stamp", corrupt_stamp)
+    options = {"channels_per_cadence": 1, "random_per_channel": len(starts), "hits_per_channel": 0}
+    manifest = compile_fixture(source, out, **options)
+    expected = dict.fromkeys(("finite", "non_negative", "no_zero_observation", "noise_std"), 1)
+    assert manifest["rejected_plates"] == expected
+    assert manifest["plate_checks"] == {
+        "version": 1,
+        "checks": [
+            "finite",
+            "non_negative",
+            "no_zero_observation",
+            "noise_std",
+            "start_times",
+            "tsamp",
+            "foff",
+        ],
+    }
+    assert json.loads((out / "manifest.json").read_text())["rejected_plates"] == expected
+    if keep_usable:
+        (shard,) = manifest["shards"]
+        assert shard["rejected_plates"] == expected
+        assert shard["counts"] == {"random": 1, "hit": 0}
+        arrays, rows = backgrounds.load_background_shards(out)
+        assert len(arrays[0]) == 1 and rows.start_fine_channel.tolist() == [starts[4]]
+        (out / shard["csv"]).write_text("corrupt")
+        rebuilt = compile_fixture(source, out, **options)
+        assert rebuilt["rejected_plates"] == expected and rebuilt["shards"] == manifest["shards"]
+    else:
+        assert not manifest["shards"] and not list(out.glob("backgrounds_*.npy"))
+        (skip,) = manifest["skipped"]
+        assert skip["reason"] == "no_stamps" and skip["rejected_plates"] == expected
+        assert f"rejected_plates={expected}" in skip["detail"]
+
+
+def test_resume_refuses_pre_validation_manifest(catalog, tmp_path):
+    out = tmp_path / "earlier"
+    out.mkdir()
+    path = out / "manifest.json"
+    original = '{"tool_version":2,"complete":true,"shards":[]}'
+    path.write_text(original)
+    with pytest.raises(ValueError, match="earlier compiler.*new output directory"):
+        compile_fixture(catalog, out)
+    assert path.read_text() == original
 
 
 def write_catalog(path, cadences):
@@ -506,9 +626,8 @@ def test_unmatched_exclusion_only_opens_sampled_cadences(catalog, tmp_path, capl
         in caplog.text
     )
 
-    # A version-2 manifest interrupted after shard publication can finalize with zero opens.
+    # A current manifest interrupted after shard publication can finalize with zero opens.
     persisted["complete"] = False
-    del persisted["cadences_examined"]
     del persisted["exclusion_match_scope"]
     (out / "manifest.json").write_text(json.dumps(persisted))
     opens.clear()
@@ -521,14 +640,6 @@ def test_unmatched_exclusion_only_opens_sampled_cadences(catalog, tmp_path, capl
     resumed = compile_fixture(source, out, **options)
     assert resumed["complete"] and resumed["cadences_examined"] == 1
     assert resumed["shards"] == result["shards"] and not opens
-
-    # An older completed run may have reported a match found only by the removed audit.
-    resumed["exclusion_audit_read_failures"] = 0
-    resumed["matched_targets"] = ["notfound"]
-    (out / "manifest.json").write_text(json.dumps(resumed))
-    restored = compile_fixture(source, out, **options)
-    assert restored["unmatched_exclusions"]["targets"] == ["Not Found"]
-    assert restored["cadences_examined"] == 1 and not opens
 
 
 def test_excluded_names_alias_header_and_group(catalog, tmp_path, caplog, monkeypatch):
@@ -592,6 +703,7 @@ def test_hits_match_production_extraction(coarse_count, tmp_path):
 
     rng = np.random.default_rng(13)
     paths = []
+    tstart = 60000.0
     for obs in range(6):
         path = tmp_path / f"obs{obs}.h5"
         paths.append(str(path))
@@ -601,7 +713,8 @@ def test_hits_match_production_extraction(coarse_count, tmp_path):
             raw[:, 0, positions] = 200 + obs
         with h5py.File(path, "w") as hf:
             data = hf.create_dataset("data", data=raw, chunks=(1, 1, WIDTH))
-            data.attrs.update(nfpc=WIDTH, fch1=1400.0, foff=0.0001)
+            data.attrs.update(nfpc=WIDTH, fch1=1400.0, foff=0.0001, tsamp=18.0, tstart=tstart)
+        tstart += ROWS * 18.0 / 86400
     source = write_catalog(tmp_path / "parity.csv", [("Hit", "group", paths)])
 
     config = get_config()

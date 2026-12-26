@@ -14,7 +14,7 @@ HDF5 paths accessible under `/datag`:
 ```bash
 AETHERSCAN_EXTRA_BINDS=/datag ./utils/run_container.sh sh -c '
   python utils/compile_backgrounds.py --catalog complete_cadences_catalog.csv \
-    --out-dir "$AETHERSCAN_OUTPUT_PATH/backgrounds_466_session_smoke" \
+    --out-dir "$AETHERSCAN_OUTPUT_PATH/backgrounds_466_checked_smoke" \
     --cadences-per-band 2 --channels-per-cadence 2 \
     --random-per-channel 5 --hits-per-channel 5 --seed 466 \
     --workers 2 --read-timeout-s 60 \
@@ -55,6 +55,13 @@ finalizes the manifest without a separate header audit.
 
 ## Stamps and provenance
 
+Before sampling, each cadence must have six finite `tstart` values in strictly increasing
+order and a finite, positive `tsamp` in every header. The start of each observation
+must be at or after the end of the previous observation's `data.time_bins` sampled rows.
+Shared geometry validation checks for a finite, nonzero frequency increment. The manifest
+records unusable timing or frequency increments as `invalid_observation` and names the
+offending file.
+
 Each coarse-channel read takes the first `data.time_bins` rows of polarization 0. The
 compiler uses shared geometry validation and the production detection window, step, DC
 interpolation and bandpass correction. PFB responses are mapped from inference's
@@ -92,6 +99,17 @@ The stamps contain original power in file frequency order.
   `covers_dc` includes either interpolated DC bin. `near_edge` marks stamps crossing
   a coarse-channel boundary or lying within 5% of the sampled coarse-channel edge.
 
+Every written plate has finite, non-negative pixels, at least one nonzero pixel per
+observation, and six finite, positive noise estimates. The first failing observation
+determines the plate's rejection reason (`finite`, `non_negative`, `no_zero_observation`
+or `noise_std`, in that order within an observation). `rejected_plates` gives these counts
+per shard and in the manifest totals. A cadence with no usable plates is skipped as
+`no_stamps` with its rejection counts.
+
+The manifest declares these guarantees in `plate_checks`. A consumer that trusts the
+manifest and its listed shards can rely on `plate_checks.version >= 1` in place of
+scanning every pixel again for these checks.
+
 ## Read failures and resume
 
 Each header or data read has a `--read-timeout-s` deadline. After a timeout, HDF5 error,
@@ -108,7 +126,8 @@ recorded hashes, rebuilding missing or corrupt shards. The tool version, catalog
 content-changing settings must match. Worker count, timeout, retries, paths and git
 commit are recorded per invocation. Relative observation paths resolve against the
 working directory of the original invocation. The PFB cache directory is recorded per
-invocation and can change on resume.
+invocation and can change on resume. Tool version 3 adds plate validation. A directory
+created by an earlier compiler needs a new output directory to receive this guarantee.
 
 For the smoke run, check that the manifest is complete, that the exclusions matched or
 are listed as unmatched, and that there are up to two shards per band from distinct
@@ -126,7 +145,7 @@ and cache directory.
 ```python
 from aetherscan.backgrounds import assign_partitions, load_background_shards
 
-shards, metadata = load_background_shards("backgrounds_466_session_smoke")
+shards, metadata = load_background_shards("backgrounds_466_checked_smoke")
 partitions, summary = assign_partitions(metadata, salt=466)
 metadata["partition"] = metadata["partition_group"].map(partitions)
 ```
