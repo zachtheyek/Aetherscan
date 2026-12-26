@@ -11,12 +11,14 @@ from dataclasses import dataclass, field
 from multiprocessing import cpu_count
 
 LEGACY_NORMALIZATION = "legacy_split"
-NORMALIZATION_CHOICES = (
-    LEGACY_NORMALIZATION,
-    "cadence_minmax_log",
-    "observation_robust_log",
-    "observation_minmax_log",
-)
+# Keep the version table available to the CLI without importing the numeric transforms.
+TRANSFORM_VERSIONS = {
+    LEGACY_NORMALIZATION: 1,
+    "cadence_minmax_log": 1,
+    "observation_robust_log": 1,
+    "observation_minmax_log": 1,
+}
+NORMALIZATION_CHOICES = tuple(TRANSFORM_VERSIONS)
 
 
 @dataclass
@@ -281,6 +283,7 @@ class DataConfig:
     # the energy detection preprocessing pipeline.
     inference_files: list[str] | None = field(default_factory=lambda: None)
     normalization: str = LEGACY_NORMALIZATION
+    normalization_version: int = TRANSFORM_VERSIONS[LEGACY_NORMALIZATION]
 
 
 @dataclass
@@ -892,6 +895,7 @@ class Config:
             },
             "data": {
                 "normalization": self.data.normalization,
+                "normalization_version": self.data.normalization_version,
                 "num_observations": self.data.num_observations,
                 "width_bin": self.data.width_bin,
                 "downsample_factor": self.data.downsample_factor,

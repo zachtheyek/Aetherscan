@@ -7,6 +7,7 @@ from functools import partial
 import numpy as np
 
 from aetherscan.config import LEGACY_NORMALIZATION
+from aetherscan.config import TRANSFORM_VERSIONS as TRANSFORM_VERSIONS  # noqa: PLC0414
 
 _EPSILON = 1e-10
 _C_LO = np.arcsinh(np.float32(10 / 3))
@@ -90,12 +91,6 @@ TRANSFORMS = {
     "cadence_minmax_log": partial(_named_minmax, axes=(-3, -2, -1)),
     "observation_robust_log": _observation_robust_log,
 }
-TRANSFORM_VERSIONS = {
-    "observation_minmax_log": 1,
-    "cadence_minmax_log": 1,
-    "observation_robust_log": 1,
-    LEGACY_NORMALIZATION: 1,
-}
 
 
 def normalize(
@@ -131,15 +126,17 @@ def invert(
     name: str, normalised: np.ndarray, params: np.ndarray | tuple[float, float]
 ) -> np.ndarray:
     """Recover approximate linear power for display; clipped robust values lose information."""
-    if name == LEGACY_NORMALIZATION:
+    legacy = name == LEGACY_NORMALIZATION
+    if legacy and np.ndim(params) == 1:
         # Preserve the historical traversal's epsilon-shifted display intensities.
         minimum, span = params
         return np.exp(normalised * span + minimum)
 
-    if name not in TRANSFORMS:
+    if not legacy and name not in TRANSFORMS:
         raise KeyError(name)
-    pairs = np.asarray(params, dtype=np.float32)
+    pairs = np.asarray(params, dtype=None if legacy else np.float32)
     center, scale = pairs[..., 0, None, None], pairs[..., 1, None, None]
     if name == "observation_robust_log":
         normalised = np.float32(3) * np.sinh(normalised * (_C_LO + _C_HI) - _C_LO)
-    return np.maximum(np.exp(normalised * scale + center) - np.float32(_EPSILON), 0)
+    linear = np.exp(normalised * scale + center)
+    return linear if legacy else np.maximum(linear - np.float32(_EPSILON), 0)

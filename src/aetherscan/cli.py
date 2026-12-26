@@ -21,6 +21,7 @@ from aetherscan.candidate_triage import normalized_frequency_ranges
 from aetherscan.config import (
     LEGACY_NORMALIZATION,
     NORMALIZATION_CHOICES,
+    TRANSFORM_VERSIONS,
     InferenceConfig,
     get_config,
 )
@@ -1170,8 +1171,8 @@ def apply_saved_config(config_path: str) -> None:
 
         defaults  <  saved config  <  CLI args
 
-    Model normalization has no inference CLI override and defaults to legacy_split
-    when an older saved config omits it.
+    Model normalization has no inference CLI override. Older saved configs without
+    a mode use legacy_split, and a missing version means version 1.
 
     Only the model-contract / result-affecting fields in _SAVED_CONFIG_FIELD_ALLOWLIST /
     _SAVED_CONFIG_SECTION_ALLOWLIST layer (#303); every other saved field — paths, gpu,
@@ -1198,14 +1199,20 @@ def apply_saved_config(config_path: str) -> None:
         raise ValueError("get_config() returned None")
 
     saved_data = saved.get("data")
-    normalization = (
-        saved_data.get("normalization", LEGACY_NORMALIZATION)
-        if isinstance(saved_data, dict)
-        else LEGACY_NORMALIZATION
-    )
+    if not isinstance(saved_data, dict):
+        saved_data = {}
+    normalization = saved_data.get("normalization", LEGACY_NORMALIZATION)
     if normalization not in NORMALIZATION_CHOICES:
         raise ValueError(f"--config-path: invalid data.normalization {normalization!r}")
-    config.data.normalization = LEGACY_NORMALIZATION
+    saved_version = saved_data.get("normalization_version", 1)
+    code_version = TRANSFORM_VERSIONS[normalization]
+    if type(saved_version) is not int or saved_version != code_version:
+        raise ValueError(
+            f"--config-path: data.normalization {normalization!r} has "
+            f"saved version {saved_version!r}, code version {code_version}"
+        )
+    config.data.normalization = normalization
+    config.data.normalization_version = code_version
 
     ignored_diffs: list[str] = []
     for key, value in saved.items():
@@ -1320,6 +1327,7 @@ def apply_args_to_config(args: argparse.Namespace) -> None:
         and getattr(args, "normalization", None) is not None
     ):
         config.data.normalization = args.normalization
+        config.data.normalization_version = TRANSFORM_VERSIONS[args.normalization]
     if hasattr(args, "num_observations") and args.num_observations is not None:
         config.data.num_observations = args.num_observations
     if hasattr(args, "width_bin") and args.width_bin is not None:

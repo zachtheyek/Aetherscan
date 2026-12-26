@@ -24,7 +24,7 @@ from aetherscan.cli import (
     resolve_save_tag,
     setup_argument_parser,
 )
-from aetherscan.config import get_config
+from aetherscan.config import TRANSFORM_VERSIONS, get_config
 
 # The blpc3 smoke config from the repo's known-good runbook: divisible for exactly 5 replicas.
 # Mirrored by _SMOKE_FLAGS in tests/integration/test_train_smoke.py (which runs it for real on
@@ -1229,6 +1229,7 @@ def test_normalization_is_train_only_and_follows_saved_model(tmp_path):
     assert config.data.normalization == "legacy_split"
     apply_args_to_config(_parse(["train", "--normalization", choice]))
     assert config.to_dict()["data"]["normalization"] == choice
+    assert config.to_dict()["data"]["normalization_version"] == 1
     with pytest.raises(SystemExit):
         _parse(["inference", "--normalization", choice])
 
@@ -1237,9 +1238,36 @@ def test_normalization_is_train_only_and_follows_saved_model(tmp_path):
     apply_saved_config(str(model))
     apply_args_to_config(_parse(["inference"]))
     assert config.data.normalization == choice
+    assert config.data.normalization_version == 1
     model.write_text(json.dumps({"data": {}}))
     apply_saved_config(str(model))
     assert config.data.normalization == "legacy_split"
     model.write_text(json.dumps({"data": {"normalization": "unknown"}}))
     with pytest.raises(ValueError, match="normalization"):
+        apply_saved_config(str(model))
+
+
+@pytest.mark.parametrize("mode", ["legacy_split", "observation_robust_log"])
+def test_saved_model_rejects_incompatible_normalization_version(tmp_path, mode):
+    model = tmp_path / "model.json"
+    model.write_text(json.dumps({"data": {"normalization": mode, "normalization_version": 9}}))
+    with pytest.raises(ValueError, match=rf"{mode}.*saved version 9.*code version 1"):
+        apply_saved_config(str(model))
+
+
+def test_training_saves_the_current_version_and_older_configs_mean_v1(tmp_path, monkeypatch):
+    mode = "observation_robust_log"
+    monkeypatch.setitem(TRANSFORM_VERSIONS, mode, 2)
+    apply_args_to_config(_parse(["train", "--normalization", mode]))
+    data = get_config().to_dict()["data"]
+    assert data["normalization_version"] == 2
+
+    model = tmp_path / "model.json"
+    model.write_text(json.dumps({"data": data}))
+    apply_saved_config(str(model))
+    assert get_config().data.normalization_version == 2
+
+    data.pop("normalization_version")
+    model.write_text(json.dumps({"data": data}))
+    with pytest.raises(ValueError, match="saved version 1, code version 2"):
         apply_saved_config(str(model))

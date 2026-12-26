@@ -62,6 +62,14 @@ _FINGERPRINT_EXCLUDE_SECTIONS = frozenset(
 )
 # Retry knobs live in the training section but only control the retry loop, not the result.
 _FINGERPRINT_EXCLUDE_TRAINING_KEYS = frozenset({"max_retries", "retry_delay"})
+_NORMALIZATION_DATA_KEYS = frozenset({"normalization", "normalization_version"})
+
+
+def _normalization_fingerprint_fields(data: dict) -> dict:
+    mode = data.get("normalization", LEGACY_NORMALIZATION)
+    if mode == LEGACY_NORMALIZATION:
+        return {}
+    return {"normalization": mode, "normalization_version": data.get("normalization_version", 1)}
 
 
 def config_fingerprint(config_dict: dict) -> str:
@@ -82,8 +90,11 @@ def config_fingerprint(config_dict: dict) -> str:
             k: v for k, v in training.items() if k not in _FINGERPRINT_EXCLUDE_TRAINING_KEYS
         }
     data = relevant.get("data")
-    if isinstance(data, dict) and data.get("normalization") == LEGACY_NORMALIZATION:
-        relevant["data"] = {k: v for k, v in data.items() if k != "normalization"}
+    if isinstance(data, dict):
+        relevant["data"] = {
+            **{k: v for k, v in data.items() if k not in _NORMALIZATION_DATA_KEYS},
+            **_normalization_fingerprint_fields(data),
+        }
     canonical = json.dumps(relevant, sort_keys=True, default=str)
     return hashlib.sha256(canonical.encode()).hexdigest()
 
@@ -132,7 +143,7 @@ _INFERENCE_FINGERPRINT_EXCLUDE_INFERENCE_KEYS = frozenset(
 _PREPROCESSING_FINGERPRINT_DATA_KEYS = frozenset(
     {"downsample_factor", "width_bin", "num_observations", "time_bins"}
 )
-_INFERENCE_FINGERPRINT_DATA_KEYS = _PREPROCESSING_FINGERPRINT_DATA_KEYS | {"normalization"}
+_INFERENCE_FINGERPRINT_DATA_KEYS = _PREPROCESSING_FINGERPRINT_DATA_KEYS | _NORMALIZATION_DATA_KEYS
 # Scoring/model keys excluded ON TOP of the inference denylist for the PREPROCESSING
 # fingerprint (#298 I3): energy detection is deterministic given (csv files, h5 files, ED
 # config), so a changed encoder/RF/threshold must REUSE stamps — that is the whole point of
@@ -193,9 +204,8 @@ def inference_config_fingerprint(config_dict: dict) -> str:
             if k not in _INFERENCE_FINGERPRINT_EXCLUDE_INFERENCE_KEYS
         },
         "data": {
-            k: data[k]
-            for k in _INFERENCE_FINGERPRINT_DATA_KEYS
-            if k in data and (k != "normalization" or data[k] != LEGACY_NORMALIZATION)
+            **{k: data[k] for k in _PREPROCESSING_FINGERPRINT_DATA_KEYS if k in data},
+            **_normalization_fingerprint_fields(data),
         },
     }
     canonical = json.dumps(relevant, sort_keys=True, default=str)

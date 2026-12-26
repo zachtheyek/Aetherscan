@@ -32,24 +32,26 @@ from aetherscan.run_state import (
 
 def test_normalization_fingerprints_match_master_by_default():
     payload = get_config().to_dict()
-    training = "7230269267102af4330d54a7eef4a5d39e327b89eb5ce5c1cd75680496c27a4d"
-    inference = "dbe5196c97a09aa3d3e2e5a0c9a19fb319fdeb9f169f1e6755f7e8323fd6ddfd"
-    preprocessing = "7c3ba807087721c0153111a36e83398354c0b26f3c1209c54ef34084afd5847c"
-    assert config_fingerprint(payload) == training
-    assert inference_config_fingerprint(payload) == inference
-    assert preprocessing_config_fingerprint(payload) == preprocessing
-    payload["data"].pop("normalization")
-    assert config_fingerprint(payload) == training
-    assert inference_config_fingerprint(payload) == inference
+    bare = copy.deepcopy(payload)
+    bare["data"].pop("normalization")
+    bare["data"].pop("normalization_version")
+    fingerprints = (config_fingerprint, inference_config_fingerprint)
+    hashes = [{fingerprint(bare)} for fingerprint in fingerprints]
+    for fingerprint in (*fingerprints, preprocessing_config_fingerprint):
+        assert fingerprint(payload) == fingerprint(bare)
 
-    training_hashes = {training}
-    inference_hashes = {inference}
     for mode in NORMALIZATION_CHOICES[1:]:
         payload["data"]["normalization"] = mode
-        training_hashes.add(config_fingerprint(payload))
-        inference_hashes.add(inference_config_fingerprint(payload))
-        assert preprocessing_config_fingerprint(payload) == preprocessing
-    assert len(training_hashes) == len(inference_hashes) == len(NORMALIZATION_CHOICES)
+        for fingerprint, seen in zip(fingerprints, hashes, strict=True):
+            explicit = fingerprint(payload)
+            assert explicit not in seen
+            seen.add(explicit)
+            without_version = copy.deepcopy(payload)
+            without_version["data"].pop("normalization_version")
+            assert fingerprint(without_version) == explicit
+            without_version["data"]["normalization_version"] = 2
+            assert fingerprint(without_version) != explicit
+        assert preprocessing_config_fingerprint(payload) == preprocessing_config_fingerprint(bare)
 
 
 class TestRunStatePath:

@@ -570,14 +570,15 @@ def _normalize_stamp(raw_stamp: Any, config: Any) -> Any:
     )
 
     final_width = config.data.width_bin // config.data.downsample_factor
-    # NOTE: reuses preprocessing.py:224-250 and :305-336, matching the legacy full-width
-    # inference loader's downsample-then-log-normalize semantics at :1401-1410/:1537-1549.
+    # Match the full-width inference loader: downsample, then apply the saved model transform.
     downsampled = _downsample_cadence(raw_stamp, config.data.downsample_factor, final_width)
     if downsampled is None:
         raise ValueError(
             "Stamp failed the production validity filter (NaN/Inf, non-positive max, or negative)"
         )
-    normalized, valid = _log_norm_chunk_vectorized(downsampled[np.newaxis, ...])
+    normalized, valid = _log_norm_chunk_vectorized(
+        downsampled[np.newaxis, ...], config.data.normalization
+    )
     if len(normalized) != 1 or not bool(valid[0]):
         raise ValueError("Stamp failed production log-normalization validation")
     return normalized[0]

@@ -323,9 +323,13 @@ maps to approximately [0.143, 0.388].
 | `observation_robust_log` | Observation robust in float32 | Observation robust in float32 |
 
 Training selects the mode with `--normalization` and saves it in the model's
-`config_{tag}.json`. Inference restores it from the saved config. A saved config without
-the field uses `legacy_split`. Non-legacy generation normalises the assembled cadence once
-after injection. The [latent traversal](TRAINING_PIPELINE.md) uses the recorded pairs
+`config_{tag}.json` alongside the transform version. Inference restores the mode and
+rejects an incompatible version. A saved config without the mode uses `legacy_split`
+and an omitted version means version 1. Non-legacy generation normalises the assembled
+cadence once after injection. In those modes, training and inference produce identical
+normalisation bits for the same input on one machine and NumPy build. Across machines with
+different vector instruction sets, float32 `log` and `arcsinh` can differ in the last place.
+The [latent traversal](TRAINING_PIPELINE.md) uses the recorded pairs
 for approximate display inversion. The robust transform loses information at the clip bounds.
 
 ## Signal injection (training side)
