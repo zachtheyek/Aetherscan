@@ -7,16 +7,18 @@ Runs the known-good blpc3 5-GPU smoke config from the repo runbook as a subproce
 artifacts on disk. Batch/sample sizes here divide cleanly for exactly 5 replicas — this test
 is sized for blpc3 (5x RTX PRO 6000). Run inside the NGC container:
 
-    ./utils/run_container.sh python -m pytest tests/ -m "gpu or cluster" -q
+    ./utils/run_container.sh python -m pytest tests/integration/test_train_smoke.py -q
 """
 
 from __future__ import annotations
 
 import os
-import re
-import shutil
+from socket import gethostname
 
 import pytest
+
+from aetherscan.display_tag import display_tag
+from aetherscan.run_state import run_state_path
 
 pytestmark = [pytest.mark.integration, pytest.mark.gpu, pytest.mark.cluster]
 
@@ -45,54 +47,32 @@ _SMOKE_FLAGS = [
 ]
 
 
-def _next_test_tag(model_path: str) -> str:
-    """Scan existing artifacts for test_vNN tags and return the next unused one — reusing a
-    tag causes stale-artifact confusion.
-
-    NOTE: the scan-then-pick is not atomic — two runs launched concurrently could both claim
-    the same tag. Fine for its intended use (manual, sequential smoke runs on a shared
-    cluster); revisit if these smokes are ever launched in parallel.
-    """
-    versions = [0]
-    for root in (model_path, os.path.join(model_path, "checkpoints")):
-        if not os.path.isdir(root):
-            continue
-        for entry in os.listdir(root):
-            match = re.search(r"test_v(\d+)", entry)
-            if match:
-                versions.append(int(match.group(1)))
-    return f"test_v{max(versions) + 1}"
-
-
-def test_train_smoke(cluster_paths, run_pipeline):
-    if shutil.which("nvidia-smi") is None:
-        pytest.skip("requires a GPU host (nvidia-smi not found)")
-
+def test_train_smoke(cluster_paths, run_pipeline, saved_run_display_tag, record_smoke_model):
     data_path, model_path, output_path = cluster_paths
     if not os.path.isdir(os.path.join(data_path, "training")):
         pytest.skip(f"training data not found under {data_path}")
 
-    tag = _next_test_tag(model_path)
-    proc = run_pipeline(["train", "--save-tag", tag, *_SMOKE_FLAGS])
+    proc = run_pipeline(["train", "--save-tag", "test", *_SMOKE_FLAGS])
 
     tail = "\n".join(proc.stdout.splitlines()[-40:])
-    assert proc.returncode == 0, f"train smoke run failed (tag={tag}); last output:\n{tail}"
+    assert proc.returncode == 0, f"train smoke run failed; last output:\n{tail}"
     assert "Training completed successfully!" in proc.stdout
+    tag = saved_run_display_tag(proc.stdout, output_path, "Training", "test")
 
-    # Final artifacts: encoder/decoder/RF under model_path, config snapshot under output_path.
-    for artifact in (
-        f"vae_encoder_{tag}.keras",
-        f"vae_decoder_{tag}.keras",
-        f"random_forest_{tag}.joblib",
-    ):
-        assert os.path.exists(os.path.join(model_path, artifact)), f"missing {artifact}"
-    assert os.path.exists(os.path.join(output_path, f"config_{tag}.json"))
+    # The encoder and forest are checked when publishing the bundle below.
+    decoder = os.path.join(model_path, f"vae_decoder_{tag}.keras")
+    assert os.path.isfile(decoder), f"missing decoder: {decoder}"
+    manifest = run_state_path(output_path, tag)
+    assert os.path.isfile(manifest), f"missing run-state manifest: {manifest}"
 
     # End-of-run benchmark report: pins the #203 _post_benchmark_report hook's real
     # db.flush -> render path end-to-end (output_path/plots/benchmark_report_{tag}.png).
-    assert os.path.exists(os.path.join(output_path, "plots", f"benchmark_report_{tag}.png"))
+    assert os.path.isfile(os.path.join(output_path, "plots", f"benchmark_report_{tag}.png"))
 
     # Per-round checkpoints for both rounds.
     checkpoints = os.path.join(model_path, "checkpoints")
     for round_tag in ("round_01", "round_02"):
-        assert os.path.exists(os.path.join(checkpoints, f"vae_encoder_{round_tag}.keras"))
+        artifact = f"vae_encoder_{display_tag(round_tag, gethostname())}.keras"
+        assert os.path.isfile(os.path.join(checkpoints, artifact)), f"missing {artifact}"
+
+    record_smoke_model(tag)
