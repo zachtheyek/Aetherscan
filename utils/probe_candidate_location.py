@@ -297,6 +297,7 @@ def _resolve_geometry(h5_paths: list[str], config: Any) -> CadenceGeometry:
         time_bins=config.data.time_bins,
         bandwidth_mhz=config.inference.coarse_channel_bandwidth_mhz,
         width_override=config.inference.coarse_channel_width,
+        detection_window_size=config.inference.detection_window_size,
     )
     log_cadence_geometry("Probe cadence", geometry, h5_paths, config.data.time_bins)
     return geometry

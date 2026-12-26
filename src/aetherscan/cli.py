@@ -1125,8 +1125,8 @@ def _add_inference_flags_to(parser):
 #
 # The allowlist is DERIVED from run_state.py's result-fingerprint key sets so the two can
 # never drift (test-pinned). Result-affecting settings generally layer so the model's
-# validation settings are reproduced. The observed coarse-channel width is runtime data
-# geometry and stays in the fingerprint even though the saved model cannot set it.
+# validation settings are reproduced. Coarse-channel width and bandwidth describe the
+# data and stay in the fingerprint. Saved model configs do not set either field.
 # Host/runtime fields (gpu, manager, db, logger, monitor, paths, hf, training, checkpoint,
 # reproducibility)
 # never layer. An allowlist can only under-layer (visible in the startup diff log below,
@@ -1139,14 +1139,22 @@ def _add_inference_flags_to(parser):
 # - inference: exactly the fields inference_config_fingerprint hashes (thresholds,
 #   mc_draws, ED params — training certifies the threshold cascade against this specific
 #   model, so the artifact carrying its own science params is correct provenance) minus
-#   the artifact paths (host-local; CLI/HF-resolved) and coarse_channel_width (data geometry).
+#   the artifact paths (host-local; CLI/HF-resolved) and the data's coarse-channel geometry.
 # - data: the stamp/encoder geometry keys the fingerprints use.
 _SAVED_CONFIG_SECTION_ALLOWLIST = frozenset({"beta_vae"})
 _SAVED_CONFIG_FIELD_ALLOWLIST: dict[str, frozenset[str]] = {
     "data": frozenset(_INFERENCE_FINGERPRINT_DATA_KEYS),
     "inference": frozenset(f.name for f in dataclass_fields(InferenceConfig))
     - _INFERENCE_FINGERPRINT_EXCLUDE_INFERENCE_KEYS
-    - frozenset({"encoder_path", "rf_path", "config_path", "coarse_channel_width"}),
+    - frozenset(
+        {
+            "encoder_path",
+            "rf_path",
+            "config_path",
+            "coarse_channel_width",
+            "coarse_channel_bandwidth_mhz",
+        }
+    ),
     "rf": frozenset({"latent_variant", "active_dims", "calibration_active", "calibration_method"}),
 }
 

@@ -936,6 +936,7 @@ def resolve_cadence_geometry(
     time_bins: int,
     bandwidth_mhz: float,
     width_override: int | None = None,
+    detection_window_size: int | None = None,
 ) -> CadenceGeometry:
     """Resolve one shared tiling from ordered observation headers and shapes."""
     grids: list[tuple[int, float, float]] = []
@@ -964,21 +965,27 @@ def resolve_cadence_geometry(
         grids.append((nchans, fch1, foff))
 
     nchans, fch1, foff = grids[0]
-    starts = [grid[1] for grid in grids]
+    start_offsets = tuple(start - fch1 for _, start, _ in grids)
     steps = [grid[2] for grid in grids]
-    lo, hi = min(starts), max(starts)
     # A subtraction at GHz-scale fch1 can round a half-bin offset slightly upwards.
-    tolerance = 0.5 * min(map(abs, steps)) + max(math.ulp(lo), math.ulp(hi))
+    tolerance = 0.5 * min(map(abs, steps)) + max(math.ulp(start) for _, start, _ in grids)
     if (
         any(grid[0] != nchans for grid in grids)
         or not math.isclose(min(steps), max(steps), rel_tol=1e-9)
-        or hi - lo > tolerance
+        or any(
+            abs(offset) > tolerance or abs(offset + (step - foff) * (nchans - 1)) > tolerance
+            for offset, step in zip(start_offsets, steps, strict=True)
+        )
     ):
         details = "; ".join(
             f"{path} (nchans={count}, fch1={start}, foff={step})"
             for (path, _, _), (count, start, step) in zip(observations, grids, strict=True)
         )
-        raise CadenceSkipError("grid_mismatch", f"observation frequency grids differ: {details}")
+        raise CadenceSkipError(
+            "grid_mismatch",
+            f"observation frequency grids differ. Both ends of each grid must be within "
+            f"half a fine bin of the reference: {details}",
+        )
 
     rows_available = tuple(shape[0] for _, _, shape in observations)
     short = [
@@ -1001,18 +1008,33 @@ def resolve_cadence_geometry(
                 f"{path}: header nfpc {nfpc} disagrees with bandwidth-derived width {derived}"
             )
         widths.append(nfpc if nfpc is not None else derived)
-    width = widths[0] if width_override is None else width_override
-    if width_override is None and (width is None or any(w != width for w in widths)):
-        details = "; ".join(
-            f"{path}: {value}" for (path, _, _), value in zip(observations, widths, strict=True)
+    width = (widths[0] or 0) if width_override is None else width_override
+    problem = None
+    if width_override is None and (width == 0 or any(w != width for w in widths)):
+        problem = "no shared fine-channel width"
+    elif not 0 < width <= nchans:
+        problem = f"nchans={nchans} cannot supply coarse width {width}"
+    elif detection_window_size is not None and width < detection_window_size:
+        problem = (
+            f"coarse-channel width {width} is smaller than the detection window "
+            f"({detection_window_size} fine channels). "
+            f"Set --detection-window-size below {width} and keep --detection-step-size compatible"
         )
+
+    if problem is not None:
+        details = []
+        for (path, header, _), (count, _, step), file_width in zip(
+            observations, grids, widths, strict=True
+        ):
+            nfpc_detail = f", nfpc={header['nfpc']}" if "nfpc" in header else ""
+            details.append(f"{path} (nchans={count}, foff={step} MHz{nfpc_detail}): {file_width}")
+        if width_override is not None:
+            problem += f". Requested width override (--coarse-channel-width): {width_override}"
         raise CadenceSkipError(
             "unresolved_channelisation",
-            f"no shared fine-channel width: {'; '.join([details, *nfpc_disagreements])}",
-        )
-    if width is None or not 0 < width <= nchans:
-        raise CadenceSkipError(
-            "unresolved_channelisation", f"nchans={nchans} cannot supply coarse width {width}"
+            f"{problem}. Assumed coarse-channel bandwidth: {bandwidth_mhz} MHz. "
+            f"Per-file headers and resolved widths: {'; '.join(details + nfpc_disagreements)}. "
+            f"Use --coarse-channel-width N if you know the fine-channel count per coarse channel.",
         )
 
     tsamp = observations[0][1].get("tsamp")
@@ -1024,7 +1046,7 @@ def resolve_cadence_geometry(
         foff=foff,
         tsamp=float(tsamp) if tsamp is not None else None,
         rows_available=rows_available,
-        fch1_offsets_mhz=tuple(start - fch1 for start in starts),
+        fch1_offsets_mhz=start_offsets,
         width_disagreements=tuple(
             f"{path}: {value}"
             for (path, _, _), value in zip(observations, widths, strict=True)
@@ -1995,6 +2017,7 @@ class DataPreprocessor:
 
         tag = self.config.checkpoint.save_tag
         if tag:
+            self.db.mark_superseded("inference_results", tag, npy_path=npy_path)
             self.db.mark_superseded("inference_cadences", tag, npy_path=npy_path)
         self.db.write_inference_cadence(
             npy_path=npy_path,
@@ -2229,6 +2252,7 @@ class DataPreprocessor:
             time_bins=time_bins,
             bandwidth_mhz=self.config.inference.coarse_channel_bandwidth_mhz,
             width_override=self.config.inference.coarse_channel_width,
+            detection_window_size=window_size,
         )
         log_cadence_geometry(f"Cadence {group.key}", geometry, group.h5_paths, time_bins)
         header = observations[0][1]

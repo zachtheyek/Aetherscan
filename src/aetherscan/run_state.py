@@ -149,7 +149,7 @@ _PREPROCESSING_FINGERPRINT_EXTRA_EXCLUDE_KEYS = frozenset(
 
 # Cached stamps and completed manifest rows must both be reconsidered when the set of
 # admissible grids changes, even if the inference config itself is identical.
-_CADENCE_GRID_POLICY_VERSION = 2
+_CADENCE_GRID_POLICY_VERSION = 3
 
 
 def preprocessing_config_fingerprint(config_dict: dict) -> str:
