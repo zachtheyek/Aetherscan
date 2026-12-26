@@ -46,20 +46,20 @@ Preprocessing reads the headers and shapes of all six observations before energy
 For each file, a positive integer header `nfpc` that divides `nchans` gives the fine
 channels per coarse channel. Otherwise the width is
 `round(inference.coarse_channel_bandwidth_mhz / abs(foff))` with both frequencies in MHz.
-The estimate must divide `nchans` and have less than `1e-4` relative rounding error. The
-default 2.9296875 MHz backend bandwidth resolves both archive widths (1 048 576 and
-1 033 216 fine bins). If both calculations yield valid widths and disagree, preprocessing
-warns with the file name and both widths, and uses `nfpc`. If the files do not resolve to
-one width, preprocessing records `skipped_unresolved_channelisation` and logs the per-file
-header values and the assumed bandwidth. Use `--coarse-channel-width` when you know the fine
-channels per coarse channel. This skip reason also applies when the resolved or overridden
-width is smaller than `--detection-window-size`, since the coarse channel must fit a full
-detection window.
+The estimate must divide `nchans` and have less than `1e-4` relative rounding error. Use
+`--coarse-channel-bandwidth-mhz` for a different backend and retain per-file width
+agreement checks. The default 2.9296875 MHz bandwidth resolves both archive widths
+(1 048 576 and 1 033 216 fine bins). If both calculations yield valid widths and disagree,
+preprocessing warns with the file name and both widths, and uses `nfpc`. If the files
+do not resolve to one width, preprocessing records `skipped_unresolved_channelisation`
+and logs the per-file header values and the assumed bandwidth. Use `--coarse-channel-width` when you know the fine
+channels per coarse channel. The resolved or overridden width must be even, divide
+`nchans` exactly, and be at least `--detection-window-size`. Preprocessing now refuses
+products with a trailing partial coarse channel. Previous versions dropped that remainder.
 
 Released-weights runs use the 2016 files' own width of 1 033 216 by default. Any integer
-width in the saved model config is ignored. An explicit `--coarse-channel-width` applies
-to every complete coarse channel and logs one warning per cadence if any resolved file
-width differs.
+width in the saved model config is ignored. An explicit `--coarse-channel-width` sets
+the width for the cadence and logs one warning if any resolved file width differs.
 
 All six observations must have the same `nchans` and signed `foff` to `1e-9` relative
 tolerance. Each file's first and last channel must be within half a fine bin of the first

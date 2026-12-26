@@ -14,6 +14,7 @@ import sqlite3
 import sys
 import types
 from contextlib import nullcontext
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -40,7 +41,7 @@ from aetherscan.run_state import (
 )
 
 
-@pytest.mark.parametrize(("cli_width", "resolved_width"), [(None, 1033216), (1048576, 1048576)])
+@pytest.mark.parametrize(("cli_width", "resolved_width"), [(None, 1033216), (516608, 516608)])
 def test_main_config_path_only_cli_width_overrides(
     tmp_path, monkeypatch, cli_width, resolved_width
 ):
@@ -768,36 +769,65 @@ class TestStreamingResumeStateMachine:
         assert stale[0]["confidence"] == 0.999
 
     @pytest.mark.parametrize(
-        ("status", "matching_fingerprint", "retry"),
+        ("status", "change", "retry"),
         [
-            ("skipped_grid_mismatch", True, False),
-            ("skipped_short_observation", True, False),
-            ("skipped_unresolved_channelisation", True, False),
-            ("skipped_grid_mismatch", False, True),
-            ("skipped_preprocessing_error", True, True),
+            ("skipped_grid_mismatch", None, False),
+            ("skipped_short_observation", None, False),
+            ("skipped_unresolved_channelisation", None, False),
+            ("skipped_invalid_observation", None, False),
+            ("skipped_grid_mismatch", "fingerprint", True),
+            ("skipped_preprocessing_error", None, True),
+            ("skipped_short_observation", "size", True),
+            ("skipped_short_observation", "mtime", True),
+            ("skipped_short_observation", "missing_file", True),
+            ("skipped_short_observation", "no_provenance", True),
         ],
     )
-    def test_resume_respects_preprocessing_skip_reason(
-        self, stubbed_streaming, status, matching_fingerprint, retry
+    def test_resume_respects_preprocessing_skip_reason_and_files(
+        self, stubbed_streaming, tmp_path, caplog, status, change, retry
     ):
         db, make_preprocessor = stubbed_streaming
         preprocessor = make_preprocessor()
+        unit = preprocessor.units[0]
+        paths = [str(tmp_path / f"observation_{i}.h5") for i in range(6)]
+        for path in paths:
+            Path(path).write_bytes(b"observation")
+        unit.group.h5_paths = paths
+        provenance = {
+            "h5_paths": paths,
+            "h5_file_stats": [
+                {"size": stat.st_size, "mtime": stat.st_mtime} for stat in map(os.stat, paths)
+            ],
+        }
+        changed_path = Path(paths[-1])
+        before = changed_path.stat()
+        if change == "size":
+            changed_path.write_bytes(b"observation data")
+            os.utime(changed_path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        elif change == "mtime":
+            os.utime(changed_path, (before.st_atime, before.st_mtime + 10))
+        elif change == "missing_file":
+            changed_path.unlink()
         config = get_config()
         fingerprint = inference_config_fingerprint(config.to_dict())
         db.write_inference_cadence(
-            npy_path=preprocessor.units[0].npy_path,
+            npy_path=unit.npy_path,
             status=status,
             tag=config.checkpoint.save_tag,
-            config_fingerprint=fingerprint if matching_fingerprint else "older",
+            config_fingerprint="older" if change == "fingerprint" else fingerprint,
+            confidence_summary=None if change == "no_provenance" else provenance,
         )
 
-        totals = _run_streaming_csv_inference(preprocessor, strategy=None)
+        with caplog.at_level(logging.INFO, logger="aetherscan.main"):
+            totals = _run_streaming_csv_inference(preprocessor, strategy=None)
 
         assert sorted(preprocessor.processed_keys) == (
             [("A", "1"), ("B", "2")] if retry else [("B", "2")]
         )
         assert totals["n_cadences"] == (2 if retry else 1)
         assert totals["n_skipped"] == 0
+        assert totals["n_resumed_refusals"] == (0 if retry else 1)
+        assert f"{0 if retry else 1} resumed refusals" in caplog.text
 
     def test_preprocessing_artifact_resume_skips_reprocessing(self, stubbed_streaming, tmp_path):
         """A cadence with a stamp .npy on disk resumes off it: the real

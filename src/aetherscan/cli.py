@@ -14,7 +14,7 @@ from dataclasses import dataclass, field, is_dataclass
 from dataclasses import fields as dataclass_fields
 from datetime import datetime
 from ipaddress import ip_address
-from math import gcd, lcm
+from math import gcd, isfinite, lcm
 from typing import Any
 
 from aetherscan.candidate_triage import normalized_frequency_ranges
@@ -946,8 +946,17 @@ def _add_inference_flags_to(parser):
         type=int,
         default=None,
         help=(
-            "Override the number of fine channels per coarse channel. The default resolves "
-            "width from the observations, including 2016 files with released weights."
+            "Override the number of fine channels per coarse channel "
+            "(default: resolve from the observation files)."
+        ),
+    )
+    parser.add_argument(
+        "--coarse-channel-bandwidth-mhz",
+        type=float,
+        default=None,
+        help=(
+            "Backend coarse-channel bandwidth in MHz used to resolve the width from "
+            "observation headers (default: 2.9296875)."
         ),
     )
     parser.add_argument(
@@ -1519,6 +1528,8 @@ def apply_args_to_config(args: argparse.Namespace) -> None:
         config.inference.cadence_expected_obs = args.cadence_expected_obs
     if hasattr(args, "coarse_channel_width") and args.coarse_channel_width is not None:
         config.inference.coarse_channel_width = args.coarse_channel_width
+    if getattr(args, "coarse_channel_bandwidth_mhz", None) is not None:
+        config.inference.coarse_channel_bandwidth_mhz = args.coarse_channel_bandwidth_mhz
     if (
         hasattr(args, "coarse_channel_log_interval")
         and args.coarse_channel_log_interval is not None
@@ -2607,6 +2618,21 @@ def collect_validation_errors(
         coarse_channel_width = _resolve(
             args, "coarse_channel_width", config.inference.coarse_channel_width
         )
+        bandwidth_mhz = _resolve(
+            args, "coarse_channel_bandwidth_mhz", config.inference.coarse_channel_bandwidth_mhz
+        )
+        if bandwidth_mhz is None or not isfinite(bandwidth_mhz) or bandwidth_mhz <= 0:
+            errors.append(
+                ValidationError(
+                    field="inference.coarse_channel_bandwidth_mhz",
+                    current=bandwidth_mhz,
+                    message=(
+                        f"--coarse-channel-bandwidth-mhz must be positive and finite, "
+                        f"got {bandwidth_mhz}"
+                    ),
+                    fix_kind="format",
+                )
+            )
         coarse_channel_log_interval = _resolve(
             args, "coarse_channel_log_interval", config.inference.coarse_channel_log_interval
         )

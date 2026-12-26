@@ -286,6 +286,10 @@ def _resolve_catalog(args: argparse.Namespace, config: Any) -> list[str]:
 
 
 def _resolve_geometry(h5_paths: list[str], config: Any) -> CadenceGeometry:
+    missing_paths = [path for path in h5_paths if not os.path.isfile(path)]
+    if missing_paths:
+        raise FileNotFoundError(f"Observation file(s) not found: {missing_paths}")
+
     from aetherscan.preprocessing import (  # noqa: PLC0415
         log_cadence_geometry,
         read_observation_geometry,
@@ -1173,7 +1177,10 @@ def _run(args: argparse.Namespace) -> None:
     print("Cadence observations (row order):")
     for index, path in enumerate(h5_paths, start=1):
         print(f"  {index}: {path}")
-    print(f"Axis: fch1={axis.fch1:.9f} MHz, foff={axis.foff:.12g} MHz/bin, nchans={axis.nchans}")
+    print(
+        f"Axis: fch1={axis.fch1:.9f} MHz, foff={axis.foff:.12g} MHz/bin, "
+        f"nchans={axis.nchans}, coarse channel width={axis.coarse_channel_width}"
+    )
     print(
         f"Preprocessing: bandpass={bandpass_method}, stamp_width="
         f"{config.inference.stamp_width}, downsample_factor={config.data.downsample_factor}, "

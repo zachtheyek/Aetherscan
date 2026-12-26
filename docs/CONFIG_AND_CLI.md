@@ -121,7 +121,8 @@ contain an integer width, which inference ignores. Use `--coarse-channel-width` 
 explicit override, or set the value in the runtime config when using the Python API. The
 fallback calculation uses `inference.coarse_channel_bandwidth_mhz` (2.9296875 MHz by
 default). This bandwidth describes the telescope backend that produced the data. Inference
-ignores it in saved model configs. See
+ignores it in saved model configs. Pass a positive, finite `--coarse-channel-bandwidth-mhz`
+for another backend to resolve the width while retaining per-file agreement checks. See
 [Cadence geometry and time rows](PREPROCESSING.md#cadence-geometry-and-time-rows).
 
 Two important consequences:

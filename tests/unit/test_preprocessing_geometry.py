@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 
 import h5py
 import numpy as np
@@ -42,6 +43,35 @@ def _resolve(observations, override=None, bandwidth_mhz=_BANDWIDTH_MHZ):
     return resolve_cadence_geometry(
         observations, time_bins=16, bandwidth_mhz=bandwidth_mhz, width_override=override
     )
+
+
+def test_empty_cadence_is_invalid():
+    with pytest.raises(ValueError, match="no observations") as failure:
+        _resolve([])
+    assert failure.value.reason == "invalid_observation"
+
+
+def test_truncated_dataset_is_invalid_even_when_headers_agree():
+    observations = _headers()
+    path, header, _ = observations[4]
+    observations[4] = path, header, (16, 1, header["nchans"] - 1)
+    with pytest.raises(ValueError, match=r"obs4\.h5.*read window") as failure:
+        _resolve(observations)
+    assert failure.value.reason == "invalid_observation"
+
+
+@pytest.mark.parametrize("override", [None, 1048576])
+def test_partial_coarse_channel_is_refused(override):
+    with pytest.raises(ValueError, match="nchans") as failure:
+        _resolve(_headers(nchans=67108865, nfpc=1048576), override)
+    assert failure.value.reason == "unresolved_channelisation"
+
+
+@pytest.mark.parametrize("override", [None, 257])
+def test_odd_coarse_channel_width_is_refused(override):
+    with pytest.raises(ValueError, match="even.*obs0") as failure:
+        _resolve(_headers(nchans=257 * 64, nfpc=257), override)
+    assert failure.value.reason == "unresolved_channelisation"
 
 
 @pytest.mark.parametrize("width", [1048576, 1033216])
@@ -170,7 +200,7 @@ def test_bandwidth_participates_in_the_stamp_fingerprint():
 
 def test_band_end_policy_invalidates_previous_stamps_and_manifest():
     config = {"inference": {"coarse_channel_width": None}, "data": {"time_bins": 16}}
-    old_payload = {"cadence_grid_policy_version": 2, **config}
+    old_payload = {"cadence_grid_policy_version": 3, **config}
     previous = hashlib.sha256(json.dumps(old_payload, sort_keys=True).encode()).hexdigest()
     assert preprocessing_config_fingerprint(config) != previous
     assert inference_config_fingerprint(config) != previous
@@ -233,6 +263,7 @@ def test_time_rows_and_sidecar(cadence, rows, caplog):
     assert stamps.shape[2] == 16
     assert np.max(stamps) < 1e7
     assert sum("using the first 16 time rows" in r.message for r in caplog.records) == (rows == 32)
+    assert "coarse channel width=128" in caplog.text
 
 
 def test_override_warns_once_for_cadence(cadence, caplog):
@@ -258,7 +289,7 @@ def test_override_warns_once_for_cadence(cadence, caplog):
         "preprocessing_error",
     ],
 )
-def test_manifest_records_skip_reason(cadence, reason):
+def test_manifest_records_skip_reason(cadence, reason, caplog):
     unit = cadence(
         15 if reason == "short_observation" else 16,
         nfpc=None if reason == "unresolved_channelisation" else 128,
@@ -282,8 +313,44 @@ def test_manifest_records_skip_reason(cadence, reason):
     assert records[0]["config_fingerprint"] == inference_config_fingerprint(get_config().to_dict())
     [span] = get_db().query_pipeline_stages(stage="inference.preprocess_cadence_000")
     span_metadata = json.loads(span["metadata"])
-    assert span_metadata["status"] == "skipped"
     assert span_metadata["reason"] == reason
+    if reason == "preprocessing_error":
+        assert span_metadata["status"] == "failed"
+        assert span_metadata["error"].startswith("FileNotFoundError:")
+        [error] = [record for record in caplog.records if record.levelno == logging.ERROR]
+        assert error.exc_info is not None and error.exc_info[2] is not None
+        assert records[0]["confidence_summary"] is None
+    else:
+        assert span_metadata["status"] == "skipped"
+        assert "error" not in span_metadata
+        provenance = json.loads(records[0]["confidence_summary"])
+        assert provenance["h5_paths"] == unit.group.h5_paths
+        assert provenance["h5_file_stats"] == [
+            {"size": stat.st_size, "mtime": stat.st_mtime}
+            for stat in map(os.stat, unit.group.h5_paths)
+        ]
+
+
+def test_refusal_records_stats_from_before_first_header_read(cadence, monkeypatch):
+    from aetherscan import preprocessing  # noqa: PLC0415
+
+    unit = cadence(rows=15)
+    changed_path = unit.group.h5_paths[-1]
+    before = os.stat(changed_path)
+    read_geometry = preprocessing.read_observation_geometry
+
+    def restage_before_first_read(path):
+        if path == unit.group.h5_paths[0]:
+            os.utime(changed_path, (before.st_atime, before.st_mtime + 10))
+        return read_geometry(path)
+
+    monkeypatch.setattr(preprocessing, "read_observation_geometry", restage_before_first_read)
+    assert DataPreprocessor().process_pending_cadence(unit) is None
+    assert get_db().flush()
+    [row] = get_db().query_inference_cadences(npy_path=unit.npy_path)
+    assert row["status"] == "skipped_short_observation"
+    stats = json.loads(row["confidence_summary"])["h5_file_stats"]
+    assert stats[-1] == {"size": before.st_size, "mtime": before.st_mtime}
 
 
 @pytest.mark.parametrize("override", [None, 16])

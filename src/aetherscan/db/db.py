@@ -1966,10 +1966,10 @@ class Database:
         stamp .npy lands (n_stamps set, aggregates None), status='inferred' when inference
         completes (aggregates set and older rows superseded in the cadence transaction),
         status='failed' when the cadence's inference stage died, and
-        status='skipped_<reason>' when preprocessing did not produce stamps. These latter
-        states are inspectable and a retry pass re-attempts them. cadence_key
-        (the CSV group-by key) and confidence_summary (quantile stats from
-        inference.summarize_confidences) are JSON-serialized for storage. duration_s is
+        status='skipped_<reason>' when preprocessing did not produce stamps.
+        cadence_key and confidence_summary are JSON-serialized. confidence_summary holds
+        confidence aggregates on inferred rows and may hold pre-read observation
+        provenance on skipped rows. duration_s is
         the stage's wall-clock duration. Timestamp defaults to current wall time.
         """
         cadence_key_json = None
