@@ -116,7 +116,8 @@ compatibility promises; from `1.0.0` onward, these rules hold.
   `pip install aetherscan[dashboard]` pulls the stack for the packaged live dashboard
   ([`src/aetherscan/dashboard.py`](../src/aetherscan/dashboard.py)). Dependency *versions* follow
   [`SECURITY.md`](../SECURITY.md)'s selection policy, and the documented ceilings
-  (`numpy<2.0`, the NGC TF 2.17 ABI) apply to the package exactly as to the container.
+  (`numpy<2.0`, `setuptools<81`, the NGC TF 2.17 ABI) apply to the package exactly as to the
+  container.
 - **Version single-sourcing**: the static `version` in `pyproject.toml` is the only place
   the version is written. `src/aetherscan/__init__.py` exposes `__version__` via
   `importlib.metadata.version("aetherscan")`, falling back to `"0.0.0.dev0"` on
