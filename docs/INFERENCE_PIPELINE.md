@@ -416,8 +416,9 @@ proportionally longer.)
 
 The retry loop wraps all of it: transient failures (I/O hiccups, GPU errors) retry up to
 `inference.max_retries` with `inference.retry_delay` between passes. SIGINT and SIGTERM
-trigger bounded cleanup and exit with status 130 and 143, respectively. Prefetch threads
-waiting on a terminated energy-detection pool cannot hold up interpreter exit. See
+unwind to main-thread cleanup and exit with status 130 and 143, respectively. The watchdog
+separately bounds unwind and cleanup. Prefetch threads waiting on a terminated
+energy-detection pool cannot hold up interpreter exit. See
 [`RUNTIME_SERVICES.md`](RUNTIME_SERVICES.md#signal-handling).
 
 State-based resume (stamp `.npy` for preprocessing, manifest rows for inference) lets the

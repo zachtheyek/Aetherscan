@@ -116,7 +116,7 @@ resources — they go through the manager so cleanup is centralized and ordered.
 
 | Wrapper | Created via | Cleanup behavior |
 | --- | --- | --- |
-| `ManagedPool` | `create_pool(n_processes, name, initializer, initargs)` | `terminate()` → `join()` with `manager.pool_terminate_timeout`; workers still alive after the timeout are **SIGKILL-escalated** individually (`_force_kill_workers`). Termination sends SIGTERM first, which is what triggers the workers' cleanup handlers. |
+| `ManagedPool` | `create_pool(n_processes, name, initializer, initargs)` | `terminate()` → `join()` with `manager.pool_terminate_timeout`; workers still alive after the timeout are **SIGKILL-escalated** individually (`_force_kill_workers`). Termination sends SIGTERM first. |
 | `ManagedProcess` | `register_process(process, name)` (e.g. the RoundDataProducer) | `terminate()` → `join(timeout)` → `kill()` escalation (`close_process`). `_reap_process_subtree()` (best-effort recursive-children kill) now runs in **all three** `close()` paths — survived-SIGTERM, exception fallback, and dead-on-entry — not just the SIGKILL escalation. The dead-on-entry path is best-effort (children have already been reparented); on the producer side this is covered by the ppid watch. |
 | `ManagedSharedMemory` | `create_shared_memory(size, name)` | `close()` + `unlink()` in the creator, then a verification probe (`_check_unlinked`) that re-attaches by name to confirm the segment is really gone — leaked `/dev/shm` blocks survive process death and eat node RAM. |
 
@@ -132,16 +132,30 @@ process, via the manager, unlinks.
 The ResourceManager registers `cleanup_all` with `atexit` and handles SIGINT and SIGTERM
 in both commands (#463):
 
-- **First signal**. The handler starts a 25-second watchdog and lets one cleanup run.
-  Cleanup runs on a separate thread when a signal starts it, so the handler emits no log
-  records and the interrupted pipeline stays paused. Cleanup drains the DB and logger and
-  flushes stdout and stderr before `os._exit(128 + signum)` (130 for SIGINT, 143 for SIGTERM).
-  That exit bypasses Python exception unwinding and `atexit` hooks.
-- **Second signal**. The process exits immediately with `128 + signum` for that signal.
-  If the watchdog expires first, the process exits with the first signal's status.
-  Either forced exit can interrupt resource cleanup and leave queued writes unflushed.
-- Signals delivered to forked workers are ignored by the handler (PID check) — workers have
-  their own SIGINT-ignore + SIGTERM-cleanup handlers installed by their pool initializers.
+- **First signal**. The handler records the exit status, starts a watchdog, and raises
+  `ShutdownRequested` without logging. The main thread releases locks as it unwinds to
+  the command boundary, where it acknowledges the signal and runs the usual cleanup once.
+  The watchdog re-delivers the exception roughly once a second until acknowledgement,
+  since Python can discard an exception raised in a weakref callback or finalizer.
+  Delivery is deferred during the queue condition's lock handoff, when the caller's
+  cleanup block may still be getting established.
+  Cleanup drains the DB and logger and flushes stdout and stderr before
+  `os._exit(128 + signum)` (130 for SIGINT, 143 for SIGTERM).
+- **Deadlines**. `manager.signal_ack_timeout` defaults to 30 seconds from handler entry.
+  `manager.signal_cleanup_timeout` starts at acknowledgement. Its default (`None`) uses
+  `2 × manager.pool_terminate_timeout × (tracked pools + tracked processes)`, plus
+  `db.stop_drain_timeout`, `db.stop_writer_timeout`, `monitor.stop_monitor_timeout`, and
+  a 30-second margin for dashboard, logging, and service timeout rounding. With default
+  service settings the cleanup budget is 650 seconds plus 20 seconds per tracked pool
+  or process. A first signal during normal cleanup starts the cleanup deadline.
+- **Forced exit**. A second signal uses that signal's status. An expired deadline uses the
+  first signal's status. The process sends SIGKILL to its visible descendants and the detached
+  dashboard group, warns on stderr, and exits. Queued writes and shared-memory cleanup can
+  be lost. Python must run the first handler before either deadline can start.
+- **Pool workers**. The main-process handler has a PID guard. Production pool initializers
+  ignore SIGINT. Plain energy-detection and stamp-extraction workers explicitly restore
+  default SIGTERM. Workers attached to shared memory install a SIGTERM handler to close
+  their mapping.
 
 ### Cleanup order
 
@@ -156,9 +170,9 @@ still need the ones after it:
 5. **Database** — final buffer flush; nothing writes after this.
 6. **Logger** — last, so every earlier stage could still log. Nothing can log after it stops.
 
-This is also why `main()` calls `manager.cleanup_all()` in its `finally` block explicitly:
-the DB writer, listener, and monitor threads are non-daemon, and without an explicit cleanup
-they would block interpreter exit before `atexit` ever ran.
+The dashboard group is stopped before managed processes and pools. The command boundary
+explicitly calls `cleanup_all()` before interpreter shutdown so the service threads finish
+before the interpreter waits on them.
 
 ## Resource monitor
 
@@ -268,8 +282,8 @@ plus a PNG gallery.
   publish to the host's loopback with `-p 127.0.0.1:8501:8501`.
 - **Fully guarded.** A missing `streamlit` (it lives in the optional `dashboard` extra) or any
   spawn failure only warns and never aborts the run — the dashboard is optional observability.
-  The main command registers dashboard teardown with the ResourceManager so it runs
-  within the same shutdown deadline. The launcher also registers an `atexit` fallback.
+  The launcher registers the dashboard's detached process group with the command's
+  ResourceManager for normal cleanup and forced shutdown.
 - **Manual runs against a saved DB.** The `aetherscan-dashboard` console script
   ([`src/aetherscan/dashboard_cli.py`](../src/aetherscan/dashboard_cli.py), registered under
   `[project.scripts]`) forwards dashboard arguments to `dashboard.py`'s argparse:

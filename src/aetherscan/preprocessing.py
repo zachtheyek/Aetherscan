@@ -203,11 +203,12 @@ def _init_plain_worker():
     """
     Worker pool initializer for pools that don't attach shared memory (energy detection and
     stamp extraction): set up queue-based logging and ignore SIGINT so the parent's
-    ResourceManager coordinates shutdown. No SIGTERM handler is installed — these workers hold
-    no shared-memory file descriptors, so the default termination behavior is safe.
+    ResourceManager coordinates shutdown. Restore default SIGTERM so forked workers terminate
+    even when they inherit the parent's handler. These workers hold no shared-memory mappings.
     """
     init_worker_logging()
     signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
     # Marks this process as a pool worker: gates the per-worker h5 handle cache, which must
     # never engage on the parent's (multi-threaded) sequential path — see _cached_h5_file
     global _IN_POOL_WORKER

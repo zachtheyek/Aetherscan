@@ -34,11 +34,11 @@
 #      would have a different argv) are caught too.
 #
 # Graceful path (default): send SIGTERM to the main process only. Its
-# ResourceManager signal handler (manager.py:_signal_handler) runs cleanup_all()
-# in the main process — closing the multiprocessing pools (which SIGTERM->SIGKILL
-# their own workers), unlinking shared memory, and shutting down the monitor, DB,
-# and logger — then sys.exit(0). We poll until the whole tree is gone or the
-# timeout elapses, then escalate to SIGKILL.
+# ResourceManager handler unwinds to main-thread cleanup, which closes pools,
+# unlinks shared memory, drains the DB and logger, and exits with status 143.
+# We poll until the tree is gone or the script's timeout elapses, then escalate
+# to SIGKILL. Use --timeout to allow a database drain longer than the script's
+# default grace period.
 #
 # A forced SIGKILL (either --force or timeout escalation) bypasses that cleanup,
 # so orphaned /dev/shm segments may be left behind (the OS reclaims GPU memory and

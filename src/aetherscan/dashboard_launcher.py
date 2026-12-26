@@ -3,8 +3,9 @@ Auto-launch the live monitoring dashboard (aetherscan/dashboard.py) alongside a 
 
 main.py calls launch_dashboard() once at startup (after the DB is initialized). It spawns a
 headless Streamlit server as a detached subprocess pointed at this run's DB + tag, logs the
-SSH-forward instructions, and registers atexit + SIGTERM/SIGINT teardown so the server is reaped
-whether the pipeline exits gracefully or is signal-killed. Fully guarded: a missing streamlit, a
+SSH-forward instructions, and registers the detached group with the pipeline's ResourceManager
+for normal and forced teardown. Standalone callers use atexit and signal forwarding.
+Fully guarded: a missing streamlit, a
 missing dashboard.py, a port already in use, or any spawn failure degrades to a warning — the
 dashboard is optional observability and must never fail the pipeline. Opt out with --no-dashboard
 (config.monitor.dashboard_enabled = False).
@@ -22,11 +23,13 @@ import signal
 import socket
 import subprocess
 import sys
+from functools import partial
 from ipaddress import ip_address
 from pathlib import Path
 
 from aetherscan.config import MonitorConfig, get_config
 from aetherscan.db import get_db
+from aetherscan.manager.manager import ResourceManager
 
 logger = logging.getLogger(__name__)
 
@@ -105,17 +108,14 @@ def _port_in_use(port: int, address: str) -> bool:
     return not probed
 
 
-def _terminate(proc: subprocess.Popen) -> None:
-    """Best-effort teardown (no logging — may run during interpreter shutdown or in a signal
-    handler). The dashboard is spawned with start_new_session=True, so it leads its own process
-    group; signal the whole group (killpg) to reap Streamlit AND any grandchildren, not just the
-    direct child."""
-    if proc.poll() is not None:
+def _terminate(proc: subprocess.Popen, *, pgid: int | None = None) -> None:
+    """Stop Streamlit and its group, including managed group members left by an exited leader."""
+    if pgid is None and proc.poll() is not None:
         return
 
     def _signal_group(sig: int) -> None:
         try:
-            os.killpg(os.getpgid(proc.pid), sig)
+            os.killpg(pgid if pgid is not None else os.getpgid(proc.pid), sig)
         except (ProcessLookupError, PermissionError, OSError):
             # group already gone, or getpgid raced the exit — fall back to the direct child
             with contextlib.suppress(Exception):
@@ -127,12 +127,17 @@ def _terminate(proc: subprocess.Popen) -> None:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             _signal_group(signal.SIGKILL)
+        else:
+            if pgid is not None:
+                # A member that ignored TERM can outlive the group leader.
+                with contextlib.suppress(OSError):
+                    os.killpg(pgid, signal.SIGKILL)
     except Exception:
         pass
 
 
 def _install_signal_teardown(proc: subprocess.Popen) -> None:
-    """Reap the dashboard on SIGTERM/SIGINT too — atexit hooks do NOT run on a signal-kill, and
+    """Reap the standalone dashboard on SIGTERM/SIGINT — atexit hooks do not run on signal exit, and
     the new-session detachment means a process-group signal to the pipeline never reaches the
     dashboard. Each handler tears down the dashboard, restores the previous disposition, and
     re-raises the signal so the pipeline's own shutdown proceeds exactly as before (no logging in
@@ -156,8 +161,8 @@ def _install_signal_teardown(proc: subprocess.Popen) -> None:
             signal.signal(sig, _handler)
 
 
-def launch_dashboard() -> subprocess.Popen | None:
-    """Spawn the headless Streamlit dashboard for this run, or return None (disabled / failed)."""
+def launch_dashboard(manager: ResourceManager | None = None) -> subprocess.Popen | None:
+    """Spawn Streamlit and register its group with the manager when supplied."""
     config = get_config()
     if config is None or not config.monitor.dashboard_enabled:
         return None
@@ -199,10 +204,8 @@ def launch_dashboard() -> subprocess.Popen | None:
     )
 
     try:
-        # start_new_session puts the server in its own session/process group so a Ctrl-C sent to
-        # the pipeline's whole foreground group doesn't kill it mid-write; teardown is instead
-        # driven deterministically by our atexit hook (graceful exit) and SIGTERM/SIGINT handlers
-        # (signal-kill), both of which killpg the new group to reap Streamlit + any grandchildren.
+        # A separate process group lets teardown target the whole dashboard without
+        # signaling the pipeline's own foreground group.
         proc = subprocess.Popen(
             cmd,
             stdout=subprocess.DEVNULL,
@@ -214,8 +217,11 @@ def launch_dashboard() -> subprocess.Popen | None:
         logger.warning(f"Dashboard failed to launch (is streamlit installed?): {e}")
         return None
 
-    atexit.register(_terminate, proc)
-    _install_signal_teardown(proc)
+    if manager is None:
+        atexit.register(_terminate, proc)
+        _install_signal_teardown(proc)
+    else:
+        manager.set_dashboard_cleanup(partial(_terminate, proc, pgid=proc.pid), pgid=proc.pid)
     bind_host = f"[{address}]" if ":" in address else address
     logger.info(f"Live dashboard for '{tag}' listening on {bind_host}:{port}")
     if address == "localhost" or ip_address(address).is_loopback:

@@ -60,6 +60,8 @@ class ManagerConfig:
     pool_terminate_timeout: float = (
         10.0  # seconds (actual timeout may be 2x this value -- from terminate + join threads)
     )
+    signal_ack_timeout: float = 30.0  # seconds to unwind to the main shutdown boundary
+    signal_cleanup_timeout: float | None = None  # None derives the budget from service timeouts
 
 
 @dataclass
@@ -825,6 +827,8 @@ class Config:
                 "n_processes": self.manager.n_processes,
                 "chunks_per_worker": self.manager.chunks_per_worker,
                 "pool_terminate_timeout": self.manager.pool_terminate_timeout,
+                "signal_ack_timeout": self.manager.signal_ack_timeout,
+                "signal_cleanup_timeout": self.manager.signal_cleanup_timeout,
             },
             "monitor": {
                 "get_gpu_timeout": self.monitor.get_gpu_timeout,

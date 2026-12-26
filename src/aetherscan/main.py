@@ -17,7 +17,6 @@ import sys
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, Future, wait
-from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -35,7 +34,7 @@ from aetherscan.cli import (
     validate_args,
 )
 from aetherscan.config import get_config, init_config
-from aetherscan.dashboard_launcher import _terminate, launch_dashboard
+from aetherscan.dashboard_launcher import launch_dashboard
 from aetherscan.db import get_db, get_machine_name, init_db
 from aetherscan.db.db import DatabaseCommitOutcomeUnknownError, DatabaseWriteError
 from aetherscan.display_tag import display_tag
@@ -51,6 +50,7 @@ from aetherscan.inference import (
 from aetherscan.inference_viz import InferenceVizCollector, render_inference_visualizations
 from aetherscan.logger import get_logger, init_logger
 from aetherscan.manager import get_manager, init_manager, register_logger
+from aetherscan.manager.manager import ShutdownRequested, pipeline_shutdown
 from aetherscan.monitor import init_monitor
 from aetherscan.preprocessing import (
     CadenceResult,
@@ -331,8 +331,6 @@ def _post_benchmark_report(tag: str) -> None:
             logger.warning("Benchmark report rendered but Slack upload was skipped or failed")
 
     except (Exception, SystemExit) as e:
-        if isinstance(e, SystemExit) and e.code in (130, 143):
-            raise
         # SystemExit included: load_rows raises it on a pre-benchmarking-schema DB.
         # Observability must never fail an otherwise-finished run.
         # TODO: if utils/benchmark_report.py's load_rows ever stops raising SystemExit for
@@ -658,7 +656,7 @@ def _submit_cadence_prefetch(preprocessor: DataPreprocessor, unit: PendingCadenc
             future.set_result(result)
 
     # Pool.terminate() can strand result waiters. A daemon thread is never joined at
-    # interpreter exit, including if a signal handler unwinds Python via SystemExit.
+    # interpreter exit when a shutdown unwinds the main thread.
     threading.Thread(target=run, name="preproc_prefetch", daemon=True).start()
     return future
 
@@ -1209,10 +1207,11 @@ def _run_streaming_csv_inference(
                         del in_flight[future]
                 raise
         finally:
-            preprocessor.stop_energy_detection_pool()
-            # Release TF dataset/iterator state once per run, after the loaded models are done
-            tf.keras.backend.clear_session()
-            logger.info("Cleared TensorFlow session state")
+            if not isinstance(sys.exc_info()[1], ShutdownRequested):
+                preprocessor.stop_energy_detection_pool()
+                # Release TF dataset/iterator state after the loaded models are done.
+                tf.keras.backend.clear_session()
+                logger.info("Cleared TensorFlow session state")
 
         if transient_failures:
             raise InferencePassError(permanent_failures, transient_failures, totals=totals)
@@ -1581,6 +1580,11 @@ def inference_command():
 
 def main():
     """Main entry point to Aetherscan pipeline"""
+    with pipeline_shutdown():
+        _run_command()
+
+
+def _run_command():
     # Auto-load <repo>/.env (searched upward from CWD) into os.environ so
     # environment variables land in the process env before any aetherscan
     # module reads them — covers the Ampere conda workflow without needing
@@ -1745,39 +1749,26 @@ def main():
     # a missing streamlit or a spawn failure only warns — the dashboard is optional observability
     # and must never abort the run.
     try:
-        dashboard = launch_dashboard()
-        if dashboard is not None:
-            get_manager().set_dashboard_cleanup(partial(_terminate, dashboard))
+        launch_dashboard(get_manager())
     except Exception as e:
         logger.warning(f"Dashboard launch skipped: {e}")
 
-    try:
-        # Fail-early save-tag dedup guards: hard-stop before any expensive work when an
-        # explicitly-provided --save-tag collides with a previous run's artifacts/DB rows
-        # (resumable-run manifests exempt same-tag retries), and check the HF repo for a
-        # tag collision when --hf-upload is set. --force-tag overrides.
-        enforce_tag_guards(args)
+    # Fail-early save-tag dedup guards: hard-stop before any expensive work when an
+    # explicitly-provided --save-tag collides with a previous run's artifacts/DB rows
+    # (resumable-run manifests exempt same-tag retries), and check the HF repo for a
+    # tag collision when --hf-upload is set. --force-tag overrides.
+    enforce_tag_guards(args)
 
-        # Execute command
-        if args.command == "train":
-            train_command()
-        elif args.command == "inference":
-            inference_command()
-        else:
-            # Print help message & exit if no valid command provided
-            parser.print_help()
-            logger.error("Invalid CLI command received")
-            logger.error("See usage")
-            sys.exit(1)
-
-    finally:
-        # Explicitly call cleanup_all() before exiting to avoid deadlock
-        # Without this, non-daemon threads block sys.exit() from running atexit handlers (race condition)
-        # NOTE: do the other sys.exit() calls in main.py get blocked by non-daemon threads as well?
-        # BUG: sys.exit() calls DO get blocked. directly call manager.cleanup_all() instead. actually sometimes it works? further testing required
-        manager = get_manager()  # NOTE: is this needed? since manager initialized in main?
-        if manager:
-            manager.cleanup_all()
+    if args.command == "train":
+        train_command()
+    elif args.command == "inference":
+        inference_command()
+    else:
+        # Print help message & exit if no valid command provided
+        parser.print_help()
+        logger.error("Invalid CLI command received")
+        logger.error("See usage")
+        sys.exit(1)
 
 
 if __name__ == "__main__":

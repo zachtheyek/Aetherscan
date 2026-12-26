@@ -101,7 +101,7 @@ subcommand uses it:
 | Sub-dataclass        | Owns                                                                                                                               |
 | -------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
 | `DBConfig`           | SQLite writer timeouts, buffer sizes                                                                                               |
-| `ManagerConfig`      | Multiprocessing pool sizing                                                                                                        |
+| `ManagerConfig`      | Multiprocessing pool sizing and signal shutdown deadlines                                                                           |
 | `MonitorConfig`      | Resource-monitor cadence and timeouts, stage-band plot annotation toggle, live-dashboard enable (`dashboard_enabled`), port (`dashboard_port`), and bind address (`dashboard_address`, default `127.0.0.1`) |
 | `LoggerConfig`       | Console / file / Slack log routing                                                                                                 |
 | `ReproducibilityConfig` | The pipeline root seed (`seed`, default 11 — every random stream in **both** modes derives from it; see `seeding.py`) and `tf_deterministic_ops` (default **on** since #298; opt out with `--no-tf-deterministic-ops`, unseed with `--unseeded`) |
@@ -142,6 +142,12 @@ are changed by editing their default in `config.py`. One worth knowing:
 Random Forest's validation ROC-AUC. When set and unmet after the RF fit, training logs a
 loud WARNING (which reaches the Slack summary) rather than failing the run, so a run
 that "completes" but learned nothing is caught before its model is promoted.
+
+Signal shutdown also uses config-only settings. `manager.signal_ack_timeout` defaults
+to 30 seconds for the main thread to unwind to cleanup. `manager.signal_cleanup_timeout`
+is a cleanup budget in seconds. Its default of `None` derives the budget from the tracked
+pool and process count, the pool, database and monitor timeouts, and a 30-second margin.
+See [`RUNTIME_SERVICES.md`](RUNTIME_SERVICES.md#signal-handling) for the calculation.
 
 Four config-only fields from the 2026-07 training-performance pass follow the same
 pattern (no CLI flags): `gpu.gpu_thread_mode` (default `"gpu_private"`; also

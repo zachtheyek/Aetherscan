@@ -10,6 +10,7 @@ from __future__ import annotations
 import _thread
 import atexit
 import contextlib
+import ctypes
 import logging
 import multiprocessing
 import os
@@ -21,6 +22,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from multiprocessing import Pool
 from multiprocessing.shared_memory import SharedMemory
+from types import FrameType
 
 import psutil
 
@@ -29,8 +31,28 @@ from aetherscan.logger import get_logger
 
 logger = logging.getLogger(__name__)
 
-# Leave time for the launcher to observe exit before kill_pipeline.sh's default 30 s escalation.
-SIGNAL_CLEANUP_TIMEOUT = 25.0
+
+class ShutdownRequested(BaseException):
+    """Unwind to the pipeline's main-thread shutdown boundary."""
+
+
+# Use a CPython exception class for injection. A NULL exception clears the injection.
+_set_async_exc = ctypes.PYFUNCTYPE(ctypes.c_int, ctypes.c_ulong, ctypes.py_object)(
+    ("PyThreadState_SetAsyncExc", ctypes.pythonapi)
+)
+
+# Both queue.Queue and multiprocessing.Queue use Condition. Its Python __enter__
+# can be interrupted after the lock is acquired and before the caller's with
+# has installed its exit handler. __exit__ also has to reach the lock release.
+_CONDITION_HANDOFF = (threading.Condition.__enter__.__code__, threading.Condition.__exit__.__code__)
+
+
+def _in_condition_handoff(frame: FrameType | None) -> bool:
+    while frame is not None:
+        if frame.f_code in _CONDITION_HANDOFF:
+            return True
+        frame = frame.f_back
+    return False
 
 
 @dataclass
@@ -374,10 +396,12 @@ class ResourceManager:
             raise ValueError("get_config() returned None")
 
         self._main_process_pid = os.getpid()
+        self._main_thread_id = threading.main_thread().ident
         self._cleanup_executed = False
         self._cleanup_lock = threading.Lock()
-        self._cleanup_on_main_thread = False
         self._signal_exit_status: int | None = None
+        self._shutdown_transition = threading.Lock()
+        self._cleanup_window: tuple[float, float] | None = None
 
         # NOTE: should these be strong or weak references? import weakref ...
         # Track resources
@@ -390,6 +414,7 @@ class ResourceManager:
         self._logger = None
         self._monitor = None
         self._stop_dashboard: Callable[[], None] | None = None
+        self._dashboard_pgid: int | None = None
 
         # Track statistics
         self.stats = ResourceStats()
@@ -436,50 +461,122 @@ class ResourceManager:
         signal.signal(signal.SIGINT, self._signal_handler)  # Ctrl+C
         signal.signal(signal.SIGTERM, self._signal_handler)  # kill/docker stop
 
-    def set_dashboard_cleanup(self, stop_dashboard: Callable[[], None]):
+    def set_dashboard_cleanup(self, stop_dashboard: Callable[[], None], *, pgid: int):
         """Bring dashboard teardown under the manager's shutdown deadline."""
+        self._dashboard_pgid = pgid
         self._stop_dashboard = stop_dashboard
-        self._install_signal_handlers()
 
     def _signal_handler(self, signum, frame):
-        """Stop the main process after one bounded cleanup attempt."""
+        """Request main-thread shutdown without acquiring application locks."""
         if os.getpid() != self._main_process_pid:
             return
 
         status = 128 + signum
         if self._signal_exit_status is not None:
-            os._exit(status)
+            self._force_signal_exit(status, b"second signal")
         self._signal_exit_status = status
 
         try:
-            # Thread.start() waits for the new thread to enter threading's bookkeeping.
-            # The interrupted main thread could be holding one of those locks.
-            _thread.start_new_thread(self._watch_signal_cleanup, (status,))
+            # Avoid Thread.start(), which waits for threading's bookkeeping locks.
+            _thread.start_new_thread(self._watch_signal_cleanup, (status, time.monotonic()))
+        except RuntimeError:
+            self._force_signal_exit(status, b"watchdog could not start")
 
-            if self._cleanup_on_main_thread:
-                # Let the interrupted cleanup finish. Its finally block will exit.
-                return
+        # A first signal during normal cleanup gives that cleanup a deadline.
+        if self._cleanup_window is None and not _in_condition_handoff(frame):
+            raise ShutdownRequested(status)
 
-            # Keep logging and resource teardown off the handler's call stack. The main
-            # thread must stay here so training/inference cannot resume with closed services.
-            _thread.start_new_thread(self._cleanup_after_signal, (status,))
-            while True:
-                # A process-directed signal can land on another thread. Give the main
-                # thread frequent chances to run the second signal's Python handler.
-                time.sleep(0.1)
-        except BaseException:
+    def _watch_signal_cleanup(self, status: int, received_at: float):
+        ack_deadline = received_at + self.config.manager.signal_ack_timeout
+        while self._cleanup_window is None:
+            remaining = ack_deadline - time.monotonic()
+            if remaining <= 0:
+                self._force_signal_exit(status, b"shutdown acknowledgement deadline")
+            time.sleep(min(1.0, remaining))
+            with self._shutdown_transition:
+                if (
+                    self._cleanup_window is None
+                    and time.monotonic() < ack_deadline
+                    and not _in_condition_handoff(sys._current_frames().get(self._main_thread_id))
+                ):
+                    # CPython delivers this at a Python execution checkpoint. A weakref
+                    # callback or finalizer can discard it, and native code can delay it.
+                    # Re-send until the main thread acknowledges; never inject into cleanup.
+                    # The frame check is a sample: the target can advance before injection.
+                    changed = _set_async_exc(self._main_thread_id, ShutdownRequested)
+                    if changed > 1:
+                        _set_async_exc(self._main_thread_id, ctypes.py_object())
+                        self._force_signal_exit(status, b"shutdown re-delivery failed")
+
+        started_at, budget = self._cleanup_window
+        time.sleep(max(0.0, max(started_at, received_at) + budget - time.monotonic()))
+        self._force_signal_exit(status, b"cleanup deadline")
+
+    def _force_signal_exit(self, status: int, reason: bytes):
+        try:
+            # Preserve the tracked PIDs even where the OS denies a process-tree snapshot.
+            processes = [managed.process for managed in self._processes]
+            for managed in self._pools:
+                processes.extend(managed.pool._pool)
+            pids = {
+                proc.pid
+                for proc in processes
+                if proc._popen is not None and proc._popen.returncode is None
+            }
+            # psutil uses an OS parent-PID snapshot and fresh, private Process locks.
+            # Nothing here takes application locks or waits on a child process.
+            with contextlib.suppress(psutil.Error, OSError):
+                pids.update(child.pid for child in psutil.Process().children(recursive=True))
+            if self._dashboard_pgid is not None:
+                with contextlib.suppress(OSError):
+                    os.killpg(self._dashboard_pgid, signal.SIGKILL)
+            for pid in pids:
+                with contextlib.suppress(OSError):
+                    os.kill(pid, signal.SIGKILL)
+
+            # A full stderr pipe must not delay the forced exit.
+            with contextlib.suppress(OSError):
+                blocking = os.get_blocking(2)
+                try:
+                    os.set_blocking(2, False)
+                    os.write(
+                        2,
+                        b"Aetherscan: "
+                        + reason
+                        + b"; cleanup cut short, queued writes may be lost.\n",
+                    )
+                finally:
+                    os.set_blocking(2, blocking)
+        finally:
             os._exit(status)
 
-    @staticmethod
-    def _watch_signal_cleanup(status: int):
-        time.sleep(SIGNAL_CLEANUP_TIMEOUT)
-        os._exit(status)
+    def _signal_cleanup_budget(self) -> float:
+        if (override := self.config.manager.signal_cleanup_timeout) is not None:
+            return override
+        n_managed = len(self._pools) + len(self._processes)
+        return (
+            2 * n_managed * self.config.manager.pool_terminate_timeout
+            + self.config.db.stop_drain_timeout
+            + self.config.db.stop_writer_timeout
+            + self.config.monitor.stop_monitor_timeout
+            + 30.0
+        )
 
-    def _cleanup_after_signal(self, status: int):
+    def _finish_run(self):
+        # An injection already in flight can interrupt entry to the shutdown boundary.
+        # Serialize acknowledgment with the watchdog so no new injection can enter cleanup.
+        while self._cleanup_window is None:
+            try:
+                budget = self._signal_cleanup_budget()
+                with self._shutdown_transition:
+                    self._cleanup_window = (time.monotonic(), budget)
+            except ShutdownRequested:
+                continue
         try:
             self.cleanup_all()
         finally:
-            self._exit_after_cleanup(status)
+            if self._signal_exit_status is not None:
+                self._exit_after_cleanup(self._signal_exit_status)
 
     @staticmethod
     def _exit_after_cleanup(status: int):
@@ -517,17 +614,10 @@ class ResourceManager:
             if self._cleanup_executed:
                 # If so, we return from the function immediately and do nothing
                 return
-            self._cleanup_on_main_thread = _thread.get_ident() == threading.main_thread().ident
             # Otherwise, the current thread marks cleanup as complete and executes the rest of the routine
             self._cleanup_executed = True
 
-        try:
-            self._cleanup_resources()
-        finally:
-            on_main_thread = self._cleanup_on_main_thread
-            self._cleanup_on_main_thread = False
-            if on_main_thread and self._signal_exit_status is not None:
-                self._exit_after_cleanup(self._signal_exit_status)
+        self._cleanup_resources()
 
     def _cleanup_resources(self):
         logger.info("=" * 60)
@@ -539,6 +629,7 @@ class ResourceManager:
 
         if self._stop_dashboard is not None:
             self._stop_dashboard()
+            self._dashboard_pgid = None
 
         # Close managed processes
         logger.info("Closing managed processes...")
@@ -753,6 +844,18 @@ class ResourceManager:
     def get_stats(self) -> ResourceStats:
         """Get current resource statistics"""
         return self.stats
+
+
+@contextlib.contextmanager
+def pipeline_shutdown():
+    """Run top-level cleanup after command frames have unwound on the main thread."""
+    try:
+        yield
+    except ShutdownRequested:
+        pass
+    finally:
+        if (manager := ResourceManager._instance) is not None:
+            manager._finish_run()
 
 
 def init_manager() -> ResourceManager:

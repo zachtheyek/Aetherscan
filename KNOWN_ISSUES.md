@@ -251,9 +251,10 @@ Python's `multiprocessing.Pool` has internal threads (feeder thread, result hand
 ### Impact
 
 **Moderate.** A stuck pool can delay cleanup. Since #463, the main process exits with
-status 130 for SIGINT or 143 for SIGTERM even if cleanup stalls. The 25-second deadline or
-a second signal can end the process before resource cleanup and queued writes finish. For a
-run interrupted by a signal, check its persisted output as described in
+status 130 for SIGINT or 143 for SIGTERM even if cleanup stalls. The unwind and cleanup
+deadlines or a second signal can end the process before resource cleanup and queued writes
+finish. See [`RUNTIME_SERVICES.md`](docs/RUNTIME_SERVICES.md#signal-handling). For a run
+interrupted by a signal, check its persisted output as described in
 [entry 29](#29-sigint-and-sigterm-can-leave-runs-alive).
 
 ### Workaround
@@ -269,10 +270,11 @@ To stop a stalled run, use [`utils/kill_pipeline.sh`](utils/kill_pipeline.sh)
 from a separate shell on the same machine. It finds the main process and all its
 workers on its own (no PID needed), works for both the container and source run
 modes, and tries a graceful SIGTERM first (letting the `ResourceManager` close
-pools / shared memory) before escalating to SIGKILL. The script selects by command line
-across the node. Use it only when no other Aetherscan run shares the node. On shared nodes,
-target the affected run by PID as described in
-[entry 29](#29-sigint-and-sigterm-can-leave-runs-alive):
+pools / shared memory) before escalating to SIGKILL. Use `--timeout` to allow a longer
+database drain, since the script's 30-second default can expire before the pipeline's
+internal deadline. The script selects by command line across the node. Use it only when no
+other Aetherscan run shares the node. On shared nodes, target the affected run by PID as
+described in [entry 29](#29-sigint-and-sigterm-can-leave-runs-alive):
 
 ```bash
 # Graceful stop, escalating to SIGKILL after a timeout (default 30s)
