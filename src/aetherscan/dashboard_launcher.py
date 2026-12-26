@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import atexit
 import contextlib
+import errno
 import importlib.util
 import logging
 import os
@@ -21,9 +22,10 @@ import signal
 import socket
 import subprocess
 import sys
+from ipaddress import ip_address
 from pathlib import Path
 
-from aetherscan.config import get_config
+from aetherscan.config import MonitorConfig, get_config
 from aetherscan.db import get_db
 
 logger = logging.getLogger(__name__)
@@ -40,6 +42,7 @@ def build_dashboard_command(
     tag: str,
     plots_dir: str,
     port: int,
+    address: str = MonitorConfig.dashboard_address,
 ) -> list[str]:
     """Construct the `python -m streamlit run ...` argv. Streamlit's own flags precede `--`;
     everything after `--` is forwarded to dashboard.py's argparse. Pure/testable."""
@@ -51,6 +54,8 @@ def build_dashboard_command(
         dashboard_script,
         "--server.port",
         str(port),
+        "--server.address",
+        address,
         "--server.headless",
         "true",
         "--browser.gatherUsageStats",
@@ -65,16 +70,39 @@ def build_dashboard_command(
     ]
 
 
-def _port_in_use(port: int) -> bool:
-    """True if `port` can't be bound on localhost — i.e. a concurrent run's dashboard already holds
-    it. Best-effort probe; either way the caller only ever warns, never fails the pipeline."""
+def _port_in_use(port: int, address: str) -> bool:
+    """Report a busy port or the absence of any successful bind probe.
+
+    Best effort: another process can take the port between this probe and Streamlit's own
+    bind, so a False result is not a guarantee, and the caller only ever skips the launch
+    with a warning. The probe sets the socket options Streamlit's binder sets
+    (SO_REUSEADDR on, IPV6_V6ONLY off) so both see the same conflicts.
+    """
     try:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            s.bind(("127.0.0.1", port))
+        entries = socket.getaddrinfo(
+            address, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE
+        )
     except OSError:
         return True
-    return False
+
+    probed = False
+    for family, kind, proto, _, sockaddr in entries:
+        try:
+            with socket.socket(family, kind, proto) as sock:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                if family == socket.AF_INET6:
+                    # Streamlit (1.59, the pinned release) binds one socket itself and turns
+                    # IPV6_V6ONLY off, so "::" also claims the IPv4 port and fails when an
+                    # IPv4 listener (another run's default dashboard) holds it. Probe the
+                    # same way, or that conflict would go unseen (#465 review).
+                    sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+                sock.bind(sockaddr)
+        except OSError as exc:
+            if exc.errno == errno.EADDRINUSE:
+                return True
+        else:
+            probed = True
+    return not probed
 
 
 def _terminate(proc: subprocess.Popen) -> None:
@@ -153,19 +181,21 @@ def launch_dashboard() -> subprocess.Popen | None:
     tag = config.checkpoint.save_tag
     plots_dir = os.path.join(config.output_path, "plots")
     port = config.monitor.dashboard_port
+    address = config.monitor.dashboard_address
 
-    if _port_in_use(port):
-        # A concurrent run on this node already holds the port. Don't spawn a Streamlit that would
-        # exit immediately (stderr is DEVNULL'd) and, worse, don't log an SSH-forward line that
-        # would tunnel the user to the OTHER run's dashboard — a wrong-tag/wrong-DB footgun.
+    if _port_in_use(port, address):
+        # Address resolution failed, the port is in use, or none of the resolved addresses
+        # could be bound. Skip Streamlit and the SSH-forward instructions, since a tunnel
+        # could reach a different run's dashboard when the port is already in use.
         logger.warning(
-            f"Dashboard skipped: port {port} is already in use (another run's dashboard?). "
-            f"Free the port or pass --dashboard-port to pick another."
+            f"Dashboard skipped: could not bind port {port} on {address}. "
+            "Free the port, choose another with --dashboard-port, or change the bind address "
+            "with --dashboard-address."
         )
         return None
 
     cmd = build_dashboard_command(
-        sys.executable, str(_DASHBOARD_SCRIPT), db_path, tag, plots_dir, port
+        sys.executable, str(_DASHBOARD_SCRIPT), db_path, tag, plots_dir, port, address
     )
 
     try:
@@ -186,9 +216,17 @@ def launch_dashboard() -> subprocess.Popen | None:
 
     atexit.register(_terminate, proc)
     _install_signal_teardown(proc)
-    host = socket.gethostname()
-    logger.info(
-        f"Live dashboard for '{tag}' on port {port}. Reach it with: "
-        f"ssh -L {port}:localhost:{port} {host}  then open http://localhost:{port}"
-    )
+    bind_host = f"[{address}]" if ":" in address else address
+    logger.info(f"Live dashboard for '{tag}' listening on {bind_host}:{port}")
+    if address == "localhost" or ip_address(address).is_loopback:
+        target = "localhost" if address == "127.0.0.1" else bind_host
+        host = socket.gethostname()
+        logger.info(
+            f"Reach the dashboard with ssh -L {port}:{target}:{port} {host} "
+            f"then open http://localhost:{port}"
+        )
+    else:
+        logger.warning(
+            f"Dashboard on {bind_host}:{port} is unauthenticated and reachable from other hosts."
+        )
     return proc

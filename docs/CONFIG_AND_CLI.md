@@ -101,7 +101,7 @@ subcommand uses it:
 | -------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
 | `DBConfig`           | SQLite writer timeouts, buffer sizes                                                                                               |
 | `ManagerConfig`      | Multiprocessing pool sizing                                                                                                        |
-| `MonitorConfig`      | Resource-monitor cadence and timeouts, stage-band plot annotation toggle, live-dashboard enable (`dashboard_enabled`) and port (`dashboard_port`) |
+| `MonitorConfig`      | Resource-monitor cadence and timeouts, stage-band plot annotation toggle, live-dashboard enable (`dashboard_enabled`), port (`dashboard_port`), and bind address (`dashboard_address`, default `127.0.0.1`) |
 | `LoggerConfig`       | Console / file / Slack log routing                                                                                                 |
 | `ReproducibilityConfig` | The pipeline root seed (`seed`, default 11 — every random stream in **both** modes derives from it; see `seeding.py`) and `tf_deterministic_ops` (default **on** since #298; opt out with `--no-tf-deterministic-ops`, unseed with `--unseeded`) |
 | `BetaVAEConfig`      | Beta-VAE model hyperparameters, plus the A/B-gated `mixed_precision` (bf16) opt-in (default off)                                   |
@@ -229,6 +229,8 @@ Current Pattern B flags:
 - `--force-tag` → `config.checkpoint.force_tag`
 - `--dashboard` / `--no-dashboard` (`BooleanOptionalAction`) → `config.monitor.dashboard_enabled`
 - `--dashboard-port` → `config.monitor.dashboard_port`
+- `--dashboard-address` → `config.monitor.dashboard_address` (IPv4 or IPv6 literals, or
+  `localhost`). Other hostnames are deliberately rejected.
 - `--benchmark-report` / `--no-benchmark-report` (`BooleanOptionalAction`) → `config.monitor.benchmark_report_enabled`
 - `--seed` / `--unseeded` → `config.reproducibility.seed` (registered via `_add_reproducibility_flags_to`; `--unseeded` sets it to None, mutually exclusive with `--seed`)
 - `--tf-deterministic-ops` (`BooleanOptionalAction`) → `config.reproducibility.tf_deterministic_ops` (same helper)

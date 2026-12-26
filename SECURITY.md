@@ -232,6 +232,18 @@ would clear the flag; it is not planned for the v1.0.x line.
 - All major outputs (e.g. model weights, source code, search results, training/inference data, etc.) are publicly disclosed and made available via the appropriate channels (e.g. HuggingFace, GitHub, publications, [Breakthrough Listen's Open Data Archive](https://breakthroughinitiatives.org/opendatasearch), etc.)
 - Intermediate data products (e.g. db records or plots) are generally stored on secure, access-controlled HPC servers and not made available to the public. Contact [@zachtheyek](https://breakthroughlisten.slack.com/archives/D01SJG0L0TE) on Slack to discuss further
 
+### Live dashboard access
+
+The unauthenticated dashboard binds to `127.0.0.1` by default for automatic and manual launches.
+From your local machine, run `ssh -L 8501:localhost:8501 <cluster-host>` and open
+`http://localhost:8501` to reach the default port. A non-loopback address set with
+`--dashboard-address` or the manual shim's `--server.address` exposes the dashboard to other
+hosts. The operator is responsible for controlling access when using such an address.
+
+Both launchers always pass the bind address on Streamlit's command line. That value takes
+precedence over `STREAMLIT_SERVER_ADDRESS` and `.streamlit/config.toml`. Use the pipeline's
+`--dashboard-address` or the console script's `--server.address` to change it.
+
 ---
 
 ## Contact

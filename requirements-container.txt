@@ -53,6 +53,9 @@ setigen>=2.7,<2.8
 # tornado/altair pulled transitively), and the use_container_width deprecation (removed
 # after 2025-12-31) is migrated in dashboard.py (width="stretch"). plotly is pure-Python
 # (no numpy ABI coupling). pandas is already shipped by the NGC base, so not repinned here.
+# dashboard_launcher._port_in_use mirrors the socket options of this release's own binder
+# (streamlit/web/server/starlette/starlette_server.py::_bind_socket: SO_REUSEADDR on,
+# IPV6_V6ONLY off); re-read that function on a minor bump.
 streamlit>=1.59.2,<1.60
 # 6.x removals (transforms API, pointcloud/heatmapgl, mapbox->MapLibre) don't touch
 # dashboard.py, which uses only plotly.express + graph_objects.

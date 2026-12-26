@@ -352,7 +352,8 @@ PYTHONPATH=src python -m aetherscan.main train \
 **Watching the live dashboard from your local browser (SSH port forwarding)**
 
 Each `train`/`inference` run auto-launches a Streamlit dashboard on the cluster node (enabled by
-default), served on that node's `localhost:8501` (`config.monitor.dashboard_port`, default `8501`).
+default), bound to that node's `127.0.0.1:8501` (`config.monitor.dashboard_port` defaults to
+`8501`).
 It reads the run's live SQLite DB, so it updates as the pipeline progresses. Because it binds to the
 node's loopback interface, view it locally by opening an SSH tunnel that forwards the port, then
 browsing to the forwarded address:
@@ -364,7 +365,13 @@ ssh -L 8501:localhost:8501 <cluster-host>
 ```
 
 If you launched the run on a non-default port, forward that port instead. The pipeline also logs the
-exact `ssh -L …` command when it starts the dashboard.
+exact `ssh -L …` command for a loopback bind. Use `--dashboard-address` to choose a different
+bind address. A non-loopback address exposes an unauthenticated dashboard and is the operator's
+responsibility.
+
+For a saved run, `aetherscan-dashboard --db-path /path/to/aetherscan.db --tag <run-tag>` also binds
+to `127.0.0.1` by default. To override the manual bind address, pass `--server.address <address>`
+before any `--` separator.
 
 ### Inference
 
@@ -479,6 +486,7 @@ usage: train [-h] [--seed SEED] [--unseeded]
              [--n-processes N_PROCESSES] [--data-path DATA_PATH]
              [--model-path MODEL_PATH] [--output-path OUTPUT_PATH]
              [--dashboard | --no-dashboard] [--dashboard-port DASHBOARD_PORT]
+             [--dashboard-address DASHBOARD_ADDRESS]
              [--benchmark-report | --no-benchmark-report]
              [--vae-latent-dim VAE_LATENT_DIM]
              [--vae-dense-layer-size VAE_DENSE_LAYER_SIZE]
@@ -583,6 +591,12 @@ options:
   --dashboard-port DASHBOARD_PORT
                         Port for the auto-launched live dashboard (default:
                         8501)
+  --dashboard-address DASHBOARD_ADDRESS
+                        Bind address for the live dashboard (IP address or
+                        localhost, default: loopback 127.0.0.1). Reach it with
+                        ssh -L <port>:localhost:<port> <host>. A non-loopback
+                        address exposes an unauthenticated server and is the
+                        operator's responsibility.
   --benchmark-report, --no-benchmark-report
                         Render the end-of-run benchmark report (stage timeline
                         + bottleneck suggestions) and post it to Slack
@@ -841,6 +855,7 @@ usage: inference [-h] [--seed SEED] [--unseeded]
                  [--model-path MODEL_PATH] [--output-path OUTPUT_PATH]
                  [--dashboard | --no-dashboard]
                  [--dashboard-port DASHBOARD_PORT]
+                 [--dashboard-address DASHBOARD_ADDRESS]
                  [--benchmark-report | --no-benchmark-report]
                  [--num-replicas NUM_REPLICAS]
                  [--gpu-memory-limit-mb GPU_MEMORY_LIMIT_MB]
@@ -924,6 +939,12 @@ options:
   --dashboard-port DASHBOARD_PORT
                         Port for the auto-launched live dashboard (default:
                         8501)
+  --dashboard-address DASHBOARD_ADDRESS
+                        Bind address for the live dashboard (IP address or
+                        localhost, default: loopback 127.0.0.1). Reach it with
+                        ssh -L <port>:localhost:<port> <host>. A non-loopback
+                        address exposes an unauthenticated server and is the
+                        operator's responsibility.
   --benchmark-report, --no-benchmark-report
                         Render the end-of-run benchmark report (stage timeline
                         + bottleneck suggestions) and post it to Slack
