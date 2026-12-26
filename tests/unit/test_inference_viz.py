@@ -13,6 +13,7 @@ import joblib
 import numpy as np
 import pytest
 
+from aetherscan import inference_viz
 from aetherscan.config import get_config
 from aetherscan.inference_viz import (
     CONFIDENCE_HIST_EDGES,
@@ -30,6 +31,7 @@ from aetherscan.inference_viz import (
     plot_stamp_gallery,
     render_inference_visualizations,
 )
+from aetherscan.normalization import normalize
 from aetherscan.preprocessing import ED_STAT_HIST_EDGES, DataPreprocessor
 
 TAG = "test_v1"
@@ -1178,3 +1180,27 @@ class TestRenderCapStarvation:
         # Only the reported candidate uploaded (plus the gallery)
         assert any(title.startswith("Candidate 1") for title in uploads)
         assert not any(title.startswith("Candidate 0") for title in uploads)
+
+
+@pytest.mark.parametrize("pruned", [False, True])
+def test_stamp_gallery_uses_model_normalization(collector, monkeypatch, pruned):
+    mode = "observation_robust_log"
+    get_config().data.normalization = mode
+    record = collector.records[0]
+    raw = np.load(record.npy_path)[0]
+    expected, _ = normalize(mode, raw)
+    monkeypatch.setattr(
+        inference_viz, "_select_top_stamps", lambda *_: [(record, 0, 10.0, 1000.0, None)]
+    )
+    rendered = []
+    monkeypatch.setattr(
+        inference_viz,
+        "draw_cadence_strip",
+        lambda _axes, snippet, **_kwargs: rendered.append(snippet),
+    )
+    monkeypatch.setattr(inference_viz, "_save_and_upload", lambda *_: "gallery.png")
+    if pruned:
+        os.remove(record.npy_path)
+    assert plot_stamp_gallery(collector.records, {}, {(record.npy_path, 0): raw}) == "gallery.png"
+    assert len(rendered) == 1
+    np.testing.assert_array_equal(rendered[0], expected)

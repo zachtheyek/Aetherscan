@@ -26,6 +26,8 @@ import logging
 import os
 from dataclasses import asdict, dataclass, field
 
+from aetherscan.config import LEGACY_NORMALIZATION
+
 logger = logging.getLogger(__name__)
 
 # Ordered stage names for run_training_pipeline's stage machine.
@@ -60,6 +62,14 @@ _FINGERPRINT_EXCLUDE_SECTIONS = frozenset(
 )
 # Retry knobs live in the training section but only control the retry loop, not the result.
 _FINGERPRINT_EXCLUDE_TRAINING_KEYS = frozenset({"max_retries", "retry_delay"})
+_NORMALIZATION_DATA_KEYS = frozenset({"normalization", "normalization_version"})
+
+
+def _normalization_fingerprint_fields(data: dict) -> dict:
+    mode = data.get("normalization", LEGACY_NORMALIZATION)
+    if mode == LEGACY_NORMALIZATION:
+        return {}
+    return {"normalization": mode, "normalization_version": data.get("normalization_version", 1)}
 
 
 def config_fingerprint(config_dict: dict) -> str:
@@ -79,6 +89,12 @@ def config_fingerprint(config_dict: dict) -> str:
         relevant["training"] = {
             k: v for k, v in training.items() if k not in _FINGERPRINT_EXCLUDE_TRAINING_KEYS
         }
+    data = relevant.get("data")
+    if isinstance(data, dict):
+        relevant["data"] = {
+            **{k: v for k, v in data.items() if k not in _NORMALIZATION_DATA_KEYS},
+            **_normalization_fingerprint_fields(data),
+        }
     canonical = json.dumps(relevant, sort_keys=True, default=str)
     return hashlib.sha256(canonical.encode()).hexdigest()
 
@@ -97,8 +113,8 @@ def config_changed(state: TrainingRunState | None, current_fingerprint: str) -> 
 # keys that don't change per-cadence results (I/O paths, batching, retry knobs, and viz/debug
 # toggles) rather than allowlisting the ones that do — a denylist can only over-invalidate (force a
 # harmless re-inference), never under-invalidate (the actual stale-reuse footgun). The data section
-# is the reverse: it is mostly training params, so we ALLOWLIST only the geometry fields that drive
-# stamp extraction and the encoder input.
+# is the reverse: it is mostly training params, so we ALLOWLIST the fields that drive stamp
+# extraction and the encoder input.
 _INFERENCE_FINGERPRINT_EXCLUDE_INFERENCE_KEYS = frozenset(
     {
         "config_path",  # source-config file path, not a result input
@@ -124,9 +140,10 @@ _INFERENCE_FINGERPRINT_EXCLUDE_INFERENCE_KEYS = frozenset(
         "report_exclude_frequency_ranges",
     }
 )
-_INFERENCE_FINGERPRINT_DATA_KEYS = frozenset(
+_PREPROCESSING_FINGERPRINT_DATA_KEYS = frozenset(
     {"downsample_factor", "width_bin", "num_observations", "time_bins"}
 )
+_INFERENCE_FINGERPRINT_DATA_KEYS = _PREPROCESSING_FINGERPRINT_DATA_KEYS | _NORMALIZATION_DATA_KEYS
 # Scoring/model keys excluded ON TOP of the inference denylist for the PREPROCESSING
 # fingerprint (#298 I3): energy detection is deterministic given (csv files, h5 files, ED
 # config), so a changed encoder/RF/threshold must REUSE stamps — that is the whole point of
@@ -170,7 +187,7 @@ def preprocessing_config_fingerprint(config_dict: dict) -> str:
     relevant = {
         "cadence_grid_policy_version": _CADENCE_GRID_POLICY_VERSION,
         "inference": {k: v for k, v in inference.items() if k not in excluded},
-        "data": {k: data[k] for k in _INFERENCE_FINGERPRINT_DATA_KEYS if k in data},
+        "data": {k: data[k] for k in _PREPROCESSING_FINGERPRINT_DATA_KEYS if k in data},
     }
     canonical = json.dumps(relevant, sort_keys=True, default=str)
     return hashlib.sha256(canonical.encode()).hexdigest()
@@ -182,7 +199,7 @@ def inference_config_fingerprint(config_dict: dict) -> str:
     counterpart of config_fingerprint. Used to detect that inference was re-run under a reused
     --save-tag with a changed config so a stale 'inferred' manifest row is not silently reused as
     a skip. Covers the inference section minus non-result knobs (see the denylist above) plus the
-    data-section geometry that drives stamp extraction and the encoder input.
+    data-section geometry and model input normalization.
     """
     inference = config_dict.get("inference") or {}
     data = config_dict.get("data") or {}
@@ -193,7 +210,10 @@ def inference_config_fingerprint(config_dict: dict) -> str:
             for k, v in inference.items()
             if k not in _INFERENCE_FINGERPRINT_EXCLUDE_INFERENCE_KEYS
         },
-        "data": {k: data[k] for k in _INFERENCE_FINGERPRINT_DATA_KEYS if k in data},
+        "data": {
+            **{k: data[k] for k in _PREPROCESSING_FINGERPRINT_DATA_KEYS if k in data},
+            **_normalization_fingerprint_fields(data),
+        },
     }
     canonical = json.dumps(relevant, sort_keys=True, default=str)
     return hashlib.sha256(canonical.encode()).hexdigest()

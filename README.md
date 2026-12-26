@@ -498,6 +498,7 @@ usage: train [-h] [--seed SEED] [--unseeded]
              [--gpu-memory-limit-mb GPU_MEMORY_LIMIT_MB]
              [--nccl-num-packs NCCL_NUM_PACKS]
              [--async-allocator | --no-async-allocator]
+             [--normalization {legacy_split,cadence_minmax_log,observation_robust_log,observation_minmax_log}]
              [--num-observations NUM_OBSERVATIONS] [--width-bin WIDTH_BIN]
              [--downsample-factor DOWNSAMPLE_FACTOR] [--time-bins TIME_BINS]
              [--freq-resolution FREQ_RESOLUTION]
@@ -650,6 +651,9 @@ options:
                         Toggle TF_GPU_ALLOCATOR=cuda_malloc_async (default:
                         enabled). Pass --no-async-allocator as a workaround
                         for NGC 25.02 multi-GPU OOM bugs.
+  --normalization {legacy_split,cadence_minmax_log,observation_robust_log,observation_minmax_log}
+                        Model input normalization saved with the trained model
+                        (default: legacy_split)
   --num-observations NUM_OBSERVATIONS
                         Number of observations per cadence snippet (e.g., 6
                         for 3 ON + 3 OFF)

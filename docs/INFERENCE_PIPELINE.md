@@ -23,7 +23,7 @@ inference_command() (main.py)
                                                     # encoder + RF load once, hidden under
                                                     # the first cadence's energy detection
         for each pending cadence (prefetch depth = inference.prefetch_depth):
-            [prefetch thread(s)] preprocess + load/log-norm upcoming cadences
+            [prefetch thread(s)] preprocess + load/normalise upcoming cadences
                                  (energy detection → stamp .npy → snippet array)
             [main thread]        encode cadence i on GPUs → RF → write
                                  inference_results (positives) + inference_cadences row
@@ -217,8 +217,8 @@ paths:
   was trained with. Layering is **allowlist-only** (#303): exactly the
   model-contract / result-affecting fields layer — the whole `beta_vae` section, the RF's
   deployed-representation contract (`latent_variant` / `active_dims` / `calibration_active`
-  / `calibration_method`), the data geometry keys, and precisely the inference fields the
-  resume fingerprints hash (thresholds, `mc_draws`, ED params) minus the artifact paths.
+  / `calibration_method`), the data geometry keys and `data.normalization`, and the inference
+  fields the resume fingerprints hash (thresholds, `mc_draws`, ED params) minus the artifact paths.
   Everything else — paths, `gpu`, `manager`, `db`/`logger`/`monitor`, `hf`, `training`,
   `reproducibility`, and `checkpoint` (most damagingly `save_tag`: layering it would make an
   inference run masquerade under the training run's tag, corrupting DB provenance and
@@ -228,7 +228,8 @@ paths:
   fingerprint key sets and test-pinned, so `cli.py` and `run_state.py` can never silently
   disagree about what is result-affecting (see [`CONFIG_AND_CLI.md`](CONFIG_AND_CLI.md)).
   This run's resolved save_tag (the `{command}_{datetime}` tag set once in `main()`) stays
-  authoritative.
+  authoritative. Normalisation is part of the model contract and comes from its saved config.
+  Configs that predate the field use `legacy_split` (cadence min-max in inference).
 
 `collect_validation_errors` enforces the trio all-or-none (a partial set is the error above);
 every path that *is* set must exist on disk. The three artifacts should carry the same training
@@ -290,7 +291,7 @@ proportionally longer.)
    agreeing across both grids. Historical context: the
    #301 8-cadence A/B that set the old default 3 measured depth 2 → 3 at ~10–20%. A
    `ThreadPoolExecutor` keeps that many `_prefetch_cadence` futures in flight — each
-   preprocesses AND loads/log-norms its cadence (`load_inference_data(parallel=False)`:
+   preprocesses AND loads/normalises its cadence (`load_inference_data(parallel=False)`:
    the sequential vectorized branch, since the persistent energy-detection pool already
    owns the CPU) — consumed in **completion order** (#401): the main thread takes
    whichever future finishes first and submits a replacement immediately, so one
@@ -319,8 +320,9 @@ proportionally longer.)
    - provenance derived from the group key + metadata JSON
      (`preprocessing.derive_cadence_provenance`): target, session, band, cadence id, header
      `tstart`, first `.h5` path, and the per-stamp center frequencies;
-   - the prefetched snippet array is consumed directly (see step 4; log-norm details in
-     [`PREPROCESSING.md`](PREPROCESSING.md));
+   - the prefetched snippet array is consumed directly (see step 4). The [model's
+     normalisation](PREPROCESSING.md#normalisation) enters the scoring fingerprint for
+     non-legacy modes. The stamp cache stores linear power and can be reused across modes;
    - `mark_superseded("inference_results", tag, npy_path=...)` — partial positives from a
      dead attempt are retired *before* fresh rows land;
    - `run_inference()` (below), then a superseding `inference_cadences` row with

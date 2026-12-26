@@ -247,6 +247,13 @@ Current Pattern B flags:
 - `--seed` / `--unseeded` → `config.reproducibility.seed` (registered via `_add_reproducibility_flags_to`; `--unseeded` sets it to None, mutually exclusive with `--seed`)
 - `--tf-deterministic-ops` (`BooleanOptionalAction`) → `config.reproducibility.tf_deterministic_ops` (same helper)
 - `--n-processes` → `config.manager.n_processes` (registered via the shared `_add_runtime_flags_to` helper, #303; validated `>= 1` — the operator override for worker-pool sizing, which is never layered from a saved `--config-path`)
+- `--normalization` → `config.data.normalization` (train only). Choices are `legacy_split`
+  (default), `observation_minmax_log`, `cadence_minmax_log`, and `observation_robust_log`.
+  Inference reads the mode and `data.normalization_version` from the model's saved config
+  and rejects a version mismatch. Missing modes use `legacy_split` and missing versions
+  mean version 1. See [Normalisation](PREPROCESSING.md#normalisation) for the formulas.
+  The default explicitly records `"normalization": "legacy_split"` in saved configs and the
+  same mode in round manifests, with byte-identical data arrays and sidecars.
 
 > [!NOTE]
 > `--save-tag` looks like a Pattern B flag — it's registered in **both** subparsers, so
