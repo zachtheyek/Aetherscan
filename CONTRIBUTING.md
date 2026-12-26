@@ -181,6 +181,7 @@ Aetherscan/
 │   ├── preprocessing.py        # Data preprocessing + energy detection
 │   ├── pfb.py                  # PFB static passband equalization
 │   ├── data_generation.py      # Synthetic signal injection
+│   ├── signal_model.py         # Physical narrowband model and native-resolution renderer
 │   ├── seeding.py              # Root-seed stream derivation (reproducible train + inference runs)
 │   ├── benchmark.py            # Always-on stage timing → pipeline_stages table
 │   ├── dashboard.py            # Streamlit live-monitoring dashboard (DB-driven)
