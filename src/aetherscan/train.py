@@ -1609,11 +1609,11 @@ class TrainingPipeline:
 
     def _mark_round_completed(self, round_number: int):
         """Record a fully-trained round (checkpoint saved) in the manifest and persist it."""
-        if self.db is not None:
-            self.db.raise_if_failed()
         self.run_state.mark_round_completed(round_number)
         self._persist_run_state()
         logger.info(f"Round {round_number} recorded as completed in run manifest")
+        if self.db is not None:
+            self.db.raise_if_failed()
 
     def _build_optimizer(self):
         """
@@ -3960,7 +3960,7 @@ class TrainingPipeline:
 
         # Flush database to ensure all training stats are written before plotting
         logger.info("Flushing database before plotting...")
-        if not self.db.flush():
+        if not self.db.flush(strict=True):
             # #277: skip the figure when the writer cannot acknowledge a complete result set.
             raise RuntimeError(
                 "Database flush failed with training stats possibly unwritten - skipping the "
@@ -4148,7 +4148,7 @@ class TrainingPipeline:
 
         # Flush database to ensure all training stats are written before plotting
         logger.info("Flushing database before plotting...")
-        if not self.db.flush():
+        if not self.db.flush(strict=True):
             # #277: same skip-don't-render-partial contract as plot_beta_vae_loss_curves
             raise RuntimeError(
                 "Database flush failed with training stats possibly unwritten - skipping the "
@@ -4473,7 +4473,7 @@ class TrainingPipeline:
             raise RuntimeError("No database instance detected - cannot plot posterior collapse")
 
         logger.info("Flushing database before plotting...")
-        if not self.db.flush():
+        if not self.db.flush(strict=True):
             raise RuntimeError(
                 "Database flush failed with training stats possibly unwritten - skipping the "
                 "posterior-collapse plot"
@@ -4610,7 +4610,7 @@ class TrainingPipeline:
 
         # Flush the foreground lane too (covers direct write_injection_stat callers)
         logger.info("Flushing database before plotting...")
-        if not self.db.flush():
+        if not self.db.flush(strict=True):
             raise RuntimeError(
                 "Database flush failed with writes possibly unwritten - skipping injection plots"
             )
@@ -5601,12 +5601,9 @@ class TrainingPipeline:
 
         # Flush database to ensure all latent snapshots are written before plotting
         logger.info("Flushing database before latent space GIF generation...")
-        if not self.db.flush():
-            logger.warning(
-                "Database flush failed. GIF generation may encounter issues. Proceeding anyways..."
-            )
-        else:
-            logger.info("Database flushed")
+        if not self.db.flush(strict=True):
+            raise RuntimeError("Database flush failed - skipping the latent space GIF")
+        logger.info("Database flushed")
 
         # Query distinct snapshot keys (model, round, epoch, step, snr_base, snr_range)
         # Sorting already handled on the query side (i.e. in query_latent_snapshot_keys)

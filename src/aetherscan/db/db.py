@@ -55,16 +55,24 @@ class _WriteState(Enum):
 
 
 class _WriteRequest:
-    def __init__(self, operation: str, payload: tuple, row_count: int, queue_timeout: float):
+    def __init__(
+        self,
+        operation: str,
+        payload: tuple,
+        row_count: int,
+        queue_timeout: float,
+        *,
+        strict: bool = False,
+    ):
         self.operation = operation
         self.payload = payload
         self.row_count = row_count
         self.condition = threading.Condition()
         self.state = _WriteState.PENDING
         self.queue_timeout = queue_timeout
+        self.strict = strict
         self.start_deadline = time.monotonic() + queue_timeout
         self.started_at: float | None = None
-        self.finished_at = 0.0
         self.success = False
 
     def start(self) -> bool:
@@ -85,7 +93,6 @@ class _WriteRequest:
         with self.condition:
             if self.state is not _WriteState.ABANDONED:
                 self.success = success
-                self.finished_at = time.monotonic()
                 self.state = _WriteState.DONE
                 self.condition.notify_all()
 
@@ -112,7 +119,7 @@ class _WriteRequest:
                         )
                         warn_at = now + _REQUEST_WAIT_WARNING_INTERVAL_S
                     self.condition.wait(min(deadline, warn_at) - time.monotonic())
-                if self.state is _WriteState.DONE and self.finished_at <= deadline:
+                if self.state is _WriteState.DONE:
                     return self.success
                 raise DatabaseCommitOutcomeUnknownError(
                     f"Database {self.operation} commit outcome is unknown after "
@@ -891,7 +898,7 @@ class Database:
                 if not self._shutdown_total_reported:
                     self._shutdown_total_reported = True
                     if self._post_stop_dropped_rows:
-                        logger.error(
+                        logger.warning(
                             f"Database shutdown drop total: {self._post_stop_dropped_rows} "
                             "row(s) at writer exit"
                         )
@@ -936,7 +943,7 @@ class Database:
         self._post_stop_dropped_rows += row_count
         self._unreported_shutdown_drops += row_count
         if previous_count == 0 and row_count:
-            logger.error(f"Dropped {row_count} row(s) received after database shutdown began")
+            logger.warning(f"Dropped {row_count} row(s) received after database shutdown began")
         return True
 
     def _enqueue_row(self, row: tuple[str, tuple]) -> bool:
@@ -975,16 +982,16 @@ class Database:
             self._bulk_pending_by_round.clear()
             self._pending_rows = 0
 
-    def flush(self, timeout: float | None = None) -> bool:
-        """Acknowledge foreground writes published before this request."""
+    def flush(self, timeout: float | None = None, *, strict: bool = False) -> bool:
+        """Wait for queued foreground writes. Strict mode also acknowledges row losses."""
         if self.writer_thread is None or not self.writer_thread.is_alive():
-            return self._inactive_writer_is_clean("flush")
+            return self._inactive_writer_is_clean("flush", strict=strict)
 
-        return self._submit_write_command("flush", (), timeout)
+        return self._submit_write_command("flush", (), timeout, strict=strict)
 
-    def _inactive_writer_is_clean(self, operation: str) -> bool:
+    def _inactive_writer_is_clean(self, operation: str, *, strict: bool = False) -> bool:
         with self._write_lock:
-            row_loss = operation == "flush" and self._report_row_loss_locked()
+            row_loss = strict and self._report_row_loss_locked()
             if self._write_failure is not None:
                 return False
             if self._pending_rows:
@@ -994,6 +1001,11 @@ class Database:
                 return False
             return not row_loss
 
+    def pending_row_loss_counts(self) -> tuple[int, int]:
+        """Return unreported batch rejects and late shutdown drops, in that order."""
+        with self._write_lock:
+            return self._unreported_row_loss, self._unreported_shutdown_drops
+
     def _report_row_loss_locked(self) -> bool:
         rejected = self._unreported_row_loss
         if rejected:
@@ -1002,11 +1014,17 @@ class Database:
         dropped = self._unreported_shutdown_drops
         if dropped:
             self._unreported_shutdown_drops = 0
-            logger.error(f"Database flush covered {dropped} row(s) dropped during shutdown")
+            logger.warning(f"Database flush covered {dropped} row(s) dropped during shutdown")
         return bool(rejected or dropped)
 
     def _submit_write_command(
-        self, operation: str, payload: tuple, timeout: float | None, row_count: int = 0
+        self,
+        operation: str,
+        payload: tuple,
+        timeout: float | None,
+        row_count: int = 0,
+        *,
+        strict: bool = False,
     ) -> bool:
         if timeout is None:
             timeout = self.flush_timeout
@@ -1019,7 +1037,7 @@ class Database:
             if self.stop_event.is_set() or self.drain_event.is_set():
                 logger.error(f"Database {operation} called during shutdown")
                 return False
-            request = _WriteRequest(operation, payload, row_count, timeout)
+            request = _WriteRequest(operation, payload, row_count, timeout, strict=strict)
             self._pending_rows += row_count
             self.write_queue.put_nowait(request)
 
@@ -1173,7 +1191,7 @@ class Database:
         finally:
             with self._write_lock:
                 self._pending_rows -= request.row_count
-                if started and request.operation == "flush" and self._report_row_loss_locked():
+                if started and request.strict and self._report_row_loss_locked():
                     success = False
             request.finish(success)
 
@@ -1238,7 +1256,8 @@ class Database:
                 deadline = last_write_time + interval
                 if retrying:
                     deadline = min(deadline, self._retry_deadline)
-            timeout = max(0.01, min(0.1, deadline - now))
+            ceiling = 0.1 if retrying or draining else 1.0
+            timeout = max(0.01, min(ceiling, deadline - now))
             if not retrying and not self.bulk_queue.empty():
                 timeout = 0.01
             try:
@@ -1323,7 +1342,7 @@ class Database:
         """
         if buffer is None:
             buffer = self.buffer
-        if not buffer:
+        if not buffer and supersede_cadence is None:
             return 0
 
         isolate = supersede_cadence is None
@@ -1695,7 +1714,8 @@ class Database:
         except sqlite3.Error as error:
             raise DatabaseWriteError(f"Inline injection-stat write failed: {error}") from error
         if rejected:
-            raise DatabaseWriteError(f"Rejected {rejected} inline injection-stat row(s)")
+            with self._write_lock:
+                self._unreported_row_loss += rejected
 
     def injection_backlog_rows(self, max_round: int | None = None) -> int:
         """

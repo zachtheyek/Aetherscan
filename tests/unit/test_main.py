@@ -12,6 +12,7 @@ import logging
 import os
 import sqlite3
 import types
+from contextlib import nullcontext
 
 import numpy as np
 import pytest
@@ -22,7 +23,7 @@ from aetherscan.config import get_config
 from aetherscan.db import get_db
 from aetherscan.main import NonRetryableInferenceError, _run_streaming_csv_inference
 from aetherscan.preprocessing import CadenceGroup, CadenceResult, DataPreprocessor, PendingCadence
-from aetherscan.run_state import STAGE_RF_PLOTS, STAGE_VAE_PLOTS, TrainingRunState
+from aetherscan.run_state import STAGE_RF_PLOTS, STAGE_VAE_PLOTS, TrainingRunState, load_run_state
 
 
 def _pipeline_with(stages_failed):
@@ -59,10 +60,7 @@ class TestReportFinalTrainingStatus:
         assert any("SKIPPED" in r.message and "test_v27" in r.message for r in caplog.records)
         assert not any("completed successfully" in r.message for r in caplog.records)
 
-    @pytest.mark.parametrize(
-        ("transition", "value"), [("_mark_stage_done", "rf_train"), ("_mark_round_completed", 1)]
-    )
-    def test_failed_database_blocks_training_transition(self, transition, value):
+    def test_failed_database_blocks_training_transition(self):
         from aetherscan.train import TrainingPipeline  # noqa: PLC0415
 
         def failed_db():
@@ -71,9 +69,57 @@ class TestReportFinalTrainingStatus:
         pipeline = _pipeline_with([])
         pipeline.db = types.SimpleNamespace(raise_if_failed=failed_db)
         with pytest.raises(main.DatabaseWriteError, match="write retry limit exceeded"):
-            getattr(TrainingPipeline, transition)(pipeline, value)
+            TrainingPipeline._mark_stage_done(pipeline, "rf_train")
         assert pipeline.run_state.stages_done == []
         assert pipeline.run_state.completed_rounds == []
+
+    def test_completed_round_is_persisted_even_when_database_failed(self, tmp_path):
+        from aetherscan.train import TrainingPipeline  # noqa: PLC0415
+
+        def failed_db():
+            raise main.DatabaseWriteError("write retry limit exceeded")
+
+        pipeline = TrainingPipeline.__new__(TrainingPipeline)
+        pipeline.run_state = _pipeline_with([]).run_state
+        pipeline._run_state_path = str(tmp_path / "run_state.json")
+        pipeline.db = types.SimpleNamespace(raise_if_failed=failed_db)
+        with pytest.raises(main.DatabaseWriteError, match="write retry limit exceeded"):
+            pipeline._mark_round_completed(1)
+        assert load_run_state(pipeline._run_state_path).completed_rounds == [1]
+
+    def test_inline_row_rejection_does_not_end_training(self, monkeypatch, caplog):
+        from aetherscan.db.db import Database  # noqa: PLC0415
+
+        database = Database()
+        config = get_config()
+        config.training.max_retries = 1
+
+        def train(*args, **kwargs):
+            database.write_injection_stats_bulk(
+                [{"stat_name": [], "value": 4.0}, {"stat_name": "valid", "value": 5.0}],
+                tag="inline",
+            )
+            return _pipeline_with([])
+
+        monkeypatch.setattr(main, "setup_gpu_strategy", object)
+        monkeypatch.setattr(main, "stage_timer", lambda *args: nullcontext())
+        monkeypatch.setattr(
+            main,
+            "DataPreprocessor",
+            lambda: types.SimpleNamespace(load_train_data=lambda: np.empty(0)),
+        )
+        monkeypatch.setattr(main, "run_training_pipeline", train)
+        monkeypatch.setattr(main, "_post_benchmark_report", lambda tag: None)
+        main.train_command()
+
+        assert "Rejected 1 of the buffered rows for injection_stats" in caplog.text
+        assert [row["stat_name"] for row in database.query_injection_stat(tag="inline")] == [
+            "valid"
+        ]
+        assert database.flush()
+        assert database.pending_row_loss_counts() == (1, 0)
+        assert not database.flush(strict=True)
+        assert database.flush(strict=True)
 
 
 @pytest.fixture
@@ -242,11 +288,20 @@ class TestStreamingResumeStateMachine:
         assert all(r["n_stamps"] == 4 for r in rows)
         assert all(json.loads(r["confidence_summary"])["n"] == 4 for r in rows)
 
-    def test_inferred_cadence_skipped_on_retry(self, stubbed_streaming):
+    def test_inferred_cadence_skipped_on_retry_after_unrelated_row_rejection(
+        self, stubbed_streaming, monkeypatch
+    ):
         """A live 'inferred' manifest row short-circuits the whole cadence: neither
         preprocessing nor inference runs for it, and its stored aggregates fold into the
         totals."""
         db, make_preprocessor = stubbed_streaming
+        infer = _StubPipeline.run_inference
+
+        def infer_with_bad_stat(self, *args, **kwargs):
+            db.write_training_stat(None, "s", 1.0, tag="rejected")
+            return infer(self, *args, **kwargs)
+
+        monkeypatch.setattr(_StubPipeline, "run_inference", infer_with_bad_stat)
         first = make_preprocessor()
         _run_streaming_csv_inference(first, strategy=None)
 
@@ -259,6 +314,10 @@ class TestStreamingResumeStateMachine:
         assert second.processed_keys == []  # preprocessing never ran
         # No second pipeline was even constructed (nothing pending -> no model load)
         assert len(_StubPipeline.instances) == 1
+        assert db.pending_row_loss_counts() == (2, 0)
+        assert not db.flush(strict=True)
+        assert db.pending_row_loss_counts() == (0, 0)
+        assert db.flush(strict=True)
 
     def test_changed_config_reinfers_instead_of_reusing_stale(self, stubbed_streaming):
         """A reused save-tag with a CHANGED inference config must NOT skip already-inferred

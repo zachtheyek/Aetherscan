@@ -34,7 +34,8 @@ guarantees possible.
 records into a buffer and flushes when either the buffer reaches
 `db.write_buffer_max_size` (5000 records — raised from 100 in #277: a commit-and-fsync every
 100 rows was one driver of the ~590 rows/s writer that let multi-hour backlogs build) or
-`db.write_interval` (5 s) elapses. A flush
+`db.write_interval` (5 s) elapses. The idle queue wait is capped at 1 s during normal
+operation and 0.1 s when waiting during retries or shutdown. A flush
 (`_flush_buffer`) groups the buffer by table and bulk-inserts each group with a single
 `executemany()` per table — SQL parsed once, one commit per flush.
 Connections normally set `PRAGMA synchronous=NORMAL`: under WAL that only skips the
@@ -53,10 +54,10 @@ node.
 - **Permanent row errors.** Integrity, binding, interface, data, and programming errors
   raised during insertion trigger per-row isolation. The writer rolls back the failed
   table batch to its savepoint, retries individual rows, and commits the good rows in one
-  transaction. It excludes rejected rows from future retries, logs their exact count per
-  table at ERROR. The next explicit `flush()` reports the accumulated reject count and
-  returns `False` once. Supersede and cadence commands report the outcome of their own
-  transactions. Streaming cadence commits roll back the entire cadence if any row fails.
+  transaction. It excludes rejected rows from future retries and logs their exact count
+  per table at ERROR. The next strict flush reports the accumulated reject count.
+  Supersede and cadence commands report the outcome of their own transactions. Streaming
+  cadence commits roll back the entire cadence if any row fails.
 - **Transient write errors.** SQLite operational errors such as lock contention, I/O
   errors, and a read-only database roll back the transaction. The writer retains queued
   rows and retries the batch after `db.write_retry_delay` (1 s). A queued request can retry
@@ -68,7 +69,8 @@ node.
   Exceeding either limit fails the writer for the rest of the process. It logs the last
   underlying error and the exact pending row count it discards. Further database commands
   immediately return `False`. Critical producers raise, including any bulk enqueue waiting
-  for space. Training checks the failed state before recording a round or stage transition.
+  for space. Training persists a completed round in the run manifest before checking the
+  writer, so the next run can resume past that round.
   System-resource samples with invalid values or a failed database are rejected before
   enqueueing and counted, with cumulative ERROR logs limited to once per minute.
 
@@ -87,7 +89,8 @@ foreground lane with strict priority and consumes bulk chunks whenever it is idl
 `data_generation.write_segment_stats` batches each generated class-segment's rows into one
 bulk call. The backlog counts only accepted rows and is settled when their transaction
 commits or the writer discards them on terminal failure. Before starting the writer,
-bulk rows are written inline and errors propagate to the producer.
+bulk rows are written inline. Per-row errors are isolated, logged, and counted toward
+the next strict flush. Errors that prevent the inline transaction propagate to the producer.
 
 Lifecycle: `init_db()` constructs the singleton (schema init + migration) and `start()`s the
 writer thread; the ResourceManager stops it during `cleanup_all()` — after the monitor (which
@@ -96,18 +99,19 @@ still writes samples) and before the logger (see
 transient failures until the pending writes commit, the retry limit is reached, or the
 `db.stop_drain_timeout` deadline (600 s) expires. From the start of shutdown, late rows
 are dropped and counted. Late producers return without raising, and the first drop
-logs an ERROR. After joining the writer, `stop()` logs the total dropped through the
-drain once if any rows were dropped. Shutdown can proceed after an unknown outcome even
+logs a WARNING. After joining the writer, `stop()` logs the total dropped through the
+drain once at WARNING if any rows were dropped. Pending writes dropped because the drain
+deadline expired are logged at ERROR. Shutdown can proceed after an unknown outcome even
 if SQLite is still executing the request.
 
 ### Flush protocol
 
-Reads that require a foreground write barrier call `db.flush(timeout=...)`.
-`True` acknowledges the foreground writes queued before the request. `False` indicates
-row rejection, write failure, abandonment, or shutdown. The first flush covering
-previously unacknowledged shutdown drops logs their count and returns `False`,
-including after the writer has exited. Training plots that require a complete snapshot
-can skip the figure when the flush fails.
+Reads that require a foreground write barrier call `db.flush(timeout=...)`. The default
+reports the barrier outcome and leaves prior row-loss counts available. Inference uses
+this mode to read the resume manifest. Training plots call `flush(strict=True)`, which
+also reports any batch rejects or late shutdown drops since the last strict flush and
+returns `False` once for those losses, including after the writer exits. Use
+`db.pending_row_loss_counts()` to read the unreported counts as `(rejected, dropped)`.
 
 Flush, supersede, and cadence commit requests start in `PENDING`. If the queue wait
 expires (default `db.flush_timeout`, 10 s), the pending request moves to `ABANDONED`,
@@ -117,9 +121,10 @@ through statements and commit up to `db.request_hard_timeout_s` (3,600 s from st
 The waiting caller logs a WARNING every 60 seconds for a started request, naming the
 operation and elapsed time since start. Time spent in the queue adds no warnings.
 SQLite lock contention still uses the connection's busy timeout. If the hard deadline
-expires, the caller raises `DatabaseCommitOutcomeUnknownError` and the pipeline exits
-nonzero. A supersede or cadence request can flush earlier buffered writes in a separate
-transaction before executing its own transaction.
+expires with the result still unknown, the caller raises `DatabaseCommitOutcomeUnknownError`
+and the pipeline exits nonzero. A completed request returns its result when observed.
+A supersede or cadence request can flush earlier buffered writes in a separate transaction
+before executing its own transaction.
 
 `flush()` covers the **foreground lane only** — it must never queue behind a round's worth
 of bulk injection rows. Readers of `injection_stats` gate on
@@ -164,7 +169,8 @@ failed attempt wrote.
 
 `commit_inference_cadence` sends a single writer command containing the fresh candidates
 and the `inferred` manifest row. The transaction supersedes stale results and manifests
-for `(tag, npy_path)` and inserts both sets of fresh rows. It uses `synchronous=FULL`
+for `(tag, npy_path)` and inserts both sets of fresh rows. An empty batch still supersedes
+the previous rows. The transaction uses `synchronous=FULL`
 so SQLite syncs the WAL before acknowledging the commit. A transaction error rolls back
 the supersede and inserts together. Inference reports a failed cadence and keeps its stamps
 so it can recompute the batch on retry. A queue timeout withdraws the request before it starts.

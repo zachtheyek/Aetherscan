@@ -11,6 +11,7 @@ import os
 import sqlite3
 import time
 from contextlib import contextmanager
+from queue import Empty
 from threading import Event, Thread
 from unittest.mock import Mock
 
@@ -23,6 +24,7 @@ from aetherscan.db.db import (
     Database,
     DatabaseCommitOutcomeUnknownError,
     DatabaseWriteError,
+    _WriteRequest,
 )
 
 
@@ -70,6 +72,26 @@ class TestWriterThreadLifecycle:
         db.stop()
         assert not db.writer_thread.is_alive()
 
+    @pytest.mark.parametrize(("retrying", "ceiling"), [(False, 1.0), (True, 0.1)])
+    def test_writer_queue_wait_respects_idle_and_retry_ceilings(
+        self, monkeypatch, retrying, ceiling
+    ):
+        database = Database()
+        if retrying:
+            database._retry_error = sqlite3.OperationalError("database is locked")
+            database._retry_deadline = time.monotonic() + 10
+            database.write_retry_delay = 5
+        timeouts = []
+
+        def idle_queue(*, timeout):
+            timeouts.append(timeout)
+            database.stop_event.set()
+            raise Empty
+
+        monkeypatch.setattr(database.write_queue, "get", idle_queue)
+        database._writer_loop()
+        assert timeouts == [ceiling]
+
     def test_restart_after_stop(self, db):
         db.stop()
         db.start()
@@ -87,18 +109,22 @@ class TestWriterThreadLifecycle:
         assert db.bulk_queue.empty()
         assert db._pending_rows == 0
         assert db._post_stop_dropped_rows == 5
-        errors = [r.message for r in caplog.records if "after database shutdown" in r.message]
-        assert len(errors) == 1
-        assert "1 row(s)" in errors[0]
+        drops = [r for r in caplog.records if "after database shutdown" in r.message]
+        assert len(drops) == 1
+        assert drops[0].levelname == "WARNING"
+        assert "1 row(s)" in drops[0].message
         assert db.query_training_stat(tag="late") == []
         assert db.query_injection_stat(tag="late") == []
-        assert db.flush() is False
+        assert db.flush() is True
+        assert db.pending_row_loss_counts() == (0, 5)
+        assert db.flush(strict=True) is False
+        assert db.pending_row_loss_counts() == (0, 0)
         assert "Database flush covered 5 row(s) dropped during shutdown" in caplog.text
-        assert db.flush() is True
+        assert db.flush(strict=True) is True
         db.write_injection_stats_bulk(_bulk_rows(2), tag="late")
-        assert db.flush() is False
+        assert db.flush(strict=True) is False
         assert "Database flush covered 2 row(s) dropped during shutdown" in caplog.text
-        assert db.flush() is True
+        assert db.flush(strict=True) is True
 
     def test_stop_logs_drop_total_after_writer_exits_once(self, db, monkeypatch, caplog):
         draining = Event()
@@ -126,11 +152,12 @@ class TestWriterThreadLifecycle:
         assert not stopper.is_alive()
         assert not db.writer_thread.is_alive()
         db.stop()
-        errors = [r.message for r in caplog.records if r.levelname == "ERROR"]
-        assert errors.count("Dropped 1 row(s) received after database shutdown began") == 1
-        assert errors.count("Database shutdown drop total: 6 row(s) at writer exit") == 1
-        assert db.flush() is False
+        warnings = [r.message for r in caplog.records if r.levelname == "WARNING"]
+        assert warnings.count("Dropped 1 row(s) received after database shutdown began") == 1
+        assert warnings.count("Database shutdown drop total: 6 row(s) at writer exit") == 1
         assert db.flush() is True
+        assert db.flush(strict=True) is False
+        assert db.flush(strict=True) is True
 
     def test_singleton_semantics(self, db):
         assert Database() is db
@@ -140,9 +167,9 @@ class TestFlushSentinel:
     def test_flush_falls_back_to_per_row_on_poisoned_batch(self, db):
         db._enqueue_row(("training_stats", (time.time(), "m", None, 1.0, 1, 1, "bad", None, 1)))
         db.write_training_stat("m", "good", 2.0, 1, 1, tag="bad")
-        assert db.flush(timeout=10) is False
+        assert db.flush(timeout=10, strict=True) is False
         assert [row["stat_name"] for row in db.query_training_stat(tag="bad")] == ["good"]
-        assert db.flush(timeout=10) is True
+        assert db.flush(timeout=10, strict=True) is True
 
     def test_flush_drains_queued_writes(self, db):
         for i in range(5):
@@ -263,10 +290,12 @@ class TestFlushSentinel:
         assert db.mark_superseded("training_stats", "rejected")
         assert db.query_training_stat(tag="rejected") == []
         assert len(db.query_inference_cadences(tag="rejected", status="inferred")) == 1
-        assert db.flush() is False
+        assert db.flush() is True
+        assert db.pending_row_loss_counts() == (2, 0)
+        assert db.flush(strict=True) is False
         assert "Database flush covered 2 rejected row(s)" in caplog.text
         assert "timed out" not in caplog.text
-        assert db.flush() is True
+        assert db.flush(strict=True) is True
 
     @pytest.mark.parametrize("command", ["flush", "mark_superseded"])
     def test_command_runs_after_recovering_from_background_failure(self, db, monkeypatch, command):
@@ -301,9 +330,9 @@ class TestFlushSentinel:
                 """)
         db.write_training_stat("m", "first", 1.0, 1, 1, tag=tag)
         db.write_training_stat("m", "second", 2.0, 1, 1, tag=tag)
-        assert db.flush(timeout=10) is False
+        assert db.flush(timeout=10, strict=True) is False
         assert [row["stat_name"] for row in db.query_training_stat(tag=tag)] == ["first"]
-        assert db.flush(timeout=10) is True
+        assert db.flush(timeout=10, strict=True) is True
 
     def test_flush_waits_for_real_outcome_during_commit(self, db, monkeypatch, caplog):
         entered = Event()
@@ -382,6 +411,19 @@ class TestFlushSentinel:
             release.set()
             db.writer_thread.join(5)
         assert len(db.query_training_stat(tag="unknown")) == 1
+
+    @pytest.mark.parametrize("outcome", [True, False])
+    def test_wait_returns_known_result_when_writer_finished_past_hard_deadline(
+        self, monkeypatch, outcome
+    ):
+        clock = Mock()
+        clock.monotonic.return_value = 20.0
+        monkeypatch.setattr("aetherscan.db.db.time", clock)
+        request = _WriteRequest("flush", (), 0, queue_timeout=1)
+        assert request.start()
+        clock.monotonic.return_value = 21.01
+        request.finish(outcome)
+        assert request.wait(hard_timeout=1) is outcome
 
     @pytest.mark.parametrize("limit", ["row", "time"])
     def test_read_only_writer_hits_retention_limit(self, db, monkeypatch, caplog, limit):
@@ -879,6 +921,21 @@ class TestInferenceCadences:
         assert sorted(r["status"] for r in a_rows) == ["inferred", "preprocessed"]
         multi = db.query_inference_cadences(tag=tag, status=["inferred", "failed"])
         assert sorted(r["status"] for r in multi) == ["failed", "inferred"]
+
+    def test_empty_cadence_commit_supersedes_previous_results_and_manifest(self, db):
+        path = "/empty.npy"
+        db.write_inference_result(path, 0, 1, 0.95, tag="empty")
+        db.write_inference_cadence(path, "inferred", tag="empty")
+        db.write_inference_cadence("/unrelated.npy", "inferred", tag="empty")
+        assert db.flush()
+
+        assert db.commit_inference_cadence([], tag="empty", npy_path=path)
+        assert db.query_inference_result(tag="empty") == []
+        rows = db.query_inference_cadences(tag="empty", include_superseded=True)
+        assert {row["npy_path"]: row["superseded"] for row in rows} == {
+            path: 1,
+            "/unrelated.npy": 0,
+        }
 
     def test_failed_cadence_transaction_preserves_previous_attempt(self, db):
         npy_path = "/a.npy"
@@ -1416,13 +1473,13 @@ class TestTrainingStatFiniteHandling:
         db._enqueue_row(good)
         db._enqueue_row(bad)
         db.write_training_stat("m", "last_stat", 4.0, 1, 1, tag="constraint")
-        assert db.flush(timeout=10) is False
+        assert db.flush(timeout=10, strict=True) is False
         assert sorted(row["stat_name"] for row in db.query_training_stat(tag="constraint")) == [
             "first_stat",
             "last_stat",
         ]
         assert "Rejected 1 of the buffered rows for training_stats" in caplog.text
-        assert db.flush(timeout=10) is True
+        assert db.flush(timeout=10, strict=True) is True
 
 
 class TestInjectionStatTimeSpan:
@@ -1773,6 +1830,15 @@ class TestBulkLane:
 
 class TestShutdownDrain:
     """#277 problem 4: stop() must drain both lanes instead of silently dropping the queue."""
+
+    def test_shutdown_deadline_drops_still_log_at_error(self, db, caplog):
+        db.write_training_stat("m", "s", 1.0, tag="deadline")
+        db.stop_drain_timeout = 0
+        db.stop()
+        drops = [r for r in caplog.records if "dropping 1 pending row(s)" in r.message]
+        assert len(drops) == 1
+        assert drops[0].levelname == "ERROR"
+        assert "shutdown drain deadline expired" in drops[0].message
 
     def test_stop_drains_foreground_backlog(self, db, monkeypatch):
         # Slow, small-batch writer: most rows are still queue-resident when stop() is called

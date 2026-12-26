@@ -1569,7 +1569,8 @@ class TestPlotFlushGates:
         pipeline.config = config
 
         class _DBStub:
-            def flush(self, timeout=None):
+            def flush(self, timeout=None, *, strict=False):
+                assert strict
                 return flush_ok
 
             def injection_backlog_rows(self, max_round=None):
@@ -1598,6 +1599,16 @@ class TestPlotFlushGates:
         pipeline = self._pipeline_with_db(flush_ok=False, backlog=0)
         with pytest.raises(RuntimeError, match="skipping injection"):
             pipeline.plot_injection_stats(round_number=1)
+
+    def test_posterior_collapse_skip_on_flush_failure(self):
+        pipeline = self._pipeline_with_db(flush_ok=False)
+        with pytest.raises(RuntimeError, match="skipping the posterior-collapse plot"):
+            pipeline.plot_posterior_collapse()
+
+    def test_latent_space_gif_skip_on_flush_failure(self, tmp_path):
+        pipeline = self._pipeline_with_db(flush_ok=False)
+        with pytest.raises(RuntimeError, match="skipping the latent space GIF"):
+            pipeline.plot_latent_space_gif(dir=str(tmp_path))
 
 
 class TestCheckPosteriorCollapse:
