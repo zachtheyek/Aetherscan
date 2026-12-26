@@ -87,7 +87,12 @@ _MOD = "aetherscan.dashboard_launcher"
     ],
 )
 def test_port_probe_binds_configured_address(address, family, sockaddr):
-    with mock.patch(f"{_MOD}.socket.socket") as make_socket:
+    # The resolver is mocked so the test does not depend on the host having that family.
+    entries = [(family, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", sockaddr)]
+    with (
+        mock.patch(f"{_MOD}.socket.getaddrinfo", return_value=entries),
+        mock.patch(f"{_MOD}.socket.socket") as make_socket,
+    ):
         assert _port_in_use(8501, address) is False
         assert make_socket.call_args.args[0] == family
         make_socket.return_value.__enter__.return_value.bind.assert_called_once_with(sockaddr)
@@ -103,7 +108,11 @@ def test_port_probe_reports_busy_ipv4_loopback():
 
 def test_port_probe_ipv6_socket_is_dual_stack_like_streamlit():
     """Streamlit's own binder turns IPV6_V6ONLY off; the probe must do the same."""
-    with mock.patch(f"{_MOD}.socket.socket") as make_socket:
+    entries = [(socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("::", 8501, 0, 0))]
+    with (
+        mock.patch(f"{_MOD}.socket.getaddrinfo", return_value=entries),
+        mock.patch(f"{_MOD}.socket.socket") as make_socket,
+    ):
         assert _port_in_use(8501, "::") is False
         make_socket.return_value.__enter__.return_value.setsockopt.assert_any_call(
             socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0
@@ -116,15 +125,17 @@ def test_port_probe_wildcard_ipv6_agrees_with_a_streamlit_style_bind():
     fails, so the probe must report the port busy."""
 
     def dual_stack_bind_fails(port: int) -> bool:
-        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as sock:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
-            try:
+        # Creating the socket and setting the option are inside the try as well: a host
+        # without IPv6, or one that rejects the option, skips instead of erroring.
+        try:
+            with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as sock:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
                 sock.bind(("::", port))
-            except OSError as exc:
-                if exc.errno == errno.EADDRINUSE:
-                    return True
-                pytest.skip(f"this host cannot bind the IPv6 wildcard address ({exc})")
+        except OSError as exc:
+            if exc.errno == errno.EADDRINUSE:
+                return True
+            pytest.skip(f"this host cannot bind the IPv6 wildcard address ({exc})")
         return False
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as held:

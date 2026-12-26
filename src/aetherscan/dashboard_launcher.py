@@ -71,7 +71,13 @@ def build_dashboard_command(
 
 
 def _port_in_use(port: int, address: str) -> bool:
-    """Report a busy port or the absence of any successful bind probe."""
+    """Report a busy port or the absence of any successful bind probe.
+
+    Best effort: another process can take the port between this probe and Streamlit's own
+    bind, so a False result is not a guarantee, and the caller only ever skips the launch
+    with a warning. The probe sets the socket options Streamlit's binder sets
+    (SO_REUSEADDR on, IPV6_V6ONLY off) so both see the same conflicts.
+    """
     try:
         entries = socket.getaddrinfo(
             address, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE
