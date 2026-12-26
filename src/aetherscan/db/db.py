@@ -29,6 +29,7 @@ from aetherscan.manager import register_db
 
 logger = logging.getLogger(__name__)
 
+_REQUEST_WAIT_WARNING_INTERVAL_S = 60.0
 _ROW_ERRORS = (
     sqlite3.IntegrityError,
     sqlite3.InterfaceError,
@@ -99,11 +100,18 @@ class _WriteRequest:
 
             if self.started_at is not None:
                 deadline = self.started_at + hard_timeout
+                warn_at = self.started_at + _REQUEST_WAIT_WARNING_INTERVAL_S
                 while self.state is _WriteState.STARTED:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
+                    now = time.monotonic()
+                    if now >= deadline:
                         break
-                    self.condition.wait(remaining)
+                    if now >= warn_at:
+                        elapsed = now - self.started_at
+                        logger.warning(
+                            f"Database {self.operation} still waiting on the writer after {elapsed:.2f}s"
+                        )
+                        warn_at = now + _REQUEST_WAIT_WARNING_INTERVAL_S
+                    self.condition.wait(min(deadline, warn_at) - time.monotonic())
                 if self.state is _WriteState.DONE and self.finished_at <= deadline:
                     return self.success
                 raise DatabaseCommitOutcomeUnknownError(
@@ -341,6 +349,8 @@ class Database:
         self._unreported_row_loss = 0
         self._drain_deadline = 0.0
         self._post_stop_dropped_rows = 0
+        self._unreported_shutdown_drops = 0
+        self._shutdown_total_reported = False
         self._system_resource_rejects = 0
         self._next_resource_reject_log = 0.0
         self._bulk_pending_by_round: dict[int, int] = {}
@@ -843,6 +853,8 @@ class Database:
                 return
             self.stop_event.clear()
             self.drain_event.clear()
+            self._post_stop_dropped_rows = 0
+            self._shutdown_total_reported = False
         # A stuck SQLite COMMIT must not prevent the process exiting after an unknown outcome.
         # Normal shutdown explicitly drains via the resource manager.
         self.writer_thread = threading.Thread(target=self._writer_loop, daemon=True)
@@ -855,26 +867,34 @@ class Database:
             self._drain_deadline = time.monotonic() + self.stop_drain_timeout
             self.drain_event.set()
             self._write_lock.notify_all()
-        if self.writer_thread is None or not self.writer_thread.is_alive():
-            return
-
-        while self.writer_thread.is_alive():
+        writer = self.writer_thread
+        while writer is not None and writer.is_alive():
             with self._write_lock:
                 if isinstance(self._write_failure, DatabaseCommitOutcomeUnknownError):
-                    return
+                    break
             remaining = self._drain_deadline - time.monotonic()
             if remaining <= 0:
                 with self._write_lock:
                     self._fail_writes_locked("shutdown drain deadline expired")
                 self.stop_event.set()
-                self.writer_thread.join(timeout=self.stop_writer_timeout)
-                if self.writer_thread.is_alive():
+                writer.join(timeout=self.stop_writer_timeout)
+                if writer.is_alive():
                     logger.error("Database writer still inside SQLite after shutdown deadline")
-                return
-            self.writer_thread.join(timeout=min(remaining, 5.0))
-            if self.writer_thread.is_alive():
+                break
+            writer.join(timeout=min(remaining, 5.0))
+            if writer.is_alive():
                 with self._write_lock:
                     logger.info(f"Draining database backlog: {self._pending_rows} pending row(s)")
+
+        if writer is not None and not writer.is_alive():
+            with self._write_lock:
+                if not self._shutdown_total_reported:
+                    self._shutdown_total_reported = True
+                    if self._post_stop_dropped_rows:
+                        logger.error(
+                            f"Database shutdown drop total: {self._post_stop_dropped_rows} "
+                            "row(s) at writer exit"
+                        )
 
     def _fail_writes_locked(self, reason: str, failure: DatabaseWriteError | None = None) -> None:
         if self._write_failure is None:
@@ -914,6 +934,7 @@ class Database:
             return False
         previous_count = self._post_stop_dropped_rows
         self._post_stop_dropped_rows += row_count
+        self._unreported_shutdown_drops += row_count
         if previous_count == 0 and row_count:
             logger.error(f"Dropped {row_count} row(s) received after database shutdown began")
         return True
@@ -978,7 +999,11 @@ class Database:
         if rejected:
             self._unreported_row_loss = 0
             logger.error(f"Database flush covered {rejected} rejected row(s)")
-        return bool(rejected)
+        dropped = self._unreported_shutdown_drops
+        if dropped:
+            self._unreported_shutdown_drops = 0
+            logger.error(f"Database flush covered {dropped} row(s) dropped during shutdown")
+        return bool(rejected or dropped)
 
     def _submit_write_command(
         self, operation: str, payload: tuple, timeout: float | None, row_count: int = 0

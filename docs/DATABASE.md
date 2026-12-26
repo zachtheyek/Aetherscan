@@ -95,22 +95,27 @@ still writes samples) and before the logger (see
 [`RUNTIME_SERVICES.md`](RUNTIME_SERVICES.md)). `stop()` drains both lanes and retries
 transient failures until the pending writes commit, the retry limit is reached, or the
 `db.stop_drain_timeout` deadline (600 s) expires. From the start of shutdown, late rows
-are dropped and counted. The first such drop logs an ERROR with the count, and late
-producers can return without raising. Shutdown can proceed after an unknown outcome even
+are dropped and counted. Late producers return without raising, and the first drop
+logs an ERROR. After joining the writer, `stop()` logs the total dropped through the
+drain once if any rows were dropped. Shutdown can proceed after an unknown outcome even
 if SQLite is still executing the request.
 
 ### Flush protocol
 
 Reads that require a foreground write barrier call `db.flush(timeout=...)`.
 `True` acknowledges the foreground writes queued before the request. `False` indicates
-row rejection, write failure, abandonment, or shutdown. Training plots that require a
-complete snapshot can skip the figure when the flush fails.
+row rejection, write failure, abandonment, or shutdown. The first flush covering
+previously unacknowledged shutdown drops logs their count and returns `False`,
+including after the writer has exited. Training plots that require a complete snapshot
+can skip the figure when the flush fails.
 
 Flush, supersede, and cadence commit requests start in `PENDING`. If the queue wait
 expires (default `db.flush_timeout`, 10 s), the pending request moves to `ABANDONED`,
 returns `False`, and executes no statements. The writer takes a pending request under
 its lock, moves it to `STARTED`, and records the result in `DONE`. The caller waits
 through statements and commit up to `db.request_hard_timeout_s` (3,600 s from start).
+The waiting caller logs a WARNING every 60 seconds for a started request, naming the
+operation and elapsed time since start. Time spent in the queue adds no warnings.
 SQLite lock contention still uses the connection's busy timeout. If the hard deadline
 expires, the caller raises `DatabaseCommitOutcomeUnknownError` and the pipeline exits
 nonzero. A supersede or cadence request can flush earlier buffered writes in a separate

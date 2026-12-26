@@ -92,6 +92,45 @@ class TestWriterThreadLifecycle:
         assert "1 row(s)" in errors[0]
         assert db.query_training_stat(tag="late") == []
         assert db.query_injection_stat(tag="late") == []
+        assert db.flush() is False
+        assert "Database flush covered 5 row(s) dropped during shutdown" in caplog.text
+        assert db.flush() is True
+        db.write_injection_stats_bulk(_bulk_rows(2), tag="late")
+        assert db.flush() is False
+        assert "Database flush covered 2 row(s) dropped during shutdown" in caplog.text
+        assert db.flush() is True
+
+    def test_stop_logs_drop_total_after_writer_exits_once(self, db, monkeypatch, caplog):
+        draining = Event()
+        release = Event()
+        real_flush = db._flush_buffer
+
+        def blocked_flush(*args, **kwargs):
+            draining.set()
+            assert release.wait(5)
+            return real_flush(*args, **kwargs)
+
+        monkeypatch.setattr(db, "_flush_buffer", blocked_flush)
+        db.write_training_stat("m", "s", 1.0, tag="before")
+        stopper = Thread(target=db.stop)
+        stopper.start()
+        try:
+            assert draining.wait(2)
+            db.write_training_stat("m", "s", 1.0, tag="late")
+            db.write_injection_stats_bulk(_bulk_rows(5), tag="late")
+            assert "shutdown drop total" not in caplog.text
+        finally:
+            release.set()
+            stopper.join(5)
+
+        assert not stopper.is_alive()
+        assert not db.writer_thread.is_alive()
+        db.stop()
+        errors = [r.message for r in caplog.records if r.levelname == "ERROR"]
+        assert errors.count("Dropped 1 row(s) received after database shutdown began") == 1
+        assert errors.count("Database shutdown drop total: 6 row(s) at writer exit") == 1
+        assert db.flush() is False
+        assert db.flush() is True
 
     def test_singleton_semantics(self, db):
         assert Database() is db
@@ -174,6 +213,7 @@ class TestFlushSentinel:
             assert resume.wait(timeout=10)
             return real_flush(*args, **kwargs)
 
+        monkeypatch.setattr("aetherscan.db.db._REQUEST_WAIT_WARNING_INTERVAL_S", 0.002)
         monkeypatch.setattr(db, "_flush_buffer", stalled_flush)
         db.write_buffer_max_size = 1
         db.write_training_stat("m", "first", 1.0, 1, 1, tag="timeout")
@@ -198,6 +238,9 @@ class TestFlushSentinel:
         assert len(db.query_training_stat(tag="timeout")) == 1
         assert db.query_inference_cadences(tag="timeout") == []
         assert any(r.levelname == "ERROR" and "timed out" in r.message for r in caplog.records)
+        assert not any(
+            r.levelname == "WARNING" and "still waiting" in r.message for r in caplog.records
+        )
 
     def test_background_rejections_are_reported_only_by_flush(self, db, monkeypatch, caplog):
         flushed = Event()
@@ -262,7 +305,7 @@ class TestFlushSentinel:
         assert [row["stat_name"] for row in db.query_training_stat(tag=tag)] == ["first"]
         assert db.flush(timeout=10) is True
 
-    def test_flush_waits_for_real_outcome_during_commit(self, db, monkeypatch):
+    def test_flush_waits_for_real_outcome_during_commit(self, db, monkeypatch, caplog):
         entered = Event()
         release = Event()
         finished = Event()
@@ -281,6 +324,7 @@ class TestFlushSentinel:
                 proxy.commit.side_effect = commit
                 yield proxy
 
+        monkeypatch.setattr("aetherscan.db.db._REQUEST_WAIT_WARNING_INTERVAL_S", 0.05)
         monkeypatch.setattr(db, "_get_connection", stalled_commit)
         db.write_training_stat("m", "first", 1.0, 1, 1, tag="commit_wait")
         outcomes = []
@@ -298,6 +342,13 @@ class TestFlushSentinel:
             release.set()
             thread.join(5)
         assert outcomes == [True]
+        warnings = [
+            r for r in caplog.records if r.levelname == "WARNING" and "still waiting" in r.message
+        ]
+        assert len(warnings) >= 2
+        assert all(r.thread == thread.ident and "Database flush" in r.message for r in warnings)
+        elapsed = [float(r.message.split()[-1][:-1]) for r in warnings]
+        assert elapsed == sorted(set(elapsed))
 
     def test_commit_wait_expiry_raises_distinct_unknown_outcome(self, db, monkeypatch):
         release = Event()

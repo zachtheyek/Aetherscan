@@ -3962,7 +3962,10 @@ class TrainingPipeline:
         logger.info("Flushing database before plotting...")
         if not self.db.flush():
             # #277: skip the figure when the writer cannot acknowledge a complete result set.
-            raise RuntimeError("Database flush failed for the beta-VAE loss curves plot")
+            raise RuntimeError(
+                "Database flush failed with training stats possibly unwritten - skipping the "
+                "beta-VAE loss curves plot"
+            )
         logger.info("Database flushed")
 
         # NOTE: how to handle retries under current implementation?
@@ -4147,7 +4150,10 @@ class TrainingPipeline:
         logger.info("Flushing database before plotting...")
         if not self.db.flush():
             # #277: same skip-don't-render-partial contract as plot_beta_vae_loss_curves
-            raise RuntimeError("Database flush failed for the training stability plot")
+            raise RuntimeError(
+                "Database flush failed with training stats possibly unwritten - skipping the "
+                "training stability plot"
+            )
         logger.info("Database flushed")
 
         # Query training stats from database
@@ -4468,7 +4474,10 @@ class TrainingPipeline:
 
         logger.info("Flushing database before plotting...")
         if not self.db.flush():
-            raise RuntimeError("Database flush failed for the posterior-collapse plot")
+            raise RuntimeError(
+                "Database flush failed with training stats possibly unwritten - skipping the "
+                "posterior-collapse plot"
+            )
         logger.info("Database flushed")
 
         latent_dim = self.config.beta_vae.latent_dim
@@ -4602,7 +4611,9 @@ class TrainingPipeline:
         # Flush the foreground lane too (covers direct write_injection_stat callers)
         logger.info("Flushing database before plotting...")
         if not self.db.flush():
-            raise RuntimeError("Database flush failed for the injection plots")
+            raise RuntimeError(
+                "Database flush failed with writes possibly unwritten - skipping injection plots"
+            )
         logger.info("Database flushed")
 
         # Tighten the timestamp window to the queried rounds' actual row span:
