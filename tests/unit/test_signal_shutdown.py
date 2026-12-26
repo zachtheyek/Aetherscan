@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import dis
 import faulthandler
 import io
 import logging
@@ -17,7 +18,7 @@ import sys
 import threading
 import time
 import weakref
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, wait
 from functools import partial
 from logging.handlers import QueueListener
 from multiprocessing.shared_memory import SharedMemory
@@ -32,6 +33,7 @@ from aetherscan.dashboard_launcher import _terminate
 from aetherscan.db import init_db
 from aetherscan.logger.logger import ShutdownSafeQueueHandler
 from aetherscan.manager import init_manager
+from aetherscan.manager import manager as manager_module
 from aetherscan.manager.manager import (
     ShutdownRequested,
     block_shutdown_retry_for_children,
@@ -41,6 +43,218 @@ from aetherscan.manager.manager import (
 from aetherscan.round_data import RoundDataProducer
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="requires POSIX signals")
+
+_PARKED_WAITS = {
+    "park-futures": 1.5,
+    "park-round": 1.5,
+    "park-event": 1.5,
+    "park-pool": 2.5,
+    "park-join": 2.5,
+    "park-queue": 2.5,
+    "park-process-queue": 2.5,
+    "park-reacquire": 2.5,
+    "park-reacquire-rlock": 2.5,
+    "park-start": 2.5,
+}
+
+
+def _ready_at_native_call(code, operation):
+    def ready(frame, event, arg):
+        if frame.f_code is code and event == "c_call" and arg.__name__ == operation:
+            if code is threading.Condition.wait.__code__ and "saved_state" not in frame.f_locals:
+                return  # Wait for the blocking acquire, after releasing the caller lock.
+            sys.setprofile(None)
+            os.write(1, b"ready\n")
+
+    sys.setprofile(ready)
+
+
+def _park_main_thread(mode, manager, tmp_path):
+    if mode in {"park-futures", "park-round"}:
+        init_db().write_training_stat("vae", "loss", 0.5)
+    if mode == "park-process-queue":
+        # Connection._recv uses a native read with the queue's receive lock held.
+        from multiprocessing.connection import Connection  # noqa: PLC0415
+
+        inbox = multiprocessing.Queue()
+        _ready_at_native_call(Connection._recv.__code__, "read")
+        inbox.get()
+        return
+    if mode == "park-join":
+        thread = threading.Thread(target=time.sleep, args=(120,), daemon=True)
+        thread.start()
+        _ready_at_native_call(threading.Thread._wait_for_tstate_lock.__code__, "acquire")
+        thread.join()
+        return
+    if mode == "park-start":
+        _ready_at_native_call(threading.Condition.wait.__code__, "acquire")
+        threading._start_new_thread = lambda *_: None
+        threading.Thread(target=int).start()
+        return
+    if mode == "park-pool":
+        result = _start_pool(manager, tmp_path, mode)
+    if mode in {"park-reacquire", "park-reacquire-rlock"}:
+        condition = threading.Event()._cond if mode == "park-reacquire" else threading.Condition()
+        holder_done = threading.Event()
+
+        def hold_mutex():
+            with condition:
+                time.sleep(1.5)
+            holder_done.set()
+            os.write(1, b"owner released lock\n")
+
+        with condition:
+            holder = threading.Thread(target=hold_mutex, daemon=True)
+            holder.start()
+            if mode == "park-reacquire":
+                _ready_at_native_call(threading.Condition._acquire_restore.__code__, "acquire")
+            else:
+                _ready_at_native_call(threading.Condition.wait.__code__, "_acquire_restore")
+            condition.wait(0.1)
+        assert holder_done.wait(0.25), "lock owner failed to release its condition"
+        holder.join()
+        _wait_forever()
+
+    _ready_at_native_call(threading.Condition.wait.__code__, "acquire")
+    if mode == "park-futures":
+        in_flight = {Future(): i for i in range(4)}
+        while in_flight:
+            done, _ = wait(in_flight, timeout=0.1, return_when=FIRST_COMPLETED)
+            if not done:
+                continue
+    elif mode == "park-round":
+        producer = SimpleNamespace(
+            _condition=threading.Condition(), _results={}, _drainer_done=False
+        )
+        RoundDataProducer.await_round(producer, 0)
+    elif mode == "park-event":
+        event = threading.Event()
+        while not event.wait(0.1):
+            pass
+    elif mode == "park-pool":
+        result.get()
+    elif mode == "park-queue":
+        queue.Queue().get()
+
+
+def _slow_pool_initializer(pid_path):
+    _restore_worker_sigterm()
+    _pool_worker(pid_path)
+
+
+def _signal_at_opcode(manager, action, code, offset, *, elapsed=2):
+    """Deliver a real retry at a chosen opcode, forwarding the tracee's frame."""
+    manager._signal_exit_status = 143
+    manager._signal_received_at = time.monotonic() - elapsed
+    retry = signal.getsignal(signal.SIGUSR2)
+    seen = False
+
+    def forward(signum, frame):
+        # The trace callback is the interrupted frame during this test. Give
+        # the handler the library frame it would see without instrumentation.
+        retry(signum, frame.f_back)
+
+    def interrupt(frame, event, arg):
+        nonlocal seen
+        if frame.f_code is code:
+            frame.f_trace_opcodes = True
+            if event == "opcode" and frame.f_lasti == offset:
+                sys.settrace(None)
+                seen = True
+                signal.raise_signal(signal.SIGUSR2)
+        return interrupt
+
+    signal.signal(signal.SIGUSR2, forward)
+    harness_frame = sys._getframe()
+    # CPython 3.12 enables opcode tracing only if a frame requests it before settrace.
+    harness_frame.f_trace_opcodes = True
+    try:
+        sys.settrace(interrupt)
+        action()
+    except ShutdownRequested as error:
+        raise AssertionError(
+            f"raised during {code.co_qualname if hasattr(code, 'co_qualname') else code.co_name} handoff"
+        ) from error
+    finally:
+        sys.settrace(None)
+        harness_frame.f_trace_opcodes = False
+        signal.signal(signal.SIGUSR2, retry)
+        manager._signal_exit_status = None
+    assert seen, f"did not exercise {code.co_name}"
+
+
+def _after_call(code, method):
+    instructions = iter(dis.get_instructions(code))
+    next(op for op in instructions if op.argval == method)
+    next(op for op in instructions if op.opname.startswith("CALL"))
+    return next(instructions).offset
+
+
+def _exercise_leaf_handoff(manager, mode, tmp_path):
+    condition = threading.Condition(threading.Lock())
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    log = logging.getLogger("test-handoff")
+    log.setLevel(logging.INFO)
+    record = logging.LogRecord(log.name, logging.INFO, __file__, 1, "record", (), None)
+
+    def wait_with_lock():
+        with condition:
+            condition.wait(0)
+
+    def use_mask():
+        with block_shutdown_retry_for_children():
+            pass
+
+    def start_thread():
+        worker = threading.Thread(target=int)
+        worker.start()
+        worker.join()
+
+    cases = {
+        "cond-enter": (threading.Condition.__enter__, "__enter__", wait_with_lock),
+        "cond-exit": (threading.Condition.__exit__, None, wait_with_lock),
+        "cond-release": (threading.Condition._release_save, "release", wait_with_lock),
+        "cond-restore": (threading.Condition._acquire_restore, None, wait_with_lock),
+        "cond-owned": (threading.Condition._is_owned, "acquire", condition._is_owned),
+        "handler-acquire": (logging.Handler.acquire, "acquire", lambda: handler.handle(record)),
+        "handler-release": (logging.Handler.release, None, lambda: handler.handle(record)),
+        "handler-handle": (logging.Handler.handle, "acquire", lambda: handler.handle(record)),
+        "stream-flush": (logging.StreamHandler.flush, "acquire", handler.flush),
+        "stream-set": (
+            logging.StreamHandler.setStream,
+            "acquire",
+            lambda: handler.setStream(io.StringIO()),
+        ),
+        "file-close": (
+            logging.FileHandler.close,
+            "acquire",
+            lambda: logging.FileHandler(tmp_path / "handoff.log").close(),
+        ),
+        "is-enabled": (
+            logging.Logger.isEnabledFor,
+            "_acquireLock",
+            lambda: log.isEnabledFor(logging.INFO),
+        ),
+        "logging-acquire": (
+            logging._acquireLock,
+            "acquire",
+            lambda: log.isEnabledFor(logging.INFO),
+        ),
+        "logging-release": (logging._releaseLock, None, lambda: log.isEnabledFor(logging.INFO)),
+        "thread-start": (threading.Event.wait, None, start_thread),
+        "child-mask": (block_shutdown_retry_for_children.__wrapped__, "pthread_sigmask", use_mask),
+    }
+    function, method, action = cases[mode]
+    code = function.__code__
+    offset = (
+        _after_call(code, method)
+        if method is not None
+        else next(op.offset for op in dis.get_instructions(code) if op.opname != "RESUME")
+    )
+    _signal_at_opcode(
+        manager, action, code, offset, elapsed=0.2 if mode in {"thread-start", "child-mask"} else 2
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -191,6 +405,12 @@ def _exercise_worker_bootstrap(manager, method):
 
 
 def _exercise_shutdown(manager, mode, signum, tmp_path):
+    if mode in _PARKED_WAITS:
+        _park_main_thread(mode, manager, tmp_path)
+        raise AssertionError("parked wait returned without shutdown")
+    if mode.startswith("handoff-"):
+        _exercise_leaf_handoff(manager, mode.removeprefix("handoff-"), tmp_path)
+        return
     if mode.startswith("worker-"):
         _exercise_worker_bootstrap(manager, mode.removeprefix("worker-"))
         return
@@ -253,6 +473,81 @@ def _exercise_shutdown(manager, mode, signum, tmp_path):
         with condition:
             pass
         _wait_forever()
+    elif mode in {"after-condition-release", "after-saved-state"}:
+        condition = threading.Condition(threading.Lock())
+        code = threading.Condition.wait.__code__
+        instructions = list(dis.get_instructions(code))
+        save = next(i for i, op in enumerate(instructions) if op.argval == "saved_state")
+        offset = instructions[save + (mode == "after-saved-state")].offset
+
+        def wait_with_lock():
+            with condition:
+                condition.wait(0.1)
+
+        _signal_at_opcode(manager, wait_with_lock, code, offset)
+        if mode == "after-saved-state":
+            # The native RLock restore shares the wait frame. On systems where
+            # its acquire defers OS signals itself, inject at the call boundary.
+            condition = threading.Condition()
+            restore = next(
+                i for i, op in enumerate(instructions) if op.argval == "_acquire_restore"
+            )
+            call = next(op.offset for op in instructions[restore:] if op.opname.startswith("CALL"))
+            _signal_at_opcode(manager, wait_with_lock, code, call)
+        os.write(1, b"release handoff deferred\n")
+        signal.raise_signal(signum)
+    elif mode == "pool-registration":
+        from aetherscan.manager import manager as manager_module  # noqa: PLC0415
+
+        pid_path = tmp_path / "worker.pid"
+        original = manager_module.ManagedPool
+
+        def before_registration(*args, **kwargs):
+            deadline = time.monotonic() + 5
+            while not pid_path.exists():
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            os.write(1, b"ready\n")
+            time.sleep(120)
+            return original(*args, **kwargs)
+
+        manager_module.ManagedPool = before_registration
+        manager.create_pool(1, initializer=_slow_pool_initializer, initargs=(pid_path,))
+    elif mode == "unhandled-retry":
+        sends = []
+        signal.pthread_kill = lambda *_: sends.append(time.monotonic())
+
+        def request_at_handoff(frame, event, arg):
+            if frame.f_code is threading.Condition.__enter__.__code__ and event == "return":
+                sys.setprofile(None)
+                signal.raise_signal(signum)
+
+        condition = threading.Condition()
+        sys.setprofile(request_at_handoff)
+        with condition:
+            time.sleep(3)
+        os.write(1, repr(sends).encode())
+        raise ShutdownRequested(128 + signum)
+    elif mode == "replaced-shutdown":
+
+        @contextlib.contextmanager
+        def fail_during_unwind():
+            try:
+                yield
+            finally:
+                raise RuntimeError("replacement error")
+
+        original_cleanup = manager.cleanup_all
+
+        def cleanup():
+            assert threading.current_thread() is threading.main_thread()
+            assert manager._cleanup_window is not None
+            os.write(1, b"main-thread cleanup\n")
+            original_cleanup()
+
+        manager.cleanup_all = cleanup
+        with fail_during_unwind():
+            signal.raise_signal(signum)
     elif mode == "weakref":
 
         class Referent:
@@ -292,6 +587,7 @@ def _exercise_shutdown(manager, mode, signum, tmp_path):
         try:
             signal.raise_signal(signum)
         finally:
+            os.write(1, b"producer shutdown started\n")
             RoundDataProducer.shutdown(producer)
             assert producer._process is None and not pidfile.exists()
             os.write(1, b"producer shutdown finished\n")
@@ -313,23 +609,23 @@ def _exercise_shutdown(manager, mode, signum, tmp_path):
         manager._cleanup_resources = block_cleanup
         signal.raise_signal(signum)
     elif mode == "second-deferred":
-        condition = threading.Condition()
+        condition = threading.Condition(threading.Lock())
         retry_handler = signal.getsignal(signal.SIGUSR2)
 
         def observe_retry(number, frame):
             retry_handler(number, frame)
             os.write(1, b"internal retry deferred\n")
 
-        def defer_first_signal(frame, event, arg):
-            if event == "return" and frame.f_code is threading.Condition.__enter__.__code__:
-                sys.setprofile(None)
-                signal.raise_signal(signum)
-                _wait_forever()
+        def request_while_contended():
+            with condition:
+                time.sleep(0.3)  # The main thread timed out and is now reacquiring.
+                os.kill(os.getpid(), signum)
+                time.sleep(120)
 
         signal.signal(signal.SIGUSR2, observe_retry)
-        sys.setprofile(defer_first_signal)
         with condition:
-            pass
+            threading.Thread(target=request_while_contended, daemon=True).start()
+            condition.wait(0.1)
     elif mode == "idle-usr2":
         os.write(1, b"ready\n")
         deadline = time.monotonic() + 10
@@ -519,7 +815,14 @@ def _run(mode, signum, tmp_path, *, signal_delay=0, timeout=20):
         signaled_at = None
         try:
             prefix = ""
-            if mode in {"log-loop", "second", "second-deferred", "idle-usr2"}:
+            if mode in {
+                *_PARKED_WAITS,
+                "pool-registration",
+                "log-loop",
+                "second",
+                "second-deferred",
+                "idle-usr2",
+            }:
                 assert select.select([proc.stdout], [], [], 15)[0], "child did not become ready"
                 prefix = proc.stdout.readline()
                 expected = {
@@ -534,7 +837,7 @@ def _run(mode, signum, tmp_path, *, signal_delay=0, timeout=20):
                     proc.send_signal(signal.SIGUSR2)
                     (tmp_path / "usr2-sent").touch()
                 else:
-                    proc.send_signal(signal.SIGTERM)
+                    os.kill(proc.pid, signal.SIGTERM)
             elif mode == "energy":
                 deadline = time.monotonic() + 15
                 while not (tmp_path / "worker.pid").exists():
@@ -544,6 +847,11 @@ def _run(mode, signum, tmp_path, *, signal_delay=0, timeout=20):
                 signaled_at = time.monotonic()
                 proc.send_signal(signal.SIGTERM)
             stdout, stderr = proc.communicate(timeout=timeout)
+            if mode in _PARKED_WAITS:
+                elapsed = time.monotonic() - signaled_at
+                assert elapsed < _PARKED_WAITS[mode], stderr
+                if mode == "park-start":
+                    assert elapsed > 0.7, "thread startup protection was skipped"
             if mode in {"energy", "second", "second-deferred"}:
                 assert time.monotonic() - signaled_at < 8, stderr
             for path in tmp_path.glob("*.pid"):
@@ -607,6 +915,73 @@ def test_signal_defers_until_queue_condition_handoff_finishes(tmp_path):
     _assert_db_row(tmp_path)
 
 
+@pytest.mark.parametrize("mode", _PARKED_WAITS)
+def test_external_signal_while_parked(mode, tmp_path):
+    status, stdout, stderr = _run(mode, signal.SIGTERM, tmp_path, signal_delay=0.03, timeout=4)
+    _assert_graceful(status, stderr, signal.SIGTERM)
+    if mode in {"park-futures", "park-round"}:
+        _assert_db_row(tmp_path)
+    if mode in {"park-reacquire", "park-reacquire-rlock"}:
+        assert stdout == "ready\nowner released lock\n"
+        assert "RuntimeError" not in stderr
+
+
+@pytest.mark.parametrize("mode", ["after-condition-release", "after-saved-state"])
+def test_signal_defers_in_exact_condition_release_window(mode, tmp_path):
+    status, stdout, stderr = _run(mode, signal.SIGTERM, tmp_path, timeout=4)
+    _assert_graceful(status, stderr, signal.SIGTERM)
+    assert stdout == "release handoff deferred\n"
+    assert "RuntimeError" not in stderr
+
+
+@pytest.mark.parametrize(
+    "handoff",
+    [
+        "cond-enter",
+        "cond-exit",
+        "cond-release",
+        "cond-restore",
+        "cond-owned",
+        "handler-acquire",
+        "handler-release",
+        "handler-handle",
+        "stream-flush",
+        "stream-set",
+        "file-close",
+        "is-enabled",
+        "logging-acquire",
+        "logging-release",
+        "thread-start",
+        "child-mask",
+    ],
+)
+def test_signal_does_not_unwind_protected_handoff(handoff, tmp_path):
+    status, _, stderr = _run(f"handoff-{handoff}", signal.SIGTERM, tmp_path, timeout=4)
+    assert status == 0, stderr
+
+
+def test_unacknowledged_retry_is_rate_limited(tmp_path):
+    status, stdout, stderr = _run("unhandled-retry", signal.SIGTERM, tmp_path, timeout=6)
+    _assert_graceful(status, stderr, signal.SIGTERM)
+    sends = [float(value) for value in stdout.strip("[]").split(", ")]
+    assert 2 <= len(sends) <= 3
+    assert all(second - first >= 1 for first, second in zip(sends, sends[1:], strict=False))
+
+
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
+def test_replaced_shutdown_is_logged_and_keeps_signal_status(signum, tmp_path):
+    status, stdout, stderr = _run("replaced-shutdown", signum, tmp_path)
+    _assert_graceful(status, stderr, signum)
+    assert stdout == "main-thread cleanup\n"
+    assert stderr.count("Error while unwinding shutdown") == 1
+    assert stderr.count("RuntimeError: replacement error") == 1
+
+
+def test_signal_between_pool_creation_and_registration_reaps_worker(tmp_path):
+    status, _, stderr = _run("pool-registration", signal.SIGTERM, tmp_path, timeout=5)
+    _assert_graceful(status, stderr, signal.SIGTERM)
+
+
 @pytest.mark.parametrize("attempt", range(20))
 def test_external_sigterm_during_queue_logging(tmp_path, attempt):
     status, _, stderr = _run(
@@ -643,10 +1018,10 @@ def test_signal_redelivery_does_not_leak_stdlib_locks_or_stall(mode, tmp_path):
     assert stdout == f"{expected} deliveries, zero leaked locks\n"
 
 
-def test_redelivery_waits_for_slow_producer_shutdown_during_unwind(tmp_path):
+def test_redelivery_interrupts_slow_producer_join_during_unwind(tmp_path):
     status, stdout, stderr = _run("slow-unwind", signal.SIGTERM, tmp_path)
     _assert_graceful(status, stderr, signal.SIGTERM)
-    assert stdout == "producer shutdown finished\n"
+    assert stdout == "producer shutdown started\n"
     _assert_db_row(tmp_path)
 
 
@@ -750,3 +1125,16 @@ if __name__ == "__main__":
             stop_dumping.set()
             diagnostic.join()
             faulthandler.disable()
+
+
+def test_condition_wait_windows_exist_on_this_interpreter():
+    # One window after the lock is released and one per restoring finally block.
+    windows = manager_module._condition_wait_handoffs()
+    assert len(windows) >= 2
+    assert all(len(window) > 0 for window in windows)
+
+
+def test_unknown_condition_wait_bytecode_degrades_to_no_windows(monkeypatch):
+    # A new interpreter must not break the import; the windows are simply absent.
+    monkeypatch.setattr(manager_module.dis, "get_instructions", lambda code: iter(()))
+    assert manager_module._condition_wait_handoffs() == ()

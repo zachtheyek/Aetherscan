@@ -136,18 +136,25 @@ and SIGUSR2 in both commands (#463):
   watchdog without logging. From the interrupted main-thread frame it decides
   whether to raise `ShutdownRequested`. For the first 100 ms it defers in
   `logging`, `threading`, `queue`, `concurrent.futures`, and `multiprocessing`
-  code. Specific lock handoffs and active thread starts and joins stay protected
-  after that window. The main thread unwinds to the command boundary, acknowledges
-  the request, and runs the usual cleanup once.
+  code. With Python signal delivery running normally, acknowledgement takes about
+  0.1 seconds in ordinary code and timed waits, and about a second when blocked in a
+  call protected anywhere on the stack. An innermost lock handoff stays protected
+  until it returns. If reacquiring the condition lock is contended, that can take as
+  long as the other thread holds it, up to the acknowledgement deadline. The main
+  thread unwinds to the command boundary, acknowledges the request, and runs the usual
+  cleanup once. An exception that replaces the shutdown during unwind is logged once
+  after acknowledgement, and the process still exits with the original signal status.
 - **SIGUSR2**. The watchdog sends this internal signal directly to the main thread
-  using `pthread_kill` until it acknowledges shutdown. A deferred delivery is retried
-  after about 20 ms. If a weakref callback or finalizer discards the exception after
-  the handler raises it, the watchdog retries after about a second. The same frame
+  using `pthread_kill` until it acknowledges shutdown. A delivery the handler deferred
+  is retried after about 20 ms. While a delivery remains unhandled, or if a weakref
+  callback or finalizer discards the exception, the interval is about a second. The same frame
   checks apply to the first signal and each retry. While the handler is installed,
   an external SIGUSR2 outside a pending shutdown has no effect and does not terminate
   the process. Retries after acknowledgement also have no effect.
   Cleanup drains the DB and logger and flushes stdout and stderr before
   `os._exit(128 + signum)` using the original request (130 for SIGINT, 143 for SIGTERM).
+  It also sweeps surviving children, including a pool worker started before the pool
+  was registered. The multiprocessing resource tracker is spared.
 - **Deadlines**. `manager.signal_ack_timeout` defaults to 30 seconds from handler entry.
   `manager.signal_cleanup_timeout` starts at acknowledgement. Its default (`None`) uses
   `2 × manager.pool_terminate_timeout × (tracked pools + tracked processes)`, plus
@@ -172,6 +179,29 @@ and SIGUSR2 in both commands (#463):
   then each wait for the full configured timeout (20 seconds total observed with the
   10-second default), followed by a clean exit. A signal during a plot stage can wait on
   running plot tasks while the executor unwinds and reach the forced path (#494).
+
+The table lists protections after the initial 100 ms. The handoff test cases are in
+`tests/unit/test_signal_shutdown.py`.
+
+| Frame | Scope | Hazard | Regression |
+| --- | --- | --- | --- |
+| `Condition.__enter__` | Innermost until return | The lock can be acquired before the caller installs its `with` cleanup. | `cond-enter` |
+| `Condition.__exit__` | Innermost until return | An exception before release leaves the caller's lock held. | `cond-exit` |
+| `Condition._release_save` | Innermost until return | The lock can be released before the caller has arranged to restore it. | `cond-release` |
+| `Condition._acquire_restore` | Innermost until return | Unwinding while reacquiring a plain lock can release the other thread's lock. | `cond-restore`, `park-reacquire` |
+| `Condition._is_owned` | Innermost until return | The ownership check on a plain lock can temporarily acquire it. | `cond-owned` |
+| `Condition.wait` release and restore bytecode | Innermost during those instructions | After release and before the `try`, or during restore in `finally`, the caller cannot unwind safely. The native RLock helpers also use this frame. The actual waiter acquire inside the `try` is interruptible. | `after-condition-release`, `after-saved-state`, parked waits |
+| `Handler.acquire` | Innermost until return | The handler lock can be acquired before the caller installs its `finally`. | `handler-acquire` |
+| `Handler.release` | Innermost until return | Interrupting the release can leave a held handler lock. | `handler-release` |
+| `Handler.handle` | Innermost until return | The handler acquires its lock before entering `try`. | `handler-handle` |
+| `StreamHandler.flush` | Innermost until return | The stream handler acquires its lock before entering `try`. | `stream-flush` |
+| `StreamHandler.setStream` | Innermost until return | Changing the stream acquires the handler lock before entering `try`. | `stream-set` |
+| `FileHandler.close` | Innermost until return | Closing the file acquires the handler lock before entering `try`. | `file-close` |
+| `Logger.isEnabledFor` | Innermost until return | A cache miss acquires the logging module lock before entering `try`. | `is-enabled` |
+| `logging._acquireLock` | Innermost until return | The module lock can be acquired before the caller installs its `finally`. | `logging-acquire` |
+| `logging._releaseLock` | Innermost until return | Interrupting the release can leave the module lock held. | `logging-release` |
+| `Thread.start` | Anywhere on the stack for up to one second | Startup can be interrupted after adding a thread to `_limbo` or before it finishes registering itself. | `thread-start`, `park-start` |
+| `block_shutdown_retry_for_children` | Anywhere on the stack for up to one second | The mask can change before the restoration `finally` is installed, leaving retries blocked in the parent. | `child-mask` |
 
 ### Cleanup order
 

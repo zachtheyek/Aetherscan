@@ -683,6 +683,38 @@ def stubbed_streaming(tmp_path, initialized_runtime, monkeypatch):
 
 
 class TestShutdown:
+    @pytest.mark.parametrize("command", ["train", "inference"])
+    def test_pending_shutdown_bypasses_retry_after_replaced_error(self, command, monkeypatch):
+        manager = init_manager()
+        config = get_config()
+        settings = config.training if command == "train" else config.inference
+        settings.max_retries = 3
+        config.data.inference_files = ["unused.csv"]
+        error = RuntimeError("unwind failed")
+        attempts = []
+
+        def fail_attempt(*args, **kwargs):
+            attempts.append(command)
+            manager._signal_exit_status = 143
+            raise error
+
+        monkeypatch.setattr(main, "setup_gpu_strategy", object)
+        monkeypatch.setattr(
+            main,
+            "DataPreprocessor",
+            lambda: types.SimpleNamespace(load_train_data=lambda: np.zeros(1)),
+        )
+        monkeypatch.setattr(main, "run_training_pipeline", fail_attempt)
+        monkeypatch.setattr(main, "_run_streaming_csv_inference", fail_attempt)
+        monkeypatch.setattr(
+            main, "time", types.SimpleNamespace(sleep=lambda _: pytest.fail("retry slept"))
+        )
+        with pytest.raises(main.ShutdownRequested) as caught:
+            getattr(main, f"{command}_command")()
+        assert caught.value.args == (143,)
+        assert caught.value.__cause__ is error
+        assert attempts == [command]
+
     def test_main_dispatch_unwinds_to_manager_cleanup(self, monkeypatch):
         manager = init_manager()
         events = []

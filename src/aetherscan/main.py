@@ -54,6 +54,7 @@ from aetherscan.manager.manager import (
     ShutdownRequested,
     block_shutdown_retry_for_children,
     pipeline_shutdown,
+    raise_if_shutdown_requested,
 )
 from aetherscan.monitor import init_monitor
 from aetherscan.preprocessing import (
@@ -470,6 +471,7 @@ def train_command():
 
     for attempt in range(max_retries):
         try:
+            raise_if_shutdown_requested()
             logger.info(f"Training attempt: {attempt + 1}/{max_retries}")
 
             # Reinitialize the training pipeline on each attempt so no corrupted state is
@@ -492,6 +494,7 @@ def train_command():
             sys.exit(1)
 
         except Exception as e:
+            raise_if_shutdown_requested(e)
             logger.error(f"Training attempt {attempt + 1} failed with error: {e}")
 
             if attempt < max_retries - 1:
@@ -502,6 +505,7 @@ def train_command():
 
                 # Collect garbage
                 gc.collect()
+                raise_if_shutdown_requested(e)
                 time.sleep(retry_delay)
 
             else:
@@ -1202,16 +1206,18 @@ def _run_streaming_csv_inference(
                         f"{results['n_candidates']} candidate(s)"
                     )
                     del results
-            except Exception:
+            except Exception as error:
                 # Before an ordinary retry, finish this attempt's work on the still-live
                 # pool. Interrupts bypass this wait and go straight to pool teardown.
+                raise_if_shutdown_requested(error)
                 while in_flight:
                     done, _ = wait(in_flight, timeout=0.1)
                     for future in done:
                         del in_flight[future]
                 raise
         finally:
-            if not isinstance(sys.exc_info()[1], ShutdownRequested):
+            if not isinstance(error := sys.exc_info()[1], ShutdownRequested):
+                raise_if_shutdown_requested(error)
                 preprocessor.stop_energy_detection_pool()
                 # Release TF dataset/iterator state after the loaded models are done.
                 tf.keras.backend.clear_session()
@@ -1486,6 +1492,7 @@ def inference_command():
 
     for attempt in range(max_retries):
         try:
+            raise_if_shutdown_requested()
             logger.info(f"Inference attempt: {attempt + 1}/{max_retries}")
 
             if config.data.inference_files is not None:
@@ -1515,15 +1522,18 @@ def inference_command():
             raise
 
         except (NonRetryableInferenceError, DatabaseWriteError) as e:
+            raise_if_shutdown_requested(e)
             # No work remains, or a database failure makes further attempts unsafe.
             logger.error(f"Inference failed permanently: {e}")
             sys.exit(1)
 
         except (PermanentCadenceInferenceError, InvalidInferenceDataError) as e:
+            raise_if_shutdown_requested(e)
             final_error = _inference_failure_reason(e)
             break
 
         except Exception as e:
+            raise_if_shutdown_requested(e)
             if permanent_failures and not isinstance(e, InferencePassError):
                 e = InferencePassError(
                     permanent_failures, {"Inference pass": _inference_failure_reason(e)}
@@ -1538,6 +1548,7 @@ def inference_command():
                 break
             logger.info(f"Retrying in {retry_delay} seconds...")
             gc.collect()
+            raise_if_shutdown_requested(e)
             time.sleep(retry_delay)
     else:
         final_error = "No inference attempts were configured"
