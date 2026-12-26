@@ -256,6 +256,10 @@ plus a PNG gallery.
 - **Configure the launcher.** Both subcommands accept `--dashboard` / `--no-dashboard`,
   `--dashboard-port`, and `--dashboard-address`. A non-loopback bind exposes an unauthenticated
   dashboard and triggers a warning.
+- **Bind address precedence.** The pipeline and the console script always pass the bind address
+  on Streamlit's command line, which takes precedence over `STREAMLIT_SERVER_ADDRESS` and
+  `.streamlit/config.toml`. Use `--dashboard-address` for the pipeline or `--server.address`
+  for `aetherscan-dashboard` to change the bind address.
 - **Fully guarded.** A missing `streamlit` (it lives in the optional `dashboard` extra) or any
   spawn failure only warns and never aborts the run — the dashboard is optional observability.
   Teardown is registered via `atexit` and the `SIGTERM`/`SIGINT` handlers so the server is
@@ -268,6 +272,8 @@ plus a PNG gallery.
   `PYTHONPATH=src python -m aetherscan.dashboard_cli <args>`. Either way it re-execs
   `python -m streamlit run <packaged dashboard.py> --server.address 127.0.0.1 -- <args>`
   by default. Streamlit owns the process so `st.*` calls run inside its `ScriptRunContext`.
+  Running `python -m aetherscan.dashboard` directly calls `st.*` outside a `ScriptRunContext`
+  and renders nothing.
   To override the bind, pass `--server.address <address>` or
   `--server.address=<address>` before the optional `--`. The shim forwards dashboard arguments
   (`--db-path` / `--tag` / `--plots-dir` / `--refresh`) to the dashboard script. For other

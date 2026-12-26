@@ -508,19 +508,21 @@ If you use Aetherscan in your research, please cite it via the repository's `CIT
 # Environment-specific config fields stripped before config.json is published to the PUBLIC Hub
 # repo (HFSEC-1): whole sections that are pure host layout, and per-field absolute paths / real
 # observation filenames. None are reproducible off-host, and they would otherwise disclose the
-# operator's username, directory layout, and dataset file names on huggingface.co.
+# operator's username, directory layout, and dataset file names on huggingface.co. The dashboard
+# bind address is stripped for the same reason (#465): it names a host interface.
 _UPLOAD_REDACT_SECTIONS = ("paths",)
 _UPLOAD_REDACT_FIELDS = {
     "data": ("train_files", "test_files", "inference_files"),
     "inference": ("encoder_path", "rf_path", "config_path", "preprocess_output_dir"),
     "checkpoint": ("load_dir",),
+    "monitor": ("dashboard_address",),
 }
 
 
 def _sanitize_config_for_upload(config_dict: dict) -> dict:
     """Return a copy of the run config with host-specific fields (absolute paths, real dataset
-    filenames) stripped, so the config.json published to the public Hub repo carries only
-    reproducibility-relevant hyperparameters. See HFSEC-1."""
+    filenames, the dashboard bind address) stripped, so the config.json published to the public
+    Hub repo carries only reproducibility-relevant hyperparameters. See HFSEC-1."""
     sanitized = copy.deepcopy(config_dict)
     for section in _UPLOAD_REDACT_SECTIONS:
         sanitized.pop(section, None)

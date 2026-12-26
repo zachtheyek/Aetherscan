@@ -146,6 +146,13 @@ class TestSanitizeConfigForUpload:
         _sanitize_config_for_upload(self._CONFIG)
         assert "paths" in self._CONFIG and "train_files" in self._CONFIG["data"]
 
+    def test_strips_dashboard_address_from_upload_copy(self):
+        monitor = {"dashboard_address": "192.0.2.10", "dashboard_port": 8501}
+        assert _sanitize_config_for_upload({"monitor": monitor}) == {
+            "monitor": {"dashboard_port": 8501}
+        }
+        assert monitor["dashboard_address"] == "192.0.2.10"
+
 
 class TestSelectDefaultRevision:
     def test_semver_release_tag_wins_training_tags_ignored(self):

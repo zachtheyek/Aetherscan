@@ -5,6 +5,7 @@ mocked here."""
 
 from __future__ import annotations
 
+import errno
 import os
 import signal
 import socket
@@ -89,6 +90,52 @@ def test_port_probe_binds_configured_address(address, family, sockaddr):
         assert _port_in_use(8501, address) is False
         assert make_socket.call_args.args[0] == family
         make_socket.return_value.__enter__.return_value.bind.assert_called_once_with(sockaddr)
+
+
+def test_port_probe_reports_busy_ipv4_loopback():
+    with mock.patch(f"{_MOD}.socket.socket") as make_socket:
+        make_socket.return_value.__enter__.return_value.bind.side_effect = OSError(
+            errno.EADDRINUSE, "address in use"
+        )
+        assert _port_in_use(8501, "127.0.0.1") is True
+
+
+@pytest.mark.parametrize(
+    ("ipv6_create_error", "ipv6_bind_error", "ipv4_bind_error", "busy"),
+    [
+        pytest.param(None, None, None, False, id="both-free"),
+        pytest.param(None, None, errno.EADDRINUSE, True, id="one-busy"),
+        pytest.param(errno.EAFNOSUPPORT, None, None, False, id="ipv6-socket-unsupported"),
+        pytest.param(None, errno.EADDRNOTAVAIL, None, False, id="ipv6-bind-unavailable"),
+        pytest.param(
+            errno.EAFNOSUPPORT, None, errno.EADDRNOTAVAIL, True, id="neither-address-probed"
+        ),
+    ],
+)
+def test_port_probe_checks_localhost_entries(
+    ipv6_create_error, ipv6_bind_error, ipv4_bind_error, busy
+):
+    ipv6_address = ("::1", 8501, 0, 0)
+    ipv4_address = ("127.0.0.1", 8501)
+    entries = [
+        (socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ipv6_address),
+        (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ipv4_address),
+    ]
+    ipv6, ipv4 = mock.MagicMock(), mock.MagicMock()
+    for sock, error in ((ipv6, ipv6_bind_error), (ipv4, ipv4_bind_error)):
+        if error is not None:
+            sock.__enter__.return_value.bind.side_effect = OSError(error, "bind failed")
+    first_socket = (
+        ipv6 if ipv6_create_error is None else OSError(ipv6_create_error, "socket failed")
+    )
+    with (
+        mock.patch(f"{_MOD}.socket.getaddrinfo", return_value=entries),
+        mock.patch(f"{_MOD}.socket.socket", side_effect=[first_socket, ipv4]),
+    ):
+        assert _port_in_use(8501, "localhost") is busy
+    if ipv6_create_error is None:
+        ipv6.__enter__.return_value.bind.assert_called_once_with(ipv6_address)
+    ipv4.__enter__.return_value.bind.assert_called_once_with(ipv4_address)
 
 
 def test_launch_returns_none_when_config_missing():

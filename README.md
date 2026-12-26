@@ -352,7 +352,8 @@ PYTHONPATH=src python -m aetherscan.main train \
 **Watching the live dashboard from your local browser (SSH port forwarding)**
 
 Each `train`/`inference` run auto-launches a Streamlit dashboard on the cluster node (enabled by
-default), bound to that node's `127.0.0.1:8501`.
+default), bound to that node's `127.0.0.1:8501` (`config.monitor.dashboard_port` defaults to
+`8501`).
 It reads the run's live SQLite DB, so it updates as the pipeline progresses. Because it binds to the
 node's loopback interface, view it locally by opening an SSH tunnel that forwards the port, then
 browsing to the forwarded address:

@@ -240,6 +240,10 @@ From your local machine, run `ssh -L 8501:localhost:8501 <cluster-host>` and ope
 `--dashboard-address` or the manual shim's `--server.address` exposes the dashboard to other
 hosts. The operator is responsible for controlling access when using such an address.
 
+Both launchers always pass the bind address on Streamlit's command line. That value takes
+precedence over `STREAMLIT_SERVER_ADDRESS` and `.streamlit/config.toml`. Use the pipeline's
+`--dashboard-address` or the console script's `--server.address` to change it.
+
 ---
 
 ## Contact

@@ -14,10 +14,15 @@ numpy + pandas + plotly + streamlit — so streamlit can execute it directly and
 live run's DB or one fetched from a cluster with utils/fetch_run_outputs.sh. It ships inside the
 package (src/aetherscan/dashboard.py) so every install method (pip `aetherscan[dashboard]`, the
 container, or a source checkout) can auto-launch it. main.py auto-launches it (--no-dashboard to
-opt out); to run it by hand against a saved DB, point streamlit at the installed module file:
+opt out). To run it by hand against a saved DB, use the console script:
+
+    aetherscan-dashboard --db-path /path/to/aetherscan.db --tag train_20260101_120000
+
+To invoke Streamlit directly, point it at the installed module file and bind it to loopback:
 
     streamlit run "$(python -c 'import aetherscan, os; \
         print(os.path.join(os.path.dirname(aetherscan.__file__), "dashboard.py"))')" \
+        --server.address 127.0.0.1 \
         -- --db-path /path/to/aetherscan.db --tag train_20260101_120000
 
 To watch a run on a cluster, SSH-forward the port:  ssh -L 8501:localhost:8501 blpc3

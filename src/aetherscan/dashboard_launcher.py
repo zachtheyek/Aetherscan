@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import atexit
 import contextlib
+import errno
 import importlib.util
 import logging
 import os
@@ -70,19 +71,28 @@ def build_dashboard_command(
 
 
 def _port_in_use(port: int, address: str) -> bool:
-    """Check whether the configured address and port can be bound."""
+    """Report a busy port or the absence of any successful bind probe."""
     try:
-        for family, kind, proto, _, sockaddr in socket.getaddrinfo(
+        entries = socket.getaddrinfo(
             address, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE
-        ):
+        )
+    except OSError:
+        return True
+
+    probed = False
+    for family, kind, proto, _, sockaddr in entries:
+        try:
             with socket.socket(family, kind, proto) as sock:
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 if family == socket.AF_INET6:
                     sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
                 sock.bind(sockaddr)
-    except OSError:
-        return True
-    return False
+        except OSError as exc:
+            if exc.errno == errno.EADDRINUSE:
+                return True
+        else:
+            probed = True
+    return not probed
 
 
 def _terminate(proc: subprocess.Popen) -> None:
