@@ -351,7 +351,7 @@ resume ([`INFERENCE_PIPELINE.md`](INFERENCE_PIPELINE.md)).
 | --- | --- | --- |
 | `csv_path`, `cadence_key` | TEXT | Source catalog; the group key as JSON |
 | `npy_path` | TEXT | The cadence's stamp file (the resume key, with `tag`) |
-| `status` | TEXT | `preprocessed` → `inferred` (or `failed`) |
+| `status` | TEXT | `preprocessed`, `inferred`, `failed`, or `skipped_<reason>` |
 | `n_stamps`, `n_candidates` | INTEGER | Aggregates (candidates only on `inferred` rows) |
 | `confidence_summary` | TEXT | JSON from `inference.summarize_confidences`: n, threshold, above-threshold count, mean/min/max, quantiles p01–p99 |
 | `duration_s` | REAL | Stage wall time |
@@ -359,6 +359,13 @@ resume ([`INFERENCE_PIPELINE.md`](INFERENCE_PIPELINE.md)).
 | `superseded` | INTEGER | Default 0 |
 
 Index: `(tag, npy_path, status)` — the resume lookup.
+
+Preprocessing records refusals and empty results as `skipped_<reason>` statuses using
+the existing TEXT column. The geometry statuses are `skipped_grid_mismatch`,
+`skipped_unresolved_channelisation`, and `skipped_short_observation`. Other skips use
+`skipped_invalid_observation`, `skipped_no_hits`, `skipped_no_in_bounds_stamps`, or
+`skipped_preprocessing_error`. Count the newest live row per `(tag, npy_path)` grouped
+by `status` for catalog accounting. Historical runs may have skipped cadences with no row.
 
 ### `pipeline_stages` (stage timers, schema v4)
 

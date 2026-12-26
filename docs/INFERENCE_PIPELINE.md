@@ -109,6 +109,15 @@ pin a different directory (reuse is still guarded).
 > cadence at the new paths while the old-layout rows under that tag stay live — start a
 > fresh tag instead.
 
+> **Migrating to file-derived cadence geometry (#458/#459).** The serialized inference
+> config now includes the backend bandwidth and defaults to a file-derived coarse width.
+> This changes the stamp-cache fingerprint, including for runs with an explicit width
+> override. Old default cache directories are orphaned in place. Cadences are re-extracted
+> under a new `ed_<fingerprint12>` directory. A pinned `--preprocess-output-dir` checks
+> the new fingerprint against the old sidecars and re-extracts in place. Start a fresh
+> `--save-tag` after upgrading. Resuming an old tag can leave its old-path manifest and
+> candidate rows live alongside rows keyed to the new stamp paths.
+
 ## Model loading
 
 ### Artifact resolution: local paths or the HuggingFace Hub
@@ -522,6 +531,13 @@ One row per (cadence, stage transition), superseding predecessors
 | `preprocessed` | Stamp `.npy` + metadata land on disk | Preprocessing is done; skip to inference (the `.npy`'s existence is the actual resume key). |
 | `inferred` | Inference rows and their aggregates commit together | Cadence fully done; skipped entirely, aggregates reused. |
 | `failed` | Inference stage threw for this cadence | Re-attempted on the next pass. |
+| `skipped_<reason>` | Preprocessing refused the cadence, failed, or yielded no stamps | Re-attempted on the next pass. |
+
+The geometry skip reasons are `grid_mismatch`, `unresolved_channelisation`, and
+`short_observation`. Other preprocessing skip reasons are `invalid_observation`,
+`no_hits`, `no_in_bounds_stamps`, and `preprocessing_error`. The manifest stores the
+reason in the status (for example `skipped_grid_mismatch`). See
+[Cadence geometry and time rows](PREPROCESSING.md#cadence-geometry-and-time-rows).
 
 The writer commits the `inferred` transition together with candidate rows and supersedes
 older rows in that same transaction (`Database.commit_inference_cadence`).
@@ -535,7 +551,7 @@ run skips a live, matching `inferred` row or reruns the cadence from the kept st
 
 | Artifact | Where | Notes |
 | --- | --- | --- |
-| Stamp arrays + metadata | `{data_path}/cache/stamps/ed_<fingerprint12>/<sha12>.npy` + `.json` | Content-addressed (#298/#412): shared across runs and catalogs with the same ED config — though with pruning ON (#302; OFF by default since #399) each `.npy` is deleted once its cadence is scored, leaving the `.json`. The `.json` carries hit provenance: stamp starts/frequencies/statistics/p-values, ED statistic histograms, the pre-binned `hit_spectrum_hist` + merged hit list and stored `bandpass_envelopes` (#301 — the raw per-hit frequency list is no longer stored; see [`PREPROCESSING.md`](PREPROCESSING.md)), the `.h5` header, and the `ed_config_fingerprint` + per-file `(size, mtime)` the resume guard checks (#412). |
+| Stamp arrays + metadata | `{data_path}/cache/stamps/ed_<fingerprint12>/<sha12>.npy` + `.json` | Content-addressed (#298/#412): shared across runs and catalogs with the same ED config — though with pruning ON (#302; OFF by default since #399) each `.npy` is deleted once its cadence is scored, leaving the `.json`. The `.json` carries hit provenance: stamp starts/frequencies/statistics/p-values, ED statistic histograms, the pre-binned `hit_spectrum_hist` + merged hit list and stored `bandpass_envelopes` (#301 — the raw per-hit frequency list is no longer stored; see [`PREPROCESSING.md`](PREPROCESSING.md)), the `.h5` header, the resolved cadence `geometry` including per-file `rows_available`, and the `ed_config_fingerprint` + per-file `(size, mtime)` the resume guard checks (#412). |
 | Candidate snippet sidecars | same directory, `*.candidates.npz` | Written by the pruning step (#302): each pruned cadence's candidate snippets (~196 KB each), atomically published; `load_display_cadence` falls back to it when the stamp `.npy` is gone, so candidate figures and galleries survive pruning. |
 | Candidate rows | `inference_results` table | Positives only, with latents + provenance + the two-pass scores (`screening_proba`/`mc_mean`/`mc_std`, schema v5). |
 | Run manifest | `inference_cadences` table | Per-cadence stages, aggregates, durations. |
@@ -610,7 +626,7 @@ borders high → low; a stamp with no recoverable `fch1`/`foff` (legacy sidecar)
 | --- | --- | --- |
 | `ed_stat_distributions_{tag}.png` | Log-log histogram of the D'Agostino–Pearson k² statistic over **all** windows (not just hits), per-ON-file overlay + total, threshold line. | The bulk should be a compact low-k² mass (noise ≈ χ², df=2) with a long RFI tail. The threshold should sit far into the tail: if the noise bulk crosses it, the stamp count explodes; if one ON file's curve is shifted, that file has a bandpass/level problem. |
 | `ed_hit_spectrum_{tag}.png` | Hit density vs frequency (MHz), pre- vs post-deduplication — rendered by rebinning each cadence's fine pre-binned `hit_spectrum_hist` (≥ 40× finer than the figure's bins) onto one global axis (#301): visually identical to histogramming the raw hit lists, which the sidecars no longer store. | Instantly shows RFI comb structure (regular spikes) and band edges. Dedup should collapse combs dramatically; a band where post-dedup density is still high dominates your stamp budget. |
-| `bandpass_flattening_{tag}.png` | Raw vs flattened integrated spectrum for a few sampled coarse channels, with the removed model (scaled PFB response H or spline fit) overlaid. Rendered from the sidecar's stored `bandpass_envelopes` when present (#301 — zero `.h5` reads at viz time); legacy sidecars keep the live-read path. | The flattened spectrum should be level across the channel. Residual scalloping under PFB means the static response doesn't match the recording — check `--pfb-taps-per-channel` or fall back to `--bandpass-method spline` (the log's edge/mid-ratio warning fires on the same condition). |
+| `bandpass_flattening_{tag}.png` | Raw vs flattened integrated spectrum for a few sampled coarse channels, with the removed model (scaled PFB response H or spline fit) overlaid. Rendered from the sidecar's stored `bandpass_envelopes` when present (#301 — zero `.h5` reads at viz time); the live-read path uses stored geometry or resolves it from the observation headers for legacy sidecars. | The flattened spectrum should be level across the channel. Residual scalloping under PFB means the static response doesn't match the recording — check `--pfb-taps-per-channel` or fall back to `--bandpass-method spline` (the log's edge/mid-ratio warning fires on the same condition). |
 | `stamp_gallery_{tag}.png` | Top-K stamps by detection statistic (`stamp_gallery_top_k`, default 12), each a 6-observation waterfall strip; overlap-offset copies collapsed first. Cadences pruned in this run (incl. across its in-process retries) render from the collector's pooled pixels (#302); cadences pruned by an earlier *process* (a relaunch-resume) degrade to blank columns. | The cadence layout scientists actually inspect: a real technosignature shows in ONs (rows 0/2/4) and vanishes in OFFs; the top of this gallery is virtually always bright RFI present in all six — that's expected. |
 | `preproc_funnel_{tag}.png` | Per-cadence bar funnel: raw hits → merged hits → stamps (incl. overlap copies) → snippets inferred, plus storage per cadence. Past 120 cadences the strongest (by raw hits) keep individual bars and the rest aggregate into one summary bar (#301 — the unbounded figure exceeded Agg's 2¹⁶-px canvas limit past 242 cadences and was silently lost). | Where the volume goes. A weak merge step (raw ≈ merged) means hits are spread out rather than comb-like; snippets ≪ stamps indicates load-time validity rejections. |
 | `confidence_distribution_{tag}.png` | P(true) histogram over all snippets inferred this pass (log-y), threshold line, per-cadence overlay when ≤ 10 cadences. | Mass should hug 0 with a thin bridge toward 1. Any mass just *below* threshold is worth manual inspection; a large mass above it usually means model/data mismatch (e.g. wrong config JSON) rather than a sky full of signals. |
@@ -669,7 +685,7 @@ Inference-specific fields live on `InferenceConfig`
 | Classification | `per_replica_batch_size`, `classification_threshold`, `screening_threshold`, `mc_draws`, `reference_cloud_size` |
 | Streaming | `prefetch_depth` |
 | Cadence grouping | `cadence_group_by_cols`, `cadence_h5_path_col`, `cadence_expected_obs` |
-| Energy detection | `coarse_channel_width`, `coarse_channel_log_interval`, `bandpass_method`, `pfb_taps_per_channel`, `bandpass_debug_plot`, `spline_order`, `detection_window_size`, `detection_step_size`, `stat_threshold` |
+| Energy detection | `coarse_channel_width`, `coarse_channel_bandwidth_mhz`, `coarse_channel_log_interval`, `bandpass_method`, `pfb_taps_per_channel`, `bandpass_debug_plot`, `spline_order`, `detection_window_size`, `detection_step_size`, `stat_threshold` |
 | Stamps | `stamp_width`, `store_downsampled_stamps`, `overlap_search`, `overlap_fraction`, `preprocess_output_dir`, `prune_stamps` |
 | Reporting | `report_exclude_frequency_ranges` (#395 — report-time only: filters tallies + Slack uploads, never detection/DB/figures) |
 | Visualization | `inference_viz_enabled`, `inference_viz_scope`, `stamp_gallery_top_k`, `max_candidate_plots` |

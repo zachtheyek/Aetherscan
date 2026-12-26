@@ -30,7 +30,24 @@ _spec.loader.exec_module(probe)
 
 
 def _axis(fch1: float, foff: float, nchans: int):
-    return probe.FrequencyAxis(fch1=fch1, foff=foff, nchans=nchans, shape=(16, 1, nchans))
+    return SimpleNamespace(fch1=fch1, foff=foff, nchans=nchans)
+
+
+def test_probe_uses_file_geometry(make_h5_observation):
+    import h5py  # noqa: PLC0415
+
+    from aetherscan.config import get_config  # noqa: PLC0415
+
+    config = get_config()
+    paths = [str(make_h5_observation(f"probe_{i}.h5", n_chans=2048)) for i in range(6)]
+    for path in paths:
+        with h5py.File(path, "r+") as hf:
+            hf["data"].attrs["nfpc"] = 512
+    with h5py.File(paths[1], "r+") as hf:
+        hf["data"].attrs["fch1"] += abs(hf["data"].attrs["foff"]) / 2
+    geometry = probe._resolve_geometry(paths, config)
+    assert geometry.coarse_channel_width == 512
+    assert geometry.n_coarse_channels == 4
 
 
 class TestFrequencyBin:

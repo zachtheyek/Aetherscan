@@ -945,7 +945,7 @@ def _add_inference_flags_to(parser):
         "--coarse-channel-width",
         type=int,
         default=None,
-        help="Number of fine channels per coarse channel (default: 1048576)",
+        help="Override the number of fine channels per coarse channel (default: resolve from the observation files)",
     )
     parser.add_argument(
         "--coarse-channel-log-interval",

@@ -615,7 +615,8 @@ class Database:
             # Inference cadence manifest table (schema v2): one row per (cadence, stage
             # transition) — status 'preprocessed' when the stamp .npy lands, a superseding
             # 'inferred' row (with aggregate stats) when inference completes, and 'failed'
-            # when the inference stage of a cadence dies. Drives stage-aware retry resume:
+            # when the inference stage of a cadence dies. Preprocessing refusals and
+            # empty results use 'skipped_<reason>'. Drives stage-aware retry resume:
             # a live 'inferred' row means the cadence is skipped entirely on retry.
             # cadence_key and confidence_summary are JSON TEXT.
             cursor.execute("""
@@ -1964,8 +1965,9 @@ class Database:
         One row per (cadence, stage transition): status='preprocessed' when the cadence's
         stamp .npy lands (n_stamps set, aggregates None), status='inferred' when inference
         completes (aggregates set and older rows superseded in the cadence transaction),
-        status='failed' when the cadence's inference stage died
-        (so the failure is inspectable and the retry pass re-attempts it). cadence_key
+        status='failed' when the cadence's inference stage died, and
+        status='skipped_<reason>' when preprocessing did not produce stamps. These latter
+        states are inspectable and a retry pass re-attempts them. cadence_key
         (the CSV group-by key) and confidence_summary (quantile stats from
         inference.summarize_confidences) are JSON-serialized for storage. duration_s is
         the stage's wall-clock duration. Timestamp defaults to current wall time.
@@ -2895,8 +2897,9 @@ class Database:
         Query rows from the inference_cadences run manifest as a list of dicts.
 
         String filters (npy_path, status, csv_path, tag) accept either a single value
-        (= filter) or a list (IN filter); status is one of {'preprocessed', 'inferred',
-        'failed'}. The returned cadence_key and confidence_summary fields are JSON strings —
+        (= filter) or a list (IN filter). Status values include 'preprocessed', 'inferred',
+        'failed', and preprocessing's 'skipped_<reason>'. The returned cadence_key and
+        confidence_summary fields are JSON strings —
         callers parse them with json.loads. include_superseded (default False) controls
         whether rows flagged stale by mark_superseded() are returned — the resume flow relies
         on the default so a cadence whose 'inferred' row was superseded is re-attempted.
