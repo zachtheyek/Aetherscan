@@ -10,17 +10,20 @@ from __future__ import annotations
 import _thread
 import atexit
 import contextlib
-import ctypes
 import logging
 import multiprocessing
 import os
+import queue
 import signal
 import sys
 import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from multiprocessing import Pool
+from multiprocessing import Pool, resource_tracker
+from multiprocessing.process import BaseProcess
+from multiprocessing.queues import Queue as ProcessQueue
+from multiprocessing.queues import SimpleQueue as ProcessSimpleQueue
 from multiprocessing.shared_memory import SharedMemory
 from types import FrameType
 
@@ -36,23 +39,91 @@ class ShutdownRequested(BaseException):
     """Unwind to the pipeline's main-thread shutdown boundary."""
 
 
-# Use a CPython exception class for injection. A NULL exception clears the injection.
-_set_async_exc = ctypes.PYFUNCTYPE(ctypes.c_int, ctypes.c_ulong, ctypes.py_object)(
-    ("PyThreadState_SetAsyncExc", ctypes.pythonapi)
-)
+@contextlib.contextmanager
+def block_shutdown_retry_for_children():
+    """Protect child bootstrap across exec, where Python signal handlers are reset."""
+    previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR2})
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+
 
 # Both queue.Queue and multiprocessing.Queue use Condition. Its Python __enter__
 # can be interrupted after the lock is acquired and before the caller's with
 # has installed its exit handler. __exit__ also has to reach the lock release.
 _CONDITION_HANDOFF = (threading.Condition.__enter__.__code__, threading.Condition.__exit__.__code__)
+_LOCKING_MODULES = ("logging", "threading", "queue", "concurrent.futures", "multiprocessing")
+_REDELIVERY_INTERVAL = 1.0
+_REDELIVERY_RETRY_INTERVAL = 0.02
+_REDELIVERY_STDLIB_GRACE = 0.1
+_REDELIVERY_PROTECTED_STACK = (
+    *_CONDITION_HANDOFF,
+    threading.Condition.wait.__code__,
+    # Include the queue operation's callees. On CPython 3.10, raising in
+    # Queue._get() can crash while Queue.get() is still unwinding its Condition.
+    queue.Queue.put.__code__,
+    queue.Queue.get.__code__,
+    ProcessQueue.put.__code__,
+    ProcessQueue.get.__code__,
+    ProcessSimpleQueue.put.__code__,
+    ProcessSimpleQueue.get.__code__,
+    # Let thread startup finish installing its bookkeeping before unwinding.
+    threading.Thread.start.__code__,
+    # Let an in-progress join finish, including the training producer's shutdown.
+    threading.Thread.join.__code__,
+    BaseProcess.join.__code__,
+    block_shutdown_retry_for_children.__wrapped__.__code__,
+)
+_LOCK_FRAMES = (
+    logging.Handler.acquire.__code__,
+    logging.Handler.release.__code__,
+    logging.Handler.handle.__code__,
+    logging.StreamHandler.flush.__code__,
+    logging.StreamHandler.setStream.__code__,
+    logging.FileHandler.close.__code__,
+    logging.Logger.isEnabledFor.__code__,
+)
 
 
-def _in_condition_handoff(frame: FrameType | None) -> bool:
+def _stack_has_code(frame: FrameType | None, codes: tuple) -> bool:
     while frame is not None:
-        if frame.f_code in _CONDITION_HANDOFF:
+        if frame.f_code in codes:
             return True
         frame = frame.f_back
     return False
+
+
+def _in_redelivery_handoff(frame: FrameType | None) -> bool:
+    # Handler.handle acquires before entering its try/finally. Check these
+    # logging operations by active frame so an outer logging call
+    # cannot indefinitely shield its callback from shutdown.
+    if frame is not None and (
+        frame.f_code in _LOCK_FRAMES
+        or (
+            frame.f_globals is vars(logging)
+            and frame.f_code.co_name in {"_acquireLock", "_releaseLock"}
+        )
+    ):
+        return True
+    return _stack_has_code(frame, _REDELIVERY_PROTECTED_STACK)
+
+
+def _in_stdlib_locking_code(frame: FrameType | None) -> bool:
+    while frame is not None:
+        module = frame.f_globals.get("__name__", "")
+        for prefix in _LOCKING_MODULES:
+            if module == prefix or module.startswith(prefix + "."):
+                return True
+        frame = frame.f_back
+    return False
+
+
+def init_shutdown_neutral_worker(initializer, *initargs):
+    """Keep internal shutdown retries inert in a multiprocessing worker."""
+    signal.signal(signal.SIGUSR2, signal.SIG_IGN)
+    if initializer is not None:
+        initializer(*initargs)
 
 
 @dataclass
@@ -400,7 +471,8 @@ class ResourceManager:
         self._cleanup_executed = False
         self._cleanup_lock = threading.Lock()
         self._signal_exit_status: int | None = None
-        self._shutdown_transition = threading.Lock()
+        self._signal_received_at = 0.0
+        self._signal_retry_at = 0.0
         self._cleanup_window: tuple[float, float] | None = None
 
         # NOTE: should these be strong or weak references? import weakref ...
@@ -458,6 +530,7 @@ class ResourceManager:
         logger.info("Cleanup handlers registered")
 
     def _install_signal_handlers(self):
+        signal.signal(signal.SIGUSR2, self._signal_handler)  # Internal shutdown retry
         signal.signal(signal.SIGINT, self._signal_handler)  # Ctrl+C
         signal.signal(signal.SIGTERM, self._signal_handler)  # kill/docker stop
 
@@ -471,42 +544,56 @@ class ResourceManager:
         if os.getpid() != self._main_process_pid:
             return
 
-        status = 128 + signum
-        if self._signal_exit_status is not None:
-            self._force_signal_exit(status, b"second signal")
-        self._signal_exit_status = status
+        now = time.monotonic()
+        if signum == signal.SIGUSR2:
+            status = self._signal_exit_status
+            if status is None or _stack_has_code(
+                frame, (ResourceManager._signal_handler.__code__,)
+            ):
+                return
+        else:
+            status = 128 + signum
+            if self._signal_exit_status is not None:
+                self._force_signal_exit(status, b"second signal")
+            self._signal_received_at = now
+            self._signal_retry_at = now + _REDELIVERY_INTERVAL
+            self._signal_exit_status = status
 
-        try:
-            # Avoid Thread.start(), which waits for threading's bookkeeping locks.
-            _thread.start_new_thread(self._watch_signal_cleanup, (status, time.monotonic()))
-        except RuntimeError:
-            self._force_signal_exit(status, b"watchdog could not start")
+            try:
+                # Avoid Thread.start(), which waits for threading's bookkeeping locks.
+                _thread.start_new_thread(self._watch_signal_cleanup, (status, now))
+            except RuntimeError:
+                self._force_signal_exit(status, b"watchdog could not start")
 
         # A first signal during normal cleanup gives that cleanup a deadline.
-        if self._cleanup_window is None and not _in_condition_handoff(frame):
-            raise ShutdownRequested(status)
+        # A retry already in flight when the main thread acknowledges is inert.
+        if self._cleanup_window is not None:
+            return
+        if _in_redelivery_handoff(frame) or (
+            now - self._signal_received_at < _REDELIVERY_STDLIB_GRACE
+            and _in_stdlib_locking_code(frame)
+        ):
+            self._signal_retry_at = now + _REDELIVERY_RETRY_INTERVAL
+            return
+
+        self._signal_retry_at = now + _REDELIVERY_INTERVAL
+        raise ShutdownRequested(status)
 
     def _watch_signal_cleanup(self, status: int, received_at: float):
         ack_deadline = received_at + self.config.manager.signal_ack_timeout
         while self._cleanup_window is None:
-            remaining = ack_deadline - time.monotonic()
+            now = time.monotonic()
+            remaining = ack_deadline - now
             if remaining <= 0:
-                self._force_signal_exit(status, b"shutdown acknowledgement deadline")
-            time.sleep(min(1.0, remaining))
-            with self._shutdown_transition:
-                if (
-                    self._cleanup_window is None
-                    and time.monotonic() < ack_deadline
-                    and not _in_condition_handoff(sys._current_frames().get(self._main_thread_id))
-                ):
-                    # CPython delivers this at a Python execution checkpoint. A weakref
-                    # callback or finalizer can discard it, and native code can delay it.
-                    # Re-send until the main thread acknowledges; never inject into cleanup.
-                    # The frame check is a sample: the target can advance before injection.
-                    changed = _set_async_exc(self._main_thread_id, ShutdownRequested)
-                    if changed > 1:
-                        _set_async_exc(self._main_thread_id, ctypes.py_object())
-                        self._force_signal_exit(status, b"shutdown re-delivery failed")
+                if self._cleanup_window is None:
+                    self._force_signal_exit(status, b"shutdown acknowledgement deadline")
+                break
+            if now >= self._signal_retry_at:
+                # The Python handler decides from the actual interrupted frame.
+                # Target the main thread so the OS also interrupts a blocking syscall.
+                with contextlib.suppress(OSError):
+                    signal.pthread_kill(self._main_thread_id, signal.SIGUSR2)
+            time.sleep(min(_REDELIVERY_RETRY_INTERVAL, remaining))
 
         started_at, budget = self._cleanup_window
         time.sleep(max(0.0, max(started_at, received_at) + budget - time.monotonic()))
@@ -527,6 +614,9 @@ class ResourceManager:
             # Nothing here takes application locks or waits on a child process.
             with contextlib.suppress(psutil.Error, OSError):
                 pids.update(child.pid for child in psutil.Process().children(recursive=True))
+            # The tracker unlinks registered SHM and semaphores when its clients exit.
+            tracker = getattr(resource_tracker, "_resource_tracker", None)
+            pids.discard(getattr(tracker, "_pid", None))
             if self._dashboard_pgid is not None:
                 with contextlib.suppress(OSError):
                     os.killpg(self._dashboard_pgid, signal.SIGKILL)
@@ -563,13 +653,12 @@ class ResourceManager:
         )
 
     def _finish_run(self):
-        # An injection already in flight can interrupt entry to the shutdown boundary.
-        # Serialize acknowledgment with the watchdog so no new injection can enter cleanup.
+        # A retry already in flight can interrupt entry to this boundary. Once the
+        # main thread acknowledges, the handler ignores further SIGUSR2 deliveries.
         while self._cleanup_window is None:
             try:
                 budget = self._signal_cleanup_budget()
-                with self._shutdown_transition:
-                    self._cleanup_window = (time.monotonic(), budget)
+                self._cleanup_window = (time.monotonic(), budget)
             except ShutdownRequested:
                 continue
         try:
@@ -733,7 +822,12 @@ class ResourceManager:
         manager logs and stats. `initializer` and `initargs` are forwarded to Pool() so each
         worker runs that setup function at startup (commonly used to attach shared memory).
         """
-        pool = Pool(processes=n_processes, initializer=initializer, initargs=initargs)
+        with block_shutdown_retry_for_children():
+            pool = Pool(
+                processes=n_processes,
+                initializer=init_shutdown_neutral_worker,
+                initargs=(initializer, *initargs),
+            )
 
         managed = ManagedPool(
             pool=pool, name=name, created_at=time.time(), process_count=n_processes
@@ -798,7 +892,8 @@ class ResourceManager:
         manager logs and stats (the OS-assigned shm name is separate and available via
         shm.name).
         """
-        shm = SharedMemory(create=True, size=size)
+        with block_shutdown_retry_for_children():
+            shm = SharedMemory(create=True, size=size)
 
         managed = ManagedSharedMemory(
             shm=shm, name=name, created_at=time.time(), size_gb=size / 1e9

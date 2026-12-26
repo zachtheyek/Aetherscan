@@ -12,7 +12,9 @@ import logging
 import os
 import sqlite3
 import sys
+import threading
 import types
+from concurrent.futures import Future
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -35,6 +37,7 @@ from aetherscan.inference import (
     ReferenceCloudReservoir,
 )
 from aetherscan.main import NonRetryableInferenceError, _run_streaming_csv_inference
+from aetherscan.manager import init_manager
 from aetherscan.preprocessing import (
     CadenceGroup,
     CadenceResult,
@@ -217,7 +220,6 @@ def initialized_runtime():
     """DataPreprocessor needs live db + manager singletons; conftest tears them down.
     Returns the Database so tests can flush/query the run manifest."""
     from aetherscan.db import init_db  # noqa: PLC0415
-    from aetherscan.manager import init_manager  # noqa: PLC0415
 
     init_manager()
     return init_db()
@@ -678,6 +680,85 @@ def stubbed_streaming(tmp_path, initialized_runtime, monkeypatch):
         return _StubPreprocessor(tmp_path, list(keys))
 
     return db, make_preprocessor
+
+
+class TestShutdown:
+    def test_main_dispatch_unwinds_to_manager_cleanup(self, monkeypatch):
+        manager = init_manager()
+        events = []
+
+        def command():
+            try:
+                manager._signal_exit_status = 143
+                raise main.ShutdownRequested(143)
+            finally:
+                events.append("unwound")
+
+        def exit_process(status):
+            raise SystemExit(status)
+
+        monkeypatch.setattr(main, "_run_command", command)
+        monkeypatch.setattr(manager, "_cleanup_resources", lambda: events.append("cleanup"))
+        monkeypatch.setattr(manager, "_exit_after_cleanup", exit_process)
+        with pytest.raises(SystemExit) as exc:
+            main.main()
+        assert exc.value.code == 143
+        assert events == ["unwound", "cleanup"]
+
+    def test_streaming_shutdown_skips_local_drain_and_teardown(
+        self, stubbed_streaming, monkeypatch
+    ):
+        _, make_preprocessor = stubbed_streaming
+        preprocessor = make_preprocessor(keys=[("A", "1")])
+
+        def interrupt(**kwargs):
+            raise main.ShutdownRequested(143)
+
+        monkeypatch.setattr(main, "InferencePipeline", interrupt)
+        monkeypatch.setattr(main, "_submit_cadence_prefetch", lambda *_: Future())
+        monkeypatch.setattr(main, "wait", lambda *_, **__: pytest.fail("prefetch was drained"))
+        monkeypatch.setattr(
+            preprocessor, "stop_energy_detection_pool", lambda: pytest.fail("pool stopped locally")
+        )
+        monkeypatch.setattr(
+            main.tf.keras.backend,
+            "clear_session",
+            lambda: pytest.fail("TF session cleared locally"),
+        )
+        with pytest.raises(main.ShutdownRequested):
+            _run_streaming_csv_inference(preprocessor, strategy=None)
+
+    def test_streaming_error_drains_prefetch_before_teardown(self, stubbed_streaming, monkeypatch):
+        _, make_preprocessor = stubbed_streaming
+        preprocessor = make_preprocessor(keys=[("A", "1")])
+        future = Future()
+        events = []
+
+        def fail_load(**kwargs):
+            raise OSError("model load failed")
+
+        def complete_prefetch(in_flight, *, timeout):
+            assert set(in_flight) == {future}
+            future.set_result((None, None))
+            events.append("drained")
+            return {future}, set()
+
+        monkeypatch.setattr(main, "InferencePipeline", fail_load)
+        monkeypatch.setattr(main, "_submit_cadence_prefetch", lambda *_: future)
+        monkeypatch.setattr(main, "wait", complete_prefetch)
+        monkeypatch.setattr(
+            preprocessor, "stop_energy_detection_pool", lambda: events.append("pool stopped")
+        )
+        monkeypatch.setattr(
+            main.tf.keras.backend, "clear_session", lambda: events.append("TF session cleared")
+        )
+        with pytest.raises(OSError, match="model load failed"):
+            _run_streaming_csv_inference(preprocessor, strategy=None)
+        assert events == ["drained", "pool stopped", "TF session cleared"]
+
+    def test_prefetch_helper_uses_daemon_thread(self, monkeypatch):
+        monkeypatch.setattr(main, "_prefetch_cadence", lambda *_: threading.current_thread().daemon)
+        assert main._submit_cadence_prefetch(None, None).result(timeout=5) is True
 
 
 class TestStreamingResumeStateMachine:

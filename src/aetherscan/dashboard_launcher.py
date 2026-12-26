@@ -29,7 +29,7 @@ from pathlib import Path
 
 from aetherscan.config import MonitorConfig, get_config
 from aetherscan.db import get_db
-from aetherscan.manager.manager import ResourceManager
+from aetherscan.manager.manager import ResourceManager, block_shutdown_retry_for_children
 
 logger = logging.getLogger(__name__)
 
@@ -206,13 +206,14 @@ def launch_dashboard(manager: ResourceManager | None = None) -> subprocess.Popen
     try:
         # A separate process group lets teardown target the whole dashboard without
         # signaling the pipeline's own foreground group.
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            stdin=subprocess.DEVNULL,
-            start_new_session=True,
-        )
+        with block_shutdown_retry_for_children():
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,
+            )
     except (OSError, ValueError) as e:
         logger.warning(f"Dashboard failed to launch (is streamlit installed?): {e}")
         return None

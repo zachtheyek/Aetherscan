@@ -129,18 +129,25 @@ process, via the manager, unlinks.
 
 ### Signal handling
 
-The ResourceManager registers `cleanup_all` with `atexit` and handles SIGINT and SIGTERM
-in both commands (#463):
+The ResourceManager registers `cleanup_all` with `atexit` and handles SIGINT, SIGTERM,
+and SIGUSR2 in both commands (#463):
 
-- **First signal**. The handler records the exit status, starts a watchdog, and raises
-  `ShutdownRequested` without logging. The main thread releases locks as it unwinds to
-  the command boundary, where it acknowledges the signal and runs the usual cleanup once.
-  The watchdog re-delivers the exception roughly once a second until acknowledgement,
-  since Python can discard an exception raised in a weakref callback or finalizer.
-  Delivery is deferred during the queue condition's lock handoff, when the caller's
-  cleanup block may still be getting established.
+- **First SIGINT or SIGTERM**. The handler records the exit status and starts a
+  watchdog without logging. From the interrupted main-thread frame it decides
+  whether to raise `ShutdownRequested`. For the first 100 ms it defers in
+  `logging`, `threading`, `queue`, `concurrent.futures`, and `multiprocessing`
+  code. Specific lock handoffs and active thread starts and joins stay protected
+  after that window. The main thread unwinds to the command boundary, acknowledges
+  the request, and runs the usual cleanup once.
+- **SIGUSR2**. The watchdog sends this internal signal directly to the main thread
+  using `pthread_kill` until it acknowledges shutdown. A deferred delivery is retried
+  after about 20 ms. If a weakref callback or finalizer discards the exception after
+  the handler raises it, the watchdog retries after about a second. The same frame
+  checks apply to the first signal and each retry. While the handler is installed,
+  an external SIGUSR2 outside a pending shutdown has no effect and does not terminate
+  the process. Retries after acknowledgement also have no effect.
   Cleanup drains the DB and logger and flushes stdout and stderr before
-  `os._exit(128 + signum)` (130 for SIGINT, 143 for SIGTERM).
+  `os._exit(128 + signum)` using the original request (130 for SIGINT, 143 for SIGTERM).
 - **Deadlines**. `manager.signal_ack_timeout` defaults to 30 seconds from handler entry.
   `manager.signal_cleanup_timeout` starts at acknowledgement. Its default (`None`) uses
   `2 × manager.pool_terminate_timeout × (tracked pools + tracked processes)`, plus
@@ -148,14 +155,23 @@ in both commands (#463):
   a 30-second margin for dashboard, logging, and service timeout rounding. With default
   service settings the cleanup budget is 650 seconds plus 20 seconds per tracked pool
   or process. A first signal during normal cleanup starts the cleanup deadline.
-- **Forced exit**. A second signal uses that signal's status. An expired deadline uses the
+- **Forced exit**. A second SIGINT or SIGTERM uses that signal's status. An expired deadline uses the
   first signal's status. The process sends SIGKILL to its visible descendants and the detached
-  dashboard group, warns on stderr, and exits. Queued writes and shared-memory cleanup can
-  be lost. Python must run the first handler before either deadline can start.
-- **Pool workers**. The main-process handler has a PID guard. Production pool initializers
-  ignore SIGINT. Plain energy-detection and stamp-extraction workers explicitly restore
-  default SIGTERM. Workers attached to shared memory install a SIGTERM handler to close
-  their mapping.
+  dashboard group, warns on stderr, and exits. The multiprocessing resource tracker stays
+  alive to unlink registered shared-memory segments and semaphores after its clients exit.
+  Queued writes can be lost. A native call holding the GIL on any thread can delay both
+  the Python signal handler and the watchdog.
+- **Pool workers**. The main-process handler has a PID guard. Aetherscan blocks SIGUSR2
+  across multiprocessing startup so fork, spawn, and forkserver children inherit a
+  protected mask. Worker initializers ignore SIGUSR2. Managed preprocessing and
+  data-generation worker initializers ignore SIGINT. Plain energy-detection and stamp-extraction
+  workers restore default SIGTERM. Workers attached to shared memory install a SIGTERM handler
+  to close their mapping. The forkserver plot-pool initializers leave SIGINT at its default.
+- **Group signals and plotting**. A process-group SIGTERM, such as a scheduler cancellation,
+  can kill idle pool workers holding the input queue lock. Pool termination and join can
+  then each wait for the full configured timeout (20 seconds total observed with the
+  10-second default), followed by a clean exit. A signal during a plot stage can wait on
+  running plot tasks while the executor unwinds and reach the forced path (#494).
 
 ### Cleanup order
 

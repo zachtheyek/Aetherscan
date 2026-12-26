@@ -128,10 +128,12 @@ def aetherscan_isolated_env(request, tmp_path, monkeypatch):
     monkeypatch.delenv("SLACK_BOT_TOKEN", raising=False)
     monkeypatch.delenv("SLACK_CHANNEL", raising=False)
 
-    # ResourceManager's constructor installs SIGINT/SIGTERM handlers; snapshot and restore
-    # them so per-test instances don't leave stale bound-method handlers behind.
-    original_sigint = signal.getsignal(signal.SIGINT)
-    original_sigterm = signal.getsignal(signal.SIGTERM)
+    # ResourceManager installs shutdown handlers; keep per-test instances from leaving
+    # stale bound methods behind.
+    original_handlers = {
+        signum: signal.getsignal(signum)
+        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGUSR2)
+    }
     original_stdout, original_stderr = sys.stdout, sys.stderr
 
     from aetherscan.config import init_config  # noqa: PLC0415
@@ -142,8 +144,8 @@ def aetherscan_isolated_env(request, tmp_path, monkeypatch):
     yield
 
     _teardown_singletons()
-    signal.signal(signal.SIGINT, original_sigint)
-    signal.signal(signal.SIGTERM, original_sigterm)
+    for signum, handler in original_handlers.items():
+        signal.signal(signum, handler)
     sys.stdout, sys.stderr = original_stdout, original_stderr
 
 

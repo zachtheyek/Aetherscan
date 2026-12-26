@@ -31,6 +31,10 @@ from concurrent.futures import ProcessPoolExecutor
 import numpy as np
 from matplotlib.figure import Figure
 
+from aetherscan.manager.manager import (
+    block_shutdown_retry_for_children,
+    init_shutdown_neutral_worker,
+)
 from aetherscan.normalization import normalize_for_inference
 
 logger = logging.getLogger(__name__)
@@ -334,9 +338,12 @@ def render_candidate_figures(
         with ProcessPoolExecutor(
             max_workers=n_workers,
             mp_context=ctx,
-            initializer=_pin_worker_threads,
+            initializer=init_shutdown_neutral_worker,
+            initargs=(_pin_worker_threads,),
         ) as pool:
-            return list(pool.map(_render_task, tasks))
+            with block_shutdown_retry_for_children():
+                results = pool.map(_render_task, tasks)
+            return list(results)
     except Exception as e:
         logger.error(
             f"Candidate-figure pool failed ({e}); rendering the remaining figures in-process"

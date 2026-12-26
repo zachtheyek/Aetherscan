@@ -15,16 +15,59 @@ import signal
 import sys
 import time
 from multiprocessing.shared_memory import SharedMemory
+from types import SimpleNamespace
 
 import pytest
 
 from aetherscan.manager import get_manager, init_manager
+from aetherscan.manager import manager as manager_module
 from aetherscan.manager.manager import ManagedProcess, ResourceManager
 
 
 @pytest.fixture
 def manager():
     return init_manager()
+
+
+def test_cleanup_budget_includes_all_managed_resources_and_service_timeouts(manager, monkeypatch):
+    config = manager.config
+    assert manager._signal_cleanup_budget() == 650.0
+
+    monkeypatch.setattr(config.manager, "pool_terminate_timeout", 4)
+    monkeypatch.setattr(config.monitor, "stop_monitor_timeout", 11)
+    monkeypatch.setattr(config.db, "stop_drain_timeout", 100)
+    monkeypatch.setattr(config.db, "stop_writer_timeout", 9)
+    monkeypatch.setattr(manager, "_pools", [None, None])
+    monkeypatch.setattr(manager, "_processes", [None])
+    assert manager._signal_cleanup_budget() == 174
+
+    monkeypatch.setattr(config.manager, "signal_cleanup_timeout", 12)
+    assert manager._signal_cleanup_budget() == 12
+
+
+@pytest.mark.parametrize("tracker", [SimpleNamespace(_pid=1001), SimpleNamespace(_pid=None), None])
+def test_force_exit_spares_the_resource_tracker(manager, monkeypatch, tracker):
+    children = [SimpleNamespace(pid=1001), SimpleNamespace(pid=1002)]
+    monkeypatch.setattr(
+        manager_module.psutil, "Process", lambda: SimpleNamespace(children=lambda **_: children)
+    )
+    tracker_module = SimpleNamespace(_resource_tracker=tracker) if tracker else SimpleNamespace()
+    monkeypatch.setattr(manager_module, "resource_tracker", tracker_module)
+    killed = set()
+
+    def record_kill(pid, signum):
+        assert signum == signal.SIGKILL
+        killed.add(pid)
+
+    def stop(status):
+        raise SystemExit(status)
+
+    monkeypatch.setattr(manager_module.os, "kill", record_kill)
+    monkeypatch.setattr(manager_module.os, "_exit", stop)
+    with pytest.raises(SystemExit) as exc:
+        manager._force_signal_exit(143, b"test")
+    assert exc.value.code == 143
+    assert killed == ({1002} if getattr(tracker, "_pid", None) else {1001, 1002})
 
 
 class TestSingletonSemantics:

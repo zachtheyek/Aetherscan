@@ -50,7 +50,11 @@ from aetherscan.inference import (
 from aetherscan.inference_viz import InferenceVizCollector, render_inference_visualizations
 from aetherscan.logger import get_logger, init_logger
 from aetherscan.manager import get_manager, init_manager, register_logger
-from aetherscan.manager.manager import ShutdownRequested, pipeline_shutdown
+from aetherscan.manager.manager import (
+    ShutdownRequested,
+    block_shutdown_retry_for_children,
+    pipeline_shutdown,
+)
 from aetherscan.monitor import init_monitor
 from aetherscan.preprocessing import (
     CadenceResult,
@@ -1644,7 +1648,8 @@ def _run_command():
 
     # Initialize logger, naming the run's log file with the resolved save_tag.
     try:
-        init_logger(save_tag=config.checkpoint.save_tag)
+        with block_shutdown_retry_for_children():
+            init_logger(save_tag=config.checkpoint.save_tag)
         logger.info("Logger initialization successful, but not yet registered for cleanup.")
         logger.info("Awaiting resource manager initialization. Do not terminate the process!")
     except Exception as e:

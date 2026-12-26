@@ -244,7 +244,9 @@ Pool 'data_generation' join() timed out (Pool internal threads may be stuck)
 
 Python's `multiprocessing.Pool` has internal threads (feeder thread, result handler) that can get stuck in certain edge cases:
 
-1. Workers holding locks when SIGTERM is received
+1. A process-group SIGTERM can kill an idle pool worker holding the input queue lock.
+   Pool termination and join can each wait out their configured timeout. The default
+   took 20 seconds in the review probe, followed by a clean exit.
 2. Large data in the result queue that can't be pickled/unpickled quickly
 3. Database or Slack logger connections not properly closed in child processes
 
@@ -256,6 +258,12 @@ deadlines or a second signal can end the process before resource cleanup and que
 finish. See [`RUNTIME_SERVICES.md`](docs/RUNTIME_SERVICES.md#signal-handling). For a run
 interrupted by a signal, check its persisted output as described in
 [entry 29](#29-sigint-and-sigterm-can-leave-runs-alive).
+
+The watchdog re-delivers shutdown with SIGUSR2. The main thread's handler checks its
+interrupted frame before raising. A native call holding the GIL on any thread can
+delay both signal handling and the watchdog. During plotting, the
+forkserver executors wait for running plot tasks as they unwind, which can reach the
+forced path (#494). The plot worker initializers leave SIGINT at its default.
 
 ### Workaround
 
@@ -295,9 +303,11 @@ When no main process is found, `kill_pipeline.sh` sweeps
 trees left behind by an ungraceful main-process death, and reaps any that are
 still alive.
 
-A forced kill skips `ResourceManager` cleanup. Leftovers in `/dev/shm` can include `psm_*`
-segments from the pipeline's shared memory, `sem.mp-*` semaphores from multiprocessing
-queues and locks, and `sem.loky-*` semaphores from joblib-backed stages that use loky.
+A `ResourceManager` forced exit spares Python's resource tracker so it can unlink
+registered shared memory. An external SIGKILL that also kills the tracker skips that
+cleanup. Leftovers in `/dev/shm` can include `psm_*` segments from the pipeline's shared
+memory, `sem.mp-*` semaphores from multiprocessing queues and locks, and `sem.loky-*`
+semaphores from joblib-backed stages that use loky.
 
 In one interrupted training run, producer workers respawned after shared memory had been
 unlinked, and the log contained 166 tracebacks. The audit also found `sem.loky-*` entries in

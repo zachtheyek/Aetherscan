@@ -206,6 +206,7 @@ def _init_plain_worker():
     ResourceManager coordinates shutdown. Restore default SIGTERM so forked workers terminate
     even when they inherit the parent's handler. These workers hold no shared-memory mappings.
     """
+    signal.signal(signal.SIGUSR2, signal.SIG_IGN)
     init_worker_logging()
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
