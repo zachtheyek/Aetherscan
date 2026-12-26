@@ -247,7 +247,8 @@ proportionally longer.)
 
 `_run_streaming_csv_inference()` (main.py) is the production driver:
 
-1. **Resume filter.** `db.flush()` (so rows queued by an in-process retry are visible), then
+1. **Resume filter.** Require `db.flush()` to succeed so rows queued by an in-process retry
+   are visible, then
    every unit with a live `status='inferred'` row in `inference_cadences` for
    `(tag, npy_path)` is skipped outright — **but only if that row's stored
    `config_fingerprint` matches the current run's
@@ -307,15 +308,17 @@ proportionally longer.)
      `tstart`, first `.h5` path, and the per-stamp center frequencies;
    - the prefetched snippet array is consumed directly (see step 4; log-norm details in
      [`PREPROCESSING.md`](PREPROCESSING.md));
-   - `mark_superseded("inference_results", tag, npy_path=...)` — partial positives from a
-     dead attempt are retired *before* fresh rows land;
-   - `run_inference()` (below), then a superseding `inference_cadences` row with
-     `status='inferred'` carrying the aggregate stats.
+   - `run_inference()` (below) stages candidate rows, and the streaming loop stages the
+     `status='inferred'` manifest row with the aggregate stats;
+   - the database writer supersedes the previous results and manifest and inserts the fresh
+     rows in one durable transaction (#462). A failed transaction leaves no partial cadence
+     and the pass reports a failure for retry.
 6. **Stamp-cache pruning (#302; default flipped OFF by #399).** With
    `inference.prune_stamps` resolved ON (the `None` default is OFF — stamps are retained;
    `--prune-stamps` / `--no-prune-stamps` set it explicitly), each cadence's multi-GB
-   stamp `.npy` is deleted right after its `'inferred'` manifest row lands and viz
-   collection ran. **The default trade (#399):** keeping the cache costs ~1 GB/cadence
+   stamp `.npy` is deleted after the writer acknowledges the cadence transaction and viz
+   collection runs. A failed or timed-out acknowledgement keeps the stamps. **The default
+   trade (#399):** keeping the cache costs ~1 GB/cadence
    average on disk (380 GB for the 350-cadence subset benchmark) and buys free re-scores —
    preprocessing is the measured bulk of inference wall time (25.8k stage-seconds of the
    subset run's 12.6k-second wall), and any rerun under the same ED config (new weights,
@@ -517,12 +520,11 @@ One row per (cadence, stage transition), superseding predecessors
 | `status` | Written when | Meaning on retry |
 | --- | --- | --- |
 | `preprocessed` | Stamp `.npy` + metadata land on disk | Preprocessing is done; skip to inference (the `.npy`'s existence is the actual resume key). |
-| `inferred` | Inference stage completes (aggregates attached) | Cadence fully done; skipped entirely, aggregates reused. |
+| `inferred` | Inference rows and their aggregates commit together | Cadence fully done; skipped entirely, aggregates reused. |
 | `failed` | Inference stage threw for this cadence | Re-attempted on the next pass. |
 
-Ordering makes each transition safe: within the DB's single-writer FIFO queue, the
-`mark_superseded` command flushes buffered rows first, so every row queued before it gets
-flagged while later writes stay live (`Database.mark_superseded`).
+The writer commits the `inferred` transition together with candidate rows and supersedes
+older rows in that same transaction (`Database.commit_inference_cadence`).
 
 ## Artifacts of an inference run
 

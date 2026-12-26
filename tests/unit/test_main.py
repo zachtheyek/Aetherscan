@@ -161,7 +161,7 @@ class _StubPipeline:
 
     _fail_paths: set = set()
 
-    def run_inference(self, data, npy_path, **provenance):
+    def run_inference(self, data, npy_path, *, write_buffer=None, **provenance):
         if npy_path in self.fail_paths:
             raise RuntimeError("simulated mid-cadence death")
         self.inferred_paths.append(npy_path)
@@ -173,7 +173,9 @@ class _StubPipeline:
         db = get_db()
         tag = get_config().checkpoint.save_tag
         for idx in np.nonzero(predictions)[0]:
-            db.write_inference_result(npy_path, int(idx), 1, float(proba[idx]), tag=tag)
+            db.write_inference_result(
+                npy_path, int(idx), 1, float(proba[idx]), tag=tag, write_buffer=write_buffer
+            )
         return {
             "n_cadence_snippets": n,
             "n_processed": n,
@@ -411,6 +413,41 @@ class TestStreamingResumeStateMachine:
         assert totals["n_cadences"] == 2
         for unit in preprocessor.units:
             assert os.path.exists(unit.npy_path)  # kept on failure
+
+    @pytest.mark.parametrize("fail_manifest", [False, True])
+    def test_prune_requires_atomic_cadence_commit(
+        self, stubbed_streaming, monkeypatch, fail_manifest
+    ):
+        db, make_preprocessor = stubbed_streaming
+        get_config().inference.prune_stamps = True
+        preprocessor = make_preprocessor(keys=[("A", "1")])
+        path = preprocessor.units[0].npy_path
+        if fail_manifest:
+            with db._get_connection() as conn:
+                conn.execute("""
+                    CREATE TRIGGER fail_inferred BEFORE INSERT ON inference_cadences
+                    WHEN NEW.status = 'inferred'
+                    BEGIN SELECT RAISE(ABORT, 'injected manifest failure'); END
+                    """)
+
+        observed = []
+
+        def prune(cadence_result, results, collector):
+            manifests = db.query_inference_cadences(npy_path=path, status="inferred")
+            candidates = db.query_inference_result(npy_path=path)
+            observed.append((len(manifests), len(candidates), results["n_candidates"]))
+
+        monkeypatch.setattr(main, "_prune_cadence_stamps", prune)
+        if fail_manifest:
+            with pytest.raises(RuntimeError, match=r"Inference stage failed for 1 cadence"):
+                _run_streaming_csv_inference(preprocessor, strategy=None)
+            assert observed == []
+            assert os.path.exists(path)
+            assert db.query_inference_cadences(npy_path=path, status="inferred") == []
+            assert db.query_inference_result(npy_path=path, include_superseded=True) == []
+        else:
+            _run_streaming_csv_inference(preprocessor, strategy=None)
+            assert observed == [(1, 1, 1)]
 
     def test_prefetch_depth_2_completes_all_cadences(self, stubbed_streaming):
         """#298 N2 + #401: at depth 2 every cadence is inferred exactly once and the

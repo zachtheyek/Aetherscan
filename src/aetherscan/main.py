@@ -691,15 +691,8 @@ def _infer_cadence(
     both DB tables. Returns run_inference's results dict augmented with the provenance dict
     and the stage's duration_s. Exceptions propagate to the caller's per-cadence containment.
 
-    Supersede-on-retry ordering (single-writer FIFO makes each step atomic w.r.t. the next):
-    1. mark_superseded(inference_results, tag, npy_path) — partial positives written by a
-       dead attempt can't mix with this attempt's rows;
-    2. run_inference writes the fresh positives;
-    3. mark_superseded(inference_cadences, tag, npy_path) — retires the 'preprocessed' row
-       and any 'failed'/stale 'inferred' rows;
-    4. write_inference_cadence(status='inferred') — the row the stage-aware resume keys on,
-       carrying the aggregate stats (n_stamps/n_candidates/confidence summary) so run-level
-       artifacts don't depend on the positives-only inference_results table.
+    The writer retires stale rows and commits the new candidates and the inferred manifest
+    together. The caller can count the cadence and prune its stamps after acknowledgement.
     """
     config = get_config()
     if config is None:
@@ -739,14 +732,13 @@ def _infer_cadence(
                     override_filepaths=[cadence_result.npy_path], parallel=False
                 ).astype(np.float32, copy=False)
 
-        # Step 1: retire any partial rows from a dead attempt before fresh ones land
-        db.mark_superseded("inference_results", tag, npy_path=cadence_result.npy_path)
-
+        write_buffer: list[tuple[str, tuple]] = []
         results = pipeline.run_inference(
             data=cadence_data,
             npy_path=cadence_result.npy_path,
             # Stable per-catalog cadence index -> reproducible per-cadence TF stream (#279)
             seed_key=unit.index,
+            write_buffer=write_buffer,
             **provenance,
         )
         # cadence_data is a plain ndarray (no cycles): the del refcount-frees it, and
@@ -755,11 +747,9 @@ def _infer_cadence(
 
         duration_s = time.time() - stage_start
 
-        # Steps 3 + 4: new-row-plus-supersede on the run manifest
         confidence_summary = summarize_confidences(
             results["proba_true"], config.inference.classification_threshold
         )
-        db.mark_superseded("inference_cadences", tag, npy_path=cadence_result.npy_path)
         db.write_inference_cadence(
             npy_path=cadence_result.npy_path,
             status="inferred",
@@ -771,7 +761,10 @@ def _infer_cadence(
             confidence_summary=confidence_summary,
             duration_s=duration_s,
             config_fingerprint=config_fingerprint,
+            write_buffer=write_buffer,
         )
+        if not db.commit_inference_cadence(write_buffer, tag=tag, npy_path=cadence_result.npy_path):
+            raise RuntimeError(f"Database commit unacknowledged for cadence {cadence_result.key}")
 
     results["provenance"] = provenance
     results["duration_s"] = duration_s
@@ -852,7 +845,8 @@ def _run_streaming_csv_inference(
     # counterpart of the training-side config_fingerprint guard).
     # Flush first so rows queued by this process (an in-process retry) are visible.
     current_fingerprint = inference_config_fingerprint(config.to_dict())
-    db.flush()
+    if not db.flush():
+        raise RuntimeError("Database flush failed before reading the inference manifest")
     inferred_rows = {
         row["npy_path"]: row for row in db.query_inference_cadences(tag=tag, status="inferred")
     }
@@ -1083,8 +1077,8 @@ def _run_streaming_csv_inference(
                                 f"({e}); plots will be degraded; run continues"
                             )
 
-                    # Stamp-cache pruning (#302): strictly after the 'inferred' manifest
-                    # row (inside _infer_cadence) and viz collection above, and only for
+                    # Stamp-cache pruning (#302): after the acknowledged cadence commit
+                    # (inside _infer_cadence) and viz collection above, and only for
                     # stamps THIS run freshly extracted — a resumed run never deletes a
                     # cache it was handed
                     if prune_stamps and cadence_result.freshly_extracted:
@@ -1160,13 +1154,16 @@ def _run_legacy_test_files_inference(
     with stage_timer("inference.load_lognorm"):
         cadence_data = preprocessor.load_inference_data().astype(np.float32)
 
-    db.mark_superseded("inference_results", config.checkpoint.save_tag, npy_path=npy_path)
+    if not db.mark_superseded("inference_results", config.checkpoint.save_tag, npy_path=npy_path):
+        raise RuntimeError(f"Could not supersede stale inference results for {npy_path}")
     results = run_inference_pipeline(
         cadence_data=cadence_data,
         npy_path=npy_path,
         strategy=strategy,
     )
     del cadence_data
+    if not db.flush():
+        raise RuntimeError(f"Database flush failed for inference results from {npy_path}")
     return results
 
 

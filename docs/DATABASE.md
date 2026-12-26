@@ -36,11 +36,12 @@ records into a buffer and flushes when either the buffer reaches
 100 rows was one driver of the ~590 rows/s writer that let multi-hour backlogs build) or
 `db.write_interval` (5 s) elapses. A flush
 (`_flush_buffer`) groups the buffer by table and bulk-inserts each group with a single
-`executemany()` per table — SQL parsed once, one commit per flush. A failed batch falls
-back to per-row inserts (`_executemany_resilient`, #289): only the unbindable row(s) are
-dropped, with an exact count logged — before v6 a single bad row (a NaN stat binding as
-SQL NULL against a NOT NULL column) silently discarded every row in the flush. Errors are
-logged and the loop continues; a failed write never kills the thread. Connections set `PRAGMA synchronous=NORMAL`: under WAL that only skips the
+`executemany()` per table — SQL parsed once, one commit per flush. A failed write rolls
+back the entire batch, logs an ERROR, and keeps the batch in memory for a later retry
+(#462). A later writer flush or shutdown drain can retry the whole batch. The bulk backlog
+counts rows until their transaction commits. If shutdown still cannot commit, the writer
+logs the pending counts at ERROR. Inline bulk writes propagate the failure to the caller.
+Connections normally set `PRAGMA synchronous=NORMAL`: under WAL that only skips the
 per-commit WAL fsync (the WAL is still synced at checkpoints) — a crash can lose the newest
 commits but never corrupts the database, ample durability for diagnostic telemetry and the
 removal of the dominant per-transaction fsync stall. Connections also set
@@ -70,21 +71,20 @@ bulk call. With no writer thread running, bulk rows are written inline (mirrorin
 Lifecycle: `init_db()` constructs the singleton (schema init + migration) and `start()`s the
 writer thread; the ResourceManager stops it during `cleanup_all()` — after the monitor (which
 still writes samples) and before the logger (see
-[`RUNTIME_SERVICES.md`](RUNTIME_SERVICES.md)). `stop()` **drains both lanes to disk** before
-the writer exits (the old behavior silently dropped everything still queued — up to tens of
-millions of rows on a release run), with progress heartbeats and a `db.stop_drain_timeout`
-cap (600 s); if the cap is hit the writer is force-stopped and the exact number of dropped
-rows is logged at ERROR — never silently.
+[`RUNTIME_SERVICES.md`](RUNTIME_SERVICES.md)). `stop()` attempts to drain both lanes to disk
+before the writer exits, with progress heartbeats and a `db.stop_drain_timeout` cap (600 s).
+It logs an ERROR with pending counts if the final retry fails or the drain hits its cap.
 
 ### Flush protocol
 
 Reads that must observe queued-but-unwritten rows (every plot function does this) call
-`db.flush(timeout=...)`: a `(_FLUSH_SENTINEL, event)` tuple is queued; when the writer
-dequeues it, it flushes the buffer immediately and sets the event. Queue FIFO ordering makes
-the semantics exact: everything queued *before* the sentinel is on disk when `flush()`
-returns True. Returns False on timeout or if shutdown began mid-wait; since #277 the
-training plot functions treat a False return by **skipping the figure** (a non-critical
-failure) rather than rendering a partial result set.
+`db.flush(timeout=...)`. The writer completes the queued request with a boolean result.
+`True` acknowledges that the foreground writes queued before the request are committed.
+`False` reports a write error, a timeout, or shutdown during the wait, with an ERROR in the
+log. An automatic flush error also makes the next writer command report `False`, even if
+the buffered rows commit on retry. A timed-out command is canceled if it is still queued.
+A command already running may finish after its caller times out. Training plots that
+require a complete snapshot skip the figure when the flush fails.
 
 `flush()` covers the **foreground lane only** — it must never queue behind a round's worth
 of bulk injection rows. Readers of `injection_stats` gate on
@@ -108,9 +108,11 @@ WHERE superseded = 0 AND tag = ?
   [AND npy_path = ?]           -- npy_path (inference tables)
 ```
 
-while rows queued *after* the command keep `superseded = 0`. The call blocks until the mark
-lands (same timeout/shutdown semantics as `flush`); with no writer thread running it executes
-inline. Table/filter combinations are whitelisted (`_SUPERSEDE_TABLES`): `round_ge` applies
+while rows queued *after* the command keep `superseded = 0`. The call uses the same failure
+and timeout semantics as `flush`. It reports `True` only after both the prerequisite
+flush and the update commit. With the writer stopped and no unacknowledged foreground
+writes, the update executes inline. Table/filter combinations are whitelisted
+(`_SUPERSEDE_TABLES`): `round_ge` applies
 to `training_stats` / `injection_stats` / `latent_snapshots`, `npy_path` to
 `inference_results` / `inference_cadences`.
 
@@ -119,12 +121,21 @@ Who calls it:
 - Training resume (`TrainingPipeline._init_run_state`): rows for `(tag, round >= resume)` in
   the three training tables — a dead attempt's partial epochs would otherwise appear twice in
   every curve.
-- Inference retry (`main._infer_cadence`): `inference_results` rows for `(tag, npy_path)`
-  before fresh positives land, and the cadence's old manifest rows before the new
-  `status='inferred'` row.
+- Legacy `--test-files` inference: `inference_results` rows for `(tag, npy_path)` before
+  scoring the file again.
 
 Rows are **never deleted** — pass `include_superseded=True` to any query to audit what a
 failed attempt wrote.
+
+### Streaming cadence commit
+
+`commit_inference_cadence` sends a single writer command containing the fresh candidates
+and the `inferred` manifest row. The transaction supersedes stale results and manifests
+for `(tag, npy_path)` and inserts both sets of fresh rows. It uses `synchronous=FULL`
+so SQLite syncs the WAL before acknowledging the commit. A transaction error rolls back
+the supersede and inserts together. Inference reports a failed cadence and keeps its stamps
+so it can recompute the batch on retry. A timeout also keeps the stamps. If the transaction
+was already running and later commits, a subsequent resume can reuse the complete cadence.
 
 ## Schema
 

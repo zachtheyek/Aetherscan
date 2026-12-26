@@ -471,6 +471,8 @@ class InferencePipeline:
         timestamp_observed: float | None = None,
         h5_path: str | None = None,
         seed_key: int | None = None,
+        *,
+        write_buffer: list[tuple[str, tuple]] | None = None,
     ) -> dict:
         """
         Run inference on preprocessed cadence snippets (shape (n, 6, 16, 512)) sourced from
@@ -483,7 +485,8 @@ class InferencePipeline:
 
         Encodes each snippet through the VAE encoder under the distribution strategy, then runs
         the Random Forest classifier on the latents and writes positive predictions to the
-        database (along with the latent vector and observational provenance: target, session,
+        database or stages them in write_buffer for the cadence transaction (along with the
+        latent vector and observational provenance: target, session,
         cadence_id, band, frequency, timestamp_observed, h5_path — typically derived by
         preprocessing.derive_cadence_provenance from the cadence's metadata JSON).
         stamp_frequencies_mhz, when given, carries one center frequency per snippet row (the
@@ -663,6 +666,7 @@ class InferencePipeline:
                     stamp_frequencies_mhz=stamp_frequencies_mhz,
                     timestamp_observed=timestamp_observed,
                     h5_path=h5_path,
+                    write_buffer=write_buffer,
                 )
 
         except Exception as e:
@@ -855,6 +859,8 @@ class InferencePipeline:
         stamp_frequencies_mhz: list[float] | None = None,
         timestamp_observed: float | None = None,
         h5_path: str | None = None,
+        *,
+        write_buffer: list[tuple[str, tuple]] | None = None,
     ) -> int:
         """Write inference results to database.
 
@@ -913,9 +919,10 @@ class InferencePipeline:
                 screening_proba=_optional_float(screening_probas, idx),
                 mc_mean=_optional_float(mc_mean, idx),
                 mc_std=_optional_float(mc_std, idx),
+                write_buffer=write_buffer,
             )
 
-        logger.info(f"Wrote {n_candidates} candidates to database")
+        logger.info(f"Prepared {n_candidates} candidate rows for database commit")
         return n_candidates
 
     def finalize_reference_cloud(self) -> str | None:
