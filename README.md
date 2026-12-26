@@ -1028,8 +1028,8 @@ options:
                         Required number of observations per cadence (default:
                         6 for ABACAD)
   --coarse-channel-width COARSE_CHANNEL_WIDTH
-                        Number of fine channels per coarse channel (default:
-                        1048576)
+                        Override the number of fine channels per coarse
+                        channel (default: resolve from the observation files)
   --coarse-channel-log-interval COARSE_CHANNEL_LOG_INTERVAL
                         Progress-logging cadence for energy detection, in
                         coarse channels per log line. Default: ~25% milestone

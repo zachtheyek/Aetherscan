@@ -1,0 +1,223 @@
+"""Cadence geometry and preprocessing skip provenance."""
+
+from __future__ import annotations
+
+import json
+import logging
+
+import h5py
+import numpy as np
+import pytest
+
+from aetherscan.cli import apply_saved_config
+from aetherscan.config import get_config
+from aetherscan.db import get_db, init_db
+from aetherscan.manager import init_manager
+from aetherscan.preprocessing import CadenceGroup, DataPreprocessor, PendingCadence
+from aetherscan.run_state import preprocessing_config_fingerprint
+
+_BANDWIDTH_MHZ = 2.9296875
+
+
+def _headers(width=1048576, **attrs):
+    header = {
+        "nchans": 64 * width,
+        "fch1": 2251.46,
+        "foff": -_BANDWIDTH_MHZ / width,
+        "tsamp": 18.253611008 if width == 1048576 else 17.9862,
+        **attrs,
+    }
+    return [(f"obs{i}.h5", header.copy(), (16, 1, header["nchans"])) for i in range(6)]
+
+
+def _resolve(observations, override=None):
+    from aetherscan.preprocessing import resolve_cadence_geometry  # noqa: PLC0415
+
+    return resolve_cadence_geometry(
+        observations, time_bins=16, bandwidth_mhz=_BANDWIDTH_MHZ, width_override=override
+    )
+
+
+@pytest.mark.parametrize("width", [1048576, 1033216])
+def test_resolves_archive_channelisation(width):
+    observations = _headers(width)
+    geometry = _resolve(observations)
+    assert geometry.coarse_channel_width == width
+    assert geometry.n_coarse_channels == 64
+    assert geometry.tsamp == observations[0][1]["tsamp"]
+    assert geometry.rows_available == (16,) * 6
+
+
+def test_nfpc_has_priority_when_it_divides_nchans():
+    assert _resolve(_headers(nfpc=524288)).coarse_channel_width == 524288
+    assert _resolve(_headers(nfpc=500000)).coarse_channel_width == 1048576
+
+
+@pytest.mark.parametrize("offset", [0, 0.5, 1])
+def test_valid_grid_offsets(offset):
+    observations = _headers()
+    observations[1][1]["fch1"] += offset * abs(observations[0][1]["foff"])
+    geometry = _resolve(observations)
+    assert geometry.fch1 == observations[0][1]["fch1"]
+    assert geometry.fch1_offsets_mhz[1] == pytest.approx(offset * abs(geometry.foff), abs=1e-12)
+
+
+@pytest.mark.parametrize(
+    ("attr", "value"), [("nchans", 2097152), ("fch1", 2300.0), ("foff", 2.7939677238464355e-6)]
+)
+def test_rejects_grid_mismatch(attr, value):
+    observations = _headers()
+    observations[4][1][attr] = value
+    with pytest.raises(ValueError, match=r"obs0\.h5.*obs4\.h5") as failure:
+        _resolve(observations)
+    assert failure.value.reason == "grid_mismatch"
+
+
+def test_rejects_unresolvable_channelisation():
+    with pytest.raises(ValueError, match="obs0.h5") as failure:
+        _resolve(_headers(foff=-0.073))
+    assert failure.value.reason == "unresolved_channelisation"
+
+
+def test_old_snapshot_integer_remains_override(tmp_path):
+    config = get_config()
+    assert config.inference.coarse_channel_width is None
+    snapshot = tmp_path / "config.json"
+    snapshot.write_text(json.dumps({"inference": {"coarse_channel_width": 1048576}}))
+    apply_saved_config(str(snapshot))
+    geometry = _resolve(_headers(1033216), config.inference.coarse_channel_width)
+    assert geometry.coarse_channel_width == 1048576
+    assert len(geometry.width_disagreements) == 6
+
+
+def test_bandwidth_participates_in_the_stamp_fingerprint():
+    current = get_config().to_dict()
+    before = preprocessing_config_fingerprint(current)
+    current["inference"].pop("coarse_channel_bandwidth_mhz")
+    assert preprocessing_config_fingerprint(current) != before
+
+
+@pytest.fixture
+def cadence(tmp_path):
+    config = get_config()
+    config.checkpoint.save_tag = "inf_geometry"
+    config.inference.bandpass_method = "spline"
+    config.inference.spline_order = 4
+    config.inference.detection_window_size = 32
+    config.inference.detection_step_size = 16
+    config.inference.stat_threshold = 100
+    config.inference.stamp_width = 64
+    config.inference.overlap_search = False
+    config.data.downsample_factor = 1
+    config.manager.n_processes = 1
+    init_manager()
+    init_db()
+
+    def make(rows=16, *, nfpc=128, tone=True):
+        paths = []
+        rng = np.random.default_rng(23)
+        for i in range(6):
+            path = tmp_path / f"obs{i}.h5"
+            # Positive noise plus a narrow line in each ON observation. Later rows are
+            # conspicuously different so the 32-row case can prove they were never used.
+            data = rng.normal(1000, 10, size=(16, 1, 256)).astype("float32")
+            if tone and i in (0, 2, 4):
+                data[:, 0, 78:82] *= 50
+            if rows > 16:
+                data = np.concatenate((data, np.full_like(data, 1e7)), axis=0)
+            with h5py.File(path, "w") as hf:
+                dset = hf.create_dataset("data", data=data[:rows])
+                dset.attrs.update({"fch1": 2251.46, "foff": -0.073, "nchans": 256})
+                if nfpc is not None:
+                    dset.attrs["nfpc"] = nfpc
+            paths.append(str(path))
+        return PendingCadence(
+            CadenceGroup(("test",), paths, "catalog.csv", 6, True),
+            str(tmp_path / "stamps.npy"),
+        )
+
+    return make
+
+
+@pytest.mark.parametrize("rows", [16, 32])
+def test_time_rows_and_sidecar(cadence, rows, caplog):
+    unit = cadence(rows)
+    with caplog.at_level(logging.INFO, logger="aetherscan.preprocessing"):
+        result = DataPreprocessor().process_pending_cadence(unit)
+    assert result is not None
+    with open(result.metadata_path) as f:
+        metadata = json.load(f)
+    assert metadata["geometry"]["coarse_channel_width"] == 128
+    assert metadata["geometry"]["n_coarse_channels"] == 2
+    assert metadata["geometry"]["rows_available"] == [rows] * 6
+    stamps = np.load(result.npy_path)
+    assert stamps.shape[2] == 16
+    assert np.max(stamps) < 1e7
+    assert sum("using the first 16 time rows" in r.message for r in caplog.records) == (rows == 32)
+
+
+def test_override_warns_once_for_cadence(cadence, caplog):
+    unit = cadence()
+    get_config().inference.coarse_channel_width = 256
+    result = DataPreprocessor().process_pending_cadence(unit)
+    assert result is not None
+    messages = [r.message for r in caplog.records if "--coarse-channel-width" in r.message]
+    assert len(messages) == 1
+    assert "128" in messages[0] and "256" in messages[0]
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "short_observation",
+        "unresolved_channelisation",
+        "grid_mismatch",
+        "invalid_observation",
+        "no_hits",
+        "no_in_bounds_stamps",
+        "preprocessing_error",
+    ],
+)
+def test_manifest_records_skip_reason(cadence, reason):
+    unit = cadence(
+        15 if reason == "short_observation" else 16,
+        nfpc=None if reason == "unresolved_channelisation" else 128,
+        tone=reason != "no_hits",
+    )
+    if reason in {"grid_mismatch", "invalid_observation"}:
+        with h5py.File(unit.group.h5_paths[3], "r+") as hf:
+            if reason == "grid_mismatch":
+                hf["data"].attrs["fch1"] = 2400
+            else:
+                del hf["data"].attrs["foff"]
+    if reason == "no_in_bounds_stamps":
+        get_config().inference.stamp_width = 512
+    if reason == "preprocessing_error":
+        unit.group.h5_paths[3] += ".missing"
+
+    assert DataPreprocessor().process_pending_cadence(unit) is None
+    assert get_db().flush()
+    records = get_db().query_inference_cadences(npy_path=unit.npy_path)
+    assert [row["status"] for row in records] == [f"skipped_{reason}"]
+
+
+def test_detection_despikes_centers_at_resolved_width(cadence, monkeypatch):
+    from aetherscan import preprocessing  # noqa: PLC0415
+
+    unit = cadence(tone=False)
+    for path in unit.group.h5_paths:
+        with h5py.File(path, "r+") as hf:
+            hf["data"][:] = 10.0
+            for center in (64, 192):
+                hf["data"][:, 0, center - 1 : center + 1] = 1e6
+
+    seen = []
+
+    def capture(channel, spl_order):
+        seen.append(channel.copy())
+        return channel
+
+    monkeypatch.setattr(preprocessing, "_spline_flatten_bandpass", capture)
+    assert DataPreprocessor().process_pending_cadence(unit) is None
+    assert len(seen) == 6
+    np.testing.assert_array_equal(seen, np.full((6, 16, 128), 10.0))

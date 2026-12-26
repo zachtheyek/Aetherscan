@@ -488,6 +488,40 @@ class TestFigureSmoke:
         summaries = _build_summaries(coll.records, gallery_top_k=12)
         _assert_figure(plot_bandpass_flattening(DataPreprocessor(), coll.records, summaries))
 
+    @pytest.mark.parametrize("stored_geometry", [False, True])
+    def test_bandpass_live_read_resolves_width(
+        self, tmp_path, initialized_runtime, make_h5_observation, stored_geometry, monkeypatch
+    ):
+        import h5py  # noqa: PLC0415
+
+        config = get_config()
+        config.checkpoint.save_tag = TAG
+        config.inference.coarse_channel_width = None
+        config.inference.bandpass_method = "spline"
+        h5_path = make_h5_observation("viz_resolved.h5", n_chans=2048)
+        with h5py.File(h5_path, "r+") as hf:
+            # An incompatible header proves the sidecar is authoritative when available.
+            hf["data"].attrs["nfpc"] = 1024 if stored_geometry else 512
+        npy_path, metadata_path, metadata = _write_cadence_artifacts(
+            tmp_path, "cad_resolved", ("H3",), h5_paths=[str(h5_path)] * 6
+        )
+        if stored_geometry:
+            metadata["geometry"] = {"coarse_channel_width": 512, "n_coarse_channels": 4}
+            with open(metadata_path, "w") as f:
+                json.dump(metadata, f)
+        coll = InferenceVizCollector()
+        coll.record_processed(("H3",), npy_path, metadata_path, {}, _fake_results(), 1.0)
+        summaries = _build_summaries(coll.records, gallery_top_k=12)
+        shapes = []
+
+        def capture(fig, filename, *args, **kwargs):
+            shapes.extend(len(ax.lines[0].get_xdata()) for ax in fig.axes)
+            return filename
+
+        monkeypatch.setattr("aetherscan.inference_viz._save_and_upload", capture)
+        assert plot_bandpass_flattening(DataPreprocessor(), coll.records, summaries)
+        assert shapes == [512] * 6
+
     def test_bandpass_flattening_from_stored_envelopes(self, tmp_path, initialized_runtime):
         """A sidecar carrying bandpass_envelopes (#301) must render WITHOUT touching any
         .h5 — the h5 paths here don't exist, which is exactly the point (the live-read

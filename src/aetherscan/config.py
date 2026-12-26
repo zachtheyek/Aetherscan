@@ -511,8 +511,8 @@ class InferenceConfig:
     cadence_h5_path_col: str = ".h5 path"
     cadence_expected_obs: int = 6  # expected observations per cadence (ABACAD)
 
-    # NOTE: come back to this later (are these params correct?)
-    coarse_channel_width: int = 1048576
+    coarse_channel_width: int | None = None  # Explicit override of the file-derived width
+    coarse_channel_bandwidth_mhz: float = 2.9296875
     # Progress-logging cadence for energy detection. None (default) logs ~25% milestones
     # per ON file (#301 — the per-channel lines were 62% of a run's log volume, all
     # Slack-bound); an explicit N restores the historical every-N-channels lines.
@@ -961,6 +961,7 @@ class Config:
                 "cadence_h5_path_col": self.inference.cadence_h5_path_col,
                 "cadence_expected_obs": self.inference.cadence_expected_obs,
                 "coarse_channel_width": self.inference.coarse_channel_width,
+                "coarse_channel_bandwidth_mhz": self.inference.coarse_channel_bandwidth_mhz,
                 "coarse_channel_log_interval": self.inference.coarse_channel_log_interval,
                 "bandpass_method": self.inference.bandpass_method,
                 "pfb_taps_per_channel": self.inference.pfb_taps_per_channel,

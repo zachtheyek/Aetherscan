@@ -877,6 +877,175 @@ class CadenceGroup:
     is_valid: bool  # True iff len(h5_paths) == expected_obs
 
 
+@dataclass(frozen=True)
+class CadenceGeometry:
+    """Resolved geometry in the first observation's frequency coordinates."""
+
+    coarse_channel_width: int
+    n_coarse_channels: int
+    nchans: int
+    fch1: float
+    foff: float
+    tsamp: float | None
+    rows_available: tuple[int, ...]
+    fch1_offsets_mhz: tuple[float, ...]
+    width_disagreements: tuple[str, ...]
+
+
+class CadenceSkipError(ValueError):
+    """An expected preprocessing skip with a machine-readable reason."""
+
+    def __init__(self, reason: str, message: str):
+        super().__init__(message)
+        self.reason = reason
+
+
+def read_observation_geometry(path: str) -> tuple[str, dict, tuple[int, ...]]:
+    """Read an observation's header and shape without loading sample data."""
+    with h5py.File(path, "r") as hf:
+        if "data" not in hf:
+            raise CadenceSkipError("invalid_observation", f"{path} has no 'data' dataset")
+        data = hf["data"]
+        return path, dict(data.attrs), data.shape
+
+
+def _header_coarse_width(
+    header: dict, nchans: int, foff: float, bandwidth_mhz: float
+) -> int | None:
+    try:
+        nfpc = float(header.get("nfpc", 0))
+    except (ValueError, TypeError, OverflowError):
+        nfpc = 0.0
+    if nfpc.is_integer() and nfpc > 0 and nchans % int(nfpc) == 0:
+        return int(nfpc)
+    estimate = bandwidth_mhz / abs(foff)
+    if math.isfinite(estimate) and estimate > 0:
+        width = round(estimate)
+        if width > 0 and nchans % width == 0 and abs(width - estimate) / estimate < 1e-4:
+            return width
+    return None
+
+
+def resolve_cadence_geometry(
+    observations: list[tuple[str, dict, tuple[int, ...]]],
+    *,
+    time_bins: int,
+    bandwidth_mhz: float,
+    width_override: int | None = None,
+) -> CadenceGeometry:
+    """Resolve one shared tiling from ordered observation headers and shapes."""
+    grids: list[tuple[int, float, float]] = []
+    for path, header, shape in observations:
+        if len(shape) != 3:
+            raise CadenceSkipError(
+                "invalid_observation",
+                f"expected rank 3 (time, polarization, frequency) 'data'; {path} has shape {shape}",
+            )
+        if shape[1] < 1:
+            raise CadenceSkipError("invalid_observation", f"{path} has no polarization 0")
+        try:
+            nchans = int(header.get("nchans", shape[-1]))
+            fch1, foff = float(header["fch1"]), float(header["foff"])
+        except (KeyError, ValueError, TypeError, OverflowError) as exc:
+            raise CadenceSkipError(
+                "invalid_observation", f"{path} has an invalid grid: {exc}"
+            ) from exc
+        if nchans <= 0 or not math.isfinite(fch1) or not math.isfinite(foff) or foff == 0:
+            raise CadenceSkipError("invalid_observation", f"{path} has an invalid frequency grid")
+        if shape[-1] < nchans:
+            raise CadenceSkipError(
+                "grid_mismatch",
+                f"{path} has {shape[-1]} frequency channels < its {nchans}-channel read window",
+            )
+        grids.append((nchans, fch1, foff))
+
+    nchans, fch1, foff = grids[0]
+    starts = [grid[1] for grid in grids]
+    steps = [grid[2] for grid in grids]
+    lo, hi = min(starts), max(starts)
+    # A subtraction at GHz-scale fch1 can round a one-bin offset slightly upwards.
+    tolerance = min(map(abs, steps)) + max(math.ulp(lo), math.ulp(hi))
+    if (
+        any(grid[0] != nchans for grid in grids)
+        or not math.isclose(min(steps), max(steps), rel_tol=1e-9)
+        or hi - lo > tolerance
+    ):
+        details = "; ".join(
+            f"{path} (nchans={count}, fch1={start}, foff={step})"
+            for (path, _, _), (count, start, step) in zip(observations, grids, strict=True)
+        )
+        raise CadenceSkipError("grid_mismatch", f"observation frequency grids differ: {details}")
+
+    rows_available = tuple(shape[0] for _, _, shape in observations)
+    short = [
+        f"{path} has only {shape[0]} time bins"
+        for path, _, shape in observations
+        if shape[0] < time_bins
+    ]
+    if short:
+        raise CadenceSkipError(
+            "short_observation",
+            f"every observation needs >= {time_bins} time bins; {'; '.join(short)}",
+        )
+
+    widths = [
+        _header_coarse_width(header, count, step, bandwidth_mhz)
+        for (_, header, _), (count, _, step) in zip(observations, grids, strict=True)
+    ]
+    width = widths[0] if width_override is None else width_override
+    if width_override is None and (width is None or any(w != width for w in widths)):
+        details = "; ".join(
+            f"{path}: {value}" for (path, _, _), value in zip(observations, widths, strict=True)
+        )
+        raise CadenceSkipError(
+            "unresolved_channelisation", f"no shared fine-channel width: {details}"
+        )
+    if width is None or not 0 < width <= nchans:
+        raise CadenceSkipError(
+            "unresolved_channelisation", f"nchans={nchans} cannot supply coarse width {width}"
+        )
+
+    tsamp = observations[0][1].get("tsamp")
+    return CadenceGeometry(
+        coarse_channel_width=width,
+        n_coarse_channels=nchans // width,
+        nchans=nchans,
+        fch1=fch1,
+        foff=foff,
+        tsamp=float(tsamp) if tsamp is not None else None,
+        rows_available=rows_available,
+        fch1_offsets_mhz=tuple(start - fch1 for start in starts),
+        width_disagreements=tuple(
+            f"{path}: {value}"
+            for (path, _, _), value in zip(observations, widths, strict=True)
+            if value is not None and value != width
+        ),
+    )
+
+
+def log_cadence_geometry(
+    label: str, geometry: CadenceGeometry, paths: list[str], time_bins: int
+) -> None:
+    """Log accepted differences and truncation once each for the cadence."""
+    if geometry.width_disagreements:
+        logger.warning(
+            f"{label}: --coarse-channel-width {geometry.coarse_channel_width} disagrees "
+            f"with the file widths ({'; '.join(geometry.width_disagreements)})"
+        )
+    offsets = [
+        f"{path}: {offset * 1e6:+.6g} Hz"
+        for path, offset in zip(paths, geometry.fch1_offsets_mhz, strict=True)
+        if offset
+    ]
+    if offsets:
+        logger.info(f"{label}: accepted fch1 offsets from {paths[0]} ({'; '.join(offsets)})")
+    if any(rows > time_bins for rows in geometry.rows_available):
+        logger.info(
+            f"{label}: using the first {time_bins} time rows; "
+            f"rows available in file order: {geometry.rows_available}"
+        )
+
+
 # NOTE: come back to this later (what does metadata_path store exactly?)
 @dataclass
 class CadenceResult:
@@ -1798,9 +1967,24 @@ class DataPreprocessor:
             # via thread-local naming. The resume path above records nothing (no work done)
             with stage_timer(f"inference.preprocess_cadence_{unit.index:03d}"):
                 return self._process_cadence(group, npy_path)
+        except CadenceSkipError as skip:
+            reason = skip.reason
+            log = logger.info if reason in {"no_hits", "no_in_bounds_stamps"} else logger.warning
+            log(f"Cadence {group.key}: skipping ({reason}): {skip}")
         except Exception as e:
+            reason = "preprocessing_error"
             logger.error(f"Failed to process cadence {group.key}: {e}")
-            return None
+        tag = self.config.checkpoint.save_tag
+        if tag:
+            self.db.mark_superseded("inference_cadences", tag, npy_path=npy_path)
+        self.db.write_inference_cadence(
+            npy_path=npy_path,
+            status=f"skipped_{reason}",
+            tag=tag,
+            csv_path=group.csv_path,
+            cadence_key=group.key,
+        )
+        return None
 
     def _resume_provenance_ok(self, group: CadenceGroup, npy_path: str, metadata_path: str) -> bool:
         """
@@ -1981,10 +2165,10 @@ class DataPreprocessor:
         return obj
 
     # NOTE: come back to this later (does a cadence snippet get created if only 1 of the ON observations crosses the threshold, or all 3? should probably be all 3 as of now since models are trained on signals that don't yet drift out of frame?)
-    def _process_cadence(self, group: CadenceGroup, npy_path: str) -> CadenceResult | None:
+    def _process_cadence(self, group: CadenceGroup, npy_path: str) -> CadenceResult:
         """
         Run energy detection on one cadence and write its stamp .npy at the given absolute
-        npy_path. Returns a CadenceResult on success, or None if no hits survived.
+        npy_path. Raises CadenceSkipError when the cadence cannot produce stamps.
 
         Energy detection runs only on ON-source observations (positions 0, 2, 4 in ABACAD order);
         the hits found there define the frequency slices that get extracted from all 6
@@ -1994,7 +2178,6 @@ class DataPreprocessor:
         start_energy_detection_pool(); only the small per-channel hit lists cross the process
         boundary, so no blocks, block-sized shared memory, or per-stage pools exist anymore.
         """
-        coarse_channel_width = self.config.inference.coarse_channel_width
         # coarse_channel_log_interval is a progress-logging chunk size only (None -> n_processes);
         # actual parallelism is the persistent pool's worker count.
         log_interval = self.config.inference.coarse_channel_log_interval
@@ -2020,97 +2203,20 @@ class DataPreprocessor:
             for stat in (os.stat(p) for p in group.h5_paths)
         ]
 
-        # Read header / metadata from the first ON-source file
+        observations = [read_observation_geometry(path) for path in group.h5_paths]
+        geometry = resolve_cadence_geometry(
+            observations,
+            time_bins=time_bins,
+            bandwidth_mhz=self.config.inference.coarse_channel_bandwidth_mhz,
+            width_override=self.config.inference.coarse_channel_width,
+        )
+        log_cadence_geometry(f"Cadence {group.key}", geometry, group.h5_paths, time_bins)
+        header = observations[0][1]
         on_source_paths = [group.h5_paths[i] for i in (0, 2, 4)]
         primary_h5 = on_source_paths[0]
-
-        with h5py.File(primary_h5, "r") as hf:
-            header = {k: hf["data"].attrs[k] for k in hf["data"].attrs}
-            data_shape = hf["data"].shape
-
-        # Up-front geometry validation of ALL 6 observation files, not just the primary.
-        # Energy detection and stamp extraction index every dataset as [time, polarization,
-        # frequency] and read exactly the first time_bins rows (see
-        # _energy_detect_channel_worker / _extract_stamps_worker — extra rows beyond
-        # time_bins are simply ignored), so a malformed file anywhere in the cadence would
-        # otherwise fail deep inside a worker: a wrong-rank dataset mis-slices cryptically,
-        # and a short row count in ANY of the 6 files (ON or OFF) raises a broadcast
-        # ValueError mid-extraction when the short stamp is assigned into its fixed
-        # (n_stamps, 6, time_bins, stored_width) memmap slot — a short ON file additionally
-        # degrades the k2 statistic silently first, since _sliding_normality_k2 derives its
-        # sample count from the rows it receives. Frequency WIDTH is validated for the same
-        # reason: extraction reads the SAME [0:n_chans] channel window from every file, so a
-        # file with FEWER than n_chans channels truncates into a short stamp (the same broadcast
-        # ValueError deep in a worker). The check is `< n_chans` (not strict equality): a file at
-        # least n_chans wide reads cleanly and processed fine on master, so it is left alone —
-        # this converts only the crash case into a clean up-front skip. The whole cadence is
-        # skipped rather than just the offending file: the 6-observation stamp tensor and the
-        # num_observations contract downstream (encoder reshape, RF features, ABACAD viz) have no
-        # representation for a 5-observation cadence.
-        #
-        # n_chans (header channel count, falling back to the data width) is that read window and
-        # the reference for the check; computed before the loop so the geometry pass can use it.
-        n_chans = int(header.get("nchans", data_shape[-1]))
-        rank_problems: list[str] = []
-        short_problems: list[str] = []
-        width_problems: list[str] = []
-        for idx, obs_h5 in enumerate(group.h5_paths):
-            if idx == 0:
-                # group.h5_paths[0] == primary_h5, already opened above for header/data_shape —
-                # reuse it instead of a redundant second h5py.File open.
-                obs_shape = data_shape
-            else:
-                with h5py.File(obs_h5, "r") as hf:
-                    obs_shape = hf["data"].shape
-            if len(obs_shape) != 3:
-                rank_problems.append(
-                    f"{obs_h5} has 'data' of rank {len(obs_shape)} (shape {obs_shape})"
-                )
-                continue
-            if int(obs_shape[0]) < time_bins:
-                short_problems.append(f"{obs_h5} has only {int(obs_shape[0])} time bins")
-            if int(obs_shape[-1]) < n_chans:
-                width_problems.append(
-                    f"{obs_h5} has {int(obs_shape[-1])} frequency channels < the {n_chans}-channel "
-                    f"read window"
-                )
-        if rank_problems:
-            # The caller (process_pending_cadence) turns this ValueError into a logged skip,
-            # so the skip-and-continue policy across a large catalog is preserved.
-            raise ValueError(
-                f"Cadence {group.key}: expected rank 3 (time, polarization, frequency) "
-                f"'data' in every observation file; offending file(s): "
-                f"{'; '.join(rank_problems)}"
-            )
-        if short_problems:
-            logger.warning(
-                f"Cadence {group.key}: every observation file needs >= {time_bins} time "
-                f"bins; skipping whole cadence — offending file(s): "
-                f"{'; '.join(short_problems)}"
-            )
-            return None
-        if width_problems:
-            logger.warning(
-                f"Cadence {group.key}: every observation file needs >= {n_chans} frequency "
-                f"channels (the window read from all 6 files); skipping whole cadence — "
-                f"offending file(s): {'; '.join(width_problems)}"
-            )
-            return None
-
-        foff = float(header["foff"])
-        fch1 = float(header["fch1"])
-
-        # NOTE: every complete coarse channel is processed. The historical block-based path
-        # floored to a multiple of the old parallel_coarse_chans knob, silently dropping up to
-        # that many - 1 trailing coarse channels when n_chans wasn't an exact multiple of a
-        # block. (That knob is now coarse_channel_log_interval and only affects log cadence.)
-        n_coarse_total = n_chans // coarse_channel_width
-        if n_coarse_total == 0:
-            logger.warning(
-                f"Cadence {group.key}: n_chans={n_chans} is smaller than one coarse channel "
-                f"({coarse_channel_width}); skipping"
-            )
-            return None
+        n_chans, fch1, foff = geometry.nchans, geometry.fch1, geometry.foff
+        coarse_channel_width = geometry.coarse_channel_width
+        n_coarse_total = geometry.n_coarse_channels
 
         logger.info(
             f"Cadence {group.key}: n_chans={n_chans}, coarse channels={n_coarse_total}, "
@@ -2119,12 +2225,14 @@ class DataPreprocessor:
 
         # The flattener depends on the file's actual coarse count (PFB folds
         # adjacent-channel leakage), so it can only be built once n_coarse_total is known.
-        bandpass_flatten = self._get_bandpass_flattener(n_coarse_total)
+        bandpass_flatten = self._get_bandpass_flattener(n_coarse_total, coarse_channel_width)
         pfb_active = bandpass_flatten.func is _pfb_flatten_bandpass
 
         if self.config.inference.bandpass_debug_plot:
             try:
-                self._plot_bandpass_overlay(primary_h5, n_coarse_total, bandpass_flatten)
+                self._plot_bandpass_overlay(
+                    primary_h5, n_coarse_total, coarse_channel_width, bandpass_flatten
+                )
             except Exception as e:
                 logger.error(f"Cadence {group.key}: bandpass overlay plot failed: {e}")
 
@@ -2162,7 +2270,9 @@ class DataPreprocessor:
             # for its ~27 chunk-stripe band reads; the median + warning still land once per
             # cadence, after the ED drain below.
             pfb_check = (
-                self._start_pfb_response_check(primary_h5, n_coarse_total, bandpass_flatten)
+                self._start_pfb_response_check(
+                    primary_h5, n_coarse_total, coarse_channel_width, bandpass_flatten
+                )
                 if pfb_active
                 else None
             )
@@ -2240,8 +2350,7 @@ class DataPreprocessor:
         )
 
         if not merged_hits:
-            logger.info(f"Cadence {group.key}: no hits survived; skipping")
-            return None
+            raise CadenceSkipError("no_hits", "no hits survived")
 
         # Build the stamp centers (optionally including overlap offsets)
         stamp_centers: list[tuple[int, float, float]] = []
@@ -2262,8 +2371,7 @@ class DataPreprocessor:
                 stamp_centers.append((start, stat, pval))
 
         if not stamp_centers:
-            logger.info(f"Cadence {group.key}: no valid in-bounds stamps; skipping")
-            return None
+            raise CadenceSkipError("no_in_bounds_stamps", "no valid in-bounds stamps")
 
         # Sort stamps by start index before extraction. With overlap_search the raw
         # order is hit-interleaved (hit1-off, hit1, hit1+off, hit2-off, ...), so
@@ -2410,6 +2518,16 @@ class DataPreprocessor:
             # benign re-stage never churns keys.
             "h5_file_stats": h5_file_stats,
             "header": header,
+            "geometry": {
+                "coarse_channel_width": coarse_channel_width,
+                "n_coarse_channels": n_coarse_total,
+                "nchans": n_chans,
+                "fch1": fch1,
+                "foff": foff,
+                "tsamp": geometry.tsamp,
+                "rows_available": geometry.rows_available,
+                "fch1_offsets_mhz": geometry.fch1_offsets_mhz,
+            },
             "stamp_starts": [int(start) for start, _, _ in stamp_centers],
             "stamp_width": stamp_width,
             "stored_width": stored_width,
@@ -2486,7 +2604,7 @@ class DataPreprocessor:
         )
 
     def _get_bandpass_flattener(
-        self, num_coarse_channels: int
+        self, num_coarse_channels: int, width: int
     ) -> Callable[[np.ndarray], np.ndarray]:
         """
         Return the configured bandpass-flattening callable for energy detection.
@@ -2505,7 +2623,7 @@ class DataPreprocessor:
         if method == "pfb":
             if num_coarse_channels >= 2:
                 response_path = self._ensure_pfb_response_file(
-                    self.config.inference.coarse_channel_width,
+                    width,
                     num_coarse_channels,
                     self.config.inference.pfb_taps_per_channel,
                 )
@@ -2577,10 +2695,9 @@ class DataPreprocessor:
         num = min(num, n_coarse_total)
         return sorted({int(i) for i in np.linspace(0, n_coarse_total - 1, num=num)})
 
-    def _read_despiked_channel(self, h5_path: str, channel_index: int) -> np.ndarray:
+    def _read_despiked_channel(self, h5_path: str, channel_index: int, width: int) -> np.ndarray:
         """Read one coarse channel as float64 with the DC spike interpolated away — the same
         preparation the energy-detection workers apply before bandpass flattening."""
-        width = self.config.inference.coarse_channel_width
         time_bins = self.config.data.time_bins
         start = channel_index * width
         with h5py.File(h5_path, "r") as hf:
@@ -2601,7 +2718,7 @@ class DataPreprocessor:
             h5_path,
             channel_index,
             response,
-            self.config.inference.coarse_channel_width,
+            response.size,
             self.config.data.time_bins,
             open_kwargs,
         )
@@ -2642,7 +2759,7 @@ class DataPreprocessor:
             envelopes.append(entry)
         return envelopes
 
-    def _warn_on_pfb_response_mismatch(self, h5_path: str, n_coarse_total: int) -> None:
+    def _warn_on_pfb_response_mismatch(self, h5_path: str, n_coarse_total: int, width: int) -> None:
         """
         Residual-flatness sanity check of the static PFB response against the recording (after
         the bliss `validate` flag): flatten several coarse channels — sampled evenly across the
@@ -2663,7 +2780,6 @@ class DataPreprocessor:
         cheap; it runs on the cadence's primary ON file only, since the response is a static
         property of the backend shared by every file.
         """
-        width = self.config.inference.coarse_channel_width
         try:
             response = gen_coarse_channel_response(
                 width, n_coarse_total, self.config.inference.pfb_taps_per_channel
@@ -2682,7 +2798,7 @@ class DataPreprocessor:
         self._log_pfb_ratio_verdict(ratios, h5_path)
 
     def _start_pfb_response_check(
-        self, h5_path: str, n_coarse_total: int, bandpass_flatten: functools.partial
+        self, h5_path: str, n_coarse_total: int, width: int, bandpass_flatten: functools.partial
     ):
         """
         Run the residual-flatness check on the worker pool instead of the parent (#298 I6):
@@ -2695,10 +2811,9 @@ class DataPreprocessor:
         informational and must never fail the cadence.
         """
         if self._ed_pool is None:
-            self._warn_on_pfb_response_mismatch(h5_path, n_coarse_total)
+            self._warn_on_pfb_response_mismatch(h5_path, n_coarse_total, width)
             return None
         try:
-            width = self.config.inference.coarse_channel_width
             time_bins = self.config.data.time_bins
             response_path = bandpass_flatten.keywords["response_path"]
             open_kwargs = _chunk_cache_kwargs(h5_path, time_bins)
@@ -2747,6 +2862,7 @@ class DataPreprocessor:
         self,
         h5_path: str,
         n_coarse_total: int,
+        width: int,
         bandpass_flatten: Callable[[np.ndarray], np.ndarray],
     ) -> None:
         """
@@ -2762,14 +2878,13 @@ class DataPreprocessor:
         """
         from matplotlib.figure import Figure  # noqa: PLC0415
 
-        width = self.config.inference.coarse_channel_width
         pfb_active = bandpass_flatten.func is _pfb_flatten_bandpass
         sampled = self._sample_channel_indices(n_coarse_total)
 
         fig = Figure(figsize=(14, 3.2 * len(sampled)))
         axes = fig.subplots(len(sampled), 2, squeeze=False)
         for row, ch in enumerate(sampled):
-            channel = self._read_despiked_channel(h5_path, ch)
+            channel = self._read_despiked_channel(h5_path, ch, width)
             raw = channel.mean(axis=0)
             flat = np.asarray(bandpass_flatten(channel)).mean(axis=0)
             if pfb_active:

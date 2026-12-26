@@ -113,6 +113,15 @@ subcommand uses it:
 | `HFConfig`           | HuggingFace Hub integration — target repo id, opt-in post-training upload, inference revision pin                                  |
 | `CheckpointConfig`   | Load/save tags, start round, tag-collision-guard override                                                                          |
 
+For energy detection, `inference.coarse_channel_width` defaults to `None` and preprocessing
+resolves the width from each cadence's observation files. The fallback calculation uses
+`inference.coarse_channel_bandwidth_mhz` (2.9296875 MHz by default). A saved integer
+`coarse_channel_width` still acts as an explicit override when loading an older config with
+`--config-path`. The `--coarse-channel-width` flag overrides the saved integer. To use
+file-derived widths with an old snapshot, set its `coarse_channel_width` to JSON `null`
+or remove that field from a copy used for inference. See
+[Cadence geometry and time rows](PREPROCESSING.md#cadence-geometry-and-time-rows).
+
 Two important consequences:
 
 1. **Every config field always exists**, regardless of which subcommand the user is
