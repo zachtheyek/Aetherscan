@@ -10,6 +10,14 @@ import threading
 from dataclasses import dataclass, field
 from multiprocessing import cpu_count
 
+LEGACY_NORMALIZATION = "legacy_split"
+NORMALIZATION_CHOICES = (
+    LEGACY_NORMALIZATION,
+    "cadence_minmax_log",
+    "observation_robust_log",
+    "observation_minmax_log",
+)
+
 
 @dataclass
 class DBConfig:
@@ -275,6 +283,7 @@ class DataConfig:
     # If non-None, takes precedence over test_files during inference and triggers
     # the energy detection preprocessing pipeline.
     inference_files: list[str] | None = field(default_factory=lambda: None)
+    normalization: str = LEGACY_NORMALIZATION
 
 
 @dataclass
@@ -888,6 +897,7 @@ class Config:
                 "gpu_thread_count": self.gpu.gpu_thread_count,
             },
             "data": {
+                "normalization": self.data.normalization,
                 "num_observations": self.data.num_observations,
                 "width_bin": self.data.width_bin,
                 "downsample_factor": self.data.downsample_factor,

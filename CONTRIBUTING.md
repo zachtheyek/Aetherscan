@@ -178,6 +178,7 @@ Aetherscan/
 │   ├── inference_viz.py        # Inference visualization suite
 │   ├── candidate_figures.py    # Per-candidate figure renderer (TF-free; forkserver pool; called by inference_viz.py)
 │   ├── candidate_triage.py     # Report-time frequency exclusion + OOD review ordering (TF-free)
+│   ├── normalization.py        # Shared model input transforms and display inversion
 │   ├── preprocessing.py        # Data preprocessing + energy detection
 │   ├── pfb.py                  # PFB static passband equalization
 │   ├── data_generation.py      # Synthetic signal injection
@@ -269,6 +270,7 @@ Aetherscan/
 | `inference_viz.py`        | End-of-run inference visualization suite                               |
 | `candidate_figures.py`    | Per-candidate figure rendering (TF-free; forkserver + empty preload; called by `inference_viz.py`) |
 | `candidate_triage.py`     | Report-time candidate triage: frequency-exclusion partitioning for tallies/Slack surfaces and Mahalanobis OOD scores for review ordering (TF-free; stdlib-only at import so `cli.py` can import its validator) |
+| `normalization.py`        | Shared model input transforms and display inversion                   |
 | `preprocessing.py`        | Data loading / downsampling / log-normalization + energy detection     |
 | `pfb.py`                  | Polyphase-filterbank static passband response (bandpass flattening)    |
 | `data_generation.py`      | Synthetic signal injection using setigen                               |

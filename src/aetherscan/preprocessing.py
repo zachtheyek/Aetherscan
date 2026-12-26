@@ -36,13 +36,13 @@ from scipy import interpolate, stats
 from skimage.transform import downscale_local_mean
 
 from aetherscan.benchmark import stage_timer
-from aetherscan.config import get_config
-from aetherscan.data_generation import log_norm
+from aetherscan.config import LEGACY_NORMALIZATION, get_config
 from aetherscan.db import get_db, get_machine_name
 from aetherscan.db.db import DatabaseWriteError
 from aetherscan.display_tag import display_tag
 from aetherscan.logger import init_worker_logging
 from aetherscan.manager import get_manager
+from aetherscan.normalization import normalize_for_inference
 from aetherscan.pfb import edge_mid_band_slices, equalize_passband, gen_coarse_channel_response
 from aetherscan.run_state import inference_config_fingerprint, preprocessing_config_fingerprint
 
@@ -276,14 +276,16 @@ def _lognorm_worker(args):
 
     Counterpart to _downsample_worker for stamps that were downsampled at extraction time
     (see _extract_stamps_worker): the stored .npy is already at final width, so loading only
-    needs the per-cadence log-norm. args is a (cadence_idx,) tuple — the cadence itself is
-    pulled from _GLOBAL_CHUNK_DATA to avoid pickling it across the pool boundary. Returns the
+    needs normalization. Args carries the cadence index and optionally the normalization mode.
+    The cadence itself is pulled from _GLOBAL_CHUNK_DATA to avoid pickling it across the pool
+    boundary. Returns the
     log-normalized cadence of shape (6, time_bins, final_width) as float32, or None if the
     source cadence contained NaN/Inf, had non-positive max, or carried any negative value
     (treated as invalid, matching _downsample_worker; the negative clause is #400's
     NaN-poisoning guard, load-bearing like _log_norm_chunk_vectorized's).
     """
-    (cadence_idx,) = args
+    cadence_idx, *mode = args
+    normalization = mode[0] if mode else LEGACY_NORMALIZATION
 
     if _GLOBAL_CHUNK_DATA is None:
         logger.warning("No global chunk data available")
@@ -300,25 +302,13 @@ def _lognorm_worker(args):
     ):
         return None
 
-    return log_norm(cadence.astype(np.float32))
+    return normalize_for_inference(normalization, cadence)
 
 
-def _log_norm_chunk_vectorized(chunk: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """
-    Vectorized equivalent of mapping _lognorm_worker over every cadence of `chunk`
-    (n, obs, time_bins, width): returns (normalized_valid_rows, valid_mask) (#298 I5).
-
-    Bit-identical per element to the per-cadence path, by construction: the validity rule is
-    the same (any NaN/Inf, non-positive max, or negative value rejects the cadence — NaN/Inf
-    rows fail the finite mask, so the max/min comparisons never decide them; the negative
-    clause, #400, is load-bearing on BOTH sides — it is what keeps a row whose log would
-    NaN-poison the normalized output from ever entering the array, so do not "simplify" it
-    away from either path); the arithmetic runs in float32
-    with the same scalar casts (numpy converts the 1e-10 epsilon and the per-cadence min/max
-    scalars to float32 in both forms); min/max are exact order-independent reductions; and
-    rows whose post-shift range is 0 skip the division exactly as log_norm's range_log > 0
-    guard does. Pinned by a unit test against _lognorm_worker on a mixed valid/invalid chunk.
-    """
+def _log_norm_chunk_vectorized(
+    chunk: np.ndarray, normalization: str = LEGACY_NORMALIZATION
+) -> tuple[np.ndarray, np.ndarray]:
+    """Apply the worker's validity rule and normalize the remaining stamps in one batch."""
     reduce_axes = (1, 2, 3)
     finite = np.isfinite(chunk).all(axis=reduce_axes)
     maxes = chunk.max(axis=reduce_axes)
@@ -326,15 +316,8 @@ def _log_norm_chunk_vectorized(chunk: np.ndarray) -> tuple[np.ndarray, np.ndarra
     with np.errstate(invalid="ignore"):
         valid = finite & (maxes > 0) & (mins >= 0)
 
-    # Advanced indexing always yields a fresh array we own, so copy=False only avoids a
-    # second copy when the dtype is already float32 — in-place mutation below is safe.
-    data = chunk[valid].astype(np.float32, copy=False)
-    data += 1e-10
-    np.log(data, out=data)
-    data -= data.min(axis=reduce_axes, keepdims=True)
-    ranges = data.max(axis=reduce_axes, keepdims=True)
-    np.divide(data, ranges, out=data, where=ranges > 0)
-    return data, valid
+    # Advanced indexing yields a fresh array safe for in-place normalization.
+    return normalize_for_inference(normalization, chunk[valid], inplace=True), valid
 
 
 # NOTE: come back to this later (mirrors preprocess_fine.py:72-75 from the reference implementation)
@@ -1552,6 +1535,7 @@ class DataPreprocessor:
 
         downsample_factor = self.config.data.downsample_factor
         width_bin = self.config.data.width_bin
+        normalization = self.config.data.normalization
         final_width = width_bin // downsample_factor
 
         chunk_size = self.config.data.inference_background_load_chunk_size
@@ -1679,7 +1663,7 @@ class DataPreprocessor:
                 n_cadences = chunk_data.shape[0]
                 if already_downsampled:
                     worker_fn = _lognorm_worker
-                    args_list = [(i,) for i in range(n_cadences)]
+                    args_list = [(i, normalization) for i in range(n_cadences)]
                 else:
                     worker_fn = _downsample_worker
                     args_list = [(i, downsample_factor, final_width) for i in range(n_cadences)]
@@ -1734,7 +1718,7 @@ class DataPreprocessor:
                     shared_chunk = None
                     results = []
 
-                    normalized, valid_mask = _log_norm_chunk_vectorized(chunk_data)
+                    normalized, valid_mask = _log_norm_chunk_vectorized(chunk_data, normalization)
                     n_rejected = int((~valid_mask).sum())
                     if n_rejected:
                         # The validity filter is now the ONLY guard between a bad row and
@@ -1776,7 +1760,9 @@ class DataPreprocessor:
                 # them into one float32 block per chunk (the vectorized branch has already
                 # appended its block; its results list is empty)
                 chunk_cadences = [
-                    result if already_downsampled else log_norm(result)
+                    result
+                    if already_downsampled
+                    else normalize_for_inference(normalization, result)
                     for result in results
                     if result is not None
                 ]
@@ -1831,8 +1817,7 @@ class DataPreprocessor:
         # _lognorm_worker, _log_norm_chunk_vectorized reject NaN/Inf, non-positive max,
         # AND negative values — the negative-value rule closes the one input class whose
         # log would NaN-poison a normalized row past the old filters) and the
-        # normalization lands exact IEEE [0, 1] bounds (x - min(x) has min 0.0,
-        # x / max(x) has max 1.0, zero-range rows skip the division). The [0, 1] contract
+        # normalization returns values in [0, 1]. This contract
         # is pinned by tests/unit/test_preprocessing.py (TestLoadInferenceDataPaths). This
         # row-0 check keeps the guard's raise semantics against a future normalization bug
         # at microseconds instead of full passes; NaN rides the min reduction (NaN > 1.0

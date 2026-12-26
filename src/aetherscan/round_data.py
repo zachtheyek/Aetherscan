@@ -41,8 +41,10 @@ import numpy as np
 import psutil
 
 from aetherscan.benchmark import record_stage, round_stage_name
+from aetherscan.config import LEGACY_NORMALIZATION
 from aetherscan.logger import init_worker_logging
 from aetherscan.manager import get_manager
+from aetherscan.normalization import TRANSFORM_VERSIONS
 
 logger = logging.getLogger(__name__)
 
@@ -172,6 +174,7 @@ def build_manifest(
     wall_time_s: float,
     chunk_count: int,
     array_dtype: str = "float32",
+    normalization: str = LEGACY_NORMALIZATION,
 ) -> dict:
     """Assemble the .done manifest dict by re-opening the finished arrays read-only.
     `array_dtype` is the requested cadence-array dtype; the per-array `dtypes` map records
@@ -191,6 +194,7 @@ def build_manifest(
         "shapes": shapes,
         "dtypes": dtypes,
         "array_dtype": str(array_dtype),
+        "normalization": {"name": normalization, "version": TRANSFORM_VERSIONS[normalization]},
         "snr_base": float(snr_base),
         "snr_range": float(snr_range),
         "checksums": checksums,
@@ -214,11 +218,13 @@ def validate_done_manifest(
     paths: RoundDataPaths,
     expected_n_samples: int | None = None,
     expected_array_dtype: str | None = None,
+    expected_normalization: str = LEGACY_NORMALIZATION,
 ) -> dict | None:
     """
     Validate a round dir's .done manifest against the arrays on disk. Returns the manifest
     dict when everything checks out (round index, optional expected sample count, per-array
     existence, shape, element count, and the sampled checksum values), else None.
+    Older manifests carry the original legacy normalization at version 1.
 
     NOTE: validation does NOT compare the manifest's snr_base/snr_range against what the caller
     wants — it only proves the arrays match the manifest that was written with them. Reusing a
@@ -242,6 +248,17 @@ def validate_done_manifest(
             logger.warning(
                 f"Manifest n_samples ({manifest.get('n_samples')}) != expected "
                 f"({expected_n_samples}) in {paths.done_path}"
+            )
+            return None
+        normalization = manifest.get("normalization", {"name": LEGACY_NORMALIZATION, "version": 1})
+        expected = {
+            "name": expected_normalization,
+            "version": TRANSFORM_VERSIONS[expected_normalization],
+        }
+        if normalization != expected:
+            logger.warning(
+                f"Manifest normalization ({normalization}) != expected ({expected}) "
+                f"in {paths.done_path}"
             )
             return None
         # Cadence-array dtype gate: a dir generated under a different round_array_dtype must
@@ -359,7 +376,10 @@ def _reap_stale_producer(base_dir: str, term_timeout: float = 5.0) -> None:
 
 
 def prepare_round_data_dir(
-    base_dir: str, start_round: int, expected_array_dtype: str = "float32"
+    base_dir: str,
+    start_round: int,
+    expected_array_dtype: str = "float32",
+    expected_normalization: str = LEGACY_NORMALIZATION,
 ) -> None:
     """
     Startup cleanup of a tag's round-data directory, mirroring checkpoint-archiving semantics
@@ -391,7 +411,9 @@ def prepare_round_data_dir(
             shutil.rmtree(entry_path, ignore_errors=True)
         elif (
             validate_done_manifest(
-                RoundDataPaths(entry_path, round_idx), expected_array_dtype=expected_array_dtype
+                RoundDataPaths(entry_path, round_idx),
+                expected_array_dtype=expected_array_dtype,
+                expected_normalization=expected_normalization,
             )
             is None
         ):
@@ -434,6 +456,7 @@ def _default_generate(paths, round_idx, snr_base, snr_range, pool, params, stats
         stats_cb=stats_cb,
         progress_cb=progress_cb,
         array_dtype=params.get("array_dtype", "float32"),
+        normalization=params.get("normalization", LEGACY_NORMALIZATION),
     )
 
 
@@ -599,6 +622,7 @@ def _producer_main(
                 paths,
                 expected_n_samples=n_samples,
                 expected_array_dtype=params.get("array_dtype", "float32"),
+                expected_normalization=params.get("normalization", LEGACY_NORMALIZATION),
             )
             if existing is not None:
                 logger.info(f"RoundDataProducer: reusing validated round {round_idx} data")
@@ -669,6 +693,7 @@ class RoundDataProducer:
         tag: str,
         seed: int | None = None,
         array_dtype: str = "float32",
+        normalization: str = LEGACY_NORMALIZATION,
     ):
         self._params = {
             "base_dir": base_dir,
@@ -690,6 +715,7 @@ class RoundDataProducer:
             "seed": seed,
             # On-disk dtype for the cadence arrays (config.training.round_array_dtype)
             "array_dtype": str(array_dtype),
+            "normalization": normalization,
         }
         self._db = db
         self._tag = tag

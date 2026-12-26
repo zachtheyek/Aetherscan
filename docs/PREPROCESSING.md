@@ -308,17 +308,17 @@ Per-file loading is bounded by `max_chunks_per_file` (default 1) — by default 
 `background_load_chunk_size` (15 000) cadences of each file are consumed, so reaching
 `num_target_backgrounds` (45 000) needs enough distinct files (raise `max_chunks_per_file` to
 draw more from one file).
-Cadences containing NaN/Inf or with non-positive max are dropped. **Log-normalization is
-deferred** — training-side log-norm happens per sample *after* signal injection (injection
+Cadences containing NaN/Inf or with non-positive max are dropped. **Normalisation is
+deferred** — training applies it to each example *after* signal injection (injection
 must operate on linear intensities). Loading stops at `num_target_backgrounds` (45 000)
 cadences — about 9 GB at model resolution (45 000 × 6 × 16 × 512 × 4 B) — held in RAM for
 the whole run and shared with injection workers via shared memory.
 
 **Inference snippets** (`load_inference_data`): same chunked SHM+pool pattern, branching on
 the stored width: files already at `width_bin // downsample_factor` (512 — written by
-downsample-at-extraction) need only per-cadence log-norm, run vectorized in the workers
-(`_lognorm_worker`); legacy full-width files (4096) keep the historical
-downsample-then-log-norm path. Any other width is an error (skipped with a log). The loaded
+downsample-at-extraction) need only normalisation, applied per stamp in pool workers
+(`_lognorm_worker`) or to a batch in the sequential loader. Legacy full-width files (4096)
+are downsampled before normalisation. Any other width is an error (skipped with a log). The loaded
 array must survive strict [0, 1] / NaN / Inf checks before inference proceeds (leaner since
 #301: NaN detection rides the min reduction — NaN propagates — with branch outcomes and
 messages unchanged for every input, and the two full-array boolean passes gone).
@@ -329,11 +329,37 @@ chunk** (#301): the chunking bounds the SHM block on the pooled path and RAM on 
 full-width loads, but here it only split one cadence's stamps into blocks that then paid a
 full-array `np.concatenate` re-copy — peak transient is ~2× the array either way.
 
-**Log-normalization** (`data_generation.log_norm`): `y = log(x + 10⁻¹⁰)` shifted by its
-minimum and scaled by its range into [0, 1], per observation. With `return_params=True` it
-also returns `(min_log, range_log)`, enabling the approximate inversion
-`x ≈ exp(y · range_log + min_log)` used by the latent-traversal display
-([`TRAINING_PIPELINE.md`](TRAINING_PIPELINE.md)).
+## Normalisation
+
+[`normalization.py`](../src/aetherscan/normalization.py) owns the transforms used by
+training and inference. Let `L = ln(x + 10⁻¹⁰)` for non-negative linear power `x`.
+The transforms return float32 values in [0, 1] and a float32 pair per observation.
+
+| Transform | Formula and parameters |
+| --- | --- |
+| `observation_minmax_log` | Per observation, `y = (L − min(L)) / (max(L) − min(L))`. A zero range gives zeros. Parameters are `(min_log, range_log)`. |
+| `cadence_minmax_log` | Same formula over the whole cadence. The pair is repeated for each observation. |
+| `observation_robust_log` | Per observation, `m = median(L)`, `s = 1.4826 × median(\|L − m\|)` with zero replaced by 1, and `z = (L − m) / s`. With `C_LO = asinh(10/3)` and `C_HI = asinh(100)`, output `clip((asinh(z/3) + C_LO) / (C_LO + C_HI), 0, 1)`. Parameters are `(m, s)`. |
+
+Robust normalisation measures excess above each observation's noise floor in units of
+its own noise. A bright line no longer sets the scale for the rest of the cadence, so
+ON/OFF strength can be compared in noise units across gains. Gain invariance is approximate
+below about 10⁻⁶ because of the log epsilon. Arcsinh is approximately linear near the
+noise floor and compresses bright values up to the clip. The interval within ±3 noise units
+maps to approximately [0.143, 0.388].
+
+| `data.normalization` | Training | Inference |
+| --- | --- | --- |
+| `legacy_split` (default) | Observation min-max, with the original float64 arithmetic on injection stacks | Cadence min-max in float32 |
+| `observation_minmax_log` | Observation min-max in float32 | Observation min-max in float32 |
+| `cadence_minmax_log` | Cadence min-max in float32 | Cadence min-max in float32 |
+| `observation_robust_log` | Observation robust in float32 | Observation robust in float32 |
+
+Training selects the mode with `--normalization` and saves it in the model's
+`config_{tag}.json`. Inference restores it from the saved config. A saved config without
+the field uses `legacy_split`. Non-legacy generation normalises the assembled cadence once
+after injection. The [latent traversal](TRAINING_PIPELINE.md) uses the recorded pairs
+for approximate display inversion. The robust transform loses information at the clip bounds.
 
 ## Signal injection (training side)
 
@@ -377,7 +403,7 @@ Each builder picks a random background plate, records **intensity statistics at 
 stages** — **A** (raw background, pre-injection), **B** (post-injection, pre-normalization),
 **C** (post-normalization, exactly what the model sees) — six global statistics each (mean,
 median, std, MAD, skew, kurtosis, float64 to survive higher-order moments), plus the
-per-observation log-norm parameters. The A/B/C staging is what powers the injection-bias
+per-observation parameters of the selected normalisation. The A/B/C staging is what powers the injection-bias
 plots: A→B isolates what injection adds, B→C what normalization erases, and any statistic
 that still separates the classes at stage C is leakage a model could shortcut on
 (see [`TRAINING_PIPELINE.md`](TRAINING_PIPELINE.md)).

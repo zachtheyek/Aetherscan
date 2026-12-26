@@ -228,3 +228,14 @@ class TestPlotLatentTraversalGuards:
         pipeline.plot_latent_traversal()
 
         assert self._no_traversal_figures(get_config())
+
+
+def test_traversal_inverts_robust_parameters():
+    from aetherscan.normalization import normalize  # noqa: PLC0415
+
+    mode = "observation_robust_log"
+    power = np.random.default_rng(53).uniform(3, 8, size=(1, 4, 32)).astype(np.float32)
+    normalized, params = normalize(mode, power)
+    output, inverted = unpreprocess_traversal_panels(normalized[None], tuple(params[0]), 2, mode)
+    assert inverted
+    np.testing.assert_allclose(output[0], np.repeat(power, 2, axis=-1), rtol=2e-6)

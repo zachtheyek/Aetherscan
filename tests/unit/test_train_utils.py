@@ -330,7 +330,8 @@ class TestObtainRfDataset:
         return pipeline
 
     def _patch_validate(self, monkeypatch, log, manifest):
-        def _validate(paths, expected_n_samples=None, expected_array_dtype=None):
+        def _validate(paths, *, expected_n_samples, expected_array_dtype, expected_normalization):
+            assert expected_normalization == get_config().data.normalization
             log.append(("validate", paths.round_dir, expected_n_samples, expected_array_dtype))
             return manifest
 
@@ -398,6 +399,7 @@ class TestObtainRfDataset:
     def test_no_producer_valid_dir_is_reused(self, tmp_path, monkeypatch):
         log = []
         pipeline = self._pipeline(log, producer=None, request=None)
+        pipeline.config.data.normalization = "observation_robust_log"
         self._patch_validate(monkeypatch, log, manifest={"n_samples": 8})
 
         pipeline._obtain_rf_dataset(self._rf_paths(tmp_path), 8, 10.0, 40.0)

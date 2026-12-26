@@ -47,7 +47,7 @@ from tensorflow.keras.initializers import GlorotNormal, HeNormal
 from tensorflow.keras.layers import Conv2D, Dense
 
 from aetherscan.benchmark import round_stage_name, stage_timer
-from aetherscan.config import get_config
+from aetherscan.config import LEGACY_NORMALIZATION, get_config
 from aetherscan.data_generation import DataGenerator
 from aetherscan.db import get_db, get_machine_name
 from aetherscan.display_tag import display_tag
@@ -73,6 +73,7 @@ from aetherscan.models import (
     create_beta_vae_model,
     prepare_latent_features,
 )
+from aetherscan.normalization import invert
 from aetherscan.rf_metrics import compute_rf_eval_metrics
 from aetherscan.round_data import (
     RoundDataPaths,
@@ -594,28 +595,28 @@ def compute_traversal_panels(
 
 
 def unpreprocess_traversal_panels(
-    panels: np.ndarray, lognorm_params: tuple[float, float] | None, downsample_factor: int
+    panels: np.ndarray,
+    lognorm_params: tuple[float, float] | None,
+    downsample_factor: int,
+    normalization: str = LEGACY_NORMALIZATION,
 ) -> tuple[np.ndarray, bool]:
     """
     Approximately undo generation-time preprocessing on decoded panels, for display only.
 
     Exact inversion is impossible: downsampling is lossy and the log-norm parameters are
     per-observation while a traversal decode blends many observations — so this is an honest
-    approximation (stated on the figures). Where `lognorm_params` = (min_log, range_log) is
-    available (and non-degenerate), the log-norm is inverted via exp(x * range_log + min_log);
-    otherwise panels stay in normalized log space. Downsampling is undone by nearest-neighbor
-    repetition along the frequency axis so the axis is in true (pre-downsample) bins.
+    approximation (stated on the figures). Where non-degenerate normalization parameters
+    are available, invert the selected transform. Otherwise panels stay in normalized space.
+    Nearest-neighbor repetition restores the frequency axis to pre-downsample bins.
 
     Returns (display_panels, inverted) — `inverted` says whether the log-norm inversion was
     applied (drives the figures' intensity-scale caption).
     """
     panels = np.asarray(panels)
     inverted = False
-    if lognorm_params is not None:
-        min_log, range_log = lognorm_params
-        if range_log > 0:
-            panels = np.exp(panels * range_log + min_log)
-            inverted = True
+    if lognorm_params is not None and lognorm_params[1] > 0:
+        panels = invert(normalization, panels, lognorm_params)
+        inverted = True
     if downsample_factor > 1:
         panels = np.repeat(panels, downsample_factor, axis=-1)
     return panels, inverted
@@ -1672,6 +1673,7 @@ class TrainingPipeline:
             self._round_data_base_dir,
             start_round,
             expected_array_dtype=self.config.training.round_array_dtype,
+            expected_normalization=self.config.data.normalization,
         )
 
         logger.info("Setup directories complete")
@@ -1750,6 +1752,7 @@ class TrainingPipeline:
                     tag=self.config.checkpoint.save_tag,
                     seed=self.config.reproducibility.seed,
                     array_dtype=self.config.training.round_array_dtype,
+                    normalization=self.config.data.normalization,
                 )
                 self._round_producer.start()
                 # Kick off the first round's data right away (nothing to overlap with yet —
@@ -1855,6 +1858,7 @@ class TrainingPipeline:
                 paths,
                 expected_n_samples=n_samples,
                 expected_array_dtype=self.config.training.round_array_dtype,
+                expected_normalization=self.config.data.normalization,
             )
             is not None
         ):
@@ -2904,6 +2908,7 @@ class TrainingPipeline:
                 rf_paths,
                 expected_n_samples=n_samples,
                 expected_array_dtype=self.config.training.round_array_dtype,
+                expected_normalization=self.config.data.normalization,
             )
             is not None
         ):
@@ -6008,11 +6013,19 @@ class TrainingPipeline:
                 lognorm = (float(on_params[..., 0].mean()), float(on_params[..., 1].mean()))
 
             panels, steps = compute_traversal_panels(z_t, sigmas, num_steps, max_sigma, decode_fn)
-            panels, inverted = unpreprocess_traversal_panels(panels, lognorm, downsample_factor)
+            normalization = self.config.data.normalization
+            panels, inverted = unpreprocess_traversal_panels(
+                panels, lognorm, downsample_factor, normalization
+            )
 
             # State the approximation on the figure — exact inversion is impossible
             # (downsampling is lossy; log-norm params are per-observation, a decode blends many)
-            if inverted:
+            if inverted and normalization != LEGACY_NORMALIZATION:
+                caption = (
+                    f"Approximate un-preprocessing: {normalization} inverted with class-mean "
+                    f"ON-obs params; frequency ×{downsample_factor} nearest-neighbor upsampled."
+                )
+            elif inverted:
                 caption = (
                     "Approximate un-preprocessing: log-norm inverted with class-mean ON-obs "
                     f"params (exp(x·range_log + min_log)); frequency ×{downsample_factor} "
