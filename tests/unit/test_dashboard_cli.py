@@ -1,6 +1,7 @@
-"""Unit tests for aetherscan.dashboard_cli: the `aetherscan-dashboard` console entry point that
-re-execs Streamlit for manual dashboard runs. The exec
-itself is mocked — only the argv construction and the streamlit-missing guard are under test."""
+"""Unit tests for the manual dashboard entry point's argv, warnings, and startup guards.
+
+The Streamlit exec is mocked.
+"""
 
 from __future__ import annotations
 
@@ -51,8 +52,10 @@ def test_build_exec_argv_forwards_address_after_separator():
     assert argv[5:] == ["--server.address", "127.0.0.1", "--", "--server.address=0.0.0.0"]
 
 
-@pytest.mark.parametrize("option", [["--server.address"], ["--server.address="]])
-def test_build_exec_argv_rejects_missing_address(option):
+@pytest.mark.parametrize(
+    "option", [["--server.address"], ["--server.address="], ["--server.address", "example.org"]]
+)
+def test_build_exec_argv_rejects_invalid_address(option):
     with pytest.raises(SystemExit) as exc:
         build_exec_argv(option)
     assert exc.value.code == 2
@@ -72,6 +75,36 @@ def test_main_execs_streamlit():
         execv.assert_called_once_with(
             sys.executable, build_exec_argv(["--db-path", "/x/aetherscan.db"])
         )
+
+
+@pytest.mark.parametrize(
+    ("option", "warns"),
+    [
+        ([], False),
+        (["--server.address", "localhost"], False),
+        (["--server.address=127.0.0.2"], False),
+        (["--server.address", "::1"], False),
+        (["--server.address=0.0.0.0"], True),
+        (["--server.address", "::"], True),
+    ],
+)
+def test_main_warns_before_exec_for_non_loopback_options(option, warns, capsys):
+    def check_stderr(_executable, command):
+        address = command[command.index("--server.address") + 1]
+        expected = (
+            f"Dashboard on {address} is unauthenticated and reachable from other hosts.\n"
+            if warns
+            else ""
+        )
+        assert capsys.readouterr().err == expected
+
+    with (
+        mock.patch(f"{_MOD}.importlib.util.find_spec", return_value=object()),
+        mock.patch(f"{_MOD}.os.execv", side_effect=check_stderr) as execv,
+    ):
+        main(option)
+        execv.assert_called_once()
+    assert capsys.readouterr().err == ""
 
 
 def test_main_defaults_to_sys_argv():

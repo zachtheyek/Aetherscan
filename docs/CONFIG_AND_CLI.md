@@ -229,7 +229,8 @@ Current Pattern B flags:
 - `--force-tag` → `config.checkpoint.force_tag`
 - `--dashboard` / `--no-dashboard` (`BooleanOptionalAction`) → `config.monitor.dashboard_enabled`
 - `--dashboard-port` → `config.monitor.dashboard_port`
-- `--dashboard-address` → `config.monitor.dashboard_address` (IPv4, IPv6, or `localhost`)
+- `--dashboard-address` → `config.monitor.dashboard_address` (IPv4 or IPv6 literals, or
+  `localhost`). Other hostnames are deliberately rejected.
 - `--benchmark-report` / `--no-benchmark-report` (`BooleanOptionalAction`) → `config.monitor.benchmark_report_enabled`
 - `--seed` / `--unseeded` → `config.reproducibility.seed` (registered via `_add_reproducibility_flags_to`; `--unseeded` sets it to None, mutually exclusive with `--seed`)
 - `--tf-deterministic-ops` (`BooleanOptionalAction`) → `config.reproducibility.tf_deterministic_ops` (same helper)

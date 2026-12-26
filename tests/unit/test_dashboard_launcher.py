@@ -10,6 +10,7 @@ import os
 import signal
 import socket
 import subprocess
+import sys
 from unittest import mock
 
 import pytest
@@ -100,6 +101,55 @@ def test_port_probe_reports_busy_ipv4_loopback():
         assert _port_in_use(8501, "127.0.0.1") is True
 
 
+def test_port_probe_ipv6_socket_is_dual_stack_like_streamlit():
+    """Streamlit's own binder turns IPV6_V6ONLY off; the probe must do the same."""
+    with mock.patch(f"{_MOD}.socket.socket") as make_socket:
+        assert _port_in_use(8501, "::") is False
+        make_socket.return_value.__enter__.return_value.setsockopt.assert_any_call(
+            socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0
+        )
+
+
+def test_port_probe_wildcard_ipv6_agrees_with_a_streamlit_style_bind():
+    """Real sockets: with an IPv4 listener on the port, the probe for "::" must give the
+    answer a dual-stack bind (what Streamlit does) gets on this host. On Linux that bind
+    fails, so the probe must report the port busy."""
+
+    def dual_stack_bind_fails(port: int) -> bool:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            try:
+                sock.bind(("::", port))
+            except OSError as exc:
+                if exc.errno == errno.EADDRINUSE:
+                    return True
+                pytest.skip(f"this host cannot bind the IPv6 wildcard address ({exc})")
+        return False
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as held:
+        held.bind(("127.0.0.1", 0))
+        held.listen(1)
+        port = held.getsockname()[1]
+        expected = dual_stack_bind_fails(port)
+        if sys.platform.startswith("linux"):
+            assert expected is True
+        assert _port_in_use(port, "::") is expected
+        assert _port_in_use(port, "127.0.0.1") is True
+
+
+def test_port_probe_reports_busy_when_getaddrinfo_fails():
+    with (
+        mock.patch(
+            f"{_MOD}.socket.getaddrinfo",
+            side_effect=socket.gaierror(socket.EAI_NONAME, "address could not be resolved"),
+        ),
+        mock.patch(f"{_MOD}.socket.socket") as make_socket,
+    ):
+        assert _port_in_use(8501, "localhost") is True
+        make_socket.assert_not_called()
+
+
 @pytest.mark.parametrize(
     ("ipv6_create_error", "ipv6_bind_error", "ipv4_bind_error", "busy"),
     [
@@ -170,7 +220,7 @@ def test_launch_returns_none_when_streamlit_absent():
         assert launch_dashboard() is None
 
 
-def test_launch_returns_none_when_port_in_use():
+def test_launch_returns_none_when_port_in_use(caplog):
     with (
         mock.patch(f"{_MOD}.get_config", return_value=_fake_config()),
         mock.patch(f"{_MOD}._DASHBOARD_SCRIPT") as script,
@@ -182,6 +232,11 @@ def test_launch_returns_none_when_port_in_use():
         script.is_file.return_value = True
         assert launch_dashboard() is None
         popen.assert_not_called()  # never spawn a doomed Streamlit on a taken port
+    assert len(caplog.records) == 1
+    message = caplog.records[0].message
+    assert "Dashboard skipped: could not bind port 8501 on 127.0.0.1." in message
+    assert "--dashboard-port" in message
+    assert "--dashboard-address" in message
 
 
 def test_launch_returns_none_when_spawn_raises():

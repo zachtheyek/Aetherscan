@@ -65,10 +65,10 @@ class MonitorConfig:
     # --no-dashboard opts out. Served headless on loopback by default (SSH-forward to reach it).
     dashboard_enabled: bool = True
     dashboard_port: int = 8501
+    dashboard_address: str = "127.0.0.1"
     # End-of-run benchmark report (utils/benchmark_report.py) rendered at the tail of
     # train/inference and posted to Slack; --no-benchmark-report opts out.
     benchmark_report_enabled: bool = True
-    dashboard_address: str = "127.0.0.1"
 
 
 @dataclass

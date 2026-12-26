@@ -71,7 +71,14 @@ def main(argv: list[str] | None = None) -> None:
     # instead of a cryptic os.execv OSError / Streamlit error if the packaged script is absent.
     if not _DASHBOARD_SCRIPT.is_file():
         raise SystemExit(f"aetherscan-dashboard: dashboard script not found: {_DASHBOARD_SCRIPT}")
-    os.execv(sys.executable, build_exec_argv(sys.argv[1:] if argv is None else argv))
+    command = build_exec_argv(sys.argv[1:] if argv is None else argv)
+    address = command[command.index("--server.address") + 1]
+    if address != "localhost" and not ip_address(address).is_loopback:
+        sys.stderr.write(
+            f"Dashboard on {address} is unauthenticated and reachable from other hosts.\n"
+        )
+        sys.stderr.flush()
+    os.execv(sys.executable, command)
 
 
 if __name__ == "__main__":

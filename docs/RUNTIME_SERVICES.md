@@ -260,6 +260,9 @@ plus a PNG gallery.
   on Streamlit's command line, which takes precedence over `STREAMLIT_SERVER_ADDRESS` and
   `.streamlit/config.toml`. Use `--dashboard-address` for the pipeline or `--server.address`
   for `aetherscan-dashboard` to change the bind address.
+  With Docker or Podman port publishing, a dashboard bound to loopback inside the container stays
+  reachable only inside that container. For host access, pass `--dashboard-address 0.0.0.0` and
+  publish to the host's loopback with `-p 127.0.0.1:8501:8501`.
 - **Fully guarded.** A missing `streamlit` (it lives in the optional `dashboard` extra) or any
   spawn failure only warns and never aborts the run — the dashboard is optional observability.
   Teardown is registered via `atexit` and the `SIGTERM`/`SIGINT` handlers so the server is

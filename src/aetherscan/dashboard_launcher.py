@@ -85,7 +85,11 @@ def _port_in_use(port: int, address: str) -> bool:
             with socket.socket(family, kind, proto) as sock:
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 if family == socket.AF_INET6:
-                    sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                    # Streamlit (1.59, the pinned release) binds one socket itself and turns
+                    # IPV6_V6ONLY off, so "::" also claims the IPv4 port and fails when an
+                    # IPv4 listener (another run's default dashboard) holds it. Probe the
+                    # same way, or that conflict would go unseen (#465 review).
+                    sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
                 sock.bind(sockaddr)
         except OSError as exc:
             if exc.errno == errno.EADDRINUSE:
@@ -174,12 +178,13 @@ def launch_dashboard() -> subprocess.Popen | None:
     address = config.monitor.dashboard_address
 
     if _port_in_use(port, address):
-        # A concurrent run on this node already holds the port. Don't spawn a Streamlit that would
-        # exit immediately (stderr is DEVNULL'd) and, worse, don't log an SSH-forward line that
-        # would tunnel the user to the OTHER run's dashboard — a wrong-tag/wrong-DB footgun.
+        # Address resolution failed, the port is in use, or none of the resolved addresses
+        # could be bound. Skip Streamlit and the SSH-forward instructions, since a tunnel
+        # could reach a different run's dashboard when the port is already in use.
         logger.warning(
             f"Dashboard skipped: could not bind port {port} on {address}. "
-            f"Check the address and free the port or pass --dashboard-port to pick another."
+            "Free the port, choose another with --dashboard-port, or change the bind address "
+            "with --dashboard-address."
         )
         return None
 

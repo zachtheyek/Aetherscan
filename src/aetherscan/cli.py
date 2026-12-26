@@ -281,7 +281,19 @@ def _add_runtime_flags_to(parser):
     )
 
 
-def _add_dashboard_address_flag_to(parser: argparse.ArgumentParser) -> None:
+def _add_dashboard_flags_to(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--dashboard",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Auto-launch the live monitoring Streamlit dashboard for this run; SSH-forward the port to view it (default: on). Use --no-dashboard to disable",
+    )
+    parser.add_argument(
+        "--dashboard-port",
+        type=int,
+        default=None,
+        help="Port for the auto-launched live dashboard (default: 8501)",
+    )
     parser.add_argument(
         "--dashboard-address",
         default=None,
@@ -322,19 +334,7 @@ def _add_train_flags_to(parser):
         default=None,
         help="Path to output directory (overrides AETHERSCAN_OUTPUT_PATH environment variable)",
     )
-    parser.add_argument(
-        "--dashboard",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="Auto-launch the live monitoring Streamlit dashboard for this run; SSH-forward the port to view it (default: on). Use --no-dashboard to disable",
-    )
-    parser.add_argument(
-        "--dashboard-port",
-        type=int,
-        default=None,
-        help="Port for the auto-launched live dashboard (default: 8501)",
-    )
-    _add_dashboard_address_flag_to(parser)
+    _add_dashboard_flags_to(parser)
     parser.add_argument(
         "--benchmark-report",
         action=argparse.BooleanOptionalAction,
@@ -821,19 +821,7 @@ def _add_inference_flags_to(parser):
         default=None,
         help="Path to output directory (overrides AETHERSCAN_OUTPUT_PATH environment variable)",
     )
-    parser.add_argument(
-        "--dashboard",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="Auto-launch the live monitoring Streamlit dashboard for this run; SSH-forward the port to view it (default: on). Use --no-dashboard to disable",
-    )
-    parser.add_argument(
-        "--dashboard-port",
-        type=int,
-        default=None,
-        help="Port for the auto-launched live dashboard (default: 8501)",
-    )
-    _add_dashboard_address_flag_to(parser)
+    _add_dashboard_flags_to(parser)
     parser.add_argument(
         "--benchmark-report",
         action=argparse.BooleanOptionalAction,
