@@ -12,6 +12,7 @@ import logging
 import os
 import sqlite3
 import types
+from contextlib import nullcontext
 
 import numpy as np
 import pytest
@@ -22,7 +23,13 @@ from aetherscan.config import get_config
 from aetherscan.db import get_db
 from aetherscan.main import NonRetryableInferenceError, _run_streaming_csv_inference
 from aetherscan.preprocessing import CadenceGroup, CadenceResult, DataPreprocessor, PendingCadence
-from aetherscan.run_state import STAGE_RF_PLOTS, STAGE_VAE_PLOTS, TrainingRunState
+from aetherscan.run_state import (
+    STAGE_RF_PLOTS,
+    STAGE_RF_TRAIN,
+    STAGE_VAE_PLOTS,
+    TrainingRunState,
+    load_run_state,
+)
 
 
 def _pipeline_with(stages_failed):
@@ -58,6 +65,73 @@ class TestReportFinalTrainingStatus:
             main._report_final_training_status(pipeline)  # no SystemExit
         assert any("SKIPPED" in r.message and "test_v27" in r.message for r in caplog.records)
         assert not any("completed successfully" in r.message for r in caplog.records)
+
+    @pytest.mark.parametrize(
+        ("mutator", "value", "initial_failed", "expected"),
+        [
+            ("_mark_round_completed", 1, [], ([1], [], [])),
+            ("_mark_stage_done", STAGE_RF_TRAIN, [STAGE_RF_TRAIN], ([], [STAGE_RF_TRAIN], [])),
+            ("_record_stage_failure", STAGE_VAE_PLOTS, [], ([], [], [STAGE_VAE_PLOTS])),
+            ("_clear_stage_failure", STAGE_RF_PLOTS, [STAGE_RF_PLOTS], ([], [], [])),
+        ],
+    )
+    def test_manifest_mutators_persist_before_checking_writer(
+        self, tmp_path, mutator, value, initial_failed, expected
+    ):
+        from aetherscan.train import TrainingPipeline  # noqa: PLC0415
+
+        path = str(tmp_path / "run_state.json")
+
+        def failed_db():
+            persisted = load_run_state(path)
+            assert persisted is not None
+            assert (
+                persisted.completed_rounds,
+                persisted.stages_done,
+                persisted.stages_failed,
+            ) == expected
+            raise main.DatabaseWriteError("write retry limit exceeded")
+
+        pipeline = TrainingPipeline.__new__(TrainingPipeline)
+        pipeline.run_state = _pipeline_with(initial_failed).run_state
+        pipeline._run_state_path = path
+        pipeline.db = types.SimpleNamespace(raise_if_failed=failed_db)
+        with pytest.raises(main.DatabaseWriteError, match="write retry limit exceeded"):
+            getattr(pipeline, mutator)(value)
+
+    def test_inline_row_rejection_does_not_end_training(self, monkeypatch, caplog):
+        from aetherscan.db.db import Database  # noqa: PLC0415
+
+        database = Database()
+        config = get_config()
+        config.training.max_retries = 1
+
+        def train(*args, **kwargs):
+            database.write_injection_stats_bulk(
+                [{"stat_name": [], "value": 4.0}, {"stat_name": "valid", "value": 5.0}],
+                tag="inline",
+            )
+            return _pipeline_with([])
+
+        monkeypatch.setattr(main, "setup_gpu_strategy", object)
+        monkeypatch.setattr(main, "stage_timer", lambda *args: nullcontext())
+        monkeypatch.setattr(
+            main,
+            "DataPreprocessor",
+            lambda: types.SimpleNamespace(load_train_data=lambda: np.empty(0)),
+        )
+        monkeypatch.setattr(main, "run_training_pipeline", train)
+        monkeypatch.setattr(main, "_post_benchmark_report", lambda tag: None)
+        main.train_command()
+
+        assert "Rejected 1 of the buffered rows for injection_stats" in caplog.text
+        assert [row["stat_name"] for row in database.query_injection_stat(tag="inline")] == [
+            "valid"
+        ]
+        assert database.flush()
+        assert database.pending_row_loss_counts() == (1, 0)
+        assert not database.flush(strict=True)
+        assert database.flush(strict=True)
 
 
 @pytest.fixture
@@ -161,7 +235,7 @@ class _StubPipeline:
 
     _fail_paths: set = set()
 
-    def run_inference(self, data, npy_path, **provenance):
+    def run_inference(self, data, npy_path, *, write_buffer=None, **provenance):
         if npy_path in self.fail_paths:
             raise RuntimeError("simulated mid-cadence death")
         self.inferred_paths.append(npy_path)
@@ -173,7 +247,12 @@ class _StubPipeline:
         db = get_db()
         tag = get_config().checkpoint.save_tag
         for idx in np.nonzero(predictions)[0]:
-            db.write_inference_result(npy_path, int(idx), 1, float(proba[idx]), tag=tag)
+            if write_buffer is None:
+                db.write_inference_result(npy_path, int(idx), 1, float(proba[idx]), tag=tag)
+            else:
+                db.write_inference_result(
+                    npy_path, int(idx), 1, float(proba[idx]), tag=tag, write_buffer=write_buffer
+                )
         return {
             "n_cadence_snippets": n,
             "n_processed": n,
@@ -221,11 +300,20 @@ class TestStreamingResumeStateMachine:
         assert all(r["n_stamps"] == 4 for r in rows)
         assert all(json.loads(r["confidence_summary"])["n"] == 4 for r in rows)
 
-    def test_inferred_cadence_skipped_on_retry(self, stubbed_streaming):
+    def test_inferred_cadence_skipped_on_retry_after_unrelated_row_rejection(
+        self, stubbed_streaming, monkeypatch
+    ):
         """A live 'inferred' manifest row short-circuits the whole cadence: neither
         preprocessing nor inference runs for it, and its stored aggregates fold into the
         totals."""
         db, make_preprocessor = stubbed_streaming
+        infer = _StubPipeline.run_inference
+
+        def infer_with_bad_stat(self, *args, **kwargs):
+            db.write_training_stat(None, "s", 1.0, tag="rejected")
+            return infer(self, *args, **kwargs)
+
+        monkeypatch.setattr(_StubPipeline, "run_inference", infer_with_bad_stat)
         first = make_preprocessor()
         _run_streaming_csv_inference(first, strategy=None)
 
@@ -238,6 +326,10 @@ class TestStreamingResumeStateMachine:
         assert second.processed_keys == []  # preprocessing never ran
         # No second pipeline was even constructed (nothing pending -> no model load)
         assert len(_StubPipeline.instances) == 1
+        assert db.pending_row_loss_counts() == (2, 0)
+        assert not db.flush(strict=True)
+        assert db.pending_row_loss_counts() == (0, 0)
+        assert db.flush(strict=True)
 
     def test_changed_config_reinfers_instead_of_reusing_stale(self, stubbed_streaming):
         """A reused save-tag with a CHANGED inference config must NOT skip already-inferred
@@ -412,6 +504,110 @@ class TestStreamingResumeStateMachine:
         for unit in preprocessor.units:
             assert os.path.exists(unit.npy_path)  # kept on failure
 
+    @pytest.mark.parametrize("fail_manifest", [False, True])
+    def test_prune_requires_atomic_cadence_commit(
+        self, stubbed_streaming, monkeypatch, caplog, fail_manifest
+    ):
+        db, make_preprocessor = stubbed_streaming
+        get_config().inference.prune_stamps = True
+        preprocessor = make_preprocessor(keys=[("A", "1")])
+        path = preprocessor.units[0].npy_path
+        if fail_manifest:
+            with db._get_connection() as conn:
+                conn.execute("""
+                    CREATE TRIGGER fail_inferred BEFORE INSERT ON inference_cadences
+                    WHEN NEW.status = 'inferred'
+                    BEGIN SELECT RAISE(ABORT, 'injected manifest failure'); END
+                    """)
+
+        observed = []
+
+        def prune(cadence_result, results, collector):
+            manifests = db.query_inference_cadences(npy_path=path, status="inferred")
+            candidates = db.query_inference_result(npy_path=path)
+            observed.append((len(manifests), len(candidates), results["n_candidates"]))
+            os.unlink(cadence_result.npy_path)
+
+        monkeypatch.setattr(main, "_prune_cadence_stamps", prune)
+        if fail_manifest:
+            with pytest.raises(RuntimeError, match=r"Inference stage failed for 1 cadence"):
+                _run_streaming_csv_inference(preprocessor, strategy=None)
+            assert "injected manifest failure" in caplog.text
+            assert db.flush(timeout=5)
+            assert observed == []
+            assert os.path.exists(path)
+            assert db.query_inference_cadences(npy_path=path, status="inferred") == []
+            assert db.query_inference_result(npy_path=path, include_superseded=True) == []
+        else:
+            _run_streaming_csv_inference(preprocessor, strategy=None)
+            assert observed == [(1, 1, 1)]
+            assert not os.path.exists(path)
+
+    def test_unknown_cadence_commit_exits_without_recording_failure_or_pruning(
+        self, stubbed_streaming, monkeypatch, caplog
+    ):
+        db, make_preprocessor = stubbed_streaming
+        config = get_config()
+        config.inference.prune_stamps = True
+        config.inference.max_retries = 2
+        config.data.inference_files = ["test.csv"]
+        preprocessor = make_preprocessor(keys=[("A", "1")])
+        path = preprocessor.units[0].npy_path
+        attempts = []
+
+        def unknown_commit(rows, *, tag, npy_path):
+            attempts.append(npy_path)
+            raise main.DatabaseCommitOutcomeUnknownError("blocked commit")
+
+        monkeypatch.setattr(db, "commit_inference_cadence", unknown_commit)
+        monkeypatch.setattr(main, "setup_gpu_strategy", object)
+        monkeypatch.setattr(main, "DataPreprocessor", lambda: preprocessor)
+        monkeypatch.setattr(
+            main, "_prune_cadence_stamps", lambda cadence, *_: os.unlink(cadence.npy_path)
+        )
+        with pytest.raises(SystemExit) as exc:
+            main.inference_command()
+        assert exc.value.code == 1
+        assert attempts == [path]
+        assert db.flush(timeout=5)
+        assert db.query_inference_cadences(npy_path=path, status="failed") == []
+        assert os.path.exists(path)
+        assert "Commit outcome is unknown for cadence" in caplog.text
+
+    @pytest.mark.parametrize(
+        "error_type", [main.DatabaseWriteError, main.DatabaseCommitOutcomeUnknownError]
+    )
+    def test_prefetched_database_failure_exits_nonzero(
+        self, stubbed_streaming, monkeypatch, caplog, error_type
+    ):
+        db, make_preprocessor = stubbed_streaming
+        config = get_config()
+        config.data.inference_files = ["test.csv"]
+        config.inference.max_retries = 2
+        preprocessor = make_preprocessor(keys=[("A", "1")])
+        preprocessor.process_pending_cadence = types.MethodType(
+            DataPreprocessor.process_pending_cadence, preprocessor
+        )
+        attempts = []
+
+        def fail_cadence(group, npy_path):
+            attempts.append(npy_path)
+            raise error_type("database failed while recording stamps")
+
+        monkeypatch.setattr(preprocessor, "_process_cadence", fail_cadence, raising=False)
+        monkeypatch.setattr(main, "setup_gpu_strategy", object)
+        monkeypatch.setattr(main, "DataPreprocessor", lambda: preprocessor)
+        with (
+            caplog.at_level(logging.INFO, logger="aetherscan.main"),
+            pytest.raises(SystemExit) as exc,
+        ):
+            main.inference_command()
+        assert exc.value.code == 1
+        assert attempts == [preprocessor.units[0].npy_path]
+        assert "Inference failed permanently: database failed while recording stamps" in caplog.text
+        assert "no stamps produced" not in caplog.text
+        assert db.query_inference_cadences() == []
+
     def test_prefetch_depth_2_completes_all_cadences(self, stubbed_streaming):
         """#298 N2 + #401: at depth 2 every cadence is inferred exactly once and the
         totals/manifest are complete — consumption order is completion order, so only
@@ -552,6 +748,38 @@ class TestStreamingResumeStateMachine:
 
 
 class TestLegacyTestFilesSupersede:
+    def test_rejected_legacy_result_fails_inference(self, initialized_runtime, monkeypatch, caplog):
+        database = initialized_runtime
+        config = get_config()
+        config.data.inference_files = None
+        config.data.test_files = ["/legacy.npy"]
+        config.inference.max_retries = 1
+        tag = "legacy_rejection"
+        config.checkpoint.save_tag = tag
+
+        def score(cadence_data, npy_path, strategy):
+            database.write_inference_result(npy_path, 0, 1, 0.99, tag=tag)
+            database.write_inference_result(npy_path, 1, 1, 0.98, target=[], tag=tag)
+            return {"n_cadence_snippets": 2, "n_processed": 2, "n_candidates": 2}
+
+        monkeypatch.setattr(main, "setup_gpu_strategy", object)
+        monkeypatch.setattr(
+            main,
+            "DataPreprocessor",
+            lambda: types.SimpleNamespace(load_inference_data=lambda: np.empty(0)),
+        )
+        monkeypatch.setattr(main, "run_inference_pipeline", score)
+        monkeypatch.setattr(main, "_post_benchmark_report", lambda tag: None)
+        monkeypatch.setattr(main, "_post_perband_report", lambda tag: None)
+
+        with pytest.raises(SystemExit) as exc:
+            main.inference_command()
+
+        assert exc.value.code == 1
+        assert "Rejected 1 of the buffered rows for inference_results" in caplog.text
+        assert "Database flush failed for inference results from /legacy.npy" in caplog.text
+        assert [row["snippet_index"] for row in database.query_inference_result(tag=tag)] == [0]
+
     def test_stale_rows_superseded_before_rerun(self, stubbed_streaming, monkeypatch):
         """The legacy --test-files path must retire a dead attempt's partial positives
         before the re-run's rows land — one live set for the npy_path, no duplicates

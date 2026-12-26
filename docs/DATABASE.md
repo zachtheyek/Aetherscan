@@ -34,13 +34,11 @@ guarantees possible.
 records into a buffer and flushes when either the buffer reaches
 `db.write_buffer_max_size` (5000 records — raised from 100 in #277: a commit-and-fsync every
 100 rows was one driver of the ~590 rows/s writer that let multi-hour backlogs build) or
-`db.write_interval` (5 s) elapses. A flush
+`db.write_interval` (5 s) elapses. The idle queue wait is capped at 1 s during normal
+operation and 0.1 s when waiting during retries or shutdown. A flush
 (`_flush_buffer`) groups the buffer by table and bulk-inserts each group with a single
-`executemany()` per table — SQL parsed once, one commit per flush. A failed batch falls
-back to per-row inserts (`_executemany_resilient`, #289): only the unbindable row(s) are
-dropped, with an exact count logged — before v6 a single bad row (a NaN stat binding as
-SQL NULL against a NOT NULL column) silently discarded every row in the flush. Errors are
-logged and the loop continues; a failed write never kills the thread. Connections set `PRAGMA synchronous=NORMAL`: under WAL that only skips the
+`executemany()` per table — SQL parsed once, one commit per flush.
+Connections normally set `PRAGMA synchronous=NORMAL`: under WAL that only skips the
 per-commit WAL fsync (the WAL is still synced at checkpoints) — a crash can lose the newest
 commits but never corrupts the database, ample durability for diagnostic telemetry and the
 removal of the dominant per-transaction fsync stall. Connections also set
@@ -50,6 +48,31 @@ plot scans) in RAM instead of spilling to an on-disk temp b-tree — free for sm
 sets, which never spill. `mmap_size` is deliberately NOT set: its benefit is largely lost to
 this per-query open/close model, and SQLite mmap I/O faults surface as `SIGBUS` on a shared
 node.
+
+### Write failures and retry limits (#462)
+
+- **Permanent row errors.** Integrity, binding, interface, data, and programming errors
+  raised during insertion trigger per-row isolation. The writer rolls back the failed
+  table batch to its savepoint, retries individual rows, and commits the good rows in one
+  transaction. It excludes rejected rows from future retries and logs their exact count
+  per table at ERROR. The next strict flush reports the accumulated reject count.
+  Supersede and cadence commands report the outcome of their own transactions. Streaming
+  cadence commits roll back the entire cadence if any row fails.
+- **Transient write errors.** SQLite operational errors such as lock contention, I/O
+  errors, and a read-only database roll back the transaction. The writer retains queued
+  rows and retries the batch after `db.write_retry_delay` (1 s). A queued request can retry
+  the retained batch and proceed with its own transaction if recovery succeeds. The retry
+  timer runs while the writer has a failed batch to retry.
+- **Failed writer.** After a write failure, the retry window is capped at
+  `db.write_retry_timeout` (120 s) and `db.write_retry_max_rows` (2,000,000 pending rows
+  across the foreground and bulk queues, writer buffer, and queued cadence transactions).
+  Exceeding either limit fails the writer for the rest of the process. It logs the last
+  underlying error and the exact pending row count it discards. Further database commands
+  immediately return `False`. Critical producers raise, including any bulk enqueue waiting
+  for space. Training persists round and stage updates in the local run manifest before
+  checking the writer, so the next run can resume from the recorded state.
+  System-resource samples with invalid values or a failed database are rejected before
+  enqueueing and counted, with cumulative ERROR logs limited to once per minute.
 
 ### The bulk lane (#277)
 
@@ -64,27 +87,46 @@ a full lane **blocks the enqueuer**, which is deliberately the round-data draine
 (background work that can afford to wait), never the training path. The writer services the
 foreground lane with strict priority and consumes bulk chunks whenever it is idle.
 `data_generation.write_segment_stats` batches each generated class-segment's rows into one
-bulk call. With no writer thread running, bulk rows are written inline (mirroring
-`mark_superseded`'s no-writer path).
+bulk call. The backlog counts only accepted rows and is settled when their transaction
+commits or the writer discards them on terminal failure. Before starting the writer,
+bulk rows are written inline. Per-row errors are isolated, logged, and counted toward
+the next strict flush. Errors that prevent the inline transaction propagate to the producer.
 
 Lifecycle: `init_db()` constructs the singleton (schema init + migration) and `start()`s the
 writer thread; the ResourceManager stops it during `cleanup_all()` — after the monitor (which
 still writes samples) and before the logger (see
-[`RUNTIME_SERVICES.md`](RUNTIME_SERVICES.md)). `stop()` **drains both lanes to disk** before
-the writer exits (the old behavior silently dropped everything still queued — up to tens of
-millions of rows on a release run), with progress heartbeats and a `db.stop_drain_timeout`
-cap (600 s); if the cap is hit the writer is force-stopped and the exact number of dropped
-rows is logged at ERROR — never silently.
+[`RUNTIME_SERVICES.md`](RUNTIME_SERVICES.md)). `stop()` drains both lanes and retries
+transient failures until the pending writes commit, the retry limit is reached, or the
+`db.stop_drain_timeout` deadline (600 s) expires. From the start of shutdown, late rows
+are dropped and counted. Late producers return without raising, and the first drop
+logs a WARNING. After joining the writer, `stop()` logs the total dropped through the
+drain once at WARNING if any rows were dropped. Pending writes dropped because the drain
+deadline expired are logged at ERROR. Shutdown can proceed after an unknown outcome even
+if SQLite is still executing the request.
 
 ### Flush protocol
 
-Reads that must observe queued-but-unwritten rows (every plot function does this) call
-`db.flush(timeout=...)`: a `(_FLUSH_SENTINEL, event)` tuple is queued; when the writer
-dequeues it, it flushes the buffer immediately and sets the event. Queue FIFO ordering makes
-the semantics exact: everything queued *before* the sentinel is on disk when `flush()`
-returns True. Returns False on timeout or if shutdown began mid-wait; since #277 the
-training plot functions treat a False return by **skipping the figure** (a non-critical
-failure) rather than rendering a partial result set.
+Reads that require a foreground write barrier call `db.flush(timeout=...)`. The default
+reports the barrier outcome and leaves prior row-loss counts available. Inference uses
+this mode to read the resume manifest. Training plots and the final legacy `--test-files`
+scoring barrier call `flush(strict=True)`. A strict flush also reports any batch rejects
+or late shutdown drops since the last strict flush and returns `False` once for those
+losses, including after the writer exits. This report is per process. A relaunched process
+cannot see earlier rejects, so plots can render after relaunch despite those losses. Use
+`db.pending_row_loss_counts()` to read the unreported counts as `(rejected, dropped)`.
+
+Flush, supersede, and cadence commit requests start in `PENDING`. If the queue wait
+expires (default `db.flush_timeout`, 10 s), the pending request moves to `ABANDONED`,
+returns `False`, and executes no statements. The writer takes a pending request under
+its lock, moves it to `STARTED`, and records the result in `DONE`. The caller waits
+through statements and commit up to `db.request_hard_timeout_s` (3,600 s from start).
+The waiting caller logs a WARNING every 60 seconds for a started request, naming the
+operation and elapsed time since start. Time spent in the queue adds no warnings.
+SQLite lock contention still uses the connection's busy timeout. If the hard deadline
+expires with the result still unknown, the caller raises `DatabaseCommitOutcomeUnknownError`
+and the pipeline exits nonzero. A completed request returns its result when observed.
+A supersede or cadence request can flush earlier buffered writes in a separate transaction
+before executing its own transaction.
 
 `flush()` covers the **foreground lane only** — it must never queue behind a round's worth
 of bulk injection rows. Readers of `injection_stats` gate on
@@ -96,10 +138,8 @@ the rounds being plotted is nonzero.
 ### Mark-superseded protocol
 
 `mark_superseded(table, tag, *, round_ge=None, npy_path=None)` implements the stale-data
-semantics both retry systems rely on. It ships a command tuple through the same queue
-(`_MARK_SUPERSEDED_SENTINEL`), so single-writer semantics are preserved and ordering is
-airtight: the writer first flushes its buffer (every row queued before the command is
-covered), then runs
+semantics both retry systems rely on. It sends a command through the same queue. The writer
+first flushes its buffer (covering rows queued before the command), then runs
 
 ```sql
 UPDATE {table} SET superseded = 1
@@ -108,9 +148,11 @@ WHERE superseded = 0 AND tag = ?
   [AND npy_path = ?]           -- npy_path (inference tables)
 ```
 
-while rows queued *after* the command keep `superseded = 0`. The call blocks until the mark
-lands (same timeout/shutdown semantics as `flush`); with no writer thread running it executes
-inline. Table/filter combinations are whitelisted (`_SUPERSEDE_TABLES`): `round_ge` applies
+while rows queued *after* the command keep `superseded = 0`. The call uses the same failure
+and timeout semantics as `flush`. It reports `True` only after both the prerequisite
+flush and the update commit. With the writer stopped and no unacknowledged foreground
+writes, the update executes inline. Table/filter combinations are whitelisted
+(`_SUPERSEDE_TABLES`): `round_ge` applies
 to `training_stats` / `injection_stats` / `latent_snapshots`, `npy_path` to
 `inference_results` / `inference_cadences`.
 
@@ -119,12 +161,24 @@ Who calls it:
 - Training resume (`TrainingPipeline._init_run_state`): rows for `(tag, round >= resume)` in
   the three training tables — a dead attempt's partial epochs would otherwise appear twice in
   every curve.
-- Inference retry (`main._infer_cadence`): `inference_results` rows for `(tag, npy_path)`
-  before fresh positives land, and the cadence's old manifest rows before the new
-  `status='inferred'` row.
+- Legacy `--test-files` inference: `inference_results` rows for `(tag, npy_path)` before
+  scoring the file again.
 
 Rows are **never deleted** — pass `include_superseded=True` to any query to audit what a
 failed attempt wrote.
+
+### Streaming cadence commit
+
+`commit_inference_cadence` sends a single writer command containing the fresh candidates
+and the `inferred` manifest row. The transaction supersedes stale results and manifests
+for `(tag, npy_path)` and inserts both sets of fresh rows. An empty batch still supersedes
+the previous rows. The transaction uses `synchronous=FULL`
+so SQLite syncs the WAL before acknowledging the commit. A transaction error rolls back
+the supersede and inserts together. Inference reports a failed cadence and keeps its stamps
+so it can recompute the batch on retry. A queue timeout withdraws the request before it starts.
+If the outcome of a started request becomes unknown, inference logs the affected
+cadence, exits nonzero, keeps the stamps, and leaves the manifest alone. On restart the
+manifest determines whether to reuse the committed cadence or retry it from the stamps.
 
 ## Schema
 

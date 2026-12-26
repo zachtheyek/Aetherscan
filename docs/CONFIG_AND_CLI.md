@@ -142,6 +142,15 @@ numerics byte-for-byte) and `beta_vae.mixed_precision` (default `False` — fail
 [`TRAINING_PIPELINE.md`](TRAINING_PIPELINE.md#performance-engineering-the-276-follow-up-july-2026). All four are emitted by `Config.to_dict()` and so are part
 of the persisted config snapshot.
 
+### Database write retry settings
+
+The database's `db` section includes `write_retry_timeout` (120 seconds after the first
+write failure) and `write_retry_max_rows` (2,000,000 pending rows). These config-only
+settings bound transient write recovery together with `write_retry_delay` (1 second).
+The config-only `request_hard_timeout_s` (3,600 seconds) caps the acknowledgement wait
+from the time the writer starts a request. `flush_timeout` (10 seconds) bounds the queue wait.
+See [Database write failures and retry limits](DATABASE.md#write-failures-and-retry-limits-462).
+
 ## The CLI surface
 
 `setup_argument_parser()` registers two subparsers (`train`, `inference`) via

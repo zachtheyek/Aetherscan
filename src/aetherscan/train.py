@@ -1565,6 +1565,7 @@ class TrainingPipeline:
         if self._resumed:
             for table in ("training_stats", "injection_stats", "latent_snapshots"):
                 if not self.db.mark_superseded(table, tag, round_ge=self._start_round):
+                    self.db.raise_if_failed()
                     # Non-fatal (matches flush() semantics), but must be loud: unmarked
                     # stale rows would re-corrupt the loss-curve plots on this attempt
                     logger.warning(
@@ -1584,6 +1585,8 @@ class TrainingPipeline:
         self.run_state.mark_stage_done(stage)
         self._persist_run_state()
         logger.info(f"Stage '{stage}' complete (recorded in run manifest)")
+        if self.db is not None:
+            self.db.raise_if_failed()
 
     def _record_stage_failure(self, stage: str):
         """Record a non-critical stage failure in the manifest and persist it. The stage
@@ -1592,6 +1595,8 @@ class TrainingPipeline:
         self.run_state.record_stage_failure(stage)
         self._persist_run_state()
         logger.error(f"Stage '{stage}' failed (recorded in run manifest)")
+        if self.db is not None:
+            self.db.raise_if_failed()
 
     def _clear_stage_failure(self, stage: str):
         """Drop a recorded stage failure from the manifest and persist it (used when the
@@ -1599,12 +1604,16 @@ class TrainingPipeline:
         TrainingRunState.clear_stage_failure)."""
         self.run_state.clear_stage_failure(stage)
         self._persist_run_state()
+        if self.db is not None:
+            self.db.raise_if_failed()
 
     def _mark_round_completed(self, round_number: int):
         """Record a fully-trained round (checkpoint saved) in the manifest and persist it."""
         self.run_state.mark_round_completed(round_number)
         self._persist_run_state()
         logger.info(f"Round {round_number} recorded as completed in run manifest")
+        if self.db is not None:
+            self.db.raise_if_failed()
 
     def _build_optimizer(self):
         """
@@ -3951,14 +3960,11 @@ class TrainingPipeline:
 
         # Flush database to ensure all training stats are written before plotting
         logger.info("Flushing database before plotting...")
-        if not self.db.flush():
-            # #277: never render a partial result set as if it were complete. The rows are
-            # still queued (nothing is lost) and the figure is regenerable once the writer
-            # catches up; callers treat plot failures as non-critical, so raising skips the
-            # figure without failing the run.
+        if not self.db.flush(strict=True):
+            # #277: skip the figure when the writer cannot acknowledge a complete result set.
             raise RuntimeError(
-                "Database flush timed out with training stats still queued - skipping the "
-                "beta-VAE loss curves plot rather than rendering an incomplete result set"
+                "Database flush failed with training stats possibly unwritten - skipping the "
+                "beta-VAE loss curves plot"
             )
         logger.info("Database flushed")
 
@@ -4142,11 +4148,11 @@ class TrainingPipeline:
 
         # Flush database to ensure all training stats are written before plotting
         logger.info("Flushing database before plotting...")
-        if not self.db.flush():
+        if not self.db.flush(strict=True):
             # #277: same skip-don't-render-partial contract as plot_beta_vae_loss_curves
             raise RuntimeError(
-                "Database flush timed out with training stats still queued - skipping the "
-                "training stability plot rather than rendering an incomplete result set"
+                "Database flush failed with training stats possibly unwritten - skipping the "
+                "training stability plot"
             )
         logger.info("Database flushed")
 
@@ -4467,10 +4473,10 @@ class TrainingPipeline:
             raise RuntimeError("No database instance detected - cannot plot posterior collapse")
 
         logger.info("Flushing database before plotting...")
-        if not self.db.flush():
+        if not self.db.flush(strict=True):
             raise RuntimeError(
-                "Database flush timed out with training stats still queued - skipping the "
-                "posterior-collapse plot rather than rendering an incomplete result set"
+                "Database flush failed with training stats possibly unwritten - skipping the "
+                "posterior-collapse plot"
             )
         logger.info("Database flushed")
 
@@ -4604,10 +4610,9 @@ class TrainingPipeline:
 
         # Flush the foreground lane too (covers direct write_injection_stat callers)
         logger.info("Flushing database before plotting...")
-        if not self.db.flush():
+        if not self.db.flush(strict=True):
             raise RuntimeError(
-                "Database flush timed out with writes still queued - skipping injection "
-                "plots rather than rendering an incomplete result set"
+                "Database flush failed with writes possibly unwritten - skipping injection plots"
             )
         logger.info("Database flushed")
 
@@ -5596,12 +5601,9 @@ class TrainingPipeline:
 
         # Flush database to ensure all latent snapshots are written before plotting
         logger.info("Flushing database before latent space GIF generation...")
-        if not self.db.flush():
-            logger.warning(
-                "Database flush failed. GIF generation may encounter issues. Proceeding anyways..."
-            )
-        else:
-            logger.info("Database flushed")
+        if not self.db.flush(strict=True):
+            raise RuntimeError("Database flush failed - skipping the latent space GIF")
+        logger.info("Database flushed")
 
         # Query distinct snapshot keys (model, round, epoch, step, snr_base, snr_range)
         # Sorting already handled on the query side (i.e. in query_latent_snapshot_keys)
@@ -8104,10 +8106,11 @@ def _execute_training_stages(pipeline) -> None:
         try:
             with stage_timer("train.vae_plots"):
                 pipeline.plot_vae_diagnostics()
-            pipeline._mark_stage_done(STAGE_VAE_PLOTS)
         except Exception as e:
             logger.error(f"Stage '{STAGE_VAE_PLOTS}' failed: {e}")
             pipeline._record_stage_failure(STAGE_VAE_PLOTS)
+        else:
+            pipeline._mark_stage_done(STAGE_VAE_PLOTS)
         finally:
             # The withheld viz batch's last consumer (plot_latent_traversal) has run —
             # free it (a few hundred MB at full-scale defaults) before rf_train
@@ -8139,10 +8142,11 @@ def _execute_training_stages(pipeline) -> None:
         try:
             with stage_timer("train.rf_plots"):
                 pipeline.plot_rf_diagnostics()
-            pipeline._mark_stage_done(STAGE_RF_PLOTS)
         except Exception as e:
             logger.error(f"Stage '{STAGE_RF_PLOTS}' failed: {e}")
             pipeline._record_stage_failure(STAGE_RF_PLOTS)
+        else:
+            pipeline._mark_stage_done(STAGE_RF_PLOTS)
         finally:
             # RF plots are done (or abandoned) — drop the shared eval-artifact / SHAP
             # caches so the (large) features arrays they hold don't hang around through
@@ -8177,10 +8181,11 @@ def _execute_training_stages(pipeline) -> None:
     else:
         try:
             pipeline.upload_to_hf()
-            pipeline._mark_stage_done(STAGE_HF_UPLOAD)
         except Exception as e:
             logger.error(f"Stage '{STAGE_HF_UPLOAD}' failed: {e}")
             pipeline._record_stage_failure(STAGE_HF_UPLOAD)
+        else:
+            pipeline._mark_stage_done(STAGE_HF_UPLOAD)
 
 
 def run_training_pipeline(
