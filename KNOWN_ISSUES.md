@@ -763,6 +763,8 @@ database in another.
 Archive the ordered input catalog, configuration and weights, and reuse them for a rerun. When
 comparing runs, check which candidates appear in each and compare the stored screening scores
 for candidates present in both. The database has no corresponding score for a rejected snippet.
+See also [entry 39](#39-cadence-identifiers-can-be-missing-or-change-with-catalog-order)
+for the effect of catalog order on cadence identifiers.
 
 ### Status
 
@@ -1099,9 +1101,10 @@ cadence together.
 
 ### Impact
 
-**High.** The two scopes change the relative power seen by the model across the ON and OFF
-panels. The audit measured changes in clean-signal recall and the screen's false-positive
-rate on held-out backgrounds.
+**Medium–high (secondary).** In the section 1.5 test on held-out backgrounds, applying
+training's per-observation normalisation in place of inference's per-cadence normalisation
+raised clean-signal recall through the production rule from 0.97% to 9.0% and the screen's
+false-positive rate from 1.8% to 6.5%.
 
 ### Workaround
 
@@ -1183,6 +1186,8 @@ does not read its contents.
 
 After an interrupted inference run, multi-gigabyte `*.tmp.npy` files can remain in
 `{data_path}/cache/stamps/ed_<hash12>/` or the directory set by `--preprocess-output-dir`.
+Smaller `<stem>.*.tmp` siblings can also remain, including temporary metadata and candidate
+sidecars.
 
 ### Cause
 
@@ -1198,14 +1203,139 @@ of the same cadence for the same cache entry sweeps those files once they are ol
 
 ### Workaround
 
-Delete only `*.tmp.npy` files confirmed to be abandoned after the creating run and its
-extraction workers have stopped. If the cache is shared, check for writers on other nodes
-before removing anything. Leave completed stamp arrays in place.
+Delete only `*.tmp.npy` files and their `<stem>.*.tmp` siblings confirmed to be abandoned
+after the creating run and its extraction workers have stopped. If the cache is shared,
+check for writers on other nodes before removing anything. Leave completed stamp arrays
+and sidecars in place.
 
 ### Status
 
 **Open.** Tracked in [#472](https://github.com/zachtheyek/Aetherscan/issues/472).
 [Audit section 4](docs/audits/2026-12-pre-roadmap-audit.md#4-operations-and-robustness).
+
+---
+
+## 38. Older Checkouts Can Use Older Weights by Default
+
+### Symptom
+
+Inference on a checkout behind the latest release can resolve the previous release's
+weights without warning that a newer release is available.
+
+### Cause
+
+Without explicit paths or a revision pin, an installed release uses its own Hugging Face
+tag. A source checkout with a detectable version selects the newest release tag allowed
+by that local version.
+
+### Impact
+
+**Moderate.** In the section 1.1 comparison on 30,000 matched clean ON-only cadences, the
+production rule passed 79.8% with v1.1.0 weights and 0.84% with v1.2.0 weights.
+
+### Workaround
+
+Use the pipeline release that matches the intended weights. For Hub downloads, pin the
+model with `--hf-revision` (for example, `--hf-revision v1.2.0`) and check the startup message
+that names the Hugging Face repository and revision. For local artifacts, pass all three
+of `--encoder-path`, `--rf-path`, and `--config-path` from the same model release or training
+run.
+
+### Status
+
+**Open.** Tracked in [#474](https://github.com/zachtheyek/Aetherscan/issues/474).
+[Audit section 3](docs/audits/2026-12-pre-roadmap-audit.md#3-data-geometry-and-provenance).
+
+---
+
+## 39. Cadence Identifiers Can Be Missing or Change With Catalog Order
+
+### Symptom
+
+A candidate's `cadence_id` can be NULL in the database. The manifest's `cadence_key` can
+also change when the same ordered observation files are listed under multiple `Frequency`
+values and a different listing appears first.
+
+### Cause
+
+Candidate provenance converts the catalog `Cadence ID` to an integer and stores NULL
+when parsing fails. Catalog planning keeps the first group for each ordered file list,
+so that group's `Frequency` value becomes part of the stored key with default grouping.
+
+### Impact
+
+**Moderate.** The September runs had 1,409 parse warnings and one candidate row with a
+NULL ID from this issue. In the catalog-order comparison, 51 of 332 cadences had different
+keys.
+
+### Workaround
+
+Use consistent integer values in `Cadence ID` and keep any node label in its own grouping
+column, as in [entry 35](#35-catalog-inference-skips-multi-node-cadence-groups). Archive
+and reuse the same ordered catalog for reruns. When comparing reordered catalogs, match
+cadences by their ordered observation files.
+
+### Status
+
+**Open.** Tracked in [#470](https://github.com/zachtheyek/Aetherscan/issues/470).
+[Audit section 3](docs/audits/2026-12-pre-roadmap-audit.md#3-data-geometry-and-provenance).
+
+---
+
+## 40. The Per-Band Plot Can Be Missing After Inference
+
+### Symptom
+
+The run completes but logs `Per-band inference plot skipped`. The audit observed this on
+full-catalog and warm-cache runs.
+
+### Cause
+
+The plot joins recorded preprocessing timings to catalog cadences by plan index. It
+skips rendering when preprocessing spans are missing or cannot be matched to the
+catalog.
+
+### Impact
+
+**Moderate.** The run can produce inference results without a per-band timing breakdown.
+
+### Workaround
+
+v1.2.0 has no workaround to recover the plot for an affected run. Running
+`utils/perband_report.py` manually on the same run and catalog applies the same checks.
+
+### Status
+
+**Open.** Tracked in [#481](https://github.com/zachtheyek/Aetherscan/issues/481).
+[Audit section 4](docs/audits/2026-12-pre-roadmap-audit.md#4-operations-and-robustness).
+
+---
+
+## 41. A Benign Hugging Face Notice Can Be Logged at ERROR
+
+### Symptom
+
+On a fresh install without a Hugging Face token, the notice about unauthenticated
+requests can appear at ERROR during a public model download.
+
+### Cause
+
+Aetherscan captures all standard error output at ERROR, including informational
+notices from third-party libraries.
+
+### Impact
+
+**Minor.** The message can look like a failed download even when inference completes.
+
+### Workaround
+
+No action is needed for this notice if the log confirms that the model artifacts were
+downloaded and inference completed successfully.
+
+### Status
+
+**Open.** Tracked in [#482](https://github.com/zachtheyek/Aetherscan/issues/482).
+[Audit section 5](docs/audits/2026-12-pre-roadmap-audit.md#5-tests-ci-benchmarks-documentation).
 
 ---
 

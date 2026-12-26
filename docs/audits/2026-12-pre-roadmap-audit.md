@@ -149,7 +149,7 @@ statement.
 
   | Rule | clean recall | signal+RFI recall | rough survey queue |
   |---|---|---|---|
-  | production (MC mean > 0.99) | 1.0% | 90.5% | 10 found |
+  | production (MC mean > 0.99) | 0.97% | 90.5% | 10 found |
   | MC mean > 0.90 | 72.8% | 97.1% | ~3,500 |
   | deterministic > 0.999 | 67.6% | 93.6% | ~350 |
   | deterministic > 0.99 | 77.9% | 95.9% | ~1,200 |
@@ -163,8 +163,8 @@ statement.
 The MC seed is keyed on a cadence's position in the catalog. Re-running the 350-cadence subset
 with identical weights, stamps and code changed 3 of the 8 NGC1172 candidates (2 lost, 1 new),
 while deterministic scores were identical in all 332 cadences that were scored (of the 350,
-17 had no energy-detection hit and one failed on a corrupt file). The same real stamp scored 0.9908 in the survey and 0.9875 in the injection
-harness.
+17 had no energy-detection hit and one failed on a corrupt file). The same real stamp scored
+0.9908 in the survey and 0.9875 in the injection harness.
 
 Measured at scale in the injection harness: 4,656 identical injections (12 locations in four
 cadences) scored under three seed keys. Energy detection and both screen scores were identical
@@ -359,7 +359,7 @@ needs a retrain that holds out plates of the same targets.
 | F-22 | MED | Cadence identity is unstable: `cadence_id` is an INTEGER column (non-integer ids stored as NULL: 1,409 warnings, one candidate row); 51 of 332 cadences get a different `cadence_key` depending on which `Frequency` row comes first. | run logs, database (read-only) and reproduction |
 | F-26 | MED | A cadence is dropped if any file has fewer than 16 time rows: 15 cadences have six 15-row files. 134 files have 32 rows and only the first 16 are read (F-27). | header census and code reading |
 | F-10 | MED | Nothing binds encoder, forest and config to one training run. | code reading |
-| F-31 | MED | A checkout behind the latest release silently serves the previous release's weights: among the blpc3 runs with config snapshots, two of the September runs used v1.2.0 and the other runs used v1.1.0, including one on 2026-12-08. The other September run lacked a snapshot. Its log confirmed v1.2.0 (section 1.1). | 19 config snapshots and run logs |
+| F-31 | MED | A checkout behind the latest release silently serves the previous release's weights: among the blpc3 runs with config snapshots, two of the September runs used v1.2.0 and the other runs used v1.1.0, including one on 2026-12-08. The third September run lacked a snapshot. Its log confirmed v1.2.0 (section 1.1). | 19 config snapshots and run logs |
 | F-05 | HIGH, latent | When the load-time filter rejects a row, later `snippet_index` values no longer match the stamp file: figures, sidecars and frequency labels use the wrong stamp and the stored frequency becomes NULL. Did not fire in the September runs (0 rejections logged). | reproduction and run logs |
 | F-25 | — | Six cadences fail on corrupt (bitshuffle) archive files. | run logs |
 | F-28 | LOW | `/mask` is ignored; it is all zeros in a 40-file sample of this archive. | header census, mask sampling and code reading |
@@ -466,6 +466,7 @@ Per item:
 | Issue | Finding group | Findings |
 |---|---|---|
 | [#434](https://github.com/zachtheyek/Aetherscan/issues/434) | Multi-node groups | F-01, F-22 |
+| [#446](https://github.com/zachtheyek/Aetherscan/issues/446) | Audit report and known issues | No finding ID cited |
 | [#447](https://github.com/zachtheyek/Aetherscan/issues/447) | Production decision rule | F-36, F-48 |
 | [#448](https://github.com/zachtheyek/Aetherscan/issues/448) | Training-time gate | F-36, F-48, F-07 |
 | [#449](https://github.com/zachtheyek/Aetherscan/issues/449) | Monte-Carlo seed | F-40 |
@@ -485,6 +486,29 @@ Per item:
 | [#463](https://github.com/zachtheyek/Aetherscan/issues/463) | Signals and shutdown | F-13, F-42 |
 | [#464](https://github.com/zachtheyek/Aetherscan/issues/464) | Cluster integration suite | F-30 |
 | [#465](https://github.com/zachtheyek/Aetherscan/issues/465) | Dashboard binding | F-38 |
+| [#466](https://github.com/zachtheyek/Aetherscan/issues/466) | Training-background compiler and telescope profiles | No finding ID cited |
+| [#467](https://github.com/zachtheyek/Aetherscan/issues/467) | Versioned injection spec and row-aligned labels | No finding ID cited |
+| [#470](https://github.com/zachtheyek/Aetherscan/issues/470) | Cadence identifiers and catalog order | F-22 |
+| [#471](https://github.com/zachtheyek/Aetherscan/issues/471) | Cross-process inference resume | F-11 |
+| [#472](https://github.com/zachtheyek/Aetherscan/issues/472) | Interrupted-run stamp-cache temporaries | F-43, F-32 |
+| [#473](https://github.com/zachtheyek/Aetherscan/issues/473) | Node-wide process selection in `kill_pipeline.sh` | F-44 |
+| [#474](https://github.com/zachtheyek/Aetherscan/issues/474) | Weights resolved by older checkouts | F-31 |
+| [#475](https://github.com/zachtheyek/Aetherscan/issues/475) | Validation of unused test files in catalog mode | F-12 |
+| [#476](https://github.com/zachtheyek/Aetherscan/issues/476) | Candidate probe seeding and bandpass fallback | F-35 |
+| [#477](https://github.com/zachtheyek/Aetherscan/issues/477) | Multi-GPU benchmark failures | F-41 |
+| [#478](https://github.com/zachtheyek/Aetherscan/issues/478) | Benchmark and science-run baselines | F-14 |
+| [#479](https://github.com/zachtheyek/Aetherscan/issues/479) | Disabled scheduled workflows | F-15 |
+| [#480](https://github.com/zachtheyek/Aetherscan/issues/480) | Documentation drift | F-16 |
+| [#481](https://github.com/zachtheyek/Aetherscan/issues/481) | Inference fixes including the per-band plot | F-21, F-34, F-52, F-53 |
+| [#482](https://github.com/zachtheyek/Aetherscan/issues/482) | Runtime fixes including stderr logging | F-20, F-33, F-45, F-51, F-39 |
+| [#483](https://github.com/zachtheyek/Aetherscan/issues/483) | h5py version mismatch | F-29 |
+| [#484](https://github.com/zachtheyek/Aetherscan/issues/484) | Catalog compiler and bad-file list | F-25, F-01 |
+| [#485](https://github.com/zachtheyek/Aetherscan/issues/485) | Sharded archival runs, database merge, and watchdog | No finding ID cited |
+| [#486](https://github.com/zachtheyek/Aetherscan/issues/486) | Persisted latents with source locators | No finding ID cited |
+| [#487](https://github.com/zachtheyek/Aetherscan/issues/487) | Model-specific panel layout | No finding ID cited |
+| [#488](https://github.com/zachtheyek/Aetherscan/issues/488) | Review queue and reviewer verdicts | No finding ID cited |
+| [#489](https://github.com/zachtheyek/Aetherscan/issues/489) | Candidate review product and event deduplication | No finding ID cited |
+| [#490](https://github.com/zachtheyek/Aetherscan/issues/490) | Scripted MLc and Choza et al. acceptance checks | No finding ID cited |
 
 [Known Issues](../../KNOWN_ISSUES.md) covers findings that change what a v1.2.0 user gets or
 what they need to do when running the release or interpreting its results.
