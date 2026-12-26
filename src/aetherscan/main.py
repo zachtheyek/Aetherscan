@@ -1179,7 +1179,7 @@ def _run_legacy_test_files_inference(
         strategy=strategy,
     )
     del cadence_data
-    if not db.flush():
+    if not db.flush(strict=True):
         db.raise_if_failed()
         raise RuntimeError(f"Database flush failed for inference results from {npy_path}")
     return results

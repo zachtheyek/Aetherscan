@@ -1582,30 +1582,30 @@ class TrainingPipeline:
 
     def _mark_stage_done(self, stage: str):
         """Record a pipeline stage success in the manifest and persist it."""
-        if self.db is not None:
-            self.db.raise_if_failed()
         self.run_state.mark_stage_done(stage)
         self._persist_run_state()
         logger.info(f"Stage '{stage}' complete (recorded in run manifest)")
+        if self.db is not None:
+            self.db.raise_if_failed()
 
     def _record_stage_failure(self, stage: str):
         """Record a non-critical stage failure in the manifest and persist it. The stage
         stays out of stages_done, so a relaunch retries it; main.py exits nonzero at the very
         end if any recorded failure never recovers."""
-        if self.db is not None:
-            self.db.raise_if_failed()
         self.run_state.record_stage_failure(stage)
         self._persist_run_state()
         logger.error(f"Stage '{stage}' failed (recorded in run manifest)")
+        if self.db is not None:
+            self.db.raise_if_failed()
 
     def _clear_stage_failure(self, stage: str):
         """Drop a recorded stage failure from the manifest and persist it (used when the
         user opts out of an optional stage whose previous attempt failed — see
         TrainingRunState.clear_stage_failure)."""
-        if self.db is not None:
-            self.db.raise_if_failed()
         self.run_state.clear_stage_failure(stage)
         self._persist_run_state()
+        if self.db is not None:
+            self.db.raise_if_failed()
 
     def _mark_round_completed(self, round_number: int):
         """Record a fully-trained round (checkpoint saved) in the manifest and persist it."""
@@ -8106,10 +8106,11 @@ def _execute_training_stages(pipeline) -> None:
         try:
             with stage_timer("train.vae_plots"):
                 pipeline.plot_vae_diagnostics()
-            pipeline._mark_stage_done(STAGE_VAE_PLOTS)
         except Exception as e:
             logger.error(f"Stage '{STAGE_VAE_PLOTS}' failed: {e}")
             pipeline._record_stage_failure(STAGE_VAE_PLOTS)
+        else:
+            pipeline._mark_stage_done(STAGE_VAE_PLOTS)
         finally:
             # The withheld viz batch's last consumer (plot_latent_traversal) has run —
             # free it (a few hundred MB at full-scale defaults) before rf_train
@@ -8141,10 +8142,11 @@ def _execute_training_stages(pipeline) -> None:
         try:
             with stage_timer("train.rf_plots"):
                 pipeline.plot_rf_diagnostics()
-            pipeline._mark_stage_done(STAGE_RF_PLOTS)
         except Exception as e:
             logger.error(f"Stage '{STAGE_RF_PLOTS}' failed: {e}")
             pipeline._record_stage_failure(STAGE_RF_PLOTS)
+        else:
+            pipeline._mark_stage_done(STAGE_RF_PLOTS)
         finally:
             # RF plots are done (or abandoned) — drop the shared eval-artifact / SHAP
             # caches so the (large) features arrays they hold don't hang around through
@@ -8179,10 +8181,11 @@ def _execute_training_stages(pipeline) -> None:
     else:
         try:
             pipeline.upload_to_hf()
-            pipeline._mark_stage_done(STAGE_HF_UPLOAD)
         except Exception as e:
             logger.error(f"Stage '{STAGE_HF_UPLOAD}' failed: {e}")
             pipeline._record_stage_failure(STAGE_HF_UPLOAD)
+        else:
+            pipeline._mark_stage_done(STAGE_HF_UPLOAD)
 
 
 def run_training_pipeline(

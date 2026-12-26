@@ -23,7 +23,13 @@ from aetherscan.config import get_config
 from aetherscan.db import get_db
 from aetherscan.main import NonRetryableInferenceError, _run_streaming_csv_inference
 from aetherscan.preprocessing import CadenceGroup, CadenceResult, DataPreprocessor, PendingCadence
-from aetherscan.run_state import STAGE_RF_PLOTS, STAGE_VAE_PLOTS, TrainingRunState, load_run_state
+from aetherscan.run_state import (
+    STAGE_RF_PLOTS,
+    STAGE_RF_TRAIN,
+    STAGE_VAE_PLOTS,
+    TrainingRunState,
+    load_run_state,
+)
 
 
 def _pipeline_with(stages_failed):
@@ -60,32 +66,38 @@ class TestReportFinalTrainingStatus:
         assert any("SKIPPED" in r.message and "test_v27" in r.message for r in caplog.records)
         assert not any("completed successfully" in r.message for r in caplog.records)
 
-    def test_failed_database_blocks_training_transition(self):
+    @pytest.mark.parametrize(
+        ("mutator", "value", "initial_failed", "expected"),
+        [
+            ("_mark_round_completed", 1, [], ([1], [], [])),
+            ("_mark_stage_done", STAGE_RF_TRAIN, [STAGE_RF_TRAIN], ([], [STAGE_RF_TRAIN], [])),
+            ("_record_stage_failure", STAGE_VAE_PLOTS, [], ([], [], [STAGE_VAE_PLOTS])),
+            ("_clear_stage_failure", STAGE_RF_PLOTS, [STAGE_RF_PLOTS], ([], [], [])),
+        ],
+    )
+    def test_manifest_mutators_persist_before_checking_writer(
+        self, tmp_path, mutator, value, initial_failed, expected
+    ):
         from aetherscan.train import TrainingPipeline  # noqa: PLC0415
 
-        def failed_db():
-            raise main.DatabaseWriteError("write retry limit exceeded")
-
-        pipeline = _pipeline_with([])
-        pipeline.db = types.SimpleNamespace(raise_if_failed=failed_db)
-        with pytest.raises(main.DatabaseWriteError, match="write retry limit exceeded"):
-            TrainingPipeline._mark_stage_done(pipeline, "rf_train")
-        assert pipeline.run_state.stages_done == []
-        assert pipeline.run_state.completed_rounds == []
-
-    def test_completed_round_is_persisted_even_when_database_failed(self, tmp_path):
-        from aetherscan.train import TrainingPipeline  # noqa: PLC0415
+        path = str(tmp_path / "run_state.json")
 
         def failed_db():
+            persisted = load_run_state(path)
+            assert persisted is not None
+            assert (
+                persisted.completed_rounds,
+                persisted.stages_done,
+                persisted.stages_failed,
+            ) == expected
             raise main.DatabaseWriteError("write retry limit exceeded")
 
         pipeline = TrainingPipeline.__new__(TrainingPipeline)
-        pipeline.run_state = _pipeline_with([]).run_state
-        pipeline._run_state_path = str(tmp_path / "run_state.json")
+        pipeline.run_state = _pipeline_with(initial_failed).run_state
+        pipeline._run_state_path = path
         pipeline.db = types.SimpleNamespace(raise_if_failed=failed_db)
         with pytest.raises(main.DatabaseWriteError, match="write retry limit exceeded"):
-            pipeline._mark_round_completed(1)
-        assert load_run_state(pipeline._run_state_path).completed_rounds == [1]
+            getattr(pipeline, mutator)(value)
 
     def test_inline_row_rejection_does_not_end_training(self, monkeypatch, caplog):
         from aetherscan.db.db import Database  # noqa: PLC0415
@@ -736,6 +748,38 @@ class TestStreamingResumeStateMachine:
 
 
 class TestLegacyTestFilesSupersede:
+    def test_rejected_legacy_result_fails_inference(self, initialized_runtime, monkeypatch, caplog):
+        database = initialized_runtime
+        config = get_config()
+        config.data.inference_files = None
+        config.data.test_files = ["/legacy.npy"]
+        config.inference.max_retries = 1
+        tag = "legacy_rejection"
+        config.checkpoint.save_tag = tag
+
+        def score(cadence_data, npy_path, strategy):
+            database.write_inference_result(npy_path, 0, 1, 0.99, tag=tag)
+            database.write_inference_result(npy_path, 1, 1, 0.98, target=[], tag=tag)
+            return {"n_cadence_snippets": 2, "n_processed": 2, "n_candidates": 2}
+
+        monkeypatch.setattr(main, "setup_gpu_strategy", object)
+        monkeypatch.setattr(
+            main,
+            "DataPreprocessor",
+            lambda: types.SimpleNamespace(load_inference_data=lambda: np.empty(0)),
+        )
+        monkeypatch.setattr(main, "run_inference_pipeline", score)
+        monkeypatch.setattr(main, "_post_benchmark_report", lambda tag: None)
+        monkeypatch.setattr(main, "_post_perband_report", lambda tag: None)
+
+        with pytest.raises(SystemExit) as exc:
+            main.inference_command()
+
+        assert exc.value.code == 1
+        assert "Rejected 1 of the buffered rows for inference_results" in caplog.text
+        assert "Database flush failed for inference results from /legacy.npy" in caplog.text
+        assert [row["snippet_index"] for row in database.query_inference_result(tag=tag)] == [0]
+
     def test_stale_rows_superseded_before_rerun(self, stubbed_streaming, monkeypatch):
         """The legacy --test-files path must retire a dead attempt's partial positives
         before the re-run's rows land — one live set for the npy_path, no duplicates

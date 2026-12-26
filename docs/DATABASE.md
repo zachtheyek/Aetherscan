@@ -69,8 +69,8 @@ node.
   Exceeding either limit fails the writer for the rest of the process. It logs the last
   underlying error and the exact pending row count it discards. Further database commands
   immediately return `False`. Critical producers raise, including any bulk enqueue waiting
-  for space. Training persists a completed round in the run manifest before checking the
-  writer, so the next run can resume past that round.
+  for space. Training persists round and stage updates in the local run manifest before
+  checking the writer, so the next run can resume from the recorded state.
   System-resource samples with invalid values or a failed database are rejected before
   enqueueing and counted, with cumulative ERROR logs limited to once per minute.
 
@@ -108,9 +108,11 @@ if SQLite is still executing the request.
 
 Reads that require a foreground write barrier call `db.flush(timeout=...)`. The default
 reports the barrier outcome and leaves prior row-loss counts available. Inference uses
-this mode to read the resume manifest. Training plots call `flush(strict=True)`, which
-also reports any batch rejects or late shutdown drops since the last strict flush and
-returns `False` once for those losses, including after the writer exits. Use
+this mode to read the resume manifest. Training plots and the final legacy `--test-files`
+scoring barrier call `flush(strict=True)`. A strict flush also reports any batch rejects
+or late shutdown drops since the last strict flush and returns `False` once for those
+losses, including after the writer exits. This report is per process. A relaunched process
+cannot see earlier rejects, so plots can render after relaunch despite those losses. Use
 `db.pending_row_loss_counts()` to read the unreported counts as `(rejected, dropped)`.
 
 Flush, supersede, and cadence commit requests start in `PENDING`. If the queue wait

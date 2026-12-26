@@ -21,6 +21,7 @@ import pytest
 
 from aetherscan.config import get_config
 from aetherscan.db import get_machine_name
+from aetherscan.db.db import DatabaseWriteError
 from aetherscan.display_tag import display_tag
 from aetherscan.round_data import RoundDataPaths
 from aetherscan.run_state import (
@@ -33,6 +34,7 @@ from aetherscan.run_state import (
     TRAINING_STAGES,
     TrainingRunState,
     config_fingerprint,
+    load_run_state,
     run_state_path,
     save_run_state,
 )
@@ -1384,6 +1386,28 @@ class _StageMachineStub:
 class TestExecuteTrainingStages:
     def _state(self, **kwargs):
         return TrainingRunState(tag="test_v1", run_start_time=1.0, **kwargs)
+
+    @pytest.mark.parametrize("stage", [STAGE_VAE_PLOTS, STAGE_RF_PLOTS, STAGE_HF_UPLOAD])
+    def test_writer_failure_after_optional_stage_success_preserves_success(self, tmp_path, stage):
+        state = self._state(stages_done=[s for s in TRAINING_STAGES if s != stage])
+        stub = _StageMachineStub(state, hf_upload=True)
+        stub._run_state_path = str(tmp_path / "run_state.json")
+
+        def failed_db():
+            raise DatabaseWriteError("writer has failed")
+
+        stub.db = types.SimpleNamespace(raise_if_failed=failed_db)
+        stub._persist_run_state = types.MethodType(TrainingPipeline._persist_run_state, stub)
+        stub._mark_stage_done = types.MethodType(TrainingPipeline._mark_stage_done, stub)
+        stub._record_stage_failure = types.MethodType(TrainingPipeline._record_stage_failure, stub)
+
+        with pytest.raises(DatabaseWriteError, match="writer has failed"):
+            _execute_training_stages(stub)
+
+        persisted = load_run_state(stub._run_state_path)
+        assert persisted is not None
+        assert persisted.is_stage_done(stage)
+        assert persisted.stages_failed == []
 
     def test_fresh_run_executes_all_stages_in_order(self):
         stub = _StageMachineStub(self._state())
