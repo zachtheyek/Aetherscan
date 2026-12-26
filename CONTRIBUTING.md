@@ -576,8 +576,9 @@ The test suite lives in `tests/` and runs on [pytest](https://docs.pytest.org/) 
 # `gpu`+`cluster`.
 pytest -m "not gpu and not cluster" -q
 
-# Cluster integration smokes (end-to-end train + CSV inference), inside the NGC container:
-./utils/run_container.sh python -m pytest tests/ -m "gpu or cluster" -q
+# Cluster integration smokes on blpc3 in the release container:
+AETHERSCAN_EXTRA_BINDS=/datag ./utils/run_container.sh python -m pytest \
+    tests/integration -m "gpu or cluster" -s -q
 
 # A single file / test while iterating:
 pytest tests/unit/test_config.py -q

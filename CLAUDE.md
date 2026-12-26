@@ -31,8 +31,9 @@ Pytest suite in `tests/`: unit (the CI surface) + `gpu`/`cluster`-marked integra
 # Default local-dev selection (no GPUs / cluster data needed); CI runs
 # essentially the same, plus `and not integration` as a leak-guard — see docs/TESTING.md:
 pytest -m "not gpu and not cluster" -q
-# gpu/cluster integration smokes — need a cluster (data + a persisted model under /datax) and the NGC container:
-./utils/run_container.sh python -m pytest tests/ -m "gpu or cluster" -q
+# gpu/cluster integration smokes on blpc3 with the cluster data and release container:
+AETHERSCAN_EXTRA_BINDS=/datag ./utils/run_container.sh python -m pytest \
+    tests/integration -m "gpu or cluster" -s -q
 ```
 
 - **Run the suite before claiming a change works**, and **ship unit tests with new logic**.

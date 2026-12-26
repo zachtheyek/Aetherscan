@@ -17,9 +17,9 @@ pytest -m "not gpu and not cluster" -q
 pytest tests/unit/test_preprocessing.py -q
 pytest tests/unit/test_db.py -k supersede -q
 
-# Cluster integration smokes (end-to-end train + CSV inference), on a cluster,
-# inside the NGC container:
-./utils/run_container.sh python -m pytest tests/ -m "gpu or cluster" -q
+# Cluster integration smokes on blpc3 in the release container:
+AETHERSCAN_EXTRA_BINDS=/datag ./utils/run_container.sh python -m pytest \
+    tests/integration -m "gpu or cluster" -s -q
 ```
 
 Configuration lives in [`pyproject.toml`](../pyproject.toml) under
@@ -270,17 +270,31 @@ workflow feeds the weekly flaky-test tracker.
 
 The two end-to-end smokes launch `python -m aetherscan.main ...` as a subprocess from the
 repo root (their conftest prepends `<repo>/src` to `PYTHONPATH`) with the known-good smoke
-configs, and assert on return codes and produced artifacts; `test_model_behavior.py` instead
-generates and scores synthetic cadences in-process against the persisted VAE+RF (minutes,
-not hours). The suite needs real GPUs, the cluster-resident data/models, and hours of wall
-time for the smokes (subprocess timeout: 2 h each):
+configs. They inherit the cluster environment and check return codes and artifacts.
+`test_model_behavior.py` generates and scores synthetic cadences in-process against the
+saved encoder and forest. Run the three tests in one pytest session from the repo root on
+blpc3 with all five GPUs available, the release container, and the cluster data. The
+training and inference subprocesses each have a two-hour timeout.
 
 ```bash
-# On the cluster, inside the container:
-./utils/run_container.sh python -m pytest tests/integration -m "gpu or cluster" -q
-
-# AETHERSCAN_* env vars override the baked-in cluster defaults if your paths differ.
+AETHERSCAN_EXTRA_BINDS=/datag ./utils/run_container.sh python -m pytest \
+    tests/integration/test_train_smoke.py \
+    tests/integration/test_inference_smoke.py \
+    tests/integration/test_model_behavior.py \
+    -m "gpu or cluster" -s -q
 ```
+
+Training can start with an empty model directory. It passes `--save-tag test`, reads the
+resolved tag from the new config snapshot, and prints the on-disk model tag (for example,
+`test_blpc3_20261223_120759`). Inference prints the model tag and its own run tag. The model
+behavior test prints the model tag and the mean RF P(true) at each tested SNR.
+
+Set `AETHERSCAN_SMOKE_MODEL_TAG` to make the two consumers use a specific on-disk model
+tag. With that variable unset, they look for the newest `test_<machine>_<datetime>` tag
+by its timestamp. A complete bundle has regular files for the matching encoder and forest
+in `AETHERSCAN_MODEL_PATH` and a matching config JSON there or in `AETHERSCAN_OUTPUT_PATH`.
+Run `test_train_smoke.py` by itself with the wrapper above to produce a bundle for standalone
+consumer runs. The `AETHERSCAN_*` path variables override the wrapper's cluster defaults.
 
 Be a good citizen: check `nvidia-smi`/`htop` for other users' jobs first, and clean up
 `/dev/shm` and scratch artifacts afterwards.

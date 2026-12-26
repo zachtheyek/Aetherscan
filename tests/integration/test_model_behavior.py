@@ -15,38 +15,27 @@ generation and scoring seams directly (no config singleton, no DB). All TF/aethe
 are deferred into the test body so collecting this module never pulls TensorFlow into the
 pytest parent process.
 
-The tolerance is sized for the persisted smoke-trained dummy model (weakly trained, and the
-encoder samples z stochastically); tighten it when gating a production model. Runs only on
-the cluster inside the NGC container:
+The tolerance is sized for a smoke-trained model and accounts for finite-cadence sampling
+and stochastic z for the legacy RF layout. Runs only on the cluster inside the NGC container:
 
-    ./utils/run_container.sh python -m pytest tests/integration -m "gpu or cluster" -q
+    ./utils/run_container.sh python -m pytest tests/integration/test_model_behavior.py -s -q
 """
 
 from __future__ import annotations
 
+import json
 import os
 import random
-import shutil
 
 import numpy as np
 import pytest
 
 pytestmark = [pytest.mark.integration, pytest.mark.gpu, pytest.mark.cluster]
 
-# NOTE: coupled to the same persisted dummy model as the smokes, resolved through the shared
-# smoke_model_tag fixture (AETHERSCAN_SMOKE_MODEL_TAG, default test_v17).
 _BACKGROUND_FILE = "real_filtered_LARGE_HIP110750.npy"  # first default train file
-# Pinned to DataConfig's current defaults (config.py) rather than read live: test_v17 was
-# trained against these values, so a future default change must not silently alter what this
-# behavioral gate exercises.
+# Fixed resolution and SNR levels for the behavioral gate.
 _FREQ_RESOLUTION = 2.7939677238464355  # Hz
 _TIME_RESOLUTION = 18.25361108  # seconds
-# Controlled SNRs spanning the training curriculum of the persisted smoke model
-# (snr_base=10, initial range 40 → it saw SNR 10-50 during training; these are the
-# pre-#372 defaults — retune to span 1-100, e.g. (2.0, 5.0, 20.0, 80.0), when the smoke
-# model is retrained at the current defaults, and revisit _TOLERANCE/_CADENCES_PER_SNR
-# with it: a bottom rung near the noise floor is both close to chance and noisier than
-# the 10-and-up rungs these values were sized for).
 _SNRS = (10.0, 20.0, 35.0, 50.0)
 _CADENCES_PER_SNR = 32
 # Allowed decrease in mean P(true) between consecutive SNR levels; absorbs sampling noise
@@ -55,22 +44,18 @@ _TOLERANCE = 0.05
 _SEED = 139
 
 
-def test_snr_confidence_monotonicity(cluster_paths, smoke_model_tag):
-    if shutil.which("nvidia-smi") is None:
-        pytest.skip("requires a GPU host (nvidia-smi not found)")
-
-    data_path, model_path, _ = cluster_paths
-    encoder_path = os.path.join(model_path, f"vae_encoder_{smoke_model_tag}.keras")
-    rf_path = os.path.join(model_path, f"random_forest_{smoke_model_tag}.joblib")
+def test_snr_confidence_monotonicity(cluster_paths, smoke_model):
+    data_path, _, _ = cluster_paths
+    tag, encoder_path, rf_path, config_path = smoke_model
     background_path = os.path.join(data_path, "training", _BACKGROUND_FILE)
-    for required in (encoder_path, rf_path, background_path):
-        if not os.path.exists(required):
-            pytest.skip(f"required cluster artifact missing: {required}")
+    if not os.path.exists(background_path):
+        pytest.skip(f"required cluster artifact missing: {background_path}")
 
     import joblib  # noqa: PLC0415
     import tensorflow as tf  # noqa: PLC0415
 
     from aetherscan.data_generation import create_true_single  # noqa: PLC0415
+    from aetherscan.latent_variants import build_variant_features  # noqa: PLC0415
     from aetherscan.models import prepare_latent_features  # noqa: PLC0415
 
     # create_true_single/new_cadence draw from the global legacy RNGs (mirroring
@@ -83,8 +68,11 @@ def test_snr_confidence_monotonicity(cluster_paths, smoke_model_tag):
     # Load the persisted models the same way inference does (encoder inside strategy scope).
     strategy = tf.distribute.get_strategy()
     with strategy.scope():
-        encoder = tf.keras.models.load_model(encoder_path)
+        encoder = tf.keras.models.load_model(str(encoder_path))
     rf = joblib.load(rf_path)
+    rf_config = json.loads(config_path.read_text()).get("rf", {})
+    variant = rf_config.get("latent_variant", "z")
+    active_dims = rf_config.get("active_dims")
 
     # Background plates on disk are RAW width (4096); training downsamples them to the
     # model width BEFORE injection (load_train_data -> _downsample_worker), so this gate
@@ -127,12 +115,18 @@ def test_snr_confidence_monotonicity(cluster_paths, smoke_model_tag):
             ]
         ).astype(np.float32)
 
-        # Score exactly like the inference pipeline: (n, 6, 16, W) -> (n*6, 16, W, 1)
-        # snippets, sampled z from the encoder, 6 latents concatenated per cadence, RF
-        # P(class=1).
+        # Use the saved forest's layout and retain the sampled z for the legacy variant.
         snippets = cadences.reshape(-1, time_bins, width_bin, 1)
-        _, _, z = encoder(snippets, training=False)
-        features = prepare_latent_features(z.numpy(), num_observations)
+        z_mean, z_log_var, z = encoder(snippets, training=False)
+        lead = z if variant == "z" else z_mean
+        features = build_variant_features(
+            variant,
+            prepare_latent_features(lead.numpy(), num_observations, dtype=np.float32),
+            prepare_latent_features(z_log_var.numpy(), num_observations, dtype=np.float32),
+            num_observations,
+            int(z_mean.shape[-1]),
+            active_dims,
+        )
         proba_true = rf.predict_proba(features)[:, 1]
         mean_proba_true.append(float(proba_true.mean()))
 
@@ -145,3 +139,4 @@ def test_snr_confidence_monotonicity(cluster_paths, smoke_model_tag):
             f"SNR {_SNRS[i - 1]:g} -> {mean_proba_true[i - 1]:.4f} vs "
             f"SNR {_SNRS[i]:g} -> {mean_proba_true[i]:.4f} (full curve: {curve})"
         )
+    print(f"Model behavior passed. Model tag: {tag}. {curve}")  # noqa: T201
