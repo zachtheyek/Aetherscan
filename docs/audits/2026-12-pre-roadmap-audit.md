@@ -186,8 +186,9 @@ Injection pilot: 40,572 synthetic signals injected into real cadences in memory 
 locations (16 cadences; C 10, L 12, S 12, X 12) and traced through the deployed cascade. The
 harness reproduced the reviewed probe bit for bit with zero injection and reached a candidate
 verdict at the survey's NGC1172 candidate. Energy detection (k² > 2048) proposed **no injection
-below harness SNR 50, at any width, at any location** (0 of 20,240 grid injections and 0 of
-11,040 training-range injections at SNR <= 20). At SNR 50 it proposed 27% of 2.79 Hz tones,
+below harness SNR 50, at any width, at any location** (0 of 10,120 grid injections, the five SNR
+levels below 50 of a grid arm of 18,216 ON-only injections at nine levels, and 0 of 11,040
+training-range injections at SNR <= 20). At SNR 50 it proposed 27% of 2.79 Hz tones,
 80–83% at 22–100 Hz and 98% at 250 Hz. Harness SNR is per-pixel at native resolution and its
 relation to training SNR depends on width: training-equivalent SNR is about 6.93 q S, where q is
 the share of the native peak left in the brightest pixel after the x8 averaging. For the broad
@@ -548,6 +549,12 @@ master by binding the dashboard to loopback by default and adding `--dashboard-a
 The fix is unreleased. See [Live dashboard access](../../SECURITY.md#live-dashboard-access).
 [PR #492](https://github.com/zachtheyek/Aetherscan/pull/492) merged the standalone signal-model
 module (#491). The training pipeline still uses the generator described in section 2.
+[PR #495](https://github.com/zachtheyek/Aetherscan/pull/495) rebuilt the cluster integration suite
+(#464). [PR #497](https://github.com/zachtheyek/Aetherscan/pull/497) made database write failures
+visible to callers and cadence commits atomic (#462).
+[PR #498](https://github.com/zachtheyek/Aetherscan/pull/498) reads the channelisation from each file,
+refuses mixed grids and states the time-row policy (#458, #459). All of these are on master and
+unreleased.
 
 ## 8. Method and reproducibility
 

@@ -897,12 +897,13 @@ model ([#460](https://github.com/zachtheyek/Aetherscan/issues/460)).
 
 ### Symptom
 
-The default configuration mis-tiles the 2016 files studied in the audit and can score a
-mixed-grid cadence as if its files were aligned.
+In the published v1.2.0, the default configuration mis-tiles the 2016 files studied in the
+audit and can score a mixed-grid cadence as if its files were aligned.
 
 ### Cause
 
-Inference uses a fixed coarse-channel width and takes the frequency grid from the first ON file.
+In v1.2.0, inference uses a fixed coarse-channel width and takes the frequency grid from the
+first ON file.
 
 ### Impact
 
@@ -916,7 +917,14 @@ verified 2016 files with that width.
 
 ### Status
 
-**Open.** Tracked in [#458](https://github.com/zachtheyek/Aetherscan/issues/458).
+**Closed.** Fixed by [#498](https://github.com/zachtheyek/Aetherscan/pull/498) (on master,
+unreleased), closing [#458](https://github.com/zachtheyek/Aetherscan/issues/458). Master reads each
+file's coarse-channel width from its header, requires the six files' frequency grids to agree
+at both band ends within half a fine channel, and records a refusal
+(`skipped_unresolved_channelisation`, `skipped_grid_mismatch`) instead of scoring a cadence
+that does not. `--coarse-channel-width` remains as an explicit override. See
+[Cadence geometry and time rows](docs/PREPROCESSING.md#cadence-geometry-and-time-rows).
+The workaround above applies to the published v1.2.0.
 [Audit section 3](docs/audits/2026-12-pre-roadmap-audit.md#3-data-geometry-and-provenance).
 
 ---
@@ -925,8 +933,8 @@ verified 2016 files with that width.
 
 ### Symptom
 
-A file with 15 time rows drops its cadence. For a file with 32 rows, inference reads only the
-first 16.
+In the published v1.2.0, a file with 15 time rows drops its cadence without a record in the
+run manifest. For a file with 32 rows, inference reads only the first 16.
 
 ### Cause
 
@@ -943,7 +951,14 @@ separately with a method validated for their geometry.
 
 ### Status
 
-**Open.** Tracked in [#459](https://github.com/zachtheyek/Aetherscan/issues/459).
+**Closed.** Addressed by [#498](https://github.com/zachtheyek/Aetherscan/pull/498) (on master,
+unreleased), closing [#459](https://github.com/zachtheyek/Aetherscan/issues/459). Master records a
+cadence with a file shorter than 16 rows as `skipped_short_observation` in the run manifest.
+A longer file is still read for its first 16 rows only: that is now a stated policy, logged
+once per cadence, and the stamp sidecar records the rows available in each file. Scoring the
+remaining rows is not supported. See
+[Cadence geometry and time rows](docs/PREPROCESSING.md#cadence-geometry-and-time-rows).
+The workaround above applies to the published v1.2.0.
 [Audit section 3](docs/audits/2026-12-pre-roadmap-audit.md#3-data-geometry-and-provenance).
 
 ---
@@ -988,11 +1003,12 @@ Process selection in the kill script is tracked in
 
 ### Symptom
 
-`flush()` or `mark_superseded()` can report success after a failed database transaction.
+In the published v1.2.0, `flush()` or `mark_superseded()` can report success after a failed
+database transaction.
 
 ### Cause
 
-The writer can log and swallow a database error, then clear the buffer.
+In v1.2.0, the writer can log and swallow a database error, then clear the buffer.
 
 ### Impact
 
@@ -1008,9 +1024,15 @@ difference alone does not indicate a lost write. Rerun affected work if rows are
 
 ### Status
 
-**Open.** Write failures and timeouts are tracked in
-[#462](https://github.com/zachtheyek/Aetherscan/issues/462). The threshold-count difference is
-tracked separately in [#481](https://github.com/zachtheyek/Aetherscan/issues/481).
+**Closed** for write failures and timeouts: fixed by
+[#497](https://github.com/zachtheyek/Aetherscan/pull/497) (on master, unreleased), closing
+[#462](https://github.com/zachtheyek/Aetherscan/issues/462). On master a failed batch is retried row
+by row and rows that cannot be written are counted and reported, a cadence's results and its
+manifest row are committed in one transaction, `flush()` and `mark_superseded()` report failure
+to their callers, and a write whose outcome is unknown ends the run with a non-zero status. See
+[Flush protocol](docs/DATABASE.md#flush-protocol). The workaround above applies to the published
+v1.2.0. The threshold-count difference is still **open**, tracked in
+[#481](https://github.com/zachtheyek/Aetherscan/issues/481).
 [Audit section 4](docs/audits/2026-12-pre-roadmap-audit.md#4-operations-and-robustness).
 
 ---
@@ -1089,13 +1111,14 @@ The workaround above applies to the published v1.2.0.
 
 ### Symptom
 
-The training smoke fails. The inference and model-behaviour smokes skip unless their model
-fixture is supplied.
+At the v1.2.0 tag, the training smoke fails. The inference and model-behaviour smokes skip
+unless their model fixture is supplied.
 
 ### Cause
 
-The training test passes an unsupported save tag. The consumer tests expect an unavailable
-fixture, and the inference test also expects a config filename the pipeline no longer writes.
+At that tag, the training test passes an unsupported save tag. The consumer tests expect an
+unavailable fixture, and the inference test also expects a config filename the pipeline no
+longer writes.
 
 ### Impact
 
@@ -1103,14 +1126,17 @@ fixture, and the inference test also expects a config filename the pipeline no l
 
 ### Workaround
 
-See [Running the cluster smokes](docs/TESTING.md#running-the-cluster-smokes) for the
-environment and inputs. Run a small training job and then inference by hand in the release
+At the v1.2.0 tag, run a small training job and then inference by hand in the release
 container using a valid tag and the model from that training run. The audit's hand-run
 training smoke took 17 min 47 s and used 144 GB peak memory.
 
 ### Status
 
-**Open.** Tracked in [#464](https://github.com/zachtheyek/Aetherscan/issues/464).
+**Closed.** Fixed by [#495](https://github.com/zachtheyek/Aetherscan/pull/495) (on master,
+unreleased), closing [#464](https://github.com/zachtheyek/Aetherscan/issues/464). On master the
+cluster suite runs in order on an empty model directory: the training smoke uses a valid tag,
+and the inference and model-behaviour tests use the model that the same session's training
+smoke produced. See [Running the cluster smokes](docs/TESTING.md#running-the-cluster-smokes).
 [Audit section 5](docs/audits/2026-12-pre-roadmap-audit.md#5-tests-ci-benchmarks-documentation).
 
 ---
