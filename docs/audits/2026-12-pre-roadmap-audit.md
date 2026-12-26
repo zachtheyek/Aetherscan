@@ -2,12 +2,21 @@
 
 The audit concluded on 2026-12-24 (blpc3 local date).
 
-**How much to trust each number.** Each experiment script was reviewed before its full-scale
-run. On 2026-12-23, three of the reviews used a second model from the same family as the
-authors. On 2026-12-24, a reviewer from a different model family repeated those reviews and
-reviewed the follow-up analyses. The cross-family reviewer reproduced the counts and
-requested scope and wording corrections, which were incorporated. Where an experiment could
-resolve a review objection, the audit ran it and cites the result below.
+**How much to trust each number.** Experiment scripts were written with AI assistance. Each
+was reviewed by a second model before its full run. On 2026-12-24 a model from a different
+family re-reviewed all of them and the follow-up analyses. The cross-family reviewer reproduced
+the counts and requested scope and wording corrections, which were incorporated. Where an
+experiment could resolve a review objection, the audit ran it and cites the result below.
+
+**Glossary**
+
+- **MLc** refers to the eight candidates of Ma et al. (2023).
+- **The Ma catalog** contains the 2016–2017 L-band cadences that paper searched.
+- **Rev 1A** refers to the 2016 files with 1,033,216 fine channels per coarse channel.
+- **Harness SNR** is the injection tool's per-pixel signal-to-noise ratio at native resolution.
+  Section 1.3 explains the conversion to training SNR.
+- **The September runs** are the three science runs of August–September 2026 (survey, recovery,
+  Ma rerun).
 
 ---
 
@@ -40,10 +49,11 @@ occurred).
      recovered 0% at SNR 20 and 3–11% at SNR 50–200.
    - *Consequence.* The survey's result (10 candidates, all interference) and "0 of 8 MLc
      candidates recovered" say little about the model; they mostly reflect these two gates.
-2. **Candidate verdicts are not reproducible (1.2).** The Monte-Carlo seed depends on a
-   cadence's position in the catalog. Re-running a 350-cadence subset changed 3 of 8 candidates;
-   in the injection harness, 71% of the signals that qualified under at least one of three
-   seeds failed to qualify under all three.
+2. **Near-threshold candidate verdicts depend on a cadence's position in the catalog (1.2).**
+   Re-running the same ordered catalog reproduces the verdicts with the same weights, stamps
+   and code. Re-running a 350-cadence subset changed 3 of 8 candidates. In the injection
+   harness, 71% of the signals that qualified under at least one of three seeds failed to
+   qualify under all three.
 3. **Validation data is not independent of training data (1.6).** Every validation plate is also
    a training plate in all 50 rounds; 90% of the encoder's validation noise rows and 35% of the
    forest's are byte-identical copies of training rows. Stored metrics cannot be used to choose
@@ -59,16 +69,17 @@ occurred).
    signals leave inference hung and training running; a failed database transaction loses rows
    while reporting success; inference cannot resume its tag; the dashboard listens on all
    interfaces.
-7. **Tests and automation (section 5):** the cluster integration suite does not run as written;
-   three scheduled workflows are disabled; two reviewed PRs are stranded.
+7. **Tests and automation (section 5).** The cluster integration suite does not run as written,
+   and three scheduled workflows remain disabled. PRs #428 and #442 merged on 2026-12-26 (UTC).
 
 **What this means for the roadmap.** Items 1–3 come first because every later step (a retrain
 for Parkes or SRT, a more diverse training set, active learning, the archival run) is judged
 with the decision rule and the evaluation protocol. Section 6 maps each roadmap item to its
 prerequisites. Section 7 lists the filed issues.
 
-The injection harness was checked against the unmodified pipeline on physically injected files.
-Section 1 gives the measurement scope and limits for the sensitivity results.
+The injection harness was checked against the unmodified pipeline on 480 signals injected into
+one quiet L-band cadence's files. Section 1 gives the scope and limits of the sensitivity
+results.
 
 ---
 
@@ -118,15 +129,16 @@ statement.
   eight had a spread of 0.23 or less (the dimensions of two independently trained models are
   not paired, so this compares the two sets, not dimension with dimension). The MC sampling
   noise was therefore about four times larger relative to the latent spread (0.17 vs 0.04)
-  and moved the forest's features much further. The retrain changed the curriculum (SNR 1–100 easing to 1–10
-  over 50 rounds, against 10–50 easing to 10–20 over 10) and left the thresholds untouched; the
-  link between that change and the contraction is likely but untested. Tested by intervention:
+  and moved the forest's features much further. The retrain changed the curriculum (SNR 1–100
+  easing to 1–10 over 50 rounds, against 10–50 easing to 10–20 over 10) and left the thresholds
+  untouched; the link between that change and the contraction is likely but untested. Tested by
+  intervention:
   multiplying sigma by 0.25 in the MC step alone lifted v1.2.0's clean recall from 0.7% to 73%
   (78% deterministic), and multiplying v1.1.0's by 4 dropped it from 80% to 29%. The sampling
   noise was the main cause. The two forests also differed. At four times its usual noise,
   v1.1.0 still did better than v1.2.0 at its usual noise. All three science runs loaded
   v1.2.0 (verified in their logs).
-- Options that exist today without retraining (same data; queue = fraction of 99,803 real survey
+- Rules compared without retraining (same data; queue = fraction of 99,803 real survey
   snippets passing, scaled to the survey's 17.7M; order of magnitude only):
 
   | Rule | clean recall | signal+RFI recall | rough survey queue |
@@ -138,8 +150,7 @@ statement.
   | deterministic > 0.95 | 84.2% | 97.5% | ~5,700 |
 
   Each row had 0 synthetic false positives out of 80,000. The deterministic score ranked the
-  clean class better than the MC mean at every queue size. See the audit results (kept by the
-  maintainer).
+  clean class better than the MC mean at every queue size.
 
 ### 1.2 Candidate verdicts near the threshold are not reproducible (F-40) — HIGH
 
@@ -155,9 +166,9 @@ on every row. The MC mean of the best covering stamp moved by a median of 0.006 
 the threshold. Of the 227 injections that are a candidate under at least one key, 66 qualified
 under all three. The key affected 71% of candidate verdicts (3.5% of all injections). Aggregate
 recovery was stable (9.9 / 11.2 / 10.0% at SNR 50). Individual recovery varied by key. The
-harness seeds per stamp and production draws across a cadence's survivors, so the subset re-run
-above is the direct production evidence and this is the scale estimate. See the audit results
-(kept by the maintainer).
+harness seeds per stamp and production draws across a cadence's survivors. The subset rerun
+directly measured production behaviour. The three-key harness experiment estimated how often
+verdicts changed at scale.
 
 ### 1.3 Energy detection passes few signals in the training brightness range (F-46) — HIGH
 
@@ -223,7 +234,7 @@ locations, 3 per band, under all three thresholds; "det" is the deterministic sc
 | 100 | 99.4% / 100% / 100% | 89.7% / 90.3% / 90.3% | 5.7% / 4.6% / 4.6% |
 
 The recorded statistic predicted the placed stamps exactly at both lower thresholds (0 of 3,600
-off the diagonal each), so merging does not change the outcome at quiet locations. Both gates
+off the diagonal each), so merging did not change the outcome at these 12 locations. Both gates
 can be opened without retraining. Threshold 512 with a deterministic score above 0.99 recovered
 84% of these signals at harness SNR 20, compared with 0% with the deployed combination.
 Threshold 128 recovered 74% at SNR 10 for about twice the stamps. The 40-cadence runs used the
@@ -280,8 +291,8 @@ the parameter ranges match), ON only:
   difference is +0.8 points with a 95% interval of about -0.6 to +2.4, and only 5 of the 19
   signals either side called a candidate were called by both. The deterministic stages matched
   on this cadence. Candidate rates agreed within a couple of points, and individual verdicts
-  differed. The cross-family reviewer checked the exported tables in the audit results (kept by
-  the maintainer). A rerun on five GPUs returned the same 14 candidates with identical scores.
+  differed. The cross-family reviewer checked the exported tables. A rerun on five GPUs
+  returned the same 14 candidates with identical scores.
   This physical-file comparison covered one cadence.
 - In the quiet-location pilot, no tested injection below nominal harness SNR 50 produced a
   reference-bin energy-detection proposal. For ON-only injections drawn from 20–500 Hz width and
@@ -289,7 +300,6 @@ the parameter ranges match), ON only:
   7.0% (192 of 2,760) and 2.6% (73 of 2,760) at nominal SNR 50, 100 and 200 with the strict
   float32 cutoff. These rates use the harness's raw-power SNR and per-stamp MC draws.
 - MC-seed sensitivity: see 1.2.
-- See the audit results (kept by the maintainer).
 
 ### 1.5 Training and inference normalise differently (F-03) — MEDIUM–HIGH, secondary
 
@@ -301,7 +311,7 @@ almost all of the aggregate recall gap. Float precision and float16 storage stil
 individual verdicts. The choice is a design decision. Per-cadence scaling keeps the relative
 power between ON and OFF panels. Per-observation scaling discards it.
 
-### 1.6 Validation data is not independent of training data (F-07) — HIGH; size of the effect not isolated
+### 1.6 Validation data is not independent of training data (F-07) — HIGH
 
 Backgrounds are drawn with replacement and the train/validation split is by generated row.
 Replayed for all 50 rounds (plate draws and the real split; the replay matches the real
@@ -326,9 +336,9 @@ needs a retrain that holds out plates of the same targets.
 
 | ID | Finding | Evidence |
 |---|---|---|
-| F-08 | 18–20% of accepted "true double" cadences sampled in round 1, chunk 1 had rendered tracks that crossed inside an ON panel (19.7% counting the continuous crossing time, 18.4% requiring two sampled rows of the same panel to bracket it). The gate tests a time-reversed line with slope noise, so its verdict is nearly uninformative; the fix must test the rendered tracks, noise included. The DB's `slope_pixel`/`y_intercept` describe the gate line, not the rendered track. | audit results (kept by the maintainer) (independent NumPy re-derivation) |
-| F-04 | setigen frames use the raw 2.79 Hz bin width on data already averaged x8, so recorded drift and width are 8x smaller than rendered: the generator's draws span \|drift\| 0.013–6.5 Hz/s (median 1.9) and width 0.7–509 Hz (median 236 Hz), never zero drift (ranges of the draws before the "true double" gate, which selects on direction and start). The near-zero clamp is dead code; the width law has a literal 18.0 (config says 18.25 s); 0.64% of signals are narrower than a pixel. | audit results (kept by the maintainer) |
-| F-34 | The last 128 fine bins of each coarse channel are never tested by energy detection (window range is exclusive). | audit results (kept by the maintainer) |
+| F-08 | 18–20% of accepted "true double" cadences sampled in round 1, chunk 1 had rendered tracks that crossed inside an ON panel (19.7% counting the continuous crossing time, 18.4% requiring two sampled rows of the same panel to bracket it). The gate tests a time-reversed line with slope noise, so its verdict is nearly uninformative; the fix must test the rendered tracks, noise included. The DB's `slope_pixel`/`y_intercept` describe the gate line, not the rendered track. | measurement and independent NumPy reproduction |
+| F-04 | setigen frames use the raw 2.79 Hz bin width on data already averaged x8, so recorded drift and width are 8x smaller than rendered: the generator's draws span \|drift\| 0.013–6.5 Hz/s (median 1.9) and width 0.7–509 Hz (median 236 Hz), never zero drift (ranges of the draws before the "true double" gate, which selects on direction and start). The near-zero clamp is dead code; the width law has a literal 18.0 (config says 18.25 s); 0.64% of signals are narrower than a pixel. | measurement and code reading |
+| F-34 | The last 128 fine bins of each coarse channel are never tested by energy detection (window range is exclusive). | reproduction |
 
 ---
 
@@ -336,16 +346,16 @@ needs a retrain that holds out plates of the same targets.
 
 | ID | Sev | Finding | Evidence |
 |---|---|---|---|
-| F-02 | HIGH | Every file is tiled at 1,048,576 fine channels per coarse channel with no header check. 2,622 archive files (all 2016 "AGBT16A" sessions) have 1,033,216: 416 of the Ma catalog's 786 cadences were mis-tiled in September, including 5 of the 6 cadences hosting the eight MLc candidates. Rerun at the right width (416 cadences, 13.1 h): PFB-mismatch warnings 422 -> 8; a median of 735 fewer stamps per cadence (the un-removed DC spikes: 256 channels x 3 overlap stamps); 6 candidates vs 5, all in GNSS/GPS bands. Re-probe of the eight MLc locations under both widths: identical energy-detection statistic, screen and MC values, so September's location-level scorecard needs no tiling caveat. | audit results (kept by the maintainer) |
-| F-09 | HIGH | The frequency grid comes from the first ON file only. One real cadence (HIP102101, AGBT17B_999_04) has files 1–2 and 3–6 on grids 325 MHz apart; it was scored as if aligned (22,795 stamps). | audit results (kept by the maintainer) |
-| F-01 | HIGH | #434: 704 unique multi-node groups in the galaxy catalog are dropped (1,680 valid streams). | audit results (kept by the maintainer) |
-| F-22 | MED | Cadence identity is unstable: `cadence_id` is an INTEGER column (non-integer ids stored as NULL: 1,409 warnings, one candidate row); 51 of 332 cadences get a different `cadence_key` depending on which `Frequency` row comes first. | audit results (kept by the maintainer) |
-| F-26 | MED | A cadence is dropped if any file has fewer than 16 time rows: 15 cadences have six 15-row files. 134 files have 32 rows and only the first 16 are read (F-27). | audit results (kept by the maintainer) |
-| F-10 | MED | Nothing binds encoder, forest and config to one training run. | audit results (kept by the maintainer) |
-| F-31 | MED | A checkout behind the latest release silently serves the previous release's weights: among the blpc3 runs with config snapshots, two science runs used v1.2.0 and the other runs used v1.1.0, including one on 2026-12-08. The third science run lacked a snapshot. Its log confirmed v1.2.0 (section 1.1). | audit results (kept by the maintainer) (19 config snapshots) |
-| F-05 | HIGH, latent | When the load-time filter rejects a row, later `snippet_index` values no longer match the stamp file: figures, sidecars and frequency labels use the wrong stamp and the stored frequency becomes NULL. Did not fire in any science run (0 rejections logged). | audit results (kept by the maintainer) |
-| F-25 | — | Six cadences fail on corrupt (bitshuffle) archive files. | audit results (kept by the maintainer) |
-| F-28 | LOW | `/mask` is ignored; it is all zeros in a 40-file sample of this archive. | audit results (kept by the maintainer) |
+| F-02 | HIGH | Every file is tiled at 1,048,576 fine channels per coarse channel with no header check. 2,622 archive files (all 2016 "AGBT16A" sessions) have 1,033,216: 416 of the Ma catalog's 786 cadences were mis-tiled in September, including 5 of the 6 cadences hosting the eight MLc candidates. Rerun at the right width (416 cadences, 13.1 h): PFB-mismatch warnings 422 -> 8; a median of 735 fewer stamps per cadence (the un-removed DC spikes: 256 channels x 3 overlap stamps); 6 candidates vs 5, all in GNSS/GPS bands. Re-probe of the eight MLc locations under both widths: identical energy-detection statistic, screen and MC values, so September's location-level scorecard needs no tiling caveat. | header census, rerun and measurement |
+| F-09 | HIGH | The frequency grid comes from the first ON file only. One real cadence (HIP102101, AGBT17B_999_04) has files 1–2 and 3–6 on grids 325 MHz apart; it was scored as if aligned (22,795 stamps). | header census, run logs and database (read-only) |
+| F-01 | HIGH | #434: 704 unique multi-node groups in the galaxy catalog are dropped (1,680 valid streams). | catalog census |
+| F-22 | MED | Cadence identity is unstable: `cadence_id` is an INTEGER column (non-integer ids stored as NULL: 1,409 warnings, one candidate row); 51 of 332 cadences get a different `cadence_key` depending on which `Frequency` row comes first. | run logs, database (read-only) and reproduction |
+| F-26 | MED | A cadence is dropped if any file has fewer than 16 time rows: 15 cadences have six 15-row files. 134 files have 32 rows and only the first 16 are read (F-27). | header census and code reading |
+| F-10 | MED | Nothing binds encoder, forest and config to one training run. | code reading |
+| F-31 | MED | A checkout behind the latest release silently serves the previous release's weights: among the blpc3 runs with config snapshots, two science runs used v1.2.0 and the other runs used v1.1.0, including one on 2026-12-08. The third science run lacked a snapshot. Its log confirmed v1.2.0 (section 1.1). | 19 config snapshots and run logs |
+| F-05 | HIGH, latent | When the load-time filter rejects a row, later `snippet_index` values no longer match the stamp file: figures, sidecars and frequency labels use the wrong stamp and the stored frequency becomes NULL. Did not fire in any science run (0 rejections logged). | reproduction and run logs |
+| F-25 | — | Six cadences fail on corrupt (bitshuffle) archive files. | run logs |
+| F-28 | LOW | `/mask` is ignored; it is all zeros in a 40-file sample of this archive. | header census, mask sampling and code reading |
 
 ---
 
@@ -353,19 +363,19 @@ needs a retrain that holds out plates of the same targets.
 
 | ID | Sev | Finding | Evidence |
 |---|---|---|---|
-| F-13 | HIGH | SIGINT and SIGTERM do not stop an inference run (3 of 3): cleanup finishes in ~13 s, then the process hangs until SIGKILL. A clean exit would also have reported status 0. | audit results (kept by the maintainer) |
-| F-42 | HIGH | Training ignores SIGTERM: after cleanup closes the DB and logger it keeps training and checkpointing; the next round's stats are lost while the manifest marks it complete. | audit results (kept by the maintainer) |
-| F-06 | HIGH, latent | A failed DB transaction loses rows while `flush()` and `mark_superseded()` return success; manifest and candidates then disagree. Did not fire in the science runs; one `mark_superseded` timeout warning did occur (F-23). | audit results (kept by the maintainer) |
-| F-11 | MED | Inference cannot resume its tag from a new process (`--load-tag` is train-only; docs say otherwise). A relaunch does reproduce the uninterrupted results exactly and reuses finished stamps. | audit results (kept by the maintainer) |
-| F-43 | MED | An interrupted run leaves multi-GB `*.tmp.npy` files, swept only after 24 h (one is sitting in the production cache, F-32). | audit results (kept by the maintainer) |
-| F-44 | MED | `utils/kill_pipeline.sh` selects by `-m aetherscan.main` node-wide. | audit results (kept by the maintainer) |
-| F-12 | MED | Catalog-mode inference fails if the unused default test array is absent (breaks fresh installs elsewhere). | audit results (kept by the maintainer) |
-| F-38 | MED, security | The auto-launched dashboard listens on all interfaces (`*:8501`), unauthenticated, on every run. | audit results (kept by the maintainer) (`ss -ltnp`) |
-| F-21 | MED | The per-band plot is skipped on full-catalog and on warm-cache runs. | audit results (kept by the maintainer) |
-| F-20, F-24, F-33, F-45 | LOW | Monitor thread does not stop cleanly (every run); pool terminate escalates to SIGKILL; write paths are validated after the 4.5-minute background load; producer pool respawns workers after shared memory is unlinked. | audit results (kept by the maintainer) |
+| F-13 | HIGH | SIGINT and SIGTERM do not stop an inference run (3 of 3): cleanup finishes in ~13 s, then the process hangs until SIGKILL. A clean exit would also have reported status 0. | reproduction, run logs and code reading |
+| F-42 | HIGH | Training ignores SIGTERM: after cleanup closes the DB and logger it keeps training and checkpointing; the next round's stats are lost while the manifest marks it complete. | reproduction and run logs |
+| F-06 | HIGH, latent | A failed DB transaction loses rows while `flush()` and `mark_superseded()` return success; manifest and candidates then disagree. Did not fire in the science runs; one `mark_superseded` timeout warning did occur (F-23). | reproduction and run logs |
+| F-11 | MED | Inference cannot resume its tag from a new process (`--load-tag` is train-only; docs say otherwise). A relaunch does reproduce the uninterrupted results exactly and reuses finished stamps. | code reading and reproduction |
+| F-43 | MED | An interrupted run leaves multi-GB `*.tmp.npy` files, swept only after 24 h (one is sitting in the production cache, F-32). | reproduction and cache inspection |
+| F-44 | MED | `utils/kill_pipeline.sh` selects by `-m aetherscan.main` node-wide. | code reading |
+| F-12 | MED | Catalog-mode inference fails if the unused default test array is absent (breaks fresh installs elsewhere). | reproduction and code reading |
+| F-38 | MED, security | The auto-launched dashboard listens on all interfaces (`*:8501`), unauthenticated, on every run. | socket inspection (`ss -ltnp`) |
+| F-21 | MED | The per-band plot is skipped on full-catalog and on warm-cache runs. | run logs |
+| F-20, F-24, F-33, F-45 | LOW | Monitor thread does not stop cleanly (every run); pool terminate escalates to SIGKILL; write paths are validated after the 4.5-minute background load; producer pool respawns workers after shared memory is unlinked. | run logs and reproduction |
 
-The handler's only exit is `sys.exit(0)`. The audit results (kept by the maintainer) traced the
-two outcomes. In inference it unwinds into the prefetch thread-pool join while those threads
+Root cause: the handler's only exit is `sys.exit(0)`, which fails differently in the two modes.
+In inference it unwinds into the prefetch thread-pool join while those threads
 wait forever on the terminated worker pool (traced in code, high confidence). In training it was
 raised inside a weakref callback and ignored by CPython: the console log of the interrupted run
 shows "Exception ignored in … SystemExit: 0" (confirmed). A clean exit would report status 0,
@@ -384,18 +394,18 @@ the same as success. Minimal fix: `os._exit(128 + signum)` after cleanup.
 - **Reproducibility of preprocessing and pass 1: confirmed** four months on, on a fresh clone
   and image (identical stamp counts and deterministic scores for 332 cadences; byte-identical
   stamps after every interrupted-and-relaunched case; cache fingerprint unchanged).
-- **Benchmarks (F-14, F-41):** the rerun was tabulated in the audit results (kept by the
-  maintainer). Baselines held except `bench_injection` (5.8 -> 19.6/s, stale). New baselines: RF
-  on blpc3, injection index, DB index shapes (new index is slower for three training queries),
-  bf16 (+13.5%). The 5-GPU arms of `bench_gpu.py` aborted in NCCL. July's 5-GPU input-step
+- **Benchmarks (F-14, F-41).** The rerun reproduced the baselines except for `bench_injection`
+  (5.8 -> 19.6/s). It added baselines for RF on blpc3, the injection index, DB index shapes
+  (the new index was slower for three training queries), and bf16 (+13.5%). The 5-GPU arms
+  of `bench_gpu.py` aborted in NCCL. July's 5-GPU input-step
   number reproduced (12,245 vs 12,317 cadences/s, three repeats), so there is no regression
   there. `TF_GPU_THREAD_MODE` had no measurable effect over three interleaved repeats (7,219 vs
   7,259 cadences/s); the A/B the docs list as pending can be closed as "no effect".
 - **Probe utility (F-35):** unseeded (identical runs differ in the third decimal) and falls back
   to spline with only a warning when the PFB cache file is missing.
-- **Scheduled CI (F-15):** three assistant workflows disabled for inactivity; before that
-  failing in ~2 s (credential or quota) and hitting a 20-minute timeout. PRs #428, #442
-  stranded.
+- **Scheduled CI (F-15).** Three scheduled workflows remain disabled for inactivity. Before
+  that they failed in ~2 s (credential or quota) or hit a 20-minute timeout. PRs #428 and #442
+  merged on 2026-12-26 (UTC).
 - **Docs (F-16):** 32 drift findings from the read-only audit, plus `ARCHITECTURE.md` placing
   round data under the output path (it is under the data path).
 - **Fresh install path:** pull + image build + first start took 8 min 02 s. The container ships
@@ -410,7 +420,7 @@ the same as success. Minimal fix: `os._exit(128 + signum)` after cleanup.
 
 ## 6. Roadmap readiness
 
-Shared prerequisites, in the order the two analyses and the measurements above suggest:
+Shared prerequisites, in order:
 
 1. **Settle the decision rule and the evaluation protocol** (F-36, F-40, F-07): per-class
    metrics on held-out sources at the production operating point; a seed keyed on content.
@@ -439,8 +449,8 @@ Per item:
 - **Full archival run:** 3.2–13.3 blpc3 node-days per 10,000 cadences; needs a catalog compiler,
   geometry preflight (Rev 1A is all of 2016), 3 and 4, and a merge path (`merge_db()` is empty).
 - **Interferometers and Stelline/Nexus:** the six-panel ABACAD layout is structural (loss pair
-  weights, feature order, plots). Minimum generalisation: a declared panel layout per model. The
-  earlier integration study stands; its "encoder to ONNX" step is unaffected.
+  weights, feature order, plots). Each model needs a declared panel layout. The encoder-to-ONNX
+  step can proceed independently of that layout change.
 
 ---
 
@@ -462,14 +472,15 @@ Per item:
 | [#457](https://github.com/zachtheyek/Aetherscan/issues/457) | Model manifest | F-10 |
 | [#458](https://github.com/zachtheyek/Aetherscan/issues/458) | Channelisation and frequency grids | F-02, F-09 |
 | [#459](https://github.com/zachtheyek/Aetherscan/issues/459) | Time rows | F-26, F-27 |
-| [#460](https://github.com/zachtheyek/Aetherscan/issues/460) | Signal model v2 | — |
+| [#460](https://github.com/zachtheyek/Aetherscan/issues/460) | Signal model v2 | F-04, F-08, F-47 |
 | [#461](https://github.com/zachtheyek/Aetherscan/issues/461) | Snippet index | F-05 |
 | [#462](https://github.com/zachtheyek/Aetherscan/issues/462) | Database write failures | F-06, F-23 |
 | [#463](https://github.com/zachtheyek/Aetherscan/issues/463) | Signals and shutdown | F-13, F-42 |
 | [#464](https://github.com/zachtheyek/Aetherscan/issues/464) | Cluster integration suite | F-30 |
 | [#465](https://github.com/zachtheyek/Aetherscan/issues/465) | Dashboard binding | F-38 |
 
-The remaining findings are tracked in [#445](https://github.com/zachtheyek/Aetherscan/issues/445).
+The remaining findings are tracked in
+[#445](https://github.com/zachtheyek/Aetherscan/issues/445).
 The audit discussion is [#444](https://github.com/zachtheyek/Aetherscan/discussions/444).
 
 ## 8. Method and reproducibility
@@ -478,9 +489,9 @@ The audit ran on blpc3 (5x RTX PRO 6000 Blackwell) against master `b2600ea` (1.2
 using the `ghcr.io/zachtheyek/aetherscan:v1.2.0` image and the v1.2.0 weights
 (`train_bla0_20260806_063117`). Production data, models, outputs and shared archive storage
 were mounted read-only, and the production database was opened read-only. The audit made no
-changes to the repository or production tree. The six archive
-files used for the physical injection test were checked afterwards. The audit account could
-not write to them, and their sizes and 2022 modification times were unchanged.
+changes to the repository or production tree. The six archive files used for the physical
+injection test were checked afterwards. The audit account could not write to them, and their
+sizes and 2022 modification times were unchanged.
 
 The maintainer keeps the audit scripts and raw results outside the repository. The
 injection-recovery tool is being ported into the repository under
