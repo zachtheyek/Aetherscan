@@ -945,7 +945,10 @@ def _add_inference_flags_to(parser):
         "--coarse-channel-width",
         type=int,
         default=None,
-        help="Override the number of fine channels per coarse channel (default: resolve from the observation files)",
+        help=(
+            "Override the number of fine channels per coarse channel. The default resolves "
+            "width from the observations, including 2016 files with released weights."
+        ),
     )
     parser.add_argument(
         "--coarse-channel-log-interval",
@@ -1121,10 +1124,11 @@ def _add_inference_flags_to(parser):
 # blpc3's ED pool, with no CLI rescue before --n-processes existed.
 #
 # The allowlist is DERIVED from run_state.py's result-fingerprint key sets so the two can
-# never drift (test-pinned): every field the fingerprints treat as result-affecting keeps
-# layering — de-layering one would silently change science relative to the artifact's
-# validation, and would also stale the resume fingerprints — while host/runtime fields
-# (gpu, manager, db, logger, monitor, paths, hf, training, checkpoint, reproducibility)
+# never drift (test-pinned). Result-affecting settings generally layer so the model's
+# validation settings are reproduced. The observed coarse-channel width is runtime data
+# geometry and stays in the fingerprint even though the saved model cannot set it.
+# Host/runtime fields (gpu, manager, db, logger, monitor, paths, hf, training, checkpoint,
+# reproducibility)
 # never layer. An allowlist can only under-layer (visible in the startup diff log below,
 # fixable via CLI); the old shape could silently import a foreign host's tuning.
 # - beta_vae: whole section — model contract (latent_dim drives the scoring feature
@@ -1135,14 +1139,14 @@ def _add_inference_flags_to(parser):
 # - inference: exactly the fields inference_config_fingerprint hashes (thresholds,
 #   mc_draws, ED params — training certifies the threshold cascade against this specific
 #   model, so the artifact carrying its own science params is correct provenance) minus
-#   the artifact paths (host-local; CLI/HF-resolved).
+#   the artifact paths (host-local; CLI/HF-resolved) and coarse_channel_width (data geometry).
 # - data: the stamp/encoder geometry keys the fingerprints use.
 _SAVED_CONFIG_SECTION_ALLOWLIST = frozenset({"beta_vae"})
 _SAVED_CONFIG_FIELD_ALLOWLIST: dict[str, frozenset[str]] = {
     "data": frozenset(_INFERENCE_FINGERPRINT_DATA_KEYS),
     "inference": frozenset(f.name for f in dataclass_fields(InferenceConfig))
     - _INFERENCE_FINGERPRINT_EXCLUDE_INFERENCE_KEYS
-    - frozenset({"encoder_path", "rf_path", "config_path"}),
+    - frozenset({"encoder_path", "rf_path", "config_path", "coarse_channel_width"}),
     "rf": frozenset({"latent_variant", "active_dims", "calibration_active", "calibration_method"}),
 }
 
@@ -1211,9 +1215,9 @@ def apply_saved_config(config_path: str) -> None:
                     )
     if ignored_diffs:
         logger.info(
-            f"Saved-config fields NOT layered ({len(ignored_diffs)} host/run-scoped "
-            f"difference(s); the #303 allowlist keeps paths and host tuning with "
-            f"env+defaults+CLI): {'; '.join(ignored_diffs)}"
+            f"Saved-config fields NOT layered ({len(ignored_diffs)} runtime "
+            f"difference(s); the #303 allowlist reserves these fields for runtime settings): "
+            f"{'; '.join(ignored_diffs)}"
         )
 
 

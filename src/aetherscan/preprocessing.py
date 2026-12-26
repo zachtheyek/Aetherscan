@@ -43,7 +43,7 @@ from aetherscan.display_tag import display_tag
 from aetherscan.logger import init_worker_logging
 from aetherscan.manager import get_manager
 from aetherscan.pfb import edge_mid_band_slices, equalize_passband, gen_coarse_channel_response
-from aetherscan.run_state import preprocessing_config_fingerprint
+from aetherscan.run_state import inference_config_fingerprint, preprocessing_config_fingerprint
 
 logger = logging.getLogger(__name__)
 
@@ -890,6 +890,7 @@ class CadenceGeometry:
     rows_available: tuple[int, ...]
     fch1_offsets_mhz: tuple[float, ...]
     width_disagreements: tuple[str, ...]
+    nfpc_disagreements: tuple[str, ...]
 
 
 class CadenceSkipError(ValueError):
@@ -909,21 +910,23 @@ def read_observation_geometry(path: str) -> tuple[str, dict, tuple[int, ...]]:
         return path, dict(data.attrs), data.shape
 
 
-def _header_coarse_width(
+def _header_coarse_widths(
     header: dict, nchans: int, foff: float, bandwidth_mhz: float
-) -> int | None:
+) -> tuple[int | None, int | None]:
+    """Return the valid header and bandwidth-derived widths independently."""
     try:
         nfpc = float(header.get("nfpc", 0))
     except (ValueError, TypeError, OverflowError):
         nfpc = 0.0
+    header_width = None
     if nfpc.is_integer() and nfpc > 0 and nchans % int(nfpc) == 0:
-        return int(nfpc)
+        header_width = int(nfpc)
     estimate = bandwidth_mhz / abs(foff)
     if math.isfinite(estimate) and estimate > 0:
         width = round(estimate)
         if width > 0 and nchans % width == 0 and abs(width - estimate) / estimate < 1e-4:
-            return width
-    return None
+            return header_width, width
+    return header_width, None
 
 
 def resolve_cadence_geometry(
@@ -963,8 +966,8 @@ def resolve_cadence_geometry(
     starts = [grid[1] for grid in grids]
     steps = [grid[2] for grid in grids]
     lo, hi = min(starts), max(starts)
-    # A subtraction at GHz-scale fch1 can round a one-bin offset slightly upwards.
-    tolerance = min(map(abs, steps)) + max(math.ulp(lo), math.ulp(hi))
+    # A subtraction at GHz-scale fch1 can round a half-bin offset slightly upwards.
+    tolerance = 0.5 * min(map(abs, steps)) + max(math.ulp(lo), math.ulp(hi))
     if (
         any(grid[0] != nchans for grid in grids)
         or not math.isclose(min(steps), max(steps), rel_tol=1e-9)
@@ -988,17 +991,23 @@ def resolve_cadence_geometry(
             f"every observation needs >= {time_bins} time bins; {'; '.join(short)}",
         )
 
-    widths = [
-        _header_coarse_width(header, count, step, bandwidth_mhz)
-        for (_, header, _), (count, _, step) in zip(observations, grids, strict=True)
-    ]
+    widths = []
+    nfpc_disagreements = []
+    for (path, header, _), (count, _, step) in zip(observations, grids, strict=True):
+        nfpc, derived = _header_coarse_widths(header, count, step, bandwidth_mhz)
+        if nfpc is not None and derived is not None and nfpc != derived:
+            nfpc_disagreements.append(
+                f"{path}: header nfpc {nfpc} disagrees with bandwidth-derived width {derived}"
+            )
+        widths.append(nfpc if nfpc is not None else derived)
     width = widths[0] if width_override is None else width_override
     if width_override is None and (width is None or any(w != width for w in widths)):
         details = "; ".join(
             f"{path}: {value}" for (path, _, _), value in zip(observations, widths, strict=True)
         )
         raise CadenceSkipError(
-            "unresolved_channelisation", f"no shared fine-channel width: {details}"
+            "unresolved_channelisation",
+            f"no shared fine-channel width: {'; '.join([details, *nfpc_disagreements])}",
         )
     if width is None or not 0 < width <= nchans:
         raise CadenceSkipError(
@@ -1020,17 +1029,21 @@ def resolve_cadence_geometry(
             for (path, _, _), value in zip(observations, widths, strict=True)
             if value is not None and value != width
         ),
+        nfpc_disagreements=tuple(nfpc_disagreements),
     )
 
 
 def log_cadence_geometry(
     label: str, geometry: CadenceGeometry, paths: list[str], time_bins: int
 ) -> None:
-    """Log accepted differences and truncation once each for the cadence."""
+    """Log cadence geometry differences and time-row truncation."""
+    for disagreement in geometry.nfpc_disagreements:
+        logger.warning(f"{label}: {disagreement}; using nfpc as the file width")
     if geometry.width_disagreements:
         logger.warning(
-            f"{label}: --coarse-channel-width {geometry.coarse_channel_width} disagrees "
-            f"with the file widths ({'; '.join(geometry.width_disagreements)})"
+            f"{label}: coarse-channel width override {geometry.coarse_channel_width} "
+            f"(--coarse-channel-width or runtime config) disagrees with the file widths "
+            f"({'; '.join(geometry.width_disagreements)})"
         )
     offsets = [
         f"{path}: {offset * 1e6:+.6g} Hz"
@@ -1961,19 +1974,23 @@ class DataPreprocessor:
                 # Guard failed: fall through and reprocess (the atomic tmp -> os.replace
                 # publication overwrites the mismatched artifact)
 
-        try:
-            # Umbrella stage span for this cadence's preprocessing phase — the per-ON-file
-            # read_ed / dedup / extract sub-stages inside _process_cadence nest under it
-            # via thread-local naming. The resume path above records nothing (no work done)
-            with stage_timer(f"inference.preprocess_cadence_{unit.index:03d}"):
+        # Catch the skip inside the umbrella span so the timer records its actual outcome.
+        metadata: dict[str, str] = {}
+        with stage_timer(f"inference.preprocess_cadence_{unit.index:03d}", metadata=metadata):
+            try:
                 return self._process_cadence(group, npy_path)
-        except CadenceSkipError as skip:
-            reason = skip.reason
-            log = logger.info if reason in {"no_hits", "no_in_bounds_stamps"} else logger.warning
-            log(f"Cadence {group.key}: skipping ({reason}): {skip}")
-        except Exception as e:
-            reason = "preprocessing_error"
-            logger.error(f"Failed to process cadence {group.key}: {e}")
+            except CadenceSkipError as skip:
+                reason = skip.reason
+                log = (
+                    logger.info if reason in {"no_hits", "no_in_bounds_stamps"} else logger.warning
+                )
+                log(f"Cadence {group.key}: skipping ({reason}): {skip}")
+            except Exception as e:
+                reason = "preprocessing_error"
+                logger.error(f"Failed to process cadence {group.key}: {e}")
+                metadata["error"] = f"{type(e).__name__}: {e}"
+            metadata.update(status="skipped", reason=reason)
+
         tag = self.config.checkpoint.save_tag
         if tag:
             self.db.mark_superseded("inference_cadences", tag, npy_path=npy_path)
@@ -1983,6 +2000,7 @@ class DataPreprocessor:
             tag=tag,
             csv_path=group.csv_path,
             cadence_key=group.key,
+            config_fingerprint=inference_config_fingerprint(self.config.to_dict()),
         )
         return None
 

@@ -845,30 +845,39 @@ def _run_streaming_csv_inference(
         else None
     )
 
-    # Stage-aware resume: a live 'inferred' manifest row for (tag, npy_path) means the cadence
-    # completed on an earlier attempt — skip it and reuse its aggregates, but ONLY when it was
-    # written under the same inference config. The fingerprint guard stops a reused --save-tag
-    # with a changed threshold/model/geometry from silently serving stale results (the inference
-    # counterpart of the training-side config_fingerprint guard).
+    # Resume completed cadences and deterministic geometry refusals under the same config.
     # Flush first so rows queued by this process (an in-process retry) are visible.
     current_fingerprint = inference_config_fingerprint(config.to_dict())
     db.flush()
-    inferred_rows = {
-        row["npy_path"]: row for row in db.query_inference_cadences(tag=tag, status="inferred")
+    final_rows = {
+        row["npy_path"]: row
+        for row in db.query_inference_cadences(
+            tag=tag,
+            status=[
+                "inferred",
+                "skipped_grid_mismatch",
+                "skipped_short_observation",
+                "skipped_unresolved_channelisation",
+            ],
+        )
     }
 
     pending = []
     stale_config = 0
     for unit in units:
-        manifest_row = inferred_rows.get(unit.npy_path)
+        manifest_row = final_rows.get(unit.npy_path)
         if manifest_row is None:
             pending.append(unit)
             continue
         if manifest_row.get("config_fingerprint") != current_fingerprint:
-            # Live 'inferred' row, but written under a different inference config -> don't reuse.
-            # Re-infer; _infer_cadence's supersede step retires the stale row.
-            stale_config += 1
+            if manifest_row["status"] == "inferred":
+                stale_config += 1
             pending.append(unit)
+            continue
+        if manifest_row["status"] != "inferred":
+            logger.info(
+                f"Cadence {unit.group.key}: resuming {manifest_row['status']} under tag {tag}"
+            )
             continue
         n_snippets = int(manifest_row.get("n_stamps") or 0)
         n_candidates = int(manifest_row.get("n_candidates") or 0)

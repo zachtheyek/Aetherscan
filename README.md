@@ -1029,7 +1029,9 @@ options:
                         6 for ABACAD)
   --coarse-channel-width COARSE_CHANNEL_WIDTH
                         Override the number of fine channels per coarse
-                        channel (default: resolve from the observation files)
+                        channel. The default resolves width from the
+                        observations, including 2016 files with released
+                        weights.
   --coarse-channel-log-interval COARSE_CHANNEL_LOG_INTERVAL
                         Progress-logging cadence for energy detection, in
                         coarse channels per log line. Default: ~25% milestone

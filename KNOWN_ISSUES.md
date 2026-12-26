@@ -722,6 +722,7 @@ used the first ON file's frequency grid for all six observations. This mis-tiled
 2016 files and allowed mismatched grids through. From #458/#459 onward, preprocessing
 resolves the width from the files by default, checks all six grids, and records skips
 for incompatible grids and short observations. For observations longer than the configured
-time window, it keeps the first rows and records the available row counts. Old config
-snapshots with an integer width still override file-derived channelisation. See the
+time window, it keeps the first rows and records the available row counts. Released-weights
+runs ignore the width in their saved model config and correctly tile the affected 2016
+files at 1 033 216 fine channels per coarse channel by default. See the
 [stamp-cache migration](docs/INFERENCE_PIPELINE.md#input-csv-catalogs-and-cadence-grouping).
