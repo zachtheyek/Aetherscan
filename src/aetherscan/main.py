@@ -48,6 +48,7 @@ from aetherscan.preprocessing import (
     DataPreprocessor,
     PendingCadence,
     derive_cadence_provenance,
+    refusal_provenance_matches,
 )
 from aetherscan.run_state import inference_config_fingerprint
 from aetherscan.tag_guards import enforce_tag_guards
@@ -821,7 +822,8 @@ def _run_streaming_csv_inference(
     rendered (config.inference.inference_viz_enabled; every figure is exception-guarded).
 
     Returns aggregate {n_cadence_snippets, n_processed, n_candidates, n_cadences,
-    n_skipped}, where skipped (resumed) cadences contribute their manifest aggregates.
+    n_skipped, n_resumed_refusals}. Resumed inferred cadences contribute their aggregates.
+    Resumed refusals are counted separately.
     """
     config = get_config()
     if config is None:
@@ -843,6 +845,7 @@ def _run_streaming_csv_inference(
         "n_candidates": 0,
         "n_cadences": 0,
         "n_skipped": 0,
+        "n_resumed_refusals": 0,
     }
     # gallery_pool (a run-scoped list from inference_command) persists the stamp-gallery
     # pixel pool across the in-process retry attempts (#305): a fresh collector per attempt
@@ -853,32 +856,52 @@ def _run_streaming_csv_inference(
         else None
     )
 
-    # Stage-aware resume: a live 'inferred' manifest row for (tag, npy_path) means the cadence
-    # completed on an earlier attempt — skip it and reuse its aggregates, but ONLY when it was
-    # written under the same inference config. The fingerprint guard stops a reused --save-tag
-    # with a changed threshold/model/geometry from silently serving stale results (the inference
-    # counterpart of the training-side config_fingerprint guard).
+    # Resume completed cadences under the same config. Input refusals also need matching files.
     # Flush first so rows queued by this process (an in-process retry) are visible.
     current_fingerprint = inference_config_fingerprint(config.to_dict())
     if not db.flush():
         db.raise_if_failed()
         raise RuntimeError("Database flush failed before reading the inference manifest")
-    inferred_rows = {
-        row["npy_path"]: row for row in db.query_inference_cadences(tag=tag, status="inferred")
+    final_rows = {
+        row["npy_path"]: row
+        for row in db.query_inference_cadences(
+            tag=tag,
+            status=[
+                "inferred",
+                "skipped_grid_mismatch",
+                "skipped_short_observation",
+                "skipped_unresolved_channelisation",
+                "skipped_invalid_observation",
+            ],
+        )
     }
 
     pending = []
     stale_config = 0
     for unit in units:
-        manifest_row = inferred_rows.get(unit.npy_path)
+        manifest_row = final_rows.get(unit.npy_path)
         if manifest_row is None:
             pending.append(unit)
             continue
         if manifest_row.get("config_fingerprint") != current_fingerprint:
-            # Live 'inferred' row, but written under a different inference config -> don't reuse.
-            # Re-infer; _infer_cadence's supersede step retires the stale row.
-            stale_config += 1
+            if manifest_row["status"] == "inferred":
+                stale_config += 1
             pending.append(unit)
+            continue
+        if manifest_row["status"] != "inferred":
+            if refusal_provenance_matches(
+                unit.group.h5_paths, manifest_row.get("confidence_summary")
+            ):
+                totals["n_resumed_refusals"] += 1
+                logger.info(
+                    f"Cadence {unit.group.key}: resuming {manifest_row['status']} under tag {tag}"
+                )
+            else:
+                logger.info(
+                    f"Cadence {unit.group.key}: refusal file provenance changed or is "
+                    f"unavailable. Retrying preprocessing under tag {tag}"
+                )
+                pending.append(unit)
             continue
         n_snippets = int(manifest_row.get("n_stamps") or 0)
         n_candidates = int(manifest_row.get("n_candidates") or 0)
@@ -918,7 +941,7 @@ def _run_streaming_csv_inference(
 
     logger.info(
         f"Streaming inference over {len(pending)} cadence(s) "
-        f"({totals['n_skipped']} already inferred, resumed from manifest)"
+        f"({totals['n_skipped']} already inferred, {totals['n_resumed_refusals']} resumed refusals)"
     )
 
     prune_stamps = _resolve_prune_stamps(config)
@@ -1335,6 +1358,8 @@ def inference_command():
         logger.info(f"  Total cadences: {results['n_cadences']}")
     if results.get("n_skipped"):
         logger.info(f"    Resumed from a previous attempt (skipped): {results['n_skipped']}")
+    if results.get("n_resumed_refusals"):
+        logger.info(f"  Resumed preprocessing refusals: {results['n_resumed_refusals']}")
     logger.info(f"  Total cadence snippets: {results['n_cadence_snippets']}")
     logger.info(f"    Processed: {results['n_processed']}")
     logger.info(f"    Candidates found: {results['n_candidates']}")

@@ -147,6 +147,11 @@ _PREPROCESSING_FINGERPRINT_EXTRA_EXCLUDE_KEYS = frozenset(
 )
 
 
+# Cached stamps and completed manifest rows must both be reconsidered when the set of
+# admissible grids or coarse widths changes, even if the inference config is identical.
+_CADENCE_GRID_POLICY_VERSION = 4
+
+
 def preprocessing_config_fingerprint(config_dict: dict) -> str:
     """
     Stable hash of the PREPROCESSING-result-affecting config — everything that changes what
@@ -163,6 +168,7 @@ def preprocessing_config_fingerprint(config_dict: dict) -> str:
         | _PREPROCESSING_FINGERPRINT_EXTRA_EXCLUDE_KEYS
     )
     relevant = {
+        "cadence_grid_policy_version": _CADENCE_GRID_POLICY_VERSION,
         "inference": {k: v for k, v in inference.items() if k not in excluded},
         "data": {k: data[k] for k in _INFERENCE_FINGERPRINT_DATA_KEYS if k in data},
     }
@@ -181,6 +187,7 @@ def inference_config_fingerprint(config_dict: dict) -> str:
     inference = config_dict.get("inference") or {}
     data = config_dict.get("data") or {}
     relevant = {
+        "cadence_grid_policy_version": _CADENCE_GRID_POLICY_VERSION,
         "inference": {
             k: v
             for k, v in inference.items()

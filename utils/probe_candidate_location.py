@@ -26,17 +26,10 @@ import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-
-@dataclass(frozen=True)
-class FrequencyAxis:
-    """Frequency-axis and data geometry read from one observation's ``data`` dataset."""
-
-    fch1: float
-    foff: float
-    nchans: int
-    shape: tuple[int, ...]
+if TYPE_CHECKING:
+    from aetherscan.preprocessing import CadenceGeometry
 
 
 @dataclass
@@ -84,7 +77,7 @@ class ProbeContext:
     """Read-only cadence/config state shared across requested frequencies."""
 
     h5_paths: list[str]
-    axis: FrequencyAxis
+    axis: CadenceGeometry
     config: Any
     bandpass_flatten: Callable[[Any], Any]
     bandpass_method: str
@@ -292,61 +285,29 @@ def _resolve_catalog(args: argparse.Namespace, config: Any) -> list[str]:
     return list(match.h5_paths)
 
 
-def _read_frequency_axis(h5_path: str, time_bins: int) -> FrequencyAxis:
-    import h5py  # noqa: PLC0415
+def _resolve_geometry(h5_paths: list[str], config: Any) -> CadenceGeometry:
+    missing_paths = [path for path in h5_paths if not os.path.isfile(path)]
+    if missing_paths:
+        raise FileNotFoundError(f"Observation file(s) not found: {missing_paths}")
 
-    with h5py.File(h5_path, "r") as handle:
-        if "data" not in handle:
-            raise ValueError(f"{h5_path} has no 'data' dataset")
-        data = handle["data"]
-        shape = tuple(int(value) for value in data.shape)
-        if len(shape) != 3:
-            raise ValueError(
-                f"{h5_path} has rank-{len(shape)} 'data' shape {shape}; expected "
-                "(time, polarization, frequency)"
-            )
-        if shape[0] < time_bins or shape[1] < 1:
-            raise ValueError(
-                f"{h5_path} shape {shape} cannot supply {time_bins} time bins and polarization 0"
-            )
-        missing = [name for name in ("fch1", "foff") if name not in data.attrs]
-        if missing:
-            raise ValueError(f"{h5_path} data header is missing {missing}")
-        nchans = int(data.attrs.get("nchans", shape[-1]))
-        if nchans < 1 or shape[-1] < nchans:
-            raise ValueError(
-                f"{h5_path} header nchans={nchans} is incompatible with data width {shape[-1]}"
-            )
-        foff = float(data.attrs["foff"])
-        if not math.isfinite(foff) or foff == 0.0:
-            raise ValueError(f"{h5_path} has invalid foff={foff!r}")
-        fch1 = float(data.attrs["fch1"])
-        if not math.isfinite(fch1):
-            raise ValueError(f"{h5_path} has invalid fch1={fch1!r}")
-    return FrequencyAxis(fch1=fch1, foff=foff, nchans=nchans, shape=shape)
+    from aetherscan.preprocessing import (  # noqa: PLC0415
+        log_cadence_geometry,
+        read_observation_geometry,
+        resolve_cadence_geometry,
+    )
+
+    geometry = resolve_cadence_geometry(
+        [read_observation_geometry(path) for path in h5_paths],
+        time_bins=config.data.time_bins,
+        bandwidth_mhz=config.inference.coarse_channel_bandwidth_mhz,
+        width_override=config.inference.coarse_channel_width,
+        detection_window_size=config.inference.detection_window_size,
+    )
+    log_cadence_geometry("Probe cadence", geometry, h5_paths, config.data.time_bins)
+    return geometry
 
 
-def _validate_cadence_axes(h5_paths: list[str], time_bins: int) -> FrequencyAxis:
-    missing = [path for path in h5_paths if not os.path.isfile(path)]
-    if missing:
-        raise FileNotFoundError(f"Observation file(s) not found: {missing}")
-    axes = [_read_frequency_axis(path, time_bins) for path in h5_paths]
-    reference = axes[0]
-    mismatches = [
-        f"{path}: fch1={axis.fch1}, foff={axis.foff}, nchans={axis.nchans}"
-        for path, axis in zip(h5_paths[1:], axes[1:], strict=True)
-        if (axis.fch1, axis.foff, axis.nchans) != (reference.fch1, reference.foff, reference.nchans)
-    ]
-    if mismatches:
-        details = "\n".join(f"  {line}" for line in mismatches)
-        raise ValueError(
-            "The six observations do not share one frequency axis. Production stamp indexing "
-            f"uses the first observation's axis, so this probe refuses a misaligned cadence:\n{details}"
-        )
-    return reference
-
-
-def _select_bandpass_flattener(config: Any, n_coarse_channels: int) -> tuple[Callable, str]:
+def _select_bandpass_flattener(config: Any, axis: CadenceGeometry) -> tuple[Callable, str]:
     import numpy as np  # noqa: PLC0415
 
     from aetherscan.pfb import gen_coarse_channel_response  # noqa: PLC0415
@@ -356,10 +317,10 @@ def _select_bandpass_flattener(config: Any, n_coarse_channels: int) -> tuple[Cal
     )
 
     method = config.inference.bandpass_method
-    # NOTE: mirrors preprocessing.py:2488-2522. Unlike _ensure_pfb_response_file at
-    # preprocessing.py:2524-2570, this read-only probe never creates or repairs the cache.
+    # The read-only probe never creates or repairs the PFB cache.
+    n_coarse_channels = axis.n_coarse_channels
     if method == "pfb" and n_coarse_channels >= 2:
-        width = config.inference.coarse_channel_width
+        width = axis.coarse_channel_width
         taps = config.inference.pfb_taps_per_channel
         response_path = os.path.join(
             config.data_path,
@@ -406,7 +367,7 @@ def _select_bandpass_flattener(config: Any, n_coarse_channels: int) -> tuple[Cal
     )
 
 
-def _frequency_bin(axis: FrequencyAxis, frequency_mhz: float) -> tuple[int, float, float]:
+def _frequency_bin(axis: CadenceGeometry, frequency_mhz: float) -> tuple[int, float, float]:
     fractional_bin = (frequency_mhz - axis.fch1) / axis.foff
     absolute_bin = int(math.floor(fractional_bin + 0.5))
     if not 0 <= absolute_bin < axis.nchans:
@@ -441,7 +402,7 @@ def _energy_k2(context: ProbeContext, h5_path: str, coarse_channel: int) -> Any:
         return context.energy_cache[cache_key]
 
     config = context.config
-    width = config.inference.coarse_channel_width
+    width = context.axis.coarse_channel_width
     start = coarse_channel * width
     end = start + width
     with h5py.File(h5_path, "r") as handle:
@@ -590,9 +551,9 @@ def _prepare_location(
 
     config = context.config
     absolute_bin, resolved_frequency, offset_hz = _frequency_bin(context.axis, frequency_mhz)
-    coarse_width = config.inference.coarse_channel_width
+    coarse_width = context.axis.coarse_channel_width
     coarse_channel, bin_in_coarse = divmod(absolute_bin, coarse_width)
-    complete_coarse_channels = context.axis.nchans // coarse_width
+    complete_coarse_channels = context.axis.n_coarse_channels
     if coarse_channel >= complete_coarse_channels:
         raise ValueError(
             f"Frequency {frequency_mhz:.9f} MHz falls in incomplete trailing coarse channel "
@@ -917,7 +878,7 @@ def _write_plot(
     result: ProbeResult,
     index: int,
     plot_dir: str,
-    axis: FrequencyAxis,
+    axis: CadenceGeometry,
 ) -> str:
     import matplotlib.pyplot as plt  # noqa: PLC0415
     import numpy as np  # noqa: PLC0415
@@ -1163,13 +1124,8 @@ def _run(args: argparse.Namespace) -> None:
     h5_paths = list(args.h5_files) if args.h5_files else _resolve_catalog(args, config)
     if len(h5_paths) != 6:
         raise ValueError(f"Expected exactly six observation paths, got {len(h5_paths)}")
-    axis = _validate_cadence_axes(h5_paths, config.data.time_bins)
-
-    n_coarse_channels = axis.nchans // config.inference.coarse_channel_width
-    bandpass_flatten, bandpass_method = _select_bandpass_flattener(
-        config,
-        n_coarse_channels,
-    )
+    axis = _resolve_geometry(h5_paths, config)
+    bandpass_flatten, bandpass_method = _select_bandpass_flattener(config, axis)
     context = ProbeContext(
         h5_paths=h5_paths,
         axis=axis,
@@ -1221,7 +1177,10 @@ def _run(args: argparse.Namespace) -> None:
     print("Cadence observations (row order):")
     for index, path in enumerate(h5_paths, start=1):
         print(f"  {index}: {path}")
-    print(f"Axis: fch1={axis.fch1:.9f} MHz, foff={axis.foff:.12g} MHz/bin, nchans={axis.nchans}")
+    print(
+        f"Axis: fch1={axis.fch1:.9f} MHz, foff={axis.foff:.12g} MHz/bin, "
+        f"nchans={axis.nchans}, coarse channel width={axis.coarse_channel_width}"
+    )
     print(
         f"Preprocessing: bandpass={bandpass_method}, stamp_width="
         f"{config.inference.stamp_width}, downsample_factor={config.data.downsample_factor}, "

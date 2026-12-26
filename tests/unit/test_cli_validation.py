@@ -581,6 +581,28 @@ class TestCrossParamSolver:
         assert abs(sol["per_replica_val_batch_size"] - 80) == 16
 
 
+@pytest.mark.parametrize("value", ["0", "-0.5", "nan", "inf", "-inf"])
+def test_coarse_bandwidth_rejects_nonpositive_or_nonfinite_values(value):
+    args = _parse(["inference", f"--coarse-channel-bandwidth-mhz={value}"])
+    [error] = [
+        error
+        for error in collect_validation_errors(args, 1)
+        if error.field == "inference.coarse_channel_bandwidth_mhz"
+    ]
+    assert "positive and finite" in error.message
+
+
+def test_coarse_bandwidth_cli_overrides_runtime_default():
+    args = _parse(["inference", "--coarse-channel-bandwidth-mhz", "0.5"])
+    assert not any(
+        error.field == "inference.coarse_channel_bandwidth_mhz"
+        for error in collect_validation_errors(args, 1)
+    )
+    apply_args_to_config(args)
+    assert get_config().inference.coarse_channel_bandwidth_mhz == 0.5
+    assert get_config().inference.coarse_channel_width is None
+
+
 class TestApplySavedConfigPrecedence:
     def test_allowlisted_fields_override_defaults(self, tmp_path):
         """#303: model-contract fields layer from the saved config (defaults < saved),
@@ -738,11 +760,9 @@ class TestApplySavedConfigPrecedence:
         assert config.rf.seed == default_seed
 
     def test_allowlist_derived_from_fingerprint_key_sets(self):
-        """Drift pin (#303): the allowlist is DERIVED from run_state.py's fingerprint key
-        sets — every result-affecting (fingerprinted) inference field must layer (minus
-        the host-local artifact paths), and the data allowlist must equal the geometry
-        keys the fingerprints hash. If this fails, cli.py and run_state.py disagree about
-        what is result-affecting; reconcile them, never silently."""
+        """Check the data/inference allowlists against the fingerprint fields minus an
+        explicit exception list. This catches drift between the lists. It does not
+        determine which fields should be fingerprinted or exempt from model restore."""
         from dataclasses import fields as dc_fields  # noqa: PLC0415
 
         from aetherscan.cli import _SAVED_CONFIG_FIELD_ALLOWLIST  # noqa: PLC0415
@@ -755,7 +775,14 @@ class TestApplySavedConfigPrecedence:
         inference_fields = {f.name for f in dc_fields(InferenceConfig)}
         fingerprinted = inference_fields - _INFERENCE_FINGERPRINT_EXCLUDE_INFERENCE_KEYS
         assert (
-            fingerprinted - {"encoder_path", "rf_path", "config_path"}
+            fingerprinted
+            - {
+                "encoder_path",
+                "rf_path",
+                "config_path",
+                "coarse_channel_width",
+                "coarse_channel_bandwidth_mhz",
+            }
             == _SAVED_CONFIG_FIELD_ALLOWLIST["inference"]
         )
         assert _SAVED_CONFIG_FIELD_ALLOWLIST["data"] == frozenset(_INFERENCE_FINGERPRINT_DATA_KEYS)

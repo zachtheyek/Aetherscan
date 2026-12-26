@@ -14,7 +14,7 @@ from dataclasses import dataclass, field, is_dataclass
 from dataclasses import fields as dataclass_fields
 from datetime import datetime
 from ipaddress import ip_address
-from math import gcd, lcm
+from math import gcd, isfinite, lcm
 from typing import Any
 
 from aetherscan.candidate_triage import normalized_frequency_ranges
@@ -945,7 +945,19 @@ def _add_inference_flags_to(parser):
         "--coarse-channel-width",
         type=int,
         default=None,
-        help="Number of fine channels per coarse channel (default: 1048576)",
+        help=(
+            "Override the number of fine channels per coarse channel "
+            "(default: resolve from the observation files)."
+        ),
+    )
+    parser.add_argument(
+        "--coarse-channel-bandwidth-mhz",
+        type=float,
+        default=None,
+        help=(
+            "Backend coarse-channel bandwidth in MHz used to resolve the width from "
+            "observation headers (default: 2.9296875)."
+        ),
     )
     parser.add_argument(
         "--coarse-channel-log-interval",
@@ -1121,10 +1133,11 @@ def _add_inference_flags_to(parser):
 # blpc3's ED pool, with no CLI rescue before --n-processes existed.
 #
 # The allowlist is DERIVED from run_state.py's result-fingerprint key sets so the two can
-# never drift (test-pinned): every field the fingerprints treat as result-affecting keeps
-# layering — de-layering one would silently change science relative to the artifact's
-# validation, and would also stale the resume fingerprints — while host/runtime fields
-# (gpu, manager, db, logger, monitor, paths, hf, training, checkpoint, reproducibility)
+# never drift (test-pinned). Result-affecting settings generally layer so the model's
+# validation settings are reproduced. Coarse-channel width and bandwidth describe the
+# data and stay in the fingerprint. Saved model configs do not set either field.
+# Host/runtime fields (gpu, manager, db, logger, monitor, paths, hf, training, checkpoint,
+# reproducibility)
 # never layer. An allowlist can only under-layer (visible in the startup diff log below,
 # fixable via CLI); the old shape could silently import a foreign host's tuning.
 # - beta_vae: whole section — model contract (latent_dim drives the scoring feature
@@ -1135,14 +1148,22 @@ def _add_inference_flags_to(parser):
 # - inference: exactly the fields inference_config_fingerprint hashes (thresholds,
 #   mc_draws, ED params — training certifies the threshold cascade against this specific
 #   model, so the artifact carrying its own science params is correct provenance) minus
-#   the artifact paths (host-local; CLI/HF-resolved).
+#   the artifact paths (host-local; CLI/HF-resolved) and the data's coarse-channel geometry.
 # - data: the stamp/encoder geometry keys the fingerprints use.
 _SAVED_CONFIG_SECTION_ALLOWLIST = frozenset({"beta_vae"})
 _SAVED_CONFIG_FIELD_ALLOWLIST: dict[str, frozenset[str]] = {
     "data": frozenset(_INFERENCE_FINGERPRINT_DATA_KEYS),
     "inference": frozenset(f.name for f in dataclass_fields(InferenceConfig))
     - _INFERENCE_FINGERPRINT_EXCLUDE_INFERENCE_KEYS
-    - frozenset({"encoder_path", "rf_path", "config_path"}),
+    - frozenset(
+        {
+            "encoder_path",
+            "rf_path",
+            "config_path",
+            "coarse_channel_width",
+            "coarse_channel_bandwidth_mhz",
+        }
+    ),
     "rf": frozenset({"latent_variant", "active_dims", "calibration_active", "calibration_method"}),
 }
 
@@ -1211,9 +1232,9 @@ def apply_saved_config(config_path: str) -> None:
                     )
     if ignored_diffs:
         logger.info(
-            f"Saved-config fields NOT layered ({len(ignored_diffs)} host/run-scoped "
-            f"difference(s); the #303 allowlist keeps paths and host tuning with "
-            f"env+defaults+CLI): {'; '.join(ignored_diffs)}"
+            f"Saved-config fields NOT layered ({len(ignored_diffs)} runtime "
+            f"difference(s); the #303 allowlist reserves these fields for runtime settings): "
+            f"{'; '.join(ignored_diffs)}"
         )
 
 
@@ -1507,6 +1528,8 @@ def apply_args_to_config(args: argparse.Namespace) -> None:
         config.inference.cadence_expected_obs = args.cadence_expected_obs
     if hasattr(args, "coarse_channel_width") and args.coarse_channel_width is not None:
         config.inference.coarse_channel_width = args.coarse_channel_width
+    if getattr(args, "coarse_channel_bandwidth_mhz", None) is not None:
+        config.inference.coarse_channel_bandwidth_mhz = args.coarse_channel_bandwidth_mhz
     if (
         hasattr(args, "coarse_channel_log_interval")
         and args.coarse_channel_log_interval is not None
@@ -2595,6 +2618,21 @@ def collect_validation_errors(
         coarse_channel_width = _resolve(
             args, "coarse_channel_width", config.inference.coarse_channel_width
         )
+        bandwidth_mhz = _resolve(
+            args, "coarse_channel_bandwidth_mhz", config.inference.coarse_channel_bandwidth_mhz
+        )
+        if bandwidth_mhz is None or not isfinite(bandwidth_mhz) or bandwidth_mhz <= 0:
+            errors.append(
+                ValidationError(
+                    field="inference.coarse_channel_bandwidth_mhz",
+                    current=bandwidth_mhz,
+                    message=(
+                        f"--coarse-channel-bandwidth-mhz must be positive and finite, "
+                        f"got {bandwidth_mhz}"
+                    ),
+                    fix_kind="format",
+                )
+            )
         coarse_channel_log_interval = _resolve(
             args, "coarse_channel_log_interval", config.inference.coarse_channel_log_interval
         )

@@ -11,8 +11,10 @@ import json
 import logging
 import os
 import sqlite3
+import sys
 import types
 from contextlib import nullcontext
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -22,14 +24,77 @@ from aetherscan.benchmark import stage_timer
 from aetherscan.config import get_config
 from aetherscan.db import get_db
 from aetherscan.main import NonRetryableInferenceError, _run_streaming_csv_inference
-from aetherscan.preprocessing import CadenceGroup, CadenceResult, DataPreprocessor, PendingCadence
+from aetherscan.preprocessing import (
+    CadenceGroup,
+    CadenceResult,
+    DataPreprocessor,
+    PendingCadence,
+    resolve_cadence_geometry,
+)
 from aetherscan.run_state import (
     STAGE_RF_PLOTS,
     STAGE_RF_TRAIN,
     STAGE_VAE_PLOTS,
     TrainingRunState,
+    inference_config_fingerprint,
     load_run_state,
 )
+
+
+@pytest.mark.parametrize(("cli_width", "resolved_width"), [(None, 1033216), (516608, 516608)])
+def test_main_config_path_only_cli_width_overrides(
+    tmp_path, monkeypatch, cli_width, resolved_width
+):
+    snapshot = tmp_path / "released.json"
+    snapshot.write_text(json.dumps({"inference": {"coarse_channel_width": 1048576}}))
+    encoder, forest = tmp_path / "encoder.keras", tmp_path / "forest.joblib"
+    encoder.touch()
+    forest.touch()
+    argv = [
+        "aetherscan",
+        "inference",
+        "--config-path",
+        str(snapshot),
+        "--encoder-path",
+        str(encoder),
+        "--rf-path",
+        str(forest),
+    ]
+    test_file, catalog = tmp_path / "placeholder.npy", tmp_path / "catalog.csv"
+    test_file.touch()
+    catalog.touch()
+    argv.extend(["--test-files", str(test_file), "--inference-files", str(catalog)])
+    if cli_width is not None:
+        argv.extend(["--coarse-channel-width", str(cli_width)])
+    monkeypatch.setattr(sys, "argv", argv)
+    for startup in (
+        "load_dotenv",
+        "init_logger",
+        "init_manager",
+        "register_logger",
+        "init_db",
+        "init_monitor",
+        "launch_dashboard",
+        "enforce_tag_guards",
+    ):
+        monkeypatch.setattr(main, startup, lambda *args, **kwargs: None)
+
+    def check_geometry():
+        config = get_config()
+        assert config.inference.coarse_channel_width == cli_width
+        nchans = 64 * 1033216
+        header = {"fch1": 2251.46, "foff": -2.835503418452676e-6, "nchans": nchans}
+        observations = [(f"obs{i}.h5", header, (16, 1, nchans)) for i in range(6)]
+        geometry = resolve_cadence_geometry(
+            observations,
+            time_bins=config.data.time_bins,
+            bandwidth_mhz=config.inference.coarse_channel_bandwidth_mhz,
+            width_override=config.inference.coarse_channel_width,
+        )
+        assert geometry.coarse_channel_width == resolved_width
+
+    monkeypatch.setattr(main, "inference_command", check_geometry)
+    main.main()
 
 
 def _pipeline_with(stages_failed):
@@ -590,10 +655,16 @@ class TestStreamingResumeStateMachine:
         )
         attempts = []
 
-        def fail_cadence(group, npy_path):
+        def fail_cadence(group, npy_path, h5_file_stats=None):
             attempts.append(npy_path)
             raise error_type("database failed while recording stamps")
 
+        # The stub cadence's observations do not exist; their pre-read statistics are not
+        # what this test is about.
+        monkeypatch.setattr(
+            "aetherscan.preprocessing._observation_file_stats",
+            lambda paths: [{"size": 1, "mtime": 0.0} for _ in paths],
+        )
         monkeypatch.setattr(preprocessor, "_process_cadence", fail_cadence, raising=False)
         monkeypatch.setattr(main, "setup_gpu_strategy", object)
         monkeypatch.setattr(main, "DataPreprocessor", lambda: preprocessor)
@@ -702,6 +773,67 @@ class TestStreamingResumeStateMachine:
         stale = [r for r in everything if r["superseded"] == 1]
         assert len(stale) == 1
         assert stale[0]["confidence"] == 0.999
+
+    @pytest.mark.parametrize(
+        ("status", "change", "retry"),
+        [
+            ("skipped_grid_mismatch", None, False),
+            ("skipped_short_observation", None, False),
+            ("skipped_unresolved_channelisation", None, False),
+            ("skipped_invalid_observation", None, False),
+            ("skipped_grid_mismatch", "fingerprint", True),
+            ("skipped_preprocessing_error", None, True),
+            ("skipped_short_observation", "size", True),
+            ("skipped_short_observation", "mtime", True),
+            ("skipped_short_observation", "missing_file", True),
+            ("skipped_short_observation", "no_provenance", True),
+        ],
+    )
+    def test_resume_respects_preprocessing_skip_reason_and_files(
+        self, stubbed_streaming, tmp_path, caplog, status, change, retry
+    ):
+        db, make_preprocessor = stubbed_streaming
+        preprocessor = make_preprocessor()
+        unit = preprocessor.units[0]
+        paths = [str(tmp_path / f"observation_{i}.h5") for i in range(6)]
+        for path in paths:
+            Path(path).write_bytes(b"observation")
+        unit.group.h5_paths = paths
+        provenance = {
+            "h5_paths": paths,
+            "h5_file_stats": [
+                {"size": stat.st_size, "mtime": stat.st_mtime} for stat in map(os.stat, paths)
+            ],
+        }
+        changed_path = Path(paths[-1])
+        before = changed_path.stat()
+        if change == "size":
+            changed_path.write_bytes(b"observation data")
+            os.utime(changed_path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        elif change == "mtime":
+            os.utime(changed_path, (before.st_atime, before.st_mtime + 10))
+        elif change == "missing_file":
+            changed_path.unlink()
+        config = get_config()
+        fingerprint = inference_config_fingerprint(config.to_dict())
+        db.write_inference_cadence(
+            npy_path=unit.npy_path,
+            status=status,
+            tag=config.checkpoint.save_tag,
+            config_fingerprint="older" if change == "fingerprint" else fingerprint,
+            confidence_summary=None if change == "no_provenance" else provenance,
+        )
+
+        with caplog.at_level(logging.INFO, logger="aetherscan.main"):
+            totals = _run_streaming_csv_inference(preprocessor, strategy=None)
+
+        assert sorted(preprocessor.processed_keys) == (
+            [("A", "1"), ("B", "2")] if retry else [("B", "2")]
+        )
+        assert totals["n_cadences"] == (2 if retry else 1)
+        assert totals["n_skipped"] == 0
+        assert totals["n_resumed_refusals"] == (0 if retry else 1)
+        assert f"{0 if retry else 1} resumed refusals" in caplog.text
 
     def test_preprocessing_artifact_resume_skips_reprocessing(self, stubbed_streaming, tmp_path):
         """A cadence with a stamp .npy on disk resumes off it: the real

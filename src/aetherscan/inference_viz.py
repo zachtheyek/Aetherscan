@@ -34,7 +34,6 @@ from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-import h5py
 import numpy as np
 from matplotlib import colormaps
 from matplotlib.figure import Figure
@@ -425,8 +424,8 @@ class CadenceVizSummary:
     # {raw_counts, merged_counts, freq_lo, freq_hi, raw_freq_min, raw_freq_max} — fine
     # per-cadence histograms rebinned onto the figure's global axis at render time
     hit_hist: dict | None = None
-    h5_path: str | None = None
-    nchans: int = 0
+    h5_paths: list[str] = field(default_factory=list)
+    geometry: dict | None = None
     bandpass_envelopes: list | None = None
     # Per-cadence top-K stamp representatives: (statistic, snippet_idx, freq, freq_range)
     gallery_reps: list = field(default_factory=list)
@@ -521,10 +520,8 @@ def _reduce_metadata(
         summary.ed_hist_edges = np.asarray(ed_hist["bin_edges"], dtype=np.float64)
         summary.ed_hist_counts = np.asarray(ed_hist["counts_per_on_file"], dtype=np.int64)
     summary.hit_hist = _reduce_hit_hist(metadata)
-    h5_paths = metadata.get("h5_paths") or []
-    if h5_paths:
-        summary.h5_path = h5_paths[0]
-        summary.nchans = int((metadata.get("header") or {}).get("nchans", 0) or 0)
+    summary.h5_paths = metadata.get("h5_paths") or []
+    summary.geometry = metadata.get("geometry")
     summary.bandpass_envelopes = metadata.get("bandpass_envelopes") or None
     summary.gallery_reps = _cadence_top_stamps(metadata, gallery_top_k)
     return summary
@@ -802,56 +799,59 @@ def plot_bandpass_flattening(
     # single source of truth for how a channel is read/despiked/flattened, and duplicating
     # that here would let the figure drift from what detection actually does.
     from aetherscan.preprocessing import (  # noqa: PLC0415
+        CadenceSkipError,
         _decimate_for_plot,
         _fit_channel_bandpass,
         _pfb_flatten_bandpass,
+        read_observation_geometry,
+        resolve_cadence_geometry,
     )
 
     config = get_config()
     tag = config.checkpoint.save_tag
-    width = config.inference.coarse_channel_width
 
     for record in records:
         summary = summaries.get(record.npy_path)
         if summary is not None and summary.bandpass_envelopes:
-            return _plot_bandpass_from_envelopes(summary.bandpass_envelopes, summary.h5_path, tag)
+            h5_path = summary.h5_paths[0] if summary.h5_paths else None
+            return _plot_bandpass_from_envelopes(summary.bandpass_envelopes, h5_path, tag)
 
-    h5_path = None
-    n_chans = 0
     for record in records:
         summary = summaries.get(record.npy_path)
-        if summary is not None and summary.h5_path and os.path.exists(summary.h5_path):
-            h5_path = summary.h5_path
-            n_chans = summary.nchans
-            break
-    if h5_path is None:
-        logger.info("Viz: no readable ON-source .h5 available; skipping bandpass_flattening")
+        if summary is None or not summary.h5_paths:
+            continue
+        h5_path = summary.h5_paths[0]
+        if not os.path.exists(h5_path):
+            continue
+        if summary.geometry:
+            width = summary.geometry["coarse_channel_width"]
+            n_coarse_total = summary.geometry["n_coarse_channels"]
+        else:
+            try:
+                geometry = resolve_cadence_geometry(
+                    [read_observation_geometry(path) for path in summary.h5_paths],
+                    time_bins=config.data.time_bins,
+                    bandwidth_mhz=config.inference.coarse_channel_bandwidth_mhz,
+                    width_override=config.inference.coarse_channel_width,
+                )
+            except (OSError, CadenceSkipError) as exc:
+                logger.info(f"Viz: cannot resolve the bandpass geometry for {h5_path}: {exc}")
+                continue
+            width = geometry.coarse_channel_width
+            n_coarse_total = geometry.n_coarse_channels
+        break
+    else:
+        logger.info("Viz: no readable cadence geometry; skipping bandpass_flattening")
         return None
 
-    if n_chans <= 0:
-        # Header lacks nchans: fall back to the data width, mirroring preprocessing's
-        # int(header.get("nchans", data_shape[-1])) — detection processed such a cadence
-        # fine, so the figure must not silently lose it. Shape access reads h5 metadata
-        # only (no decompression), so plain h5py suffices.
-        with h5py.File(h5_path, "r") as hf:
-            n_chans = int(hf["data"].shape[-1])
-
-    n_coarse_total = n_chans // width
-    if n_coarse_total == 0:
-        logger.info(
-            f"Viz: file width ({n_chans} fine channels) is narrower than one coarse channel "
-            f"({width}); skipping bandpass_flattening"
-        )
-        return None
-
-    bandpass_flatten = preprocessor._get_bandpass_flattener(n_coarse_total)
+    bandpass_flatten = preprocessor._get_bandpass_flattener(n_coarse_total, width)
     pfb_active = bandpass_flatten.func is _pfb_flatten_bandpass
     sampled = preprocessor._sample_channel_indices(n_coarse_total)
 
     fig = Figure(figsize=(14, 3.2 * len(sampled)))
     axes = fig.subplots(len(sampled), 2, squeeze=False)
     for row, ch in enumerate(sampled):
-        channel = preprocessor._read_despiked_channel(h5_path, ch)
+        channel = preprocessor._read_despiked_channel(h5_path, ch, width)
         raw = channel.mean(axis=0)
         flat = np.asarray(bandpass_flatten(channel)).mean(axis=0)
         if pfb_active:

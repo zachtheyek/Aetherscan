@@ -851,9 +851,11 @@ class TestProcessCadenceEndToEnd:
         assert third is not None and third.freshly_extracted is False
 
     @pytest.mark.parametrize("missing_attr", ["foff", "fch1"])
-    def test_missing_header_attr_raises_keyerror(self, tmp_path, initialized_runtime, missing_attr):
+    def test_missing_header_attr_raises_valueerror(
+        self, tmp_path, initialized_runtime, missing_attr
+    ):
         """A cadence whose primary ON-source .h5 lacks a required header attr (fch1/foff)
-        fails loudly: _process_cadence reads them unguarded to derive stamp frequencies."""
+        fails loudly because both values are required to derive stamp frequencies."""
         import h5py  # noqa: PLC0415
 
         from aetherscan.preprocessing import CadenceGroup  # noqa: PLC0415
@@ -873,7 +875,7 @@ class TestProcessCadenceEndToEnd:
         npy_path = str(tmp_path / "out" / f"cad_no_{missing_attr}.npy")
         os.makedirs(os.path.dirname(npy_path), exist_ok=True)
 
-        with pytest.raises(KeyError, match=missing_attr):
+        with pytest.raises(ValueError, match=missing_attr):
             DataPreprocessor()._process_cadence(group, npy_path)
 
     @staticmethod
@@ -1126,9 +1128,8 @@ class TestBandpassFlattenerSelection:
 
     def test_default_is_pfb(self, initialized_runtime):
         config = get_config()
-        config.inference.coarse_channel_width = 512
         assert config.inference.bandpass_method == "pfb"
-        flattener = DataPreprocessor()._get_bandpass_flattener(num_coarse_channels=4)
+        flattener = DataPreprocessor()._get_bandpass_flattener(4, 512)
         assert flattener.func is _pfb_flatten_bandpass
         response_path = flattener.keywords["response_path"]
         # The sidecar file lives in the unified cache root under data_path (#412) and holds
@@ -1138,28 +1139,24 @@ class TestBandpassFlattenerSelection:
         expected = gen_coarse_channel_response(512, 4, config.inference.pfb_taps_per_channel)
         np.testing.assert_array_equal(np.load(response_path), expected)
 
-    def test_response_file_reused_across_calls(self, initialized_runtime):
-        config = get_config()
-        config.inference.coarse_channel_width = 512
+    def test_response_file_keyed_by_resolved_width(self, initialized_runtime):
         preprocessor = DataPreprocessor()
-        first = preprocessor._get_bandpass_flattener(num_coarse_channels=4)
+        first = preprocessor._get_bandpass_flattener(4, 512)
         mtime = os.path.getmtime(first.keywords["response_path"])
-        second = preprocessor._get_bandpass_flattener(num_coarse_channels=4)
+        second = preprocessor._get_bandpass_flattener(4, 512)
         assert second.keywords["response_path"] == first.keywords["response_path"]
         assert os.path.getmtime(second.keywords["response_path"]) == mtime  # not rewritten
+        other = preprocessor._get_bandpass_flattener(4, 768)
+        assert other.keywords["response_path"] != first.keywords["response_path"]
+        assert np.load(other.keywords["response_path"]).shape == (768,)
 
     def test_corrupt_response_file_is_rewritten(self, initialized_runtime):
         config = get_config()
-        config.inference.coarse_channel_width = 512
         preprocessor = DataPreprocessor()
-        response_path = preprocessor._get_bandpass_flattener(num_coarse_channels=4).keywords[
-            "response_path"
-        ]
+        response_path = preprocessor._get_bandpass_flattener(4, 512).keywords["response_path"]
         with open(response_path, "wb") as f:
             f.write(b"garbage")
-        response_path_2 = preprocessor._get_bandpass_flattener(num_coarse_channels=4).keywords[
-            "response_path"
-        ]
+        response_path_2 = preprocessor._get_bandpass_flattener(4, 512).keywords["response_path"]
         assert response_path_2 == response_path
         expected = gen_coarse_channel_response(512, 4, config.inference.pfb_taps_per_channel)
         np.testing.assert_array_equal(np.load(response_path), expected)
@@ -1167,38 +1164,35 @@ class TestBandpassFlattenerSelection:
     def test_spline_selected_via_config(self, initialized_runtime):
         config = get_config()
         config.inference.bandpass_method = "spline"
-        flattener = DataPreprocessor()._get_bandpass_flattener(num_coarse_channels=4)
+        flattener = DataPreprocessor()._get_bandpass_flattener(4, 512)
         assert flattener.func is _spline_flatten_bandpass
         assert flattener.keywords == {"spl_order": config.inference.spline_order}
 
     def test_pfb_single_coarse_channel_falls_back_to_spline(self, initialized_runtime):
         config = get_config()
         config.inference.bandpass_method = "pfb"
-        flattener = DataPreprocessor()._get_bandpass_flattener(num_coarse_channels=1)
+        flattener = DataPreprocessor()._get_bandpass_flattener(1, 512)
         assert flattener.func is _spline_flatten_bandpass
 
     def test_unknown_method_raises(self, initialized_runtime):
         config = get_config()
         config.inference.bandpass_method = "median"
         with pytest.raises(ValueError, match="bandpass_method"):
-            DataPreprocessor()._get_bandpass_flattener(num_coarse_channels=4)
+            DataPreprocessor()._get_bandpass_flattener(4, 512)
 
     def test_pfb_flattener_is_picklable(self, initialized_runtime):
         # The flattener ships to pool workers inside task tuples
         import pickle  # noqa: PLC0415
 
-        config = get_config()
-        config.inference.coarse_channel_width = 512
-        flattener = DataPreprocessor()._get_bandpass_flattener(num_coarse_channels=4)
+        flattener = DataPreprocessor()._get_bandpass_flattener(4, 512)
         restored = pickle.loads(pickle.dumps(flattener))
         channel = np.full((4, 512), 2.0)
         np.testing.assert_array_equal(restored(channel), flattener(channel))
 
     def test_pfb_flatten_divides_out_response(self, initialized_runtime):
         config = get_config()
-        config.inference.coarse_channel_width = 512
         config.inference.pfb_taps_per_channel = 12
-        flattener = DataPreprocessor()._get_bandpass_flattener(num_coarse_channels=4)
+        flattener = DataPreprocessor()._get_bandpass_flattener(4, 512)
         response = gen_coarse_channel_response(512, 4, 12)
         shaped = np.ones((16, 1)) * response
         np.testing.assert_allclose(flattener(shaped), 1.0, rtol=1e-12)
@@ -1226,7 +1220,6 @@ class TestPfbResidualFlatnessWarning:
     def _configure(self):
         config = get_config()
         config.data.time_bins = 16
-        config.inference.coarse_channel_width = 512
         config.inference.pfb_taps_per_channel = 12
         return config
 
@@ -1239,7 +1232,7 @@ class TestPfbResidualFlatnessWarning:
         self._configure()
         h5_path = self._make_obs(tmp_path, taps=12)
         with caplog.at_level("WARNING", logger="aetherscan.preprocessing"):
-            DataPreprocessor()._warn_on_pfb_response_mismatch(h5_path, n_coarse_total=2)
+            DataPreprocessor()._warn_on_pfb_response_mismatch(h5_path, 2, 512)
         assert self._flatness_warnings(caplog) == []
 
     def test_wrong_taps_recording_warns(self, tmp_path, initialized_runtime, caplog):
@@ -1247,7 +1240,7 @@ class TestPfbResidualFlatnessWarning:
         self._configure()
         h5_path = self._make_obs(tmp_path, taps=4)
         with caplog.at_level("WARNING", logger="aetherscan.preprocessing"):
-            DataPreprocessor()._warn_on_pfb_response_mismatch(h5_path, n_coarse_total=2)
+            DataPreprocessor()._warn_on_pfb_response_mismatch(h5_path, 2, 512)
         assert len(self._flatness_warnings(caplog)) == 1  # once per file, not per channel
 
     def test_flat_recording_warns(self, tmp_path, initialized_runtime, caplog):
@@ -1255,7 +1248,7 @@ class TestPfbResidualFlatnessWarning:
         self._configure()
         h5_path = self._make_obs(tmp_path, taps=None)
         with caplog.at_level("WARNING", logger="aetherscan.preprocessing"):
-            DataPreprocessor()._warn_on_pfb_response_mismatch(h5_path, n_coarse_total=2)
+            DataPreprocessor()._warn_on_pfb_response_mismatch(h5_path, 2, 512)
         assert len(self._flatness_warnings(caplog)) == 1
 
     def test_band_slice_reader_matches_full_read(self, tmp_path, initialized_runtime):
@@ -1266,7 +1259,7 @@ class TestPfbResidualFlatnessWarning:
         response = gen_coarse_channel_response(512, 2, 12)
         preprocessor = DataPreprocessor()
         for ch in (0, 1):
-            channel = preprocessor._read_despiked_channel(h5_path, ch)
+            channel = preprocessor._read_despiked_channel(h5_path, ch, 512)
             reference = edge_mid_power_ratio(equalize_passband(channel, response).mean(axis=0))
             banded = preprocessor._flattened_edge_mid_ratio(h5_path, ch, response)
             assert banded == pytest.approx(reference, rel=1e-4)

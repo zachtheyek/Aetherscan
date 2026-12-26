@@ -113,6 +113,18 @@ subcommand uses it:
 | `HFConfig`           | HuggingFace Hub integration — target repo id, opt-in post-training upload, inference revision pin                                  |
 | `CheckpointConfig`   | Load/save tags, start round, tag-collision-guard override                                                                          |
 
+For energy detection, `inference.coarse_channel_width` defaults to `None` and preprocessing
+resolves the width from each cadence's observation files. Released weights therefore use
+1 033 216 fine channels per coarse channel on the affected 2016 files by default, whether
+the artifact config comes from the Hub or from `--config-path`. Saved model configs can
+contain an integer width, which inference ignores. Use `--coarse-channel-width` for an
+explicit override, or set the value in the runtime config when using the Python API. The
+fallback calculation uses `inference.coarse_channel_bandwidth_mhz` (2.9296875 MHz by
+default). This bandwidth describes the telescope backend that produced the data. Inference
+ignores it in saved model configs. Pass a positive, finite `--coarse-channel-bandwidth-mhz`
+for another backend to resolve the width while retaining per-file agreement checks. See
+[Cadence geometry and time rows](PREPROCESSING.md#cadence-geometry-and-time-rows).
+
 Two important consequences:
 
 1. **Every config field always exists**, regardless of which subcommand the user is
