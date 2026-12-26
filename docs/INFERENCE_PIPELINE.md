@@ -525,6 +525,11 @@ One row per (cadence, stage transition), superseding predecessors
 
 The writer commits the `inferred` transition together with candidate rows and supersedes
 older rows in that same transaction (`Database.commit_inference_cadence`).
+If the caller times out before SQLite starts the commit, the transaction rolls back and
+the pass can record a `failed` row. If SQLite starts committing but the outcome remains
+unknown past the commit deadline, inference exits nonzero, keeps the stamps, and writes no
+`failed` row for that cadence. The next run skips a live, matching `inferred` row or
+reruns the cadence from the kept stamps.
 
 ## Artifacts of an inference run
 

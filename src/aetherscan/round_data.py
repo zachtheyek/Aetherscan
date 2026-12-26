@@ -829,6 +829,8 @@ class RoundDataProducer:
                 # that died without notifying can't strand this wait forever
                 self._condition.wait(timeout=1.0)
 
+        if kind == "db_error":
+            raise payload
         if kind == "error":
             raise RuntimeError(f"Round {round_idx} data generation failed in producer:\n{payload}")
         return payload
@@ -869,9 +871,15 @@ class RoundDataProducer:
         if kind == "stats":
             # Deferred import: keep round_data importable without the setigen stack.
             from aetherscan.data_generation import write_segment_stats  # noqa: PLC0415
+            from aetherscan.db.db import DatabaseWriteError  # noqa: PLC0415
 
-            _, _round_idx, segment = message
-            write_segment_stats(self._db, self._tag, segment)
+            _, round_idx, segment = message
+            try:
+                write_segment_stats(self._db, self._tag, segment)
+            except DatabaseWriteError as error:
+                with self._condition:
+                    self._results[round_idx] = ("db_error", error)
+                    self._condition.notify_all()
         elif kind == "progress":
             _, round_idx, chunk, n_chunks = message
             logger.info(f"Round {round_idx} data generation: chunk {chunk}/{n_chunks} complete")
@@ -890,7 +898,8 @@ class RoundDataProducer:
         elif kind in ("done", "error"):
             _, round_idx, payload = message
             with self._condition:
-                self._results[round_idx] = (kind, payload)
+                if self._results.get(round_idx, (None, None))[0] != "db_error":
+                    self._results[round_idx] = (kind, payload)
                 self._condition.notify_all()
         else:
             logger.warning(f"RoundDataDrainer ignoring unknown message: {kind!r}")

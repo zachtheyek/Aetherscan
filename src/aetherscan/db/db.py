@@ -11,14 +11,14 @@ from __future__ import annotations
 import getpass
 import json
 import logging
+import math
 import os
 import socket
 import sqlite3
 import threading
 import time
-from concurrent.futures import Future
-from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import contextmanager
+from enum import Enum, auto
 from queue import Empty, Full, Queue
 from typing import Any
 
@@ -29,16 +29,78 @@ from aetherscan.manager import register_db
 
 logger = logging.getLogger(__name__)
 
-# Unique sentinel object (i.e. an object with no attributes, no methods beyond those inherited from
-# Python's base object type, and no meaningful equality semantics except identity) for flush
-# requests - writer thread recognizes this as a command to flush immediately rather than data to be
-# written
-_FLUSH_SENTINEL = object()
+_COMMIT_WAIT_MARGIN = 60.0  # seconds beyond SQLite's connection timeout
+_ROW_ERRORS = (
+    sqlite3.IntegrityError,
+    sqlite3.InterfaceError,
+    sqlite3.DataError,
+    sqlite3.ProgrammingError,
+    OverflowError,  # Python int outside the SQLite binding range
+)
 
-# Command sentinel for mark_superseded() requests routed through the writer thread (same
-# identity-based recognition as _FLUSH_SENTINEL, so single-writer semantics are preserved)
-_MARK_SUPERSEDED_SENTINEL = object()
-_COMMIT_INFERENCE_SENTINEL = object()
+
+class DatabaseWriteError(RuntimeError):
+    """The database can no longer accept writes in this process."""
+
+
+class DatabaseCommitOutcomeUnknownError(DatabaseWriteError):
+    """SQLite did not return from commit before the acknowledgement deadline."""
+
+
+class _WriteAbandonedError(Exception):
+    """The caller abandoned this transaction before it could commit."""
+
+
+class _WriteState(Enum):
+    PENDING = auto()
+    COMMITTING = auto()
+    DONE = auto()
+    ABANDONED = auto()
+
+
+class _WriteRequest:
+    def __init__(self, operation: str, payload: tuple, row_count: int):
+        self.operation = operation
+        self.payload = payload
+        self.row_count = row_count
+        self.condition = threading.Condition()
+        self.state = _WriteState.PENDING
+        self.commit_started = 0.0
+        self.success = False
+
+    def begin_commit(self) -> None:
+        with self.condition:
+            if self.state is _WriteState.ABANDONED:
+                raise _WriteAbandonedError
+            self.commit_started = time.monotonic()
+            self.state = _WriteState.COMMITTING
+            self.condition.notify_all()
+
+    def finish(self, success: bool) -> None:
+        with self.condition:
+            if self.state is not _WriteState.ABANDONED:
+                self.success = success
+                self.state = _WriteState.DONE
+                self.condition.notify_all()
+
+    def wait(self, timeout: float, commit_wait: float) -> bool:
+        deadline = time.monotonic() + timeout
+        with self.condition:
+            while self.state is not _WriteState.DONE:
+                committing = self.state is _WriteState.COMMITTING
+                end = self.commit_started + commit_wait if committing else deadline
+                remaining = end - time.monotonic()
+                if remaining <= 0:
+                    if committing:
+                        raise DatabaseCommitOutcomeUnknownError(
+                            f"Database {self.operation} commit outcome is unknown"
+                        )
+                    self.state = _WriteState.ABANDONED
+                    logger.error(f"Database {self.operation} timed out after {timeout} seconds")
+                    return False
+                self.condition.wait(remaining)
+            return self.success
+
 
 # Current schema version, stored in SQLite's PRAGMA user_version (0 on any pre-versioning db).
 # Bump this and extend _migrate_schema() with an `if version < N:` block for future changes.
@@ -238,6 +300,8 @@ class Database:
         self.write_interval = self.config.db.write_interval
         self.write_buffer_max_size = self.config.db.write_buffer_max_size
         self.write_retry_delay = self.config.db.write_retry_delay
+        self.write_retry_timeout = self.config.db.write_retry_timeout
+        self.write_retry_max_rows = self.config.db.write_retry_max_rows
         self.flush_timeout = self.config.db.flush_timeout
         self.bulk_chunk_rows = self.config.db.bulk_chunk_rows
         self.stop_drain_timeout = self.config.db.stop_drain_timeout
@@ -252,11 +316,18 @@ class Database:
         self.bulk_queue = Queue(maxsize=self.config.db.bulk_queue_max_items)
         # Pending bulk rows per round_number (None keyed as -1), so plot code can verify that
         # every injection row for rounds <= N is committed before rendering round N's figures
-        self._bulk_pending_lock = threading.Lock()
+        self._write_lock = threading.Condition()
+        self._pending_rows = 0
+        self._retry_error: Exception | None = None
+        self._retry_deadline = 0.0
+        self._write_failure: DatabaseWriteError | None = None
+        self._unreported_row_loss = False
+        self._drain_deadline = 0.0
+        self._system_resource_rejects = 0
+        self._next_resource_reject_log = 0.0
         self._bulk_pending_by_round: dict[int, int] = {}
         self.buffer: list[tuple[str, tuple]] = []
         self._buffered_bulk_counts: dict[int, int] = {}
-        self._background_write_failed = False
         self.writer_thread = None
         self.stop_event = threading.Event()  # Thread-safe flag for stopping
         self.drain_event = threading.Event()  # Graceful-shutdown flag: drain both lanes first
@@ -717,7 +788,15 @@ class Database:
     @contextmanager
     def _get_connection(self):
         """Context manager for database connections with proper cleanup"""
-        conn = sqlite3.connect(self.db_path, timeout=self.get_connection_timeout)
+        timeout = self.get_connection_timeout
+        if threading.current_thread() is self.writer_thread:
+            with self._write_lock:
+                now = time.monotonic()
+                if self._retry_error is not None:
+                    timeout = min(timeout, max(0.0, self._retry_deadline - now))
+                if self.drain_event.is_set():
+                    timeout = min(timeout, max(0.0, self._drain_deadline - now))
+        conn = sqlite3.connect(self.db_path, timeout=timeout)
         try:
             # Under WAL, synchronous=NORMAL only skips the per-commit WAL fsync (the WAL is
             # still synced at checkpoints) — a crash can lose the most recent commits but
@@ -741,122 +820,151 @@ class Database:
         if self.writer_thread is not None and self.writer_thread.is_alive():
             return
 
+        with self._write_lock:
+            if self._write_failure is not None:
+                return
         self.stop_event.clear()
         self.drain_event.clear()
-        # NOTE: should db be daemon or non-daemon thread?
-        self.writer_thread = threading.Thread(target=self._writer_loop, daemon=False)
+        # A stuck SQLite COMMIT must not prevent the process exiting after an unknown outcome.
+        # Normal shutdown explicitly drains via the resource manager.
+        self.writer_thread = threading.Thread(target=self._writer_loop, daemon=True)
         self.writer_thread.start()
         logger.info("Database writer thread started")
 
-    def _pending_row_counts(self) -> tuple[int, int]:
-        """Approximate (foreground items, bulk rows) still queued — for drain progress logs."""
-        with self._bulk_pending_lock:
-            bulk_rows = sum(self._bulk_pending_by_round.values())
-        return self.write_queue.qsize(), bulk_rows
-
     def stop(self):
-        """
-        Drain both write lanes to disk, then stop the background writer thread.
-
-        The writer first empties the foreground and bulk queues (with progress heartbeats —
-        the backlog can be large), bounded by stop_drain_timeout; only then does it exit. If
-        the drain cap is hit, the writer is force-stopped and the exact number of dropped
-        rows is logged at ERROR — never silently (#277: the old stop() discarded everything
-        still queued, losing the most recent rows first).
-        """
-        if self.writer_thread is None:
+        """Retry pending writes until committed, terminal failure, or the drain deadline."""
+        if self.writer_thread is None or not self.writer_thread.is_alive():
             return
 
-        fg_items, bulk_rows = self._pending_row_counts()
-        logger.info(
-            f"Stopping database writer thread (draining backlog: ~{fg_items} foreground "
-            f"item(s), ~{bulk_rows} bulk row(s))..."
-        )
-        self.drain_event.set()  # Ask the writer to drain both lanes, then exit
-
-        deadline = time.time() + self.stop_drain_timeout
-        while self.writer_thread.is_alive() and time.time() < deadline:
-            self.writer_thread.join(timeout=5.0)
+        with self._write_lock:
+            self._drain_deadline = time.monotonic() + self.stop_drain_timeout
+            self.drain_event.set()
+            self._write_lock.notify_all()
+        while self.writer_thread.is_alive():
+            with self._write_lock:
+                if isinstance(self._write_failure, DatabaseCommitOutcomeUnknownError):
+                    return
+            remaining = self._drain_deadline - time.monotonic()
+            if remaining <= 0:
+                with self._write_lock:
+                    self._fail_writes_locked("shutdown drain deadline expired")
+                self.stop_event.set()
+                self.writer_thread.join(timeout=self.stop_writer_timeout)
+                if self.writer_thread.is_alive():
+                    logger.error("Database writer still inside SQLite after shutdown deadline")
+                return
+            self.writer_thread.join(timeout=min(remaining, 5.0))
             if self.writer_thread.is_alive():
-                fg_items, bulk_rows = self._pending_row_counts()
-                logger.info(
-                    f"Draining DB backlog before shutdown: ~{fg_items} foreground item(s), "
-                    f"~{bulk_rows} bulk row(s) remaining"
+                with self._write_lock:
+                    logger.info(f"Draining database backlog: {self._pending_rows} pending row(s)")
+
+    def _fail_writes_locked(self, reason: str, failure: DatabaseWriteError | None = None) -> None:
+        if self._write_failure is None:
+            detail = f"{reason}: {self._retry_error}" if self._retry_error is not None else reason
+            self._write_failure = failure if failure is not None else DatabaseWriteError(detail)
+            self._write_lock.notify_all()
+
+    def _check_retry_limit_locked(self, extra_rows: int = 0) -> None:
+        if self._retry_error is not None:
+            if self._pending_rows + extra_rows > self.write_retry_max_rows:
+                self._fail_writes_locked(
+                    f"write retry row limit ({self.write_retry_max_rows}) exceeded"
+                )
+            elif time.monotonic() >= self._retry_deadline:
+                self._fail_writes_locked(
+                    f"write retry time limit ({self.write_retry_timeout}s) expired"
                 )
 
-        if self.writer_thread.is_alive():
-            # Drain cap hit — force the writer out and account for every dropped row
-            self.stop_event.set()
-            self.writer_thread.join(timeout=self.stop_writer_timeout)
-            fg_items, bulk_rows = self._pending_row_counts()
+    def _check_writable_locked(self, extra_rows: int = 0) -> None:
+        self._check_retry_limit_locked(extra_rows)
+        if (
+            self.drain_event.is_set()
+            and not self.stop_event.is_set()
+            and time.monotonic() >= self._drain_deadline
+        ):
+            self._fail_writes_locked("shutdown drain deadline expired")
+        if self._write_failure is not None:
+            raise type(self._write_failure)(str(self._write_failure))
+
+    def raise_if_failed(self) -> None:
+        """Fail a critical pipeline transition once the writer has entered its failed state."""
+        with self._write_lock:
+            self._check_writable_locked()
+
+    def _enqueue_row(self, row: tuple[str, tuple]) -> None:
+        with self._write_lock:
+            self._check_writable_locked(1)
+            self._pending_rows += 1
+            self.write_queue.put_nowait(row)
+
+    def _record_write_error(self, error: Exception) -> None:
+        with self._write_lock:
+            if self._retry_error is None:
+                self._retry_deadline = time.monotonic() + self.write_retry_timeout
+                logger.error(f"Database write failed, retrying pending rows: {error}")
+            self._retry_error = error
+            self._check_retry_limit_locked()
+
+    def _discard_pending_writes(self) -> None:
+        with self._write_lock:
             logger.error(
-                f"Database writer did not drain within {self.stop_drain_timeout}s; "
-                f"dropping ~{fg_items} foreground item(s) and ~{bulk_rows} bulk row(s) "
-                "still queued"
+                f"Database writer failed, dropping {self._pending_rows} pending row(s): "
+                f"{self._write_failure}"
             )
-            if self.writer_thread.is_alive():
-                logger.warning("Database writer thread did not stop cleanly")
-        else:
-            self.stop_event.set()  # Writer already exited; keep post-stop flush()/writes short-circuiting
-            fg_items, bulk_rows = self._pending_row_counts()
-            if self.buffer or fg_items or bulk_rows:
-                logger.error(
-                    f"Database writer stopped with uncommitted writes: {len(self.buffer)} "
-                    f"buffered rows, {fg_items} queued foreground items, {bulk_rows} pending bulk rows"
-                )
-            else:
-                logger.info("Database writer thread stopped (backlog drained)")
+            while not self.write_queue.empty():
+                item = self.write_queue.get_nowait()
+                if isinstance(item, _WriteRequest):
+                    item.finish(False)
+            while not self.bulk_queue.empty():
+                self.bulk_queue.get_nowait()
+            self.buffer.clear()
+            self._buffered_bulk_counts = {}
+            self._bulk_pending_by_round.clear()
+            self._pending_rows = 0
 
     def flush(self, timeout: float | None = None) -> bool:
-        """
-        Block until queued FOREGROUND writes are drained to the database.
-
-        Returns False on write failure, timeout, or shutdown. A None timeout falls back
-        to the configured flush_timeout. Call before any read that needs to observe writes still
-        sitting in the queue.
-
-        The bulk injection-stat lane is deliberately NOT covered (#277): a flush must never
-        queue behind a round's worth of bulk rows. Readers of injection_stats should gate on
-        injection_backlog_rows() instead.
-        """
+        """Acknowledge foreground writes published before this request."""
         if self.writer_thread is None or not self.writer_thread.is_alive():
             return self._inactive_writer_is_clean("flush")
 
-        return self._submit_write_command(_FLUSH_SENTINEL, "flush", (), timeout)
+        return self._submit_write_command("flush", (), timeout)
 
     def _inactive_writer_is_clean(self, operation: str) -> bool:
-        if self.buffer or self._background_write_failed or not self.write_queue.empty():
-            logger.error(f"Database {operation} failed: writer stopped with unacknowledged writes")
-            return False
-        return True
+        with self._write_lock:
+            if self._write_failure is not None:
+                return False
+            if self._pending_rows:
+                logger.error(
+                    f"Database {operation} failed: writer stopped with unacknowledged writes"
+                )
+                return False
+            if self._unreported_row_loss:
+                self._unreported_row_loss = False
+                return False
+            return True
 
     def _submit_write_command(
-        self, command: object, operation: str, payload: tuple, timeout: float | None
+        self, operation: str, payload: tuple, timeout: float | None, row_count: int = 0
     ) -> bool:
-        if self.stop_event.is_set():
-            logger.error(f"Database {operation} called during shutdown")
-            return False
-
         if timeout is None:
             timeout = self.flush_timeout
-        completion: Future[bool] = Future()
-        self.write_queue.put((command, operation, payload, completion))
-
-        deadline = time.monotonic() + timeout
-        while not self.stop_event.is_set():
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                completion.cancel()
-                logger.error(f"Database {operation} timed out after {timeout} seconds")
+        request = _WriteRequest(operation, payload, row_count)
+        with self._write_lock:
+            self._check_retry_limit_locked(row_count)
+            if self._write_failure is not None:
                 return False
-            try:
-                return completion.result(timeout=min(0.1, remaining))
-            except FutureTimeoutError:
-                continue
+            if self.stop_event.is_set() or self.drain_event.is_set():
+                logger.error(f"Database {operation} called during shutdown")
+                return False
+            self._pending_rows += row_count
+            self.write_queue.put_nowait(request)
 
-        completion.cancel()
-        logger.error(f"Shutdown initiated during database {operation}")
-        return False
+        try:
+            return request.wait(timeout, self.get_connection_timeout + _COMMIT_WAIT_MARGIN)
+        except DatabaseCommitOutcomeUnknownError as error:
+            with self._write_lock:
+                self._fail_writes_locked(str(error), error)
+            raise
 
     # Tables that support supersede marking, mapped to the optional filters each accepts
     # (round_ge needs a round_number column; npy_path exists on inference_results and
@@ -921,9 +1029,7 @@ class Database:
                 return False
             return True
 
-        return self._submit_write_command(
-            _MARK_SUPERSEDED_SENTINEL, "mark_superseded", payload, timeout
-        )
+        return self._submit_write_command("mark_superseded", payload, timeout)
 
     def commit_inference_cadence(
         self,
@@ -935,21 +1041,26 @@ class Database:
     ) -> bool:
         """Atomically replace a cadence's results and manifest with the staged rows."""
         if self.writer_thread is None or not self.writer_thread.is_alive():
-            logger.error("Cannot commit inference cadence without a database writer")
+            with self._write_lock:
+                if self._write_failure is None:
+                    logger.error("Cannot commit inference cadence without a database writer")
             return False
         return self._submit_write_command(
-            _COMMIT_INFERENCE_SENTINEL,
-            "commit_inference_cadence",
-            (rows.copy(), (tag, npy_path)),
-            timeout,
+            "commit_inference_cadence", (rows.copy(), (tag, npy_path)), timeout, len(rows)
         )
 
     def _commit_superseded(
-        self, table: str, tag: str, round_ge: int | None, npy_path: str | None
+        self,
+        table: str,
+        tag: str,
+        round_ge: int | None,
+        npy_path: str | None,
+        *,
+        request: _WriteRequest | None = None,
     ) -> None:
         with self._get_connection() as conn:
             count = self._execute_mark_superseded(conn, table, tag, round_ge, npy_path)
-            conn.commit()
+            self._commit(conn, request)
         logger.info(
             f"Marked {count} row(s) superseded in {table} "
             f"(tag={tag}, round_ge={round_ge}, npy_path={npy_path})"
@@ -972,64 +1083,87 @@ class Database:
 
         return conn.cursor().execute(query, params).rowcount
 
-    def _process_write_command(self, command, operation, payload, completion) -> None:
-        if not completion.set_running_or_notify_cancel():
-            return
+    def _commit(self, conn, request: _WriteRequest | None) -> None:
+        with self._write_lock:
+            self._check_writable_locked()
+            if request is not None:
+                request.begin_commit()
+        conn.commit()
 
+    def _process_write_command(self, request: _WriteRequest) -> None:
         success = False
         try:
-            previous_failure = self._background_write_failed
-            self._background_write_failed = False
-            self._flush_pending()
-            if previous_failure:
-                logger.error(f"Database {operation} failed after a background write error")
+            with request.condition:
+                if request.state is _WriteState.ABANDONED:
+                    return
+            self.raise_if_failed()
+
+            is_flush = request.operation == "flush"
+            self._flush_pending(request if is_flush else None)
+            if self._unreported_row_loss:
+                self._unreported_row_loss = False
                 return
-            if command is _MARK_SUPERSEDED_SENTINEL:
-                self._commit_superseded(*payload)
-            elif command is _COMMIT_INFERENCE_SENTINEL:
-                rows, cadence = payload
-                self._flush_buffer(rows, supersede_cadence=cadence)
+
+            if request.operation == "mark_superseded":
+                self._commit_superseded(*request.payload, request=request)
+            elif request.operation == "commit_inference_cadence":
+                rows, cadence = request.payload
+                self._flush_buffer(rows, supersede_cadence=cadence, request=request)
+            if not is_flush:
+                with self._write_lock:
+                    self._retry_error = None
             success = True
-        except Exception:
-            logger.exception(f"Database {operation} failed")
+        except (_WriteAbandonedError, DatabaseWriteError):
+            pass
+        except Exception as error:
+            if self.buffer or not isinstance(error, _ROW_ERRORS):
+                self._record_write_error(error)
+            logger.error(f"Database {request.operation} failed: {error}")
         finally:
-            completion.set_result(success)
+            with self._write_lock:
+                self._pending_rows -= request.row_count
+            request.finish(success)
 
-    def _settle_bulk_rows(self, round_counts: dict[int, int]) -> None:
-        with self._bulk_pending_lock:
-            for round_key, count in round_counts.items():
-                remaining = self._bulk_pending_by_round.get(round_key, 0) - count
-                if remaining > 0:
-                    self._bulk_pending_by_round[round_key] = remaining
-                else:
-                    self._bulk_pending_by_round.pop(round_key, None)
+    def _settle_bulk_rows_locked(self, round_counts: dict[int, int]) -> None:
+        for round_key, count in round_counts.items():
+            remaining = self._bulk_pending_by_round.get(round_key, 0) - count
+            if remaining > 0:
+                self._bulk_pending_by_round[round_key] = remaining
+            else:
+                self._bulk_pending_by_round.pop(round_key, None)
 
-    def _flush_pending(self) -> None:
+    def _flush_pending(self, request: _WriteRequest | None = None) -> None:
         if not self.buffer:
             return
-        self._flush_buffer()
-        self.buffer.clear()
-        if self._buffered_bulk_counts:
-            self._settle_bulk_rows(self._buffered_bulk_counts)
+        rejected = (
+            self._flush_buffer(request=request) if request is not None else self._flush_buffer()
+        )
+        with self._write_lock:
+            self._pending_rows -= len(self.buffer)
+            self.buffer.clear()
+            self._settle_bulk_rows_locked(self._buffered_bulk_counts)
             self._buffered_bulk_counts = {}
+            self._retry_error = None
+            self._unreported_row_loss |= bool(rejected)
 
-    def _flush_automatically(self) -> bool:
+    def _flush_automatically(self) -> None:
         try:
             self._flush_pending()
-        except Exception:
-            self._background_write_failed = True
-            logger.exception(f"Database write failed; retaining {len(self.buffer)} buffered rows")
-            return False
-        return True
+        except DatabaseWriteError:
+            pass
+        except Exception as error:
+            self._record_write_error(error)
 
     def _consume_bulk_item(self) -> bool:
         """Buffer one bulk chunk for the next transaction, alongside foreground rows."""
         if self._buffered_bulk_counts:
             return False
-        try:
-            table, rows, round_counts = self.bulk_queue.get_nowait()
-        except Empty:
-            return False
+        with self._write_lock:
+            try:
+                table, rows, round_counts = self.bulk_queue.get_nowait()
+            except Empty:
+                return False
+            self._write_lock.notify_all()
         self.buffer.extend((table, values) for values in rows)
         self._buffered_bulk_counts = round_counts
         return True
@@ -1039,59 +1173,96 @@ class Database:
         last_write_time = time.monotonic()
 
         while not self.stop_event.is_set():
+            now = time.monotonic()
             draining = self.drain_event.is_set()
-            interval = self.write_interval
-            if self._background_write_failed:
-                interval = max(interval, self.write_retry_delay)
-            deadline = last_write_time + interval
-            timeout = max(0.1, min(1.0, deadline - time.monotonic()))
-            if not self.bulk_queue.empty() and not self._buffered_bulk_counts:
+            with self._write_lock:
+                self._check_retry_limit_locked()
+                if self._write_failure is not None:
+                    break
+                if draining and now >= self._drain_deadline:
+                    self._fail_writes_locked("shutdown drain deadline expired")
+                    break
+                retrying = self._retry_error is not None
+                interval = self.write_retry_delay if retrying else self.write_interval
+                deadline = last_write_time + interval
+                if retrying:
+                    deadline = min(deadline, self._retry_deadline)
+            timeout = max(0.01, min(0.1, deadline - now))
+            if not retrying and not self.bulk_queue.empty():
                 timeout = 0.01
             try:
                 item = self.write_queue.get(timeout=0 if draining else timeout)
             except Empty:
-                if draining:
-                    if not self._flush_automatically() or not self._consume_bulk_item():
-                        # A producer may have queued data while the final commit ran.
-                        if not self.buffer and not self.write_queue.empty():
-                            continue
-                        break
-                elif not self._consume_bulk_item() and time.monotonic() < deadline:
+                if draining and not self.buffer and self.bulk_queue.empty():
+                    break
+                if retrying and now < deadline:
+                    self.stop_event.wait(
+                        min(timeout, max(0.0, self._drain_deadline - now)) if draining else timeout
+                    )
+                    continue
+                consumed_bulk = self._consume_bulk_item()
+                if not draining and not consumed_bulk and time.monotonic() < deadline:
                     continue
             else:
-                if item[0] in (
-                    _FLUSH_SENTINEL,
-                    _MARK_SUPERSEDED_SENTINEL,
-                    _COMMIT_INFERENCE_SENTINEL,
-                ):
-                    self._process_write_command(*item)
+                if isinstance(item, _WriteRequest):
+                    self._process_write_command(item)
                     last_write_time = time.monotonic()
                     continue
                 self.buffer.append(item)
-                if time.monotonic() < deadline and (
-                    len(self.buffer) < self.write_buffer_max_size or self._background_write_failed
+                if retrying:
+                    if time.monotonic() < deadline:
+                        continue
+                elif len(self.buffer) < self.write_buffer_max_size and (
+                    draining or time.monotonic() < deadline
                 ):
                     continue
 
             self._flush_automatically()
             last_write_time = time.monotonic()
 
-        if self.stop_event.is_set():
-            self._flush_automatically()
+        if self._write_failure is not None:
+            self._discard_pending_writes()
+        self.stop_event.set()
 
-    def _insert_batch(self, cursor, sql: str, records: list[tuple]) -> None:
-        cursor.executemany(sql, records)
-        if cursor.rowcount != len(records):
-            raise sqlite3.DatabaseError(
-                f"Inserted {cursor.rowcount} of {len(records)} buffered rows"
-            )
+    def _insert_batch(
+        self, cursor, table: str, sql: str, records: list[tuple], isolate: bool
+    ) -> int:
+        if not isolate:
+            cursor.executemany(sql, records)
+            if cursor.rowcount != len(records):
+                raise sqlite3.IntegrityError(f"Incomplete insert into {table}")
+            return 0
+
+        cursor.execute("SAVEPOINT row_batch")
+        try:
+            cursor.executemany(sql, records)
+            if cursor.rowcount != len(records):
+                raise sqlite3.IntegrityError(f"Incomplete insert into {table}")
+        except _ROW_ERRORS:
+            cursor.execute("ROLLBACK TO row_batch")
+            rejected = 0
+            for record in records:
+                cursor.execute("SAVEPOINT one_row")
+                try:
+                    cursor.execute(sql, record)
+                    if cursor.rowcount != 1:
+                        raise sqlite3.IntegrityError("Row was skipped")
+                except _ROW_ERRORS:
+                    cursor.execute("ROLLBACK TO one_row")
+                    rejected += 1
+                cursor.execute("RELEASE one_row")
+        else:
+            rejected = 0
+        cursor.execute("RELEASE row_batch")
+        return rejected
 
     def _flush_buffer(
         self,
         buffer: list[tuple[str, tuple]] | None = None,
         *,
         supersede_cadence: tuple[str, str] | None = None,
-    ) -> None:
+        request: _WriteRequest | None = None,
+    ) -> int:
         """
         Write buffered data to database in a single transaction using executemany().
 
@@ -1103,9 +1274,13 @@ class Database:
         if buffer is None:
             buffer = self.buffer
         if not buffer:
-            return
+            return 0
 
+        isolate = supersede_cadence is None
+        rejected = {}
         with self._get_connection() as conn:
+            if isolate:
+                conn.execute("BEGIN")
             if supersede_cadence is not None:
                 # Sync the WAL before acknowledging science rows that permit stamp pruning.
                 conn.execute("PRAGMA synchronous=FULL")
@@ -1143,19 +1318,22 @@ class Database:
 
             # Bulk insert each table type
             if system_resources_records:
-                self._insert_batch(
+                rejected["system_resources"] = self._insert_batch(
                     cursor,
+                    "system_resources",
                     """
                     INSERT INTO system_resources
                     (timestamp, resource_type, resource_name, value, unit, tag, metadata)
                     VALUES (?, ?, ?, ?, ?, ?, ?)
                     """,
                     system_resources_records,
+                    isolate,
                 )
 
             if injection_stats_records:
-                self._insert_batch(
+                rejected["injection_stats"] = self._insert_batch(
                     cursor,
+                    "injection_stats",
                     """
                     INSERT INTO injection_stats
                     (timestamp, stat_name, value, round_number, chunk_number, sample_index,
@@ -1164,11 +1342,13 @@ class Database:
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     injection_stats_records,
+                    isolate,
                 )
 
             if training_stats_records:
-                self._insert_batch(
+                rejected["training_stats"] = self._insert_batch(
                     cursor,
+                    "training_stats",
                     """
                     INSERT INTO training_stats
                     (timestamp, model_name, stat_name, value, round_number, epoch_number,
@@ -1176,11 +1356,13 @@ class Database:
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     training_stats_records,
+                    isolate,
                 )
 
             if latent_snapshots_records:
-                self._insert_batch(
+                rejected["latent_snapshots"] = self._insert_batch(
                     cursor,
+                    "latent_snapshots",
                     """
                     INSERT INTO latent_snapshots
                     (timestamp, model_name, round_number, epoch_number, step_number,
@@ -1189,11 +1371,13 @@ class Database:
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     latent_snapshots_records,
+                    isolate,
                 )
 
             if inference_results_records:
-                self._insert_batch(
+                rejected["inference_results"] = self._insert_batch(
                     cursor,
+                    "inference_results",
                     """
                     INSERT INTO inference_results
                     (timestamp, npy_path, snippet_index, prediction, confidence, latent_vector,
@@ -1202,11 +1386,13 @@ class Database:
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     inference_results_records,
+                    isolate,
                 )
 
             if inference_cadences_records:
-                self._insert_batch(
+                rejected["inference_cadences"] = self._insert_batch(
                     cursor,
+                    "inference_cadences",
                     """
                     INSERT INTO inference_cadences
                     (timestamp, tag, csv_path, cadence_key, npy_path, status, n_stamps,
@@ -1214,31 +1400,38 @@ class Database:
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     inference_cadences_records,
+                    isolate,
                 )
 
             if pipeline_stages_records:
-                self._insert_batch(
+                rejected["pipeline_stages"] = self._insert_batch(
                     cursor,
+                    "pipeline_stages",
                     """
                     INSERT INTO pipeline_stages
                     (stage, start_time, end_time, duration_s, tag, metadata)
                     VALUES (?, ?, ?, ?, ?, ?)
                     """,
                     pipeline_stages_records,
+                    isolate,
                 )
 
-            conn.commit()
+            self._commit(conn, request)
 
-    # TODO: write checks to sanitize values before writing to db. raise error if problematic value passed
+        for table, count in rejected.items():
+            if count:
+                logger.error(f"Rejected {count} of the buffered rows for {table}")
+        return sum(rejected.values())
+
     def write_system_resource(
         self,
         resource_type: str,
         resource_name: str,
-        value: float,
+        value: float | None,
         unit: str | None = None,
         tag: str | None = None,
         timestamp: float | None = None,
-    ):
+    ) -> bool:
         """
         Queue a non-blocking write to system_resources.
 
@@ -1246,22 +1439,44 @@ class Database:
         finer sub-labels like 'system_total' or 'process_tree'. unit is a free-form label
         ('percent', 'MB', etc.). Timestamp defaults to current wall time if omitted.
         """
-        metadata_json = get_system_metadata()
-
-        self.write_queue.put(
-            (
-                "system_resources",
+        try:
+            numeric_value = float(value)
+            ts = time.time() if timestamp is None else float(timestamp)
+            if not (
+                math.isfinite(numeric_value)
+                and math.isfinite(ts)
+                and isinstance(resource_type, str)
+                and isinstance(resource_name, str)
+                and (unit is None or isinstance(unit, str))
+                and (tag is None or isinstance(tag, str))
+            ):
+                raise ValueError("invalid resource row")
+            self._enqueue_row(
                 (
-                    timestamp or time.time(),
-                    resource_type,
-                    resource_name,
-                    value,
-                    unit,
-                    tag,
-                    metadata_json,
-                ),
+                    "system_resources",
+                    (
+                        ts,
+                        resource_type,
+                        resource_name,
+                        numeric_value,
+                        unit,
+                        tag,
+                        get_system_metadata(),
+                    ),
+                )
             )
-        )
+        except (TypeError, ValueError, OverflowError, DatabaseWriteError) as error:
+            with self._write_lock:
+                self._system_resource_rejects += 1
+                now = time.monotonic()
+                if now >= self._next_resource_reject_log:
+                    logger.error(
+                        f"Rejected system_resources samples: {self._system_resource_rejects} "
+                        f"total (latest: {error})"
+                    )
+                    self._next_resource_reject_log = now + 60.0
+            return False
+        return True
 
     # TODO: write checks to sanitize values before writing to db. raise error if problematic value passed
     def write_injection_stat(
@@ -1308,7 +1523,7 @@ class Database:
         # Convert slope_clamped bool to int (0 or 1), defaulting to 0 if None
         slope_clamped_int = 1 if slope_clamped else 0
 
-        self.write_queue.put(
+        self._enqueue_row(
             (
                 "injection_stats",
                 (
@@ -1344,11 +1559,11 @@ class Database:
         from the training-critical path. With no writer thread running the rows are written
         inline, mirroring mark_superseded's no-writer path.
         """
+        self.raise_if_failed()
         metadata_json = get_system_metadata()
         now = time.time()
 
         rows: list[tuple] = []
-        round_counts: dict[int, int] = {}
         non_finite = 0
         for stat in stats:
             value = stat["value"]
@@ -1374,10 +1589,6 @@ class Database:
                     metadata_json,
                 )
             )
-            # None rounds key as -1 so injection_backlog_rows() counts them conservatively
-            round_key = round_number if round_number is not None else -1
-            round_counts[round_key] = round_counts.get(round_key, 0) + 1
-
         if non_finite:
             logger.warning(
                 f"write_injection_stats_bulk: coerced {non_finite} non-finite value(s) to 0.0 "
@@ -1387,9 +1598,8 @@ class Database:
         if not rows:
             return
 
-        # No writer thread -> no consumer for the bounded queue; write inline instead
         if self.writer_thread is None or not self.writer_thread.is_alive():
-            self._flush_buffer([("injection_stats", values) for values in rows])
+            self._write_bulk_inline(rows)
             return
 
         for start in range(0, len(rows), self.bulk_chunk_rows):
@@ -1398,29 +1608,35 @@ class Database:
             for values in chunk:
                 round_key = values[3] if values[3] is not None else -1
                 chunk_counts[round_key] = chunk_counts.get(round_key, 0) + 1
-            with self._bulk_pending_lock:
-                for round_key, count in chunk_counts.items():
-                    self._bulk_pending_by_round[round_key] = (
-                        self._bulk_pending_by_round.get(round_key, 0) + count
-                    )
-            # Blocks when the lane is full (bounded queue) — the backpressure is the point.
-            # But never blocks FOREVER: a bounded put with no consumer would deadlock the
-            # enqueuer if the writer died after the liveness check above, so re-check
-            # liveness on every timeout and fall back to an inline write if it's gone
-            while True:
-                if self.writer_thread is None or not self.writer_thread.is_alive():
-                    logger.warning(
-                        "DB writer thread died while the bulk lane was full - writing "
-                        f"{len(chunk)} injection row(s) inline"
-                    )
-                    self._flush_buffer([("injection_stats", values) for values in chunk])
-                    self._settle_bulk_rows(chunk_counts)
+
+            with self._write_lock:
+                while self.writer_thread.is_alive() and not self.stop_event.is_set():
+                    self._check_writable_locked(len(chunk))
+                    try:
+                        self.bulk_queue.put_nowait(("injection_stats", chunk, chunk_counts))
+                    except Full:
+                        self._write_lock.wait(0.1)
+                        continue
+                    for round_key, count in chunk_counts.items():
+                        self._bulk_pending_by_round[round_key] = (
+                            self._bulk_pending_by_round.get(round_key, 0) + count
+                        )
+                    self._pending_rows += len(chunk)
                     break
-                try:
-                    self.bulk_queue.put(("injection_stats", chunk, chunk_counts), timeout=5.0)
-                    break
-                except Full:
-                    continue
+                else:
+                    self._check_writable_locked()
+                    # No row/count was published for this chunk. Release the lock for SQLite.
+                    chunk_counts = None
+            if chunk_counts is None:
+                self._write_bulk_inline(chunk)
+
+    def _write_bulk_inline(self, rows: list[tuple]) -> None:
+        try:
+            rejected = self._flush_buffer([("injection_stats", values) for values in rows])
+        except sqlite3.Error as error:
+            raise DatabaseWriteError(f"Inline injection-stat write failed: {error}") from error
+        if rejected:
+            raise DatabaseWriteError(f"Rejected {rejected} inline injection-stat row(s)")
 
     def injection_backlog_rows(self, max_round: int | None = None) -> int:
         """
@@ -1429,7 +1645,7 @@ class Database:
         max_round (conservative). Plot code uses this to verify a round's injection rows
         are all committed before rendering its figures (#277).
         """
-        with self._bulk_pending_lock:
+        with self._write_lock:
             if max_round is None:
                 return sum(self._bulk_pending_by_round.values())
             return sum(
@@ -1468,7 +1684,7 @@ class Database:
                 f"write_training_stat: {stat_name} is {value}, storing as 0.0 with is_finite=0"
             )
 
-        self.write_queue.put(
+        self._enqueue_row(
             (
                 "training_stats",
                 (
@@ -1511,7 +1727,7 @@ class Database:
         metadata_json = get_system_metadata()
         latent_vector_json = json.dumps(latent_vector)
 
-        self.write_queue.put(
+        self._enqueue_row(
             (
                 "latent_snapshots",
                 (
@@ -1556,7 +1772,7 @@ class Database:
         metadata_json = get_system_metadata()
         ts = timestamp or time.time()
         for cadence_index, signal_type, latent_vector in snapshots:
-            self.write_queue.put(
+            self._enqueue_row(
                 (
                     "latent_snapshots",
                     (
@@ -1642,7 +1858,7 @@ class Database:
             ),
         )
         if write_buffer is None:
-            self.write_queue.put(row)
+            self._enqueue_row(row)
         else:
             write_buffer.append(row)
 
@@ -1668,8 +1884,8 @@ class Database:
 
         One row per (cadence, stage transition): status='preprocessed' when the cadence's
         stamp .npy lands (n_stamps set, aggregates None), status='inferred' when inference
-        completes (aggregates set; the caller supersedes older rows for the same
-        (tag, npy_path) first), status='failed' when the cadence's inference stage died
+        completes (aggregates set and older rows superseded in the cadence transaction),
+        status='failed' when the cadence's inference stage died
         (so the failure is inspectable and the retry pass re-attempts it). cadence_key
         (the CSV group-by key) and confidence_summary (quantile stats from
         inference.summarize_confidences) are JSON-serialized for storage. duration_s is
@@ -1699,7 +1915,7 @@ class Database:
             ),
         )
         if write_buffer is None:
-            self.write_queue.put(row)
+            self._enqueue_row(row)
         else:
             write_buffer.append(row)
 
@@ -1721,7 +1937,7 @@ class Database:
         JSON string (aetherscan.benchmark owns the serialization). Prefer the stage_timer /
         record_stage helpers in aetherscan.benchmark over calling this directly.
         """
-        self.write_queue.put(
+        self._enqueue_row(
             (
                 "pipeline_stages",
                 (

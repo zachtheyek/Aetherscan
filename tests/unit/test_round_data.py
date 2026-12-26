@@ -1053,6 +1053,20 @@ class TestRoundDataProducerDrainer:
         }
         assert all(w["tag"] == "test_v1" for w in producer._db.writes)
 
+    def test_bulk_db_failure_surfaces_even_after_done_message(self, producer, monkeypatch):
+        from aetherscan.db.db import DatabaseWriteError  # noqa: PLC0415
+
+        def failed_bulk(rows, tag):
+            raise DatabaseWriteError("write retry limit exceeded")
+
+        monkeypatch.setattr(producer._db, "write_injection_stats_bulk", failed_bulk)
+        producer._result_queue.put(("stats", 1, _minimal_segment()))
+        producer._result_queue.put(("done", 1, {"n_samples": 8}))
+        producer._result_queue.put(("done", 2, {"n_samples": 8}))
+        assert producer.await_round(2) == {"n_samples": 8}
+        with pytest.raises(DatabaseWriteError, match="write retry limit exceeded"):
+            producer.await_round(1)
+
     def test_timing_message_records_stage_span(self, producer, monkeypatch):
         recorded = []
 

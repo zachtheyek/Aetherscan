@@ -11,14 +11,20 @@ import os
 import sqlite3
 import time
 from contextlib import contextmanager
-from threading import Event
+from threading import Event, Thread
 from unittest.mock import Mock
 
 import numpy as np
 import pytest
 
 from aetherscan.config import get_config
-from aetherscan.db.db import _SCHEMA_VERSION, Database
+from aetherscan.db import db as db_module
+from aetherscan.db.db import (
+    _SCHEMA_VERSION,
+    Database,
+    DatabaseCommitOutcomeUnknownError,
+    DatabaseWriteError,
+)
 
 
 @pytest.fixture
@@ -78,6 +84,13 @@ class TestWriterThreadLifecycle:
 
 
 class TestFlushSentinel:
+    def test_flush_falls_back_to_per_row_on_poisoned_batch(self, db):
+        db._enqueue_row(("training_stats", (time.time(), "m", None, 1.0, 1, 1, "bad", None, 1)))
+        db.write_training_stat("m", "good", 2.0, 1, 1, tag="bad")
+        assert db.flush(timeout=10) is False
+        assert [row["stat_name"] for row in db.query_training_stat(tag="bad")] == ["good"]
+        assert db.flush(timeout=10) is True
+
     def test_flush_drains_queued_writes(self, db):
         for i in range(5):
             db.write_training_stat(
@@ -163,7 +176,8 @@ class TestFlushSentinel:
         assert len(db.query_training_stat(tag="timeout")) == 1
         assert any(r.levelname == "ERROR" and "timed out" in r.message for r in caplog.records)
 
-    def test_automatic_write_failure_is_reported_by_next_flush(self, db, monkeypatch):
+    @pytest.mark.parametrize("command", ["flush", "mark_superseded"])
+    def test_command_runs_after_recovering_from_background_failure(self, db, monkeypatch, command):
         real_flush = db._flush_buffer
         failed = Event()
 
@@ -177,11 +191,15 @@ class TestFlushSentinel:
         db.write_buffer_max_size = 1
         db.write_training_stat("m", "first", 1.0, 1, 1, tag="background_failure")
         assert failed.wait(timeout=10)
-        assert db.flush(timeout=10) is False
-        assert db.flush(timeout=10) is True
-        assert len(db.query_training_stat(tag="background_failure")) == 1
+        if command == "flush":
+            assert db.flush(timeout=10) is True
+            assert len(db.query_training_stat(tag="background_failure")) == 1
+        else:
+            assert db.mark_superseded("training_stats", "background_failure", timeout=10) is True
+            rows = db.query_training_stat(tag="background_failure", include_superseded=True)
+            assert [row["superseded"] for row in rows] == [1]
 
-    def test_incomplete_executemany_rolls_back_even_without_an_exception(self, db):
+    def test_incomplete_executemany_isolates_skipped_row(self, db):
         tag = "partial_insert"
         with db._get_connection() as conn:
             conn.execute("""
@@ -192,12 +210,125 @@ class TestFlushSentinel:
         db.write_training_stat("m", "first", 1.0, 1, 1, tag=tag)
         db.write_training_stat("m", "second", 2.0, 1, 1, tag=tag)
         assert db.flush(timeout=10) is False
-        assert db.query_training_stat(tag=tag) == []
-
-        with db._get_connection() as conn:
-            conn.execute("DROP TRIGGER skip_row")
+        assert [row["stat_name"] for row in db.query_training_stat(tag=tag)] == ["first"]
         assert db.flush(timeout=10) is True
-        assert len(db.query_training_stat(tag=tag)) == 2
+
+    def test_flush_waits_for_real_outcome_during_commit(self, db, monkeypatch):
+        entered = Event()
+        release = Event()
+        finished = Event()
+        real_connection = db._get_connection
+
+        @contextmanager
+        def stalled_commit():
+            with real_connection() as conn:
+                proxy = Mock(wraps=conn)
+
+                def commit():
+                    entered.set()
+                    assert release.wait(5)
+                    conn.commit()
+
+                proxy.commit.side_effect = commit
+                yield proxy
+
+        monkeypatch.setattr(db, "_get_connection", stalled_commit)
+        db.write_training_stat("m", "first", 1.0, 1, 1, tag="commit_wait")
+        outcomes = []
+
+        def caller():
+            outcomes.append(db.flush(timeout=0.2))
+            finished.set()
+
+        thread = Thread(target=caller)
+        thread.start()
+        try:
+            assert entered.wait(2)
+            assert not finished.wait(0.3)
+        finally:
+            release.set()
+            thread.join(5)
+        assert outcomes == [True]
+
+    def test_commit_wait_expiry_raises_distinct_unknown_outcome(self, db, monkeypatch):
+        release = Event()
+        entered = Event()
+        real_connection = db._get_connection
+
+        @contextmanager
+        def stalled_commit():
+            with real_connection() as conn:
+                proxy = Mock(wraps=conn)
+
+                def commit():
+                    entered.set()
+                    assert release.wait(5)
+                    conn.commit()
+
+                proxy.commit.side_effect = commit
+                yield proxy
+
+        monkeypatch.setattr(db_module, "_COMMIT_WAIT_MARGIN", 0.15)
+        db.get_connection_timeout = 0.1
+        monkeypatch.setattr(db, "_get_connection", stalled_commit)
+        db.write_training_stat("m", "first", 1.0, 1, 1, tag="unknown")
+        try:
+            with pytest.raises(
+                DatabaseCommitOutcomeUnknownError, match="flush commit outcome is unknown"
+            ):
+                db.flush(timeout=0.2)
+            assert entered.is_set()
+            assert db.flush() is False
+        finally:
+            release.set()
+            db.writer_thread.join(5)
+        assert len(db.query_training_stat(tag="unknown")) == 1
+
+    @pytest.mark.parametrize("limit", ["row", "time"])
+    def test_read_only_writer_hits_retention_limit(self, db, monkeypatch, caplog, limit):
+        real_connection = db._get_connection
+        db.write_retry_max_rows = 3
+        db.write_retry_timeout = 0.15 if limit == "time" else 10.0
+        db.write_retry_delay = 0.02
+
+        @contextmanager
+        def read_only_connection():
+            with real_connection() as conn:
+                conn.execute("PRAGMA query_only=ON")
+                yield conn
+
+        monkeypatch.setattr(db, "_get_connection", read_only_connection)
+        db.write_training_stat("m", "first", 1.0, 1, 1, tag="read_only")
+        assert db.flush(timeout=1) is False
+        if limit == "row":
+            for i in range(2):
+                db.write_training_stat("m", "waiting", 1.0, 1, i, tag="read_only")
+            with pytest.raises(DatabaseWriteError, match="row limit"):
+                db.write_training_stat("m", "overflow", 1.0, 1, 1, tag="read_only")
+        db.writer_thread.join(timeout=3)
+        assert not db.writer_thread.is_alive()
+        assert db.buffer == []
+        assert db.write_queue.empty()
+        assert db.injection_backlog_rows() == 0
+        assert db.flush() is False
+        assert db.mark_superseded("training_stats", "read_only") is False
+        assert db.commit_inference_cadence([], tag="read_only", npy_path="/a.npy") is False
+        with pytest.raises(DatabaseWriteError, match=f"{limit} limit"):
+            db.write_injection_stats_bulk(_bulk_rows(1), tag="read_only")
+        assert not db.write_system_resource("cpu", "total", 10.0)
+        drops = [record.message for record in caplog.records if "pending row(s)" in record.message]
+        assert len(drops) == 1
+        assert f"dropping {3 if limit == 'row' else 1} pending row(s)" in drops[0]
+        assert "readonly database" in drops[0]
+
+    def test_invalid_system_resources_are_rejected_and_counted(self, db, caplog):
+        assert not db.write_system_resource("gpu", "utilization", None)
+        assert not db.write_system_resource("gpu", "utilization", float("nan"))
+        assert db._system_resource_rejects == 2
+        assert db.write_system_resource("gpu", "utilization", 25.0)
+        assert db.flush()
+        assert len(db.query_system_resource()) == 1
+        assert caplog.text.count("Rejected system_resources samples") == 1
 
     def test_flush_during_shutdown_returns_false(self, db):
         # Deterministic shutdown-in-progress simulation: setting stop_event on the *live*
@@ -617,6 +748,54 @@ class TestInferenceCadences:
         assert db.commit_inference_cadence(rows, tag=tag, npy_path=npy_path) is True
         assert [r["snippet_index"] for r in db.query_inference_result(tag=tag)] == [1]
         assert [r["status"] for r in db.query_inference_cadences(tag=tag)] == ["inferred"]
+
+    @pytest.mark.parametrize("operation", ["cadence", "mark", "flush"])
+    def test_lock_beyond_timeout_abandons_transaction(self, db, monkeypatch, operation):
+        path = "/locked.npy"
+        tag = "locked"
+        db.write_inference_cadence(path, "preprocessed", tag=tag)
+        assert db.flush()
+        rows = []
+        db.write_inference_result(path, 0, 1, 0.99, tag=tag, write_buffer=rows)
+        db.write_inference_cadence(path, "inferred", tag=tag, n_candidates=1, write_buffer=rows)
+        if operation == "flush":
+            db.write_inference_result(path, 0, 1, 0.99, tag=tag)
+
+        entered = Event()
+        finished = Event()
+        real_process = db._process_write_command
+
+        def process(request):
+            entered.set()
+            try:
+                real_process(request)
+            finally:
+                finished.set()
+
+        monkeypatch.setattr(db, "_process_write_command", process)
+        lock = sqlite3.connect(db.db_path, isolation_level=None)
+        try:
+            lock.execute("BEGIN IMMEDIATE")
+            if operation == "cadence":
+                assert (
+                    db.commit_inference_cadence(rows, tag=tag, npy_path=path, timeout=0.15) is False
+                )
+            elif operation == "mark":
+                assert db.mark_superseded("inference_cadences", tag, timeout=0.15) is False
+            else:
+                assert db.flush(timeout=0.15) is False
+            assert entered.is_set() and not finished.is_set()
+        finally:
+            lock.close()
+        assert finished.wait(5)
+        assert db.query_inference_result(tag=tag, include_superseded=True) == []
+        assert [row["status"] for row in db.query_inference_cadences(tag=tag)] == ["preprocessed"]
+        if operation == "flush":
+            assert db.flush(timeout=5) is True
+            assert len(db.query_inference_result(tag=tag)) == 1
+        else:
+            assert db.commit_inference_cadence(rows, tag=tag, npy_path=path, timeout=5) is True
+            assert [row["status"] for row in db.query_inference_cadences(tag=tag)] == ["inferred"]
 
     def test_supersede_on_retry_flow(self, db):
         """The manifest state machine on a retried cadence: 'preprocessed' + 'failed' rows
@@ -1068,13 +1247,20 @@ class TestTrainingStatFiniteHandling:
         assert flagged["none_stat"] == (0.0, 0)
         assert flagged["good_stat"] == (1.5, 1)
 
-    def test_constraint_failure_rolls_back_rows_before_the_bad_record(self, db):
+    def test_fallback_does_not_duplicate_rows_before_a_mid_batch_poison(self, db, caplog):
         now = time.time()
         good = ("training_stats", (now, "m", "first_stat", 1.0, 1, 1, "constraint", None, 1))
         bad = ("training_stats", (now, "m", None, 3.0, 1, 1, "constraint", None, 1))
-        with pytest.raises(sqlite3.IntegrityError):
-            db._flush_buffer(buffer=[good, bad])
-        assert db.query_training_stat(tag="constraint") == []
+        db._enqueue_row(good)
+        db._enqueue_row(bad)
+        db.write_training_stat("m", "last_stat", 4.0, 1, 1, tag="constraint")
+        assert db.flush(timeout=10) is False
+        assert sorted(row["stat_name"] for row in db.query_training_stat(tag="constraint")) == [
+            "first_stat",
+            "last_stat",
+        ]
+        assert "Rejected 1 of the buffered rows for training_stats" in caplog.text
+        assert db.flush(timeout=10) is True
 
 
 class TestInjectionStatTimeSpan:
@@ -1300,6 +1486,62 @@ class TestBulkLane:
         assert database.injection_backlog_rows() == 0
         assert len(database.query_injection_stat(tag="bulk_inline")) == 7
 
+    def test_failed_inline_bulk_does_not_leave_pending_rows(self, monkeypatch):
+        database = Database()
+        real_connection = database._get_connection
+
+        @contextmanager
+        def read_only_connection():
+            with real_connection() as conn:
+                conn.execute("PRAGMA query_only=ON")
+                yield conn
+
+        class StoppedAfterAdmission:
+            started = True
+
+            def is_alive(self):
+                started = self.started
+                self.started = False
+                return started
+
+        database.writer_thread = StoppedAfterAdmission()
+        monkeypatch.setattr(database, "_get_connection", read_only_connection)
+        try:
+            with pytest.raises(DatabaseWriteError, match="Inline injection-stat write failed"):
+                database.write_injection_stats_bulk(_bulk_rows(1))
+            assert database.injection_backlog_rows() == 0
+        finally:
+            database.writer_thread = None
+
+    def test_bulk_producer_waiting_for_space_wakes_on_writer_failure(self, db, monkeypatch):
+        def unavailable(*args, **kwargs):
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(db, "_flush_buffer", unavailable)
+        db.write_retry_timeout = 0.6
+        db.write_retry_delay = 10
+        db.bulk_chunk_rows = 1
+        db.bulk_queue.maxsize = 1
+        db.write_training_stat("m", "first", 1.0, 1, 1, tag="full")
+        assert not db.flush(timeout=1)
+        db.write_injection_stats_bulk(_bulk_rows(1))
+
+        results = []
+
+        def producer():
+            try:
+                db.write_injection_stats_bulk(_bulk_rows(1))
+            except DatabaseWriteError as error:
+                results.append(str(error))
+
+        thread = Thread(target=producer, daemon=True)
+        thread.start()
+        thread.join(5)
+        assert not thread.is_alive()
+        assert len(results) == 1 and "time limit" in results[0]
+        db.writer_thread.join(5)
+        assert db.injection_backlog_rows() == 0
+
     def test_bulk_sanitizes_non_finite(self, db):
         rows = _bulk_rows(2)
         rows[0]["value"] = float("nan")
@@ -1340,9 +1582,9 @@ class TestBulkLane:
         # Slow every commit so the bulk backlog outlives the foreground flush
         real_flush = db._flush_buffer
 
-        def slow_flush(buffer=None):
+        def slow_flush(*args, **kwargs):
             time.sleep(0.3)
-            real_flush(buffer)
+            return real_flush(*args, **kwargs)
 
         monkeypatch.setattr(db, "_flush_buffer", slow_flush)
         db.bulk_chunk_rows = 50
@@ -1375,9 +1617,9 @@ class TestShutdownDrain:
         # (the old stop() dropped exactly those rows)
         real_flush = db._flush_buffer
 
-        def slow_flush(buffer=None):
+        def slow_flush(*args, **kwargs):
             time.sleep(0.01)
-            real_flush(buffer)
+            return real_flush(*args, **kwargs)
 
         monkeypatch.setattr(db, "_flush_buffer", slow_flush)
         db.write_buffer_max_size = 100
@@ -1386,6 +1628,24 @@ class TestShutdownDrain:
             db.write_training_stat(model_name="m", stat_name="s", value=float(i), tag="drain_fg")
         db.stop()
         assert len(db.query_training_stat(tag="drain_fg", columns=["value"])) == n
+
+    def test_stop_retries_transient_failure_during_drain(self, db, monkeypatch):
+        real_flush = db._flush_buffer
+        attempts = []
+
+        def transient_flush(*args, **kwargs):
+            attempts.append(1)
+            if len(attempts) < 3:
+                raise sqlite3.OperationalError("database is locked")
+            return real_flush(*args, **kwargs)
+
+        db.write_retry_delay = 0.02
+        db.stop_drain_timeout = 2
+        monkeypatch.setattr(db, "_flush_buffer", transient_flush)
+        db.write_training_stat("m", "stat", 1.0, 1, 1, tag="drain_retry")
+        db.stop()
+        assert len(attempts) == 3
+        assert len(db.query_training_stat(tag="drain_retry")) == 1
 
     def test_stop_drains_bulk_backlog(self, db):
         db.bulk_chunk_rows = 100

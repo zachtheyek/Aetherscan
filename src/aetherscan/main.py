@@ -35,6 +35,7 @@ from aetherscan.cli import (
 from aetherscan.config import get_config, init_config
 from aetherscan.dashboard_launcher import launch_dashboard
 from aetherscan.db import get_db, get_machine_name, init_db
+from aetherscan.db.db import DatabaseCommitOutcomeUnknownError, DatabaseWriteError
 from aetherscan.display_tag import display_tag
 from aetherscan.hf_hub import resolve_inference_artifacts
 from aetherscan.inference import InferencePipeline, run_inference_pipeline, summarize_confidences
@@ -472,6 +473,10 @@ def train_command():
             logger.info("Training interrupted by user")
             raise
 
+        except DatabaseWriteError as e:
+            logger.error(f"Training stopped after a database failure: {e}")
+            sys.exit(1)
+
         except Exception as e:
             logger.error(f"Training attempt {attempt + 1} failed with error: {e}")
 
@@ -763,7 +768,17 @@ def _infer_cadence(
             config_fingerprint=config_fingerprint,
             write_buffer=write_buffer,
         )
-        if not db.commit_inference_cadence(write_buffer, tag=tag, npy_path=cadence_result.npy_path):
+        try:
+            committed = db.commit_inference_cadence(
+                write_buffer, tag=tag, npy_path=cadence_result.npy_path
+            )
+        except DatabaseCommitOutcomeUnknownError as error:
+            raise DatabaseCommitOutcomeUnknownError(
+                f"Commit outcome is unknown for cadence {cadence_result.key} "
+                f"({cadence_result.npy_path})"
+            ) from error
+        if not committed:
+            db.raise_if_failed()
             raise RuntimeError(f"Database commit unacknowledged for cadence {cadence_result.key}")
 
     results["provenance"] = provenance
@@ -846,6 +861,7 @@ def _run_streaming_csv_inference(
     # Flush first so rows queued by this process (an in-process retry) are visible.
     current_fingerprint = inference_config_fingerprint(config.to_dict())
     if not db.flush():
+        db.raise_if_failed()
         raise RuntimeError("Database flush failed before reading the inference manifest")
     inferred_rows = {
         row["npy_path"]: row for row in db.query_inference_cadences(tag=tag, status="inferred")
@@ -1032,6 +1048,8 @@ def _run_streaming_csv_inference(
                         # it until the next iteration's rebind would stack an extra
                         # cadence-sized array on peak RAM
                         del cadence_data
+                    except DatabaseWriteError:
+                        raise
                     except Exception as e:
                         logger.error(
                             f"Cadence {cadence_result.key}: inference stage failed ({e}); "
@@ -1155,6 +1173,7 @@ def _run_legacy_test_files_inference(
         cadence_data = preprocessor.load_inference_data().astype(np.float32)
 
     if not db.mark_superseded("inference_results", config.checkpoint.save_tag, npy_path=npy_path):
+        db.raise_if_failed()
         raise RuntimeError(f"Could not supersede stale inference results for {npy_path}")
     results = run_inference_pipeline(
         cadence_data=cadence_data,
@@ -1163,6 +1182,7 @@ def _run_legacy_test_files_inference(
     )
     del cadence_data
     if not db.flush():
+        db.raise_if_failed()
         raise RuntimeError(f"Database flush failed for inference results from {npy_path}")
     return results
 
@@ -1282,7 +1302,7 @@ def inference_command():
             logger.info("Inference interrupted by user")
             raise
 
-        except NonRetryableInferenceError as e:
+        except (NonRetryableInferenceError, DatabaseWriteError) as e:
             # Permanent failure (empty/invalid catalog): retrying can't fix it, so fail
             # fast instead of burning the remaining attempts
             logger.error(f"Inference failed permanently: {e}")

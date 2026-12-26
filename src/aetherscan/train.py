@@ -1565,6 +1565,7 @@ class TrainingPipeline:
         if self._resumed:
             for table in ("training_stats", "injection_stats", "latent_snapshots"):
                 if not self.db.mark_superseded(table, tag, round_ge=self._start_round):
+                    self.db.raise_if_failed()
                     # Non-fatal (matches flush() semantics), but must be loud: unmarked
                     # stale rows would re-corrupt the loss-curve plots on this attempt
                     logger.warning(
@@ -1581,6 +1582,8 @@ class TrainingPipeline:
 
     def _mark_stage_done(self, stage: str):
         """Record a pipeline stage success in the manifest and persist it."""
+        if self.db is not None:
+            self.db.raise_if_failed()
         self.run_state.mark_stage_done(stage)
         self._persist_run_state()
         logger.info(f"Stage '{stage}' complete (recorded in run manifest)")
@@ -1589,6 +1592,8 @@ class TrainingPipeline:
         """Record a non-critical stage failure in the manifest and persist it. The stage
         stays out of stages_done, so a relaunch retries it; main.py exits nonzero at the very
         end if any recorded failure never recovers."""
+        if self.db is not None:
+            self.db.raise_if_failed()
         self.run_state.record_stage_failure(stage)
         self._persist_run_state()
         logger.error(f"Stage '{stage}' failed (recorded in run manifest)")
@@ -1597,11 +1602,15 @@ class TrainingPipeline:
         """Drop a recorded stage failure from the manifest and persist it (used when the
         user opts out of an optional stage whose previous attempt failed — see
         TrainingRunState.clear_stage_failure)."""
+        if self.db is not None:
+            self.db.raise_if_failed()
         self.run_state.clear_stage_failure(stage)
         self._persist_run_state()
 
     def _mark_round_completed(self, round_number: int):
         """Record a fully-trained round (checkpoint saved) in the manifest and persist it."""
+        if self.db is not None:
+            self.db.raise_if_failed()
         self.run_state.mark_round_completed(round_number)
         self._persist_run_state()
         logger.info(f"Round {round_number} recorded as completed in run manifest")

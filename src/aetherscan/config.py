@@ -22,6 +22,8 @@ class DBConfig:
     # the drivers of the ~590 rows/s writer that let a multi-hour backlog build up (#277)
     write_buffer_max_size: int = 5000  # records
     write_retry_delay: float = 1.0  # seconds
+    write_retry_timeout: float = 120.0  # seconds after the first failed write
+    write_retry_max_rows: int = 2_000_000  # foreground, bulk, and staged cadence rows
     flush_timeout: float = 10.0  # seconds
     # Bulk lane (#277): high-volume injection stats ride a separate bounded queue so a plot
     # flush only has to drain the (small) foreground lane, and queue growth is capped —
@@ -801,6 +803,8 @@ class Config:
                 "write_interval": self.db.write_interval,
                 "write_buffer_max_size": self.db.write_buffer_max_size,
                 "write_retry_delay": self.db.write_retry_delay,
+                "write_retry_timeout": self.db.write_retry_timeout,
+                "write_retry_max_rows": self.db.write_retry_max_rows,
                 "flush_timeout": self.db.flush_timeout,
                 "bulk_chunk_rows": self.db.bulk_chunk_rows,
                 "bulk_queue_max_items": self.db.bulk_queue_max_items,

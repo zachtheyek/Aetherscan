@@ -922,7 +922,10 @@ class InferencePipeline:
                 write_buffer=write_buffer,
             )
 
-        logger.info(f"Prepared {n_candidates} candidate rows for database commit")
+        if write_buffer is None:
+            logger.info(f"Wrote {n_candidates} candidates to database")
+        else:
+            logger.info(f"Prepared {n_candidates} candidate rows for database commit")
         return n_candidates
 
     def finalize_reference_cloud(self) -> str | None:

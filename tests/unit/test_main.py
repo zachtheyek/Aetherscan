@@ -59,6 +59,22 @@ class TestReportFinalTrainingStatus:
         assert any("SKIPPED" in r.message and "test_v27" in r.message for r in caplog.records)
         assert not any("completed successfully" in r.message for r in caplog.records)
 
+    @pytest.mark.parametrize(
+        ("transition", "value"), [("_mark_stage_done", "rf_train"), ("_mark_round_completed", 1)]
+    )
+    def test_failed_database_blocks_training_transition(self, transition, value):
+        from aetherscan.train import TrainingPipeline  # noqa: PLC0415
+
+        def failed_db():
+            raise main.DatabaseWriteError("write retry limit exceeded")
+
+        pipeline = _pipeline_with([])
+        pipeline.db = types.SimpleNamespace(raise_if_failed=failed_db)
+        with pytest.raises(main.DatabaseWriteError, match="write retry limit exceeded"):
+            getattr(TrainingPipeline, transition)(pipeline, value)
+        assert pipeline.run_state.stages_done == []
+        assert pipeline.run_state.completed_rounds == []
+
 
 @pytest.fixture
 def initialized_runtime():
@@ -173,9 +189,12 @@ class _StubPipeline:
         db = get_db()
         tag = get_config().checkpoint.save_tag
         for idx in np.nonzero(predictions)[0]:
-            db.write_inference_result(
-                npy_path, int(idx), 1, float(proba[idx]), tag=tag, write_buffer=write_buffer
-            )
+            if write_buffer is None:
+                db.write_inference_result(npy_path, int(idx), 1, float(proba[idx]), tag=tag)
+            else:
+                db.write_inference_result(
+                    npy_path, int(idx), 1, float(proba[idx]), tag=tag, write_buffer=write_buffer
+                )
         return {
             "n_cadence_snippets": n,
             "n_processed": n,
@@ -416,7 +435,7 @@ class TestStreamingResumeStateMachine:
 
     @pytest.mark.parametrize("fail_manifest", [False, True])
     def test_prune_requires_atomic_cadence_commit(
-        self, stubbed_streaming, monkeypatch, fail_manifest
+        self, stubbed_streaming, monkeypatch, caplog, fail_manifest
     ):
         db, make_preprocessor = stubbed_streaming
         get_config().inference.prune_stamps = True
@@ -436,11 +455,14 @@ class TestStreamingResumeStateMachine:
             manifests = db.query_inference_cadences(npy_path=path, status="inferred")
             candidates = db.query_inference_result(npy_path=path)
             observed.append((len(manifests), len(candidates), results["n_candidates"]))
+            os.unlink(cadence_result.npy_path)
 
         monkeypatch.setattr(main, "_prune_cadence_stamps", prune)
         if fail_manifest:
             with pytest.raises(RuntimeError, match=r"Inference stage failed for 1 cadence"):
                 _run_streaming_csv_inference(preprocessor, strategy=None)
+            assert "injected manifest failure" in caplog.text
+            assert db.flush(timeout=5)
             assert observed == []
             assert os.path.exists(path)
             assert db.query_inference_cadences(npy_path=path, status="inferred") == []
@@ -448,6 +470,38 @@ class TestStreamingResumeStateMachine:
         else:
             _run_streaming_csv_inference(preprocessor, strategy=None)
             assert observed == [(1, 1, 1)]
+            assert not os.path.exists(path)
+
+    def test_unknown_cadence_commit_exits_without_recording_failure_or_pruning(
+        self, stubbed_streaming, monkeypatch, caplog
+    ):
+        db, make_preprocessor = stubbed_streaming
+        config = get_config()
+        config.inference.prune_stamps = True
+        config.inference.max_retries = 2
+        config.data.inference_files = ["test.csv"]
+        preprocessor = make_preprocessor(keys=[("A", "1")])
+        path = preprocessor.units[0].npy_path
+        attempts = []
+
+        def unknown_commit(rows, *, tag, npy_path):
+            attempts.append(npy_path)
+            raise main.DatabaseCommitOutcomeUnknownError("blocked commit")
+
+        monkeypatch.setattr(db, "commit_inference_cadence", unknown_commit)
+        monkeypatch.setattr(main, "setup_gpu_strategy", object)
+        monkeypatch.setattr(main, "DataPreprocessor", lambda: preprocessor)
+        monkeypatch.setattr(
+            main, "_prune_cadence_stamps", lambda cadence, *_: os.unlink(cadence.npy_path)
+        )
+        with pytest.raises(SystemExit) as exc:
+            main.inference_command()
+        assert exc.value.code == 1
+        assert attempts == [path]
+        assert db.flush(timeout=5)
+        assert db.query_inference_cadences(npy_path=path, status="failed") == []
+        assert os.path.exists(path)
+        assert "Commit outcome is unknown for cadence" in caplog.text
 
     def test_prefetch_depth_2_completes_all_cadences(self, stubbed_streaming):
         """#298 N2 + #401: at depth 2 every cadence is inferred exactly once and the
