@@ -299,7 +299,7 @@ resume ([`INFERENCE_PIPELINE.md`](INFERENCE_PIPELINE.md)).
 | `npy_path` | TEXT | The cadence's stamp file (the resume key, with `tag`) |
 | `status` | TEXT | `preprocessed`, `inferred`, `failed`, or `skipped_<reason>` |
 | `n_stamps`, `n_candidates` | INTEGER | Aggregates (candidates only on `inferred` rows) |
-| `confidence_summary` | TEXT | JSON from `inference.summarize_confidences`: n, threshold, above-threshold count, mean/min/max, quantiles p01–p99 |
+| `confidence_summary` | TEXT | On inferred rows, JSON confidence aggregates from `inference.summarize_confidences`. On skipped rows, JSON `h5_paths` and `h5_file_stats` when the files could be stat'd before processing. |
 | `duration_s` | REAL | Stage wall time |
 | `config_fingerprint` | TEXT | Fingerprint of the inference-result-affecting config; the stage-aware resume reuses an `inferred` row only if its stored fingerprint matches the current run (guards a reused `--save-tag` with a changed inference config) |
 | `superseded` | INTEGER | Default 0 |
@@ -307,9 +307,10 @@ resume ([`INFERENCE_PIPELINE.md`](INFERENCE_PIPELINE.md)).
 Index: `(tag, npy_path, status)` — the resume lookup.
 
 Preprocessing records refusals and empty results as `skipped_<reason>` statuses using
-the existing TEXT column. The geometry statuses are `skipped_grid_mismatch`,
-`skipped_unresolved_channelisation`, and `skipped_short_observation`. Other skips use
-`skipped_invalid_observation`, `skipped_no_hits`, `skipped_no_in_bounds_stamps`, or
+the existing TEXT column. The input refusal statuses are `skipped_grid_mismatch`,
+`skipped_unresolved_channelisation`, `skipped_short_observation`, and
+`skipped_invalid_observation`. Resume verifies their config fingerprint and file
+provenance. Other skips use `skipped_no_hits`, `skipped_no_in_bounds_stamps`, or
 `skipped_preprocessing_error`. Count the newest live row per `(tag, npy_path)` grouped
 by `status` for catalog accounting. Historical runs may have skipped cadences with no row.
 

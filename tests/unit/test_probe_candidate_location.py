@@ -33,7 +33,7 @@ def _axis(fch1: float, foff: float, nchans: int):
     return SimpleNamespace(fch1=fch1, foff=foff, nchans=nchans)
 
 
-def test_probe_uses_file_geometry(make_h5_observation):
+def test_probe_uses_file_geometry(make_h5_observation, monkeypatch, capsys):
     import h5py  # noqa: PLC0415
 
     from aetherscan.config import get_config  # noqa: PLC0415
@@ -48,6 +48,32 @@ def test_probe_uses_file_geometry(make_h5_observation):
     geometry = probe._resolve_geometry(paths, config)
     assert geometry.coarse_channel_width == 512
     assert geometry.n_coarse_channels == 4
+
+    config.inference.bandpass_method = "spline"
+    monkeypatch.setattr(probe, "_load_config", lambda args: config)
+    args = SimpleNamespace(
+        h5_files=paths,
+        frequency_mhz=[-1e6],
+        traceback=False,
+        plot_dir=None,
+        csv=None,
+        cadence_seed_key="test",
+    )
+    with pytest.raises(ValueError, match="Every requested frequency failed preprocessing"):
+        probe._run(args)
+    axis_line = next(
+        line for line in capsys.readouterr().out.splitlines() if line.startswith("Axis:")
+    )
+    assert "coarse channel width=512" in axis_line
+
+
+def test_probe_reports_all_missing_paths_before_reading(tmp_path):
+    existing = tmp_path / "unreadable.h5"
+    existing.write_bytes(b"not an HDF5 file")
+    missing = [str(tmp_path / f"missing{i}.h5") for i in range(2)]
+    with pytest.raises(FileNotFoundError, match=r"Observation file\(s\) not found") as exc:
+        probe._resolve_geometry([str(existing), *missing], None)
+    assert all(path in str(exc.value) for path in missing)
 
 
 class TestFrequencyBin:

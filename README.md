@@ -874,6 +874,7 @@ usage: inference [-h] [--seed SEED] [--unseeded]
                  [--cadence-h5-path-col CADENCE_H5_PATH_COL]
                  [--cadence-expected-obs CADENCE_EXPECTED_OBS]
                  [--coarse-channel-width COARSE_CHANNEL_WIDTH]
+                 [--coarse-channel-bandwidth-mhz COARSE_CHANNEL_BANDWIDTH_MHZ]
                  [--coarse-channel-log-interval COARSE_CHANNEL_LOG_INTERVAL]
                  [--bandpass-method BANDPASS_METHOD]
                  [--pfb-taps-per-channel PFB_TAPS_PER_CHANNEL]
@@ -1029,9 +1030,11 @@ options:
                         6 for ABACAD)
   --coarse-channel-width COARSE_CHANNEL_WIDTH
                         Override the number of fine channels per coarse
-                        channel. The default resolves width from the
-                        observations, including 2016 files with released
-                        weights.
+                        channel (default: resolve from the observation files).
+  --coarse-channel-bandwidth-mhz COARSE_CHANNEL_BANDWIDTH_MHZ
+                        Backend coarse-channel bandwidth in MHz used to
+                        resolve the width from observation headers (default:
+                        2.9296875).
   --coarse-channel-log-interval COARSE_CHANNEL_LOG_INTERVAL
                         Progress-logging cadence for energy detection, in
                         coarse channels per log line. Default: ~25% milestone

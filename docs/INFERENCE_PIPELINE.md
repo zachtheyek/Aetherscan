@@ -114,7 +114,8 @@ pin a different directory (reuse is still guarded).
 > Inference ignores coarse widths and backend bandwidths stored with the model. Released
 > weights therefore tile the affected 2016 files at 1 033 216 fine channels per coarse
 > channel by default, with either Hub artifacts or `--config-path`. The half-bin tolerance
-> applies at both ends of the band and changes the stamp-cache and manifest fingerprints,
+> applies at both ends of the band, and the tiling must have an even width and no trailing
+> partial coarse channel. These checks change the stamp-cache and manifest fingerprints,
 > including for runs with an explicit override. Old default cache directories are orphaned
 > in place. Cadences are re-extracted under a new `ed_<fingerprint12>` directory. A pinned
 > `--preprocess-output-dir` checks the new fingerprint against old sidecars and re-extracts
@@ -532,15 +533,17 @@ One row per (cadence, stage transition), superseding predecessors
 | `preprocessed` | Stamp `.npy` + metadata land on disk | Preprocessing is done; skip to inference (the `.npy`'s existence is the actual resume key). |
 | `inferred` | Inference stage completes (aggregates attached) | Cadence fully done; skipped entirely, aggregates reused. |
 | `failed` | Inference stage threw for this cadence | Re-attempted on the next pass. |
-| `skipped_<reason>` | Preprocessing refused the cadence, failed, or yielded no stamps | Geometry skips are final under the same tag and config fingerprint. Other skips are retried. |
+| `skipped_<reason>` | Preprocessing refused the cadence, failed, or yielded no stamps | Input refusals resume when the tag, config fingerprint, and recorded files match. Other skips are retried. |
 
-The geometry skip reasons are `grid_mismatch`, `unresolved_channelisation`, and
-`short_observation`. Other preprocessing skip reasons are `invalid_observation`,
-`no_hits`, `no_in_bounds_stamps`, and `preprocessing_error`. The manifest stores the
-reason in the status (for example `skipped_grid_mismatch`). These three geometry skips
-are final on resume when the inference config fingerprint matches. Use a fresh tag to
-recheck files replaced or repaired at the same paths. Skipped preprocessing spans record
-`status="skipped"` and the reason in their metadata. See
+Input refusals use `grid_mismatch`, `unresolved_channelisation`, `short_observation`,
+or `invalid_observation`. These four are final on resume only if the inference fingerprint
+and all six files' paths, sizes, and modification times match the pre-read snapshot.
+Preprocessing rechecks cadences whose files were replaced or repaired at the same paths,
+or whose older manifest rows lack that snapshot. The resume summary counts reused refusals
+separately from completed cadences. Deliberate skips record `status="skipped"` in the span
+metadata. Unexpected exceptions record `status="failed"` and remain retryable as
+`skipped_preprocessing_error` in the manifest. Other retryable reasons are `no_hits` and
+`no_in_bounds_stamps`. See
 [Cadence geometry and time rows](PREPROCESSING.md#cadence-geometry-and-time-rows).
 
 Ordering makes each transition safe: within the DB's single-writer FIFO queue, the

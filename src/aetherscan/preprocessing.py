@@ -904,10 +904,29 @@ class CadenceSkipError(ValueError):
 def read_observation_geometry(path: str) -> tuple[str, dict, tuple[int, ...]]:
     """Read an observation's header and shape without loading sample data."""
     with h5py.File(path, "r") as hf:
-        if "data" not in hf:
-            raise CadenceSkipError("invalid_observation", f"{path} has no 'data' dataset")
-        data = hf["data"]
+        data = hf.get("data")
+        if not isinstance(data, h5py.Dataset) or data.shape is None:
+            raise CadenceSkipError("invalid_observation", f"{path} has no usable 'data' dataset")
         return path, dict(data.attrs), data.shape
+
+
+def _observation_file_stats(paths: list[str]) -> list[dict[str, int | float]]:
+    return [{"size": stat.st_size, "mtime": stat.st_mtime} for stat in map(os.stat, paths)]
+
+
+def refusal_provenance_matches(paths: list[str], recorded_json: str | None) -> bool:
+    """Confirm that a saved refusal describes the current, accessible observations."""
+    if not recorded_json:
+        return False
+    try:
+        recorded = json.loads(recorded_json)
+        return (
+            isinstance(recorded, dict)
+            and recorded.get("h5_paths") == paths
+            and recorded.get("h5_file_stats") == _observation_file_stats(paths)
+        )
+    except (OSError, ValueError, TypeError):
+        return False
 
 
 def _header_coarse_widths(
@@ -938,6 +957,10 @@ def resolve_cadence_geometry(
     detection_window_size: int | None = None,
 ) -> CadenceGeometry:
     """Resolve one shared tiling from ordered observation headers and shapes."""
+    # Missing datasets, unusable shapes, and invalid or unreadable axes belong to
+    # invalid_observation. Only disagreement between usable file grids is grid_mismatch.
+    if not observations:
+        raise CadenceSkipError("invalid_observation", "cadence has no observations")
     grids: list[tuple[int, float, float]] = []
     for path, header, shape in observations:
         if len(shape) != 3:
@@ -958,7 +981,7 @@ def resolve_cadence_geometry(
             raise CadenceSkipError("invalid_observation", f"{path} has an invalid frequency grid")
         if shape[-1] < nchans:
             raise CadenceSkipError(
-                "grid_mismatch",
+                "invalid_observation",
                 f"{path} has {shape[-1]} frequency channels < its {nchans}-channel read window",
             )
         grids.append((nchans, fch1, foff))
@@ -1013,6 +1036,10 @@ def resolve_cadence_geometry(
         problem = "no shared fine-channel width"
     elif not 0 < width <= nchans:
         problem = f"nchans={nchans} cannot supply coarse width {width}"
+    elif nchans % width:
+        problem = f"coarse-channel width {width} does not divide nchans={nchans} exactly"
+    elif width % 2:
+        problem = f"coarse-channel width must be even, got {width}"
     elif detection_window_size is not None and width < detection_window_size:
         problem = (
             f"coarse-channel width {width} is smaller than the detection window "
@@ -1998,9 +2025,12 @@ class DataPreprocessor:
 
         # Catch the skip inside the umbrella span so the timer records its actual outcome.
         metadata: dict[str, str] = {}
+        h5_file_stats = None
         with stage_timer(f"inference.preprocess_cadence_{unit.index:03d}", metadata=metadata):
             try:
-                return self._process_cadence(group, npy_path)
+                # Capture the files before opening their headers for either stamps or a refusal.
+                h5_file_stats = _observation_file_stats(group.h5_paths)
+                return self._process_cadence(group, npy_path, h5_file_stats=h5_file_stats)
             except CadenceSkipError as skip:
                 reason = skip.reason
                 log = (
@@ -2009,9 +2039,11 @@ class DataPreprocessor:
                 log(f"Cadence {group.key}: skipping ({reason}): {skip}")
             except Exception as e:
                 reason = "preprocessing_error"
-                logger.error(f"Failed to process cadence {group.key}: {e}")
+                logger.exception(f"Failed to process cadence {group.key}: {e}")
                 metadata["error"] = f"{type(e).__name__}: {e}"
-            metadata.update(status="skipped", reason=reason)
+            metadata.update(
+                status="failed" if reason == "preprocessing_error" else "skipped", reason=reason
+            )
 
         tag = self.config.checkpoint.save_tag
         if tag:
@@ -2023,6 +2055,11 @@ class DataPreprocessor:
             tag=tag,
             csv_path=group.csv_path,
             cadence_key=group.key,
+            confidence_summary=(
+                {"h5_paths": group.h5_paths, "h5_file_stats": h5_file_stats}
+                if h5_file_stats is not None
+                else None
+            ),
             config_fingerprint=inference_config_fingerprint(self.config.to_dict()),
         )
         return None
@@ -2206,7 +2243,13 @@ class DataPreprocessor:
         return obj
 
     # NOTE: come back to this later (does a cadence snippet get created if only 1 of the ON observations crosses the threshold, or all 3? should probably be all 3 as of now since models are trained on signals that don't yet drift out of frame?)
-    def _process_cadence(self, group: CadenceGroup, npy_path: str) -> CadenceResult:
+    def _process_cadence(
+        self,
+        group: CadenceGroup,
+        npy_path: str,
+        *,
+        h5_file_stats: list[dict[str, int | float]] | None = None,
+    ) -> CadenceResult:
         """
         Run energy detection on one cadence and write its stamp .npy at the given absolute
         npy_path. Raises CadenceSkipError when the cadence cannot produce stamps.
@@ -2233,16 +2276,10 @@ class DataPreprocessor:
         time_bins = self.config.data.time_bins
         n_processes = self.config.manager.n_processes
 
-        # Snapshot each h5's (size, mtime) BEFORE the first read (#412): the sidecar must
-        # describe the files the stamps were extracted FROM. Snapshotting after extraction
-        # would let an h5 re-staged mid-extraction (a multi-minute window) record the NEW
-        # file's stats against stamps holding pre-restage bytes — permanently certifying
-        # them; with a pre-read snapshot that re-stage instead surfaces as a (size, mtime)
-        # mismatch on the next resume check.
-        h5_file_stats = [
-            {"size": stat.st_size, "mtime": stat.st_mtime}
-            for stat in (os.stat(p) for p in group.h5_paths)
-        ]
+        # Use the pre-read snapshot (#412) so a mid-extraction re-stage cannot certify
+        # stamps or a refusal against different bytes the next time the cadence runs.
+        if h5_file_stats is None:
+            h5_file_stats = _observation_file_stats(group.h5_paths)
 
         observations = [read_observation_geometry(path) for path in group.h5_paths]
         geometry = resolve_cadence_geometry(
@@ -2262,7 +2299,7 @@ class DataPreprocessor:
 
         logger.info(
             f"Cadence {group.key}: n_chans={n_chans}, coarse channels={n_coarse_total}, "
-            f"ON-source files={len(on_source_paths)}"
+            f"coarse channel width={coarse_channel_width}, ON-source files={len(on_source_paths)}"
         )
 
         # The flattener depends on the file's actual coarse count (PFB folds
