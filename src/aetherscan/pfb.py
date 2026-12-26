@@ -33,10 +33,14 @@ from __future__ import annotations
 
 import functools
 import logging
+import os
+import threading
+import uuid
 
 import numpy as np
 
 logger = logging.getLogger(__name__)
+_CACHE_LOCK = threading.Lock()
 
 # Fraction of a coarse channel treated as the "edge" band (each side) and the "mid" band by
 # edge_mid_power_ratio — the validation statistic used to detect a static-response mismatch.
@@ -88,8 +92,12 @@ def gen_coarse_channel_response(
     if taps_per_channel < 1:
         raise ValueError(f"taps_per_channel must be >= 1, got {taps_per_channel}")
 
-    h = firdes(taps_per_channel * num_coarse_channels, 1.0 / num_coarse_channels)
     full_len = num_coarse_channels * fine_per_coarse
+    logger.info(
+        f"Generating PFB response: width={fine_per_coarse}, coarse_channels={num_coarse_channels}, "
+        f"taps={taps_per_channel}, FFT length={full_len:,}"
+    )
+    h = firdes(taps_per_channel * num_coarse_channels, 1.0 / num_coarse_channels)
     padded = np.zeros(full_len, dtype=np.float64)
     padded[: h.size] = h
     spectrum = np.abs(np.fft.fftshift(np.fft.fft(padded))) ** 2
@@ -105,6 +113,75 @@ def gen_coarse_channel_response(
         f"num_coarse_channels={num_coarse_channels}, taps_per_channel={taps_per_channel}"
     )
     return response
+
+
+def _cached_response(path, width, expected=None, *, warn=False):
+    try:
+        response = np.load(path, mmap_mode="r", allow_pickle=False)
+    except FileNotFoundError:
+        return None
+    except Exception as exc:
+        if warn:
+            logger.warning(f"PFB response cache {path} unreadable ({exc}); rewriting")
+        return None
+
+    if isinstance(response, np.ndarray):
+        if expected is not None:
+            valid = np.array_equal(response, expected)
+        else:
+            valid = response.shape == (width,) and response.dtype == np.float64
+            valid = valid and bool(np.isfinite(response).all())
+        if valid:
+            return response
+    else:
+        response.close()
+    if warn:
+        logger.warning(f"PFB response cache {path} does not match; rewriting")
+    return None
+
+
+def ensure_pfb_response(
+    cache_dir: str | os.PathLike[str],
+    fine_per_coarse: int,
+    num_coarse_channels: int,
+    taps_per_channel: int,
+    *,
+    verify: bool = True,
+) -> tuple[str, np.ndarray]:
+    """Return the cache path and response, optionally verifying against a recomputation."""
+    path = os.path.join(
+        cache_dir,
+        f"pfb_response_w{fine_per_coarse}_c{num_coarse_channels}_t{taps_per_channel}.npy",
+    )
+    if not verify:
+        cached = _cached_response(path, fine_per_coarse)
+        if cached is not None:
+            return path, cached
+
+    # Serialize cold responses across workers. Recheck after acquiring the lock in
+    # case another worker populated the same cache entry while we waited.
+    with _CACHE_LOCK:
+        expected = None
+        if verify:
+            expected = gen_coarse_channel_response(
+                fine_per_coarse, num_coarse_channels, taps_per_channel
+            )
+        cached = _cached_response(path, fine_per_coarse, expected, warn=True)
+        if cached is not None:
+            return path, cached
+        if expected is None:
+            expected = gen_coarse_channel_response(
+                fine_per_coarse, num_coarse_channels, taps_per_channel
+            )
+
+        os.makedirs(cache_dir, exist_ok=True)
+        # A unique temporary file also protects independent cache writers.
+        tmp_path = f"{path}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+        with open(tmp_path, "wb") as stream:
+            np.save(stream, expected)
+        os.replace(tmp_path, path)
+        logger.info(f"Wrote PFB response cache: {path}")
+        return path, expected
 
 
 def equalize_passband(channel: np.ndarray, response: np.ndarray) -> np.ndarray:

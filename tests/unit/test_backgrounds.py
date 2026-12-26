@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 from collections import Counter
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -17,7 +18,7 @@ import hdf5plugin
 import numpy as np
 import pytest
 
-from aetherscan import backgrounds
+from aetherscan import backgrounds, pfb
 from aetherscan.pfb import equalize_passband, gen_coarse_channel_response
 
 WIDTH = 8192
@@ -91,6 +92,58 @@ def compile_fixture(catalog, out_dir, **overrides):
     }
     options.update(overrides)
     return backgrounds.compile_backgrounds(catalog[0], out_dir, **options)
+
+
+def test_compiler_warm_pfb_cache_matches_fresh_generation(catalog, tmp_path, monkeypatch, caplog):
+    source = write_catalog(tmp_path / "pfb.csv", [("Alpha", "G", catalog[1]["Alpha"])])
+    fresh, warm = tmp_path / "fresh", tmp_path / "warm"
+    gen_coarse_channel_response.cache_clear()
+    caplog.set_level("INFO", logger="aetherscan.pfb")
+    manifest = compile_fixture(source, fresh)
+    cache_dir = Path(os.environ["AETHERSCAN_DATA_PATH"]) / "cache" / "pfb"
+    response_path = cache_dir / f"pfb_response_w{WIDTH}_c2_t12.npy"
+    assert response_path.is_file()
+    assert caplog.text.count("Generating PFB response:") == 1
+    assert "width=8192, coarse_channels=2, taps=12, FFT length=16,384" in caplog.text
+    override = tmp_path / "alternate-pfb"
+    cache_dir.rename(override)
+    response_path = override / response_path.name
+    mtime = response_path.stat().st_mtime_ns
+
+    def unexpected_generation(*args):
+        pytest.fail("a warm compiler PFB cache must not call the generator")
+
+    monkeypatch.setattr(pfb, "gen_coarse_channel_response", unexpected_generation)
+    monkeypatch.setattr(
+        backgrounds, "gen_coarse_channel_response", unexpected_generation, raising=False
+    )
+    cached = compile_fixture(source, warm, pfb_cache_dir=override)
+    assert cached["shards"] and cached["shards"] == manifest["shards"]
+    assert cached["runs"][-1]["pfb_cache_dir"] == str(override)
+    csv_name = cached["shards"][0]["csv"]
+    assert (fresh / csv_name).read_bytes() == (warm / csv_name).read_bytes()
+    assert response_path.stat().st_mtime_ns == mtime
+
+
+@pytest.mark.parametrize("invalid", ["shape", "dtype", "nonfinite", "different"])
+def test_pfb_cache_repairs_invalid_response(tmp_path, invalid):
+    width, channels, taps = 256, 4, 12
+    response = gen_coarse_channel_response(width, channels, taps)
+    altered = {
+        "shape": response[:25],
+        "dtype": response.astype(np.float32),
+        "nonfinite": np.full(width, np.nan),
+        "different": np.ones(width),
+    }[invalid]
+    path = tmp_path / "pfb_response_w256_c4_t12.npy"
+    np.save(path, altered)
+    actual_path, actual = pfb.ensure_pfb_response(
+        tmp_path, width, channels, taps, verify=invalid == "different"
+    )
+    assert actual_path == str(path)
+    assert actual.dtype == np.float64
+    np.testing.assert_array_equal(actual, response)
+    np.testing.assert_array_equal(np.load(path), response)
 
 
 def test_compile_round_trip(catalog, tmp_path):
@@ -404,7 +457,7 @@ def test_shared_files_round_robin_and_duplicate(catalog, tmp_path):
     assert all(str(path) in str(conflict.value) for path in a[:4])
 
 
-def test_excluded_names_alias_header_and_group(catalog, tmp_path, caplog):
+def test_excluded_names_alias_header_and_group(catalog, tmp_path, caplog, monkeypatch):
     a, b = catalog[1]["Alpha"], catalog[1]["Beta"]
     sky = [tmp_path / f"sky{i}.h5" for i in range(6)]
     for src, dst in zip(a, sky, strict=True):
@@ -420,6 +473,21 @@ def test_excluded_names_alias_header_and_group(catalog, tmp_path, caplog):
         ("Bright", "Drop_Me", catalog[1]["Mismatch"]),
     ]
     source = write_catalog(tmp_path / "exclusions.csv", entries)
+    header_reads = Counter()
+    original_reader = backgrounds._observation_reader
+
+    @contextmanager
+    def watch_headers(*args):
+        with original_reader(*args) as read:
+
+            def tracked(path, selection=None):
+                if selection is None:
+                    header_reads[Path(path)] += 1
+                return read(path, selection)
+
+            yield tracked
+
+    monkeypatch.setattr(backgrounds, "_observation_reader", watch_headers)
     result = compile_fixture(
         source,
         tmp_path / "excluded",
@@ -436,6 +504,7 @@ def test_excluded_names_alias_header_and_group(catalog, tmp_path, caplog):
     }
     assert result["unmatched_exclusions"] == {"targets": ["Not Found"], "groups": ["absent"]}
     assert "Not Found" in caplog.text and "absent" in caplog.text
+    assert all(header_reads[path] == 1 for path in sky)
 
 
 @pytest.mark.parametrize("coarse_count", [1, 2])

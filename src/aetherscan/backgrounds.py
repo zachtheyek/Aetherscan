@@ -14,7 +14,6 @@ import shutil
 import socket
 import subprocess
 import sys
-import threading
 from bisect import bisect_right
 from collections import Counter, defaultdict, deque
 from collections.abc import Iterable, Mapping
@@ -28,7 +27,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from aetherscan.config import get_config, init_config
-from aetherscan.pfb import equalize_passband, gen_coarse_channel_response
+from aetherscan.pfb import ensure_pfb_response, equalize_passband
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -70,7 +69,6 @@ _FIELDS = [
     "covers_dc",
     "near_edge",
 ]
-_PFB_LOCK = threading.Lock()
 _READ_FAILURES = {"read_timeout", "read_error", "reader_crashed"}
 _CATALOG_FIELDS = ("target", "session", "band", "cadence_id", "catalog_frequency")
 
@@ -335,7 +333,7 @@ def _finite_or_none(value):
     return value if math.isfinite(value) else None
 
 
-def _channel_stamps(read, paths, coarse, geometry, settings, args, rng):
+def _channel_stamps(read, paths, coarse, geometry, response, settings, args, rng):
     # Import only when compiling. The preprocessing module also houses runtime services.
     from aetherscan import preprocessing as prep  # noqa: PLC0415
     from aetherscan.signal_model import robust_noise_std  # noqa: PLC0415
@@ -346,14 +344,6 @@ def _channel_stamps(read, paths, coarse, geometry, settings, args, rng):
     base = coarse * width
     raw = []
     statistics = []
-    response = None
-    if settings["bandpass_method"] == "pfb" and geometry.n_coarse_channels >= 2:
-        # Share the production generator/cache across workers. Its full-band FFT runs
-        # only once at a time and uses no observation data.
-        with _PFB_LOCK:
-            response = gen_coarse_channel_response(
-                width, geometry.n_coarse_channels, settings["pfb_taps"]
-            )
     for path in paths:
         channel = read(path, (time_bins, base, base + width))
         raw.append(channel)
@@ -452,6 +442,7 @@ def _compile_cadence(paths, metadata, args, settings, scratch):
     counts = {"random": 0, "hit": 0}
     time_bins, stamp_width = settings["time_bins"], settings["stamp_width"]
     matched = set()
+    headers_checked = False
     try:
         with (
             TemporaryFile(dir=scratch) as raw,
@@ -459,6 +450,7 @@ def _compile_cadence(paths, metadata, args, settings, scratch):
         ):
             observations = [read(path) for path in paths]
             matched = _header_target_matches(observations, set(args["excluded_targets"]))
+            headers_checked = True
             if matched:
                 raise CadenceSkipError(
                     "excluded_target", f"header source_name matches {sorted(matched)}"
@@ -494,12 +486,21 @@ def _compile_cadence(paths, metadata, args, settings, scratch):
                 min(args["channels_per_cadence"], geometry.n_coarse_channels),
                 replace=False,
             )
+            response = None
+            if settings["bandpass_method"] == "pfb" and geometry.n_coarse_channels >= 2:
+                _, response = ensure_pfb_response(
+                    args["pfb_cache_dir"],
+                    geometry.coarse_channel_width,
+                    geometry.n_coarse_channels,
+                    settings["pfb_taps"],
+                    verify=False,
+                )
             with csv_path.open("w", newline="", encoding="utf-8") as table:
                 writer = csv.DictWriter(table, _FIELDS, lineterminator="\n")
                 writer.writeheader()
                 for coarse in sorted(map(int, channels)):
                     for stamp, row in _channel_stamps(
-                        read, paths, coarse, geometry, settings, args, rng
+                        read, paths, coarse, geometry, response, settings, args, rng
                     ):
                         stamp.tofile(raw)
                         counts[row["category"]] += 1
@@ -531,7 +532,7 @@ def _compile_cadence(paths, metadata, args, settings, scratch):
         skip = {"reason": exc.reason, "detail": str(exc)}
         if isinstance(exc, _ReadError):
             skip["path"] = exc.path
-        return None, skip, matched
+        return None, skip, matched, headers_checked
     return (
         {
             **metadata,
@@ -542,6 +543,7 @@ def _compile_cadence(paths, metadata, args, settings, scratch):
         },
         None,
         matched,
+        headers_checked,
     )
 
 
@@ -723,15 +725,20 @@ def _count_shard(manifest, shard):
         totals[category] += count
 
 
-def _check_unmatched(paths, targets, args):
+def _check_unmatched(paths, targets, args, checked_paths):
     """Resolve still-unmatched target names against unvisited catalog headers."""
     from aetherscan.preprocessing import CadenceSkipError  # noqa: PLC0415
 
     missing = set(targets)
     consecutive = errors = 0
     if missing:
+        logger.info(
+            f"Checking remaining catalog headers for {len(missing)} unmatched target exclusions"
+        )
         with _observation_reader(args, CadenceSkipError) as read:
             for path in paths:
+                if path in checked_paths:
+                    continue
                 try:
                     missing -= _header_target_matches([read(path)], missing)
                 except CadenceSkipError:
@@ -836,6 +843,7 @@ def _run_compile(catalog, out_dir, args, settings):
     scratch = out_dir / ".staging"
     scratch.mkdir(exist_ok=True)
     read_failures = []
+    checked_paths = set()
     with ThreadPoolExecutor(max_workers=args["workers"]) as executor:
         for band, entries in plan.items():
             pending = [
@@ -854,8 +862,10 @@ def _run_compile(catalog, out_dir, args, settings):
                     executor.submit(_compile_cadence, paths, metadata, args, settings, scratch)
                     for _, paths, metadata in batch
                 ]
-                for (rank, _, metadata), future in zip(batch, futures, strict=True):
-                    shard, skip, matches = future.result()
+                for (rank, cadence_paths, metadata), future in zip(batch, futures, strict=True):
+                    shard, skip, matches, headers_checked = future.result()
+                    if headers_checked:
+                        checked_paths.update(cadence_paths)
                     target_matches.update(matches)
                     manifest["matched_targets"] = sorted(target_matches)
                     if skip is not None and skip["reason"] in _READ_FAILURES:
@@ -880,7 +890,7 @@ def _run_compile(catalog, out_dir, args, settings):
     manifest["skipped"].extend(read_failures)
     _write_manifest(manifest_path, manifest)
     missing, audit_errors = _check_unmatched(
-        paths, set(args["excluded_targets"]) - target_matches, args
+        paths, set(args["excluded_targets"]) - target_matches, args, checked_paths
     )
     manifest["exclusion_audit_read_failures"] = audit_errors
     manifest["matched_targets"] = sorted(set(args["excluded_targets"]) - missing)
@@ -906,6 +916,7 @@ def compile_backgrounds(
     exclude_groups: Iterable[str] = (),
     partition_by: str = "Session",
     stratify_by: str = "Band",
+    pfb_cache_dir: str | Path | None = None,
     seed: int = 0,
     workers: int = min(8, os.cpu_count() or 1),
     read_timeout_s: float = 60,
@@ -961,6 +972,10 @@ def compile_backgrounds(
         "excluded_groups": sorted({name.casefold() for name in group_entries}),
     }
     config = get_config() or init_config()
+    cache_dir = (
+        Path(config.data_path) / "cache" / "pfb" if pfb_cache_dir is None else Path(pfb_cache_dir)
+    )
+    args["pfb_cache_dir"] = str(cache_dir.resolve())
     inf = config.inference
     if inf.bandpass_method not in {"pfb", "spline"}:
         raise ValueError(f"Unknown bandpass method {inf.bandpass_method!r}")
