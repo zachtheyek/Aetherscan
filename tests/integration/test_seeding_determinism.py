@@ -20,8 +20,8 @@ body so collecting this module never pulls TensorFlow into the pytest parent pro
 
 NOTE: `tf.config.experimental.enable_op_determinism()` is a process-global toggle with no
 "disable" counterpart, so once this test runs the deterministic-kernel mode persists for the
-rest of the pytest invocation. The training and inference smokes run in subprocesses with
-their own TensorFlow state.
+rest of the pytest invocation. Collection orders this module after the in-process model behavior
+gate so the toggle cannot affect that gate. Training and inference each run in a subprocess.
 
     ./utils/run_container.sh python -m pytest tests/integration -m "gpu or cluster" -q
 """

@@ -1,9 +1,7 @@
 """Shared fixtures for the cluster integration smokes.
 
-Both smoke tests launch `python -m aetherscan.main ...` as a subprocess against the real
-cluster environment; the repo root, the AETHERSCAN_* path resolution (env var or the cluster
-defaults baked into utils/run_container.sh), and the PYTHONPATH-injected subprocess launcher
-live here so the two tests can't drift apart.
+The training, inference, and model behavior tests share cluster path and bundle handling.
+Training and inference use the same subprocess launcher against the real cluster environment.
 """
 
 from __future__ import annotations
@@ -25,32 +23,66 @@ from aetherscan.display_tag import display_tag
 _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 _SUBPROCESS_TIMEOUT_SECONDS = 7200
 _SMOKE_ENCODER = re.compile(r"vae_encoder_(test_[A-Za-z0-9._-]+_(\d{8}_\d{6}))\.keras")
-_TRAIN_SMOKE_FILE = Path(__file__).with_name("test_train_smoke.py")
+_INTEGRATION_DIR = Path(__file__).resolve().parent
+_TRAIN_SMOKE_FILE = (_INTEGRATION_DIR / "test_train_smoke.py").resolve()
+_SMOKE_ORDER = {
+    _TRAIN_SMOKE_FILE: 0,
+    (_INTEGRATION_DIR / "test_inference_smoke.py").resolve(): 1,
+    (_INTEGRATION_DIR / "test_model_behavior.py").resolve(): 2,
+    (_INTEGRATION_DIR / "test_seeding_determinism.py").resolve(): 3,
+}
 _TRAIN_SMOKE_TAG = pytest.StashKey[str | None]()  # None records a failed training smoke.
 _DEFAULT_MODEL_PATH = "/datax/scratch/zachy/models/aetherscan"
 _DEFAULT_OUTPUT_PATH = "/datax/scratch/zachy/outputs/aetherscan"
 
 
-def pytest_collection_modifyitems(items):
-    """Run training before its consumers when all are selected by directory."""
+@pytest.hookimpl(wrapper=True)
+def pytest_make_collect_report(collector):
+    report = yield
+    if (
+        isinstance(collector, pytest.Module)
+        and collector.path.resolve() == _TRAIN_SMOKE_FILE
+        and report.passed
+        and not report.result
+        and not collector.config.getoption("keyword")
+    ):
+        raise pytest.UsageError(f"training smoke module collected no tests: {collector.path}")
+    return report
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_collection_modifyitems(config, items):
+    """Order the selected smokes after pytest applies its selection filters."""
+    yield
+    ordered_slots = []
     for index, item in enumerate(items):
-        if item.path == _TRAIN_SMOKE_FILE:
-            for consumer_index, consumer in enumerate(items[:index]):
-                if consumer.path.parent == item.path.parent and consumer.path.name in (
-                    "test_inference_smoke.py",
-                    "test_model_behavior.py",
-                ):
-                    items.insert(consumer_index, items.pop(index))
-                    break
-            break
+        path = item.path.resolve()
+        if path in _SMOKE_ORDER:
+            ordered_slots.append((index, _SMOKE_ORDER[path], item))
+        elif (config.rootpath / item.nodeid.split("::", 1)[0]).resolve() == _TRAIN_SMOKE_FILE:
+            raise pytest.UsageError(f"could not order selected training smoke item: {item.nodeid}")
+
+    ordered_items = sorted(ordered_slots, key=lambda slot: slot[1])
+    for (index, _, _), (_, _, item) in zip(ordered_slots, ordered_items, strict=True):
+        items[index] = item
 
 
 @pytest.hookimpl(wrapper=True)
 def pytest_runtest_makereport(item):
     report = yield
-    if item.path == _TRAIN_SMOKE_FILE and report.failed:
+    if report.failed and item.path.resolve() == _TRAIN_SMOKE_FILE:
         item.config.stash[_TRAIN_SMOKE_TAG] = None
     return report
+
+
+def _read_config_snapshot(path: Path) -> dict | None:
+    try:
+        if not path.is_file():
+            return None
+        snapshot = json.loads(path.read_text())
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None
+    return snapshot if isinstance(snapshot, dict) else None
 
 
 @pytest.fixture
@@ -61,8 +93,9 @@ def saved_run_display_tag():
         match = re.search(rf"{command} configuration saved to (.+)$", stdout, re.MULTILINE)
         assert match, f"{command} config snapshot path missing from run output"
         config_path = Path(match.group(1))
-        assert config_path.is_file(), f"missing config snapshot: {config_path}"
-        tag = json.loads(config_path.read_text())["checkpoint"]["save_tag"]
+        snapshot = _read_config_snapshot(config_path)
+        assert snapshot is not None, f"missing or unreadable config snapshot: {config_path}"
+        tag = snapshot["checkpoint"]["save_tag"]
         # get_machine_name() uses this hostname too, but importing the DB pulls in TensorFlow.
         artifact_tag = display_tag(tag, gethostname())
         assert tag.startswith(f"{prefix}_") and artifact_tag != tag, f"invalid run tag: {tag!r}"
@@ -90,36 +123,50 @@ def require_gpu():
         pytest.skip("requires a GPU host (nvidia-smi not found)")
 
 
+@pytest.fixture
+def report_smoke(request):
+    terminal = request.config.pluginmanager.get_plugin("terminalreporter")
+
+    def _report(message: str) -> None:
+        if terminal is not None:
+            terminal.write_line(f"\n{message}")
+
+    return _report
+
+
 def _smoke_bundle(tag: str, model_path: Path, config: Path) -> tuple[Path, Path, list[str]]:
     encoder = model_path / f"vae_encoder_{tag}.keras"
     forest = model_path / f"random_forest_{tag}.joblib"
-    missing = [str(path) for path in (encoder, forest, config) if not path.is_file()]
-    if not missing:
-        rf_config = json.loads(config.read_text()).get("rf", {})
-        if rf_config.get("calibration_active"):
-            calibrator = model_path / f"rf_calibrator_{tag}.joblib"
-            if not calibrator.is_file():
-                missing.append(str(calibrator))
+    missing = [str(path) for path in (encoder, forest) if not path.is_file()]
+    snapshot = _read_config_snapshot(config)
+    if snapshot is None:
+        missing.append(str(config))
+    elif snapshot.get("rf", {}).get("calibration_active"):
+        calibrator = model_path / f"rf_calibrator_{tag}.joblib"
+        if not calibrator.is_file():
+            missing.append(str(calibrator))
     return encoder, forest, missing
 
 
 @pytest.fixture
-def record_smoke_model(request, cluster_paths):
+def record_smoke_model(request, cluster_paths, report_smoke):
     """Validate and publish the bundle from this session's training smoke."""
+    request.getfixturevalue("require_gpu")
     _, model_path, output_path = map(Path, cluster_paths)
 
     def _record(tag: str) -> None:
         _, _, missing = _smoke_bundle(tag, model_path, output_path / f"config_{tag}.json")
         assert not missing, (
-            f"incomplete training-smoke bundle {tag!r}: missing {', '.join(missing)}"
+            f"incomplete training-smoke bundle {tag!r}: missing or unreadable {', '.join(missing)}"
         )
         request.config.stash[_TRAIN_SMOKE_TAG] = tag
+        report_smoke(f"Training smoke passed. Model tag: {tag}")
 
     return _record
 
 
 @pytest.fixture
-def smoke_model(request, cluster_paths):
+def smoke_model(request, cluster_paths, report_smoke):
     """Use this session's model, an override, or a complete bundle found on disk."""
     stash = request.config.stash
     session_tag = stash.get(_TRAIN_SMOKE_TAG, None)
@@ -128,9 +175,12 @@ def smoke_model(request, cluster_paths):
     request.getfixturevalue("require_gpu")
 
     _, model_path, output_path = map(Path, cluster_paths)
-    override = os.environ.get("AETHERSCAN_SMOKE_MODEL_TAG")
+    override = os.environ.get("AETHERSCAN_SMOKE_MODEL_TAG") or None
     if session_tag is not None:
-        choices = [(session_tag, "trained by this pytest session")]
+        reason = "trained by this pytest session"
+        if override is not None:
+            reason += f"; shadows AETHERSCAN_SMOKE_MODEL_TAG={override!r}"
+        choices = [(session_tag, reason)]
     elif override is not None:
         choices = [(override, "requested by AETHERSCAN_SMOKE_MODEL_TAG")]
     else:
@@ -161,10 +211,12 @@ def smoke_model(request, cluster_paths):
 
         encoder, forest, missing = _smoke_bundle(tag, model_path, config)
         if not missing:
-            print(f"Using model bundle {tag} ({reason})")  # noqa: T201
+            report_smoke(f"Using model bundle {tag} ({reason})")
             return tag, encoder, forest, config
         if session_tag is not None or override is not None:
-            pytest.fail(f"incomplete bundle {tag!r} ({reason}): missing {', '.join(missing)}")
+            pytest.fail(
+                f"incomplete bundle {tag!r} ({reason}): missing or unreadable {', '.join(missing)}"
+            )
 
     command_env = ""
     if model_path != Path(_DEFAULT_MODEL_PATH):

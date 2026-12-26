@@ -18,7 +18,7 @@ pytest parent process.
 
 Runs only on the cluster inside the NGC container:
 
-    ./utils/run_container.sh python -m pytest tests/integration/test_model_behavior.py -s -q
+    ./utils/run_container.sh python -m pytest tests/integration/test_model_behavior.py -q
 """
 
 from __future__ import annotations
@@ -33,21 +33,18 @@ import pytest
 pytestmark = [pytest.mark.integration, pytest.mark.gpu, pytest.mark.cluster]
 
 _BACKGROUND_FILE = "real_filtered_LARGE_HIP110750.npy"  # first default train file
-# Fixed resolution and SNR levels for the behavioral gate.
-_FREQ_RESOLUTION = 2.7939677238464355  # Hz
-_TIME_RESOLUTION = 18.25361108  # seconds
+# Keep SNR levels fixed so every model is scored at the same signal strengths.
 # TODO: These SNR levels reflect the pre-#372 training defaults (SNR 10–50). Retune the
 # levels for the current 1–100 curriculum and revisit the tolerance and cadence count together.
 # Tighten the tolerance when gating a production model.
 _SNRS = (10.0, 20.0, 35.0, 50.0)
 _CADENCES_PER_SNR = 32
-# Allowed decrease in mean P(true) between consecutive SNR levels; absorbs sampling noise
-# from the stochastic encoder z and the finite cadence count.
+# Allowed decrease in mean P(true) between consecutive SNR levels for a finite cadence sample.
 _TOLERANCE = 0.05
 _SEED = 139
 
 
-def test_snr_confidence_monotonicity(cluster_paths, smoke_model):
+def test_snr_confidence_monotonicity(cluster_paths, smoke_model, report_smoke):
     data_path, _, _ = cluster_paths
     tag, encoder_path, rf_path, config_path = smoke_model
     background_path = os.path.join(data_path, "training", _BACKGROUND_FILE)
@@ -61,9 +58,7 @@ def test_snr_confidence_monotonicity(cluster_paths, smoke_model):
     from aetherscan.latent_variants import build_variant_features  # noqa: PLC0415
     from aetherscan.models import prepare_latent_features  # noqa: PLC0415
 
-    # create_true_single/new_cadence draw from the global legacy RNGs (mirroring
-    # data_generation._run_memmap_task's per-task seeding); tf seed pins the encoder's
-    # z sampling.
+    # Seed synthetic cadence generation and the encoder's unused Sampling output.
     random.seed(_SEED)
     np.random.seed(_SEED)
     tf.random.set_seed(_SEED)
@@ -73,7 +68,9 @@ def test_snr_confidence_monotonicity(cluster_paths, smoke_model):
     with strategy.scope():
         encoder = tf.keras.models.load_model(str(encoder_path))
     rf = joblib.load(rf_path)
-    rf_config = json.loads(config_path.read_text()).get("rf", {})
+    saved_config = json.loads(config_path.read_text())
+    data_config = saved_config["data"]
+    rf_config = saved_config.get("rf", {})
     variant = rf_config.get("latent_variant", "z")
     active_dims = rf_config.get("active_dims")
 
@@ -111,20 +108,19 @@ def test_snr_confidence_monotonicity(cluster_paths, smoke_model):
                     snr_base=snr,
                     snr_range=0.0,
                     width_bin=width_bin,
-                    freq_resolution=_FREQ_RESOLUTION,
-                    time_resolution=_TIME_RESOLUTION,
+                    freq_resolution=data_config["freq_resolution"],
+                    time_resolution=data_config["time_resolution"],
                 )[0]
                 for _ in range(_CADENCES_PER_SNR)
             ]
         ).astype(np.float32)
 
-        # Use the saved forest's layout and retain the sampled z for the legacy variant.
+        # Mirror inference's deterministic screen: use z_mean for every latent variant.
         snippets = cadences.reshape(-1, time_bins, width_bin, 1)
-        z_mean, z_log_var, z = encoder(snippets, training=False)
-        lead = z if variant == "z" else z_mean
+        z_mean, z_log_var, _ = encoder(snippets, training=False)
         features = build_variant_features(
             variant,
-            prepare_latent_features(lead.numpy(), num_observations, dtype=np.float32),
+            prepare_latent_features(z_mean.numpy(), num_observations, dtype=np.float32),
             prepare_latent_features(z_log_var.numpy(), num_observations, dtype=np.float32),
             num_observations,
             int(z_mean.shape[-1]),
@@ -142,4 +138,4 @@ def test_snr_confidence_monotonicity(cluster_paths, smoke_model):
             f"SNR {_SNRS[i - 1]:g} -> {mean_proba_true[i - 1]:.4f} vs "
             f"SNR {_SNRS[i]:g} -> {mean_proba_true[i]:.4f} (full curve: {curve})"
         )
-    print(f"Model behavior passed. Model tag: {tag}. {curve}")  # noqa: T201
+    report_smoke(f"Model behavior passed. Model tag: {tag}. {curve}")

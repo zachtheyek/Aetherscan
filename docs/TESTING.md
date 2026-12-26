@@ -19,7 +19,7 @@ pytest tests/unit/test_db.py -k supersede -q
 
 # Cluster integration smokes on blpc3 in the release container:
 AETHERSCAN_EXTRA_BINDS=/datag ./utils/run_container.sh python -m pytest \
-    tests/integration -m "gpu or cluster" -s -q
+    tests/integration -m "gpu or cluster" -q
 ```
 
 Configuration lives in [`pyproject.toml`](../pyproject.toml) under
@@ -281,28 +281,32 @@ AETHERSCAN_EXTRA_BINDS=/datag ./utils/run_container.sh python -m pytest \
     tests/integration/test_train_smoke.py \
     tests/integration/test_inference_smoke.py \
     tests/integration/test_model_behavior.py \
-    -m "gpu or cluster" -s -q
+    -m "gpu or cluster" -q
 ```
 
 Training can start with an empty model directory. It passes `--save-tag test`, reads the
-resolved tag from the new config snapshot, and prints the on-disk model tag (for example,
-`test_blpc3_20261223_120759`). Inference prints the model tag and its own run tag. The model
-behavior test prints the model tag and the mean RF P(true) at each tested SNR.
+resolved tag from the new config snapshot, and reports the on-disk model tag (for example,
+`test_blpc3_20261223_120759`). Inference reports the model tag and its own run tag. The model
+behavior test reports the model tag and mean RF P(true) at each tested SNR. In the full
+integration suite, seeding determinism runs after model behavior because it changes
+TensorFlow's process-wide determinism setting.
 
-Both consumers use the bundle produced by a successful training smoke in the same pytest
-session. If that training smoke fails, both skip and report the failure. For standalone
-consumer runs, set `AETHERSCAN_SMOKE_MODEL_TAG` to select a specific on-disk tag. With the
-variable unset, the consumers search for `test_<machine>_<datetime>` tags, newest first on
-the current machine, then newest first across the other machines. They print the selected
-tag and the reason it was chosen.
+Both consumers first use the bundle produced by a successful training smoke in the same
+pytest session. The selection message names any `AETHERSCAN_SMOKE_MODEL_TAG` value it
+shadows. If the session's training smoke fails, both consumers skip and report the failure.
+If training was skipped or omitted, the consumers use a nonempty `AETHERSCAN_SMOKE_MODEL_TAG`
+value when set. With the variable unset or empty, they search for `test_<machine>_<datetime>`
+tags, newest first on the current machine, then newest first across the other machines.
+Each consumer reports the selected tag and the reason through pytest's terminal reporter.
 
 A complete bundle has regular files for the matching encoder and forest in
-`AETHERSCAN_MODEL_PATH` and a matching config JSON there or in `AETHERSCAN_OUTPUT_PATH`.
+`AETHERSCAN_MODEL_PATH` and a readable matching config JSON there or in `AETHERSCAN_OUTPUT_PATH`.
 If the config marks probability calibration active, the bundle also requires
 `rf_calibrator_<tag>.joblib` beside the forest. Inference applies the active calibrator.
-The model behavior gate scores the forest's raw probabilities. Run `test_train_smoke.py` by
-itself with the wrapper above to produce a bundle for standalone consumer runs. The
-`AETHERSCAN_*` path variables override the wrapper's cluster defaults.
+The model behavior gate uses the saved frequency and time resolutions and scores the forest's
+raw probabilities using the same latent features as inference's deterministic screen. Run
+`test_train_smoke.py` by itself with the wrapper above to produce a bundle for standalone
+consumer runs. The `AETHERSCAN_*` path variables override the wrapper's cluster defaults.
 
 Be a good citizen: check `nvidia-smi`/`htop` for other users' jobs first, and clean up
 `/dev/shm` and scratch artifacts afterwards.

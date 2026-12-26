@@ -7,7 +7,7 @@ Runs the known-good blpc3 5-GPU smoke config from the repo runbook as a subproce
 artifacts on disk. Batch/sample sizes here divide cleanly for exactly 5 replicas — this test
 is sized for blpc3 (5x RTX PRO 6000). Run inside the NGC container:
 
-    ./utils/run_container.sh python -m pytest tests/integration/test_train_smoke.py -s -q
+    ./utils/run_container.sh python -m pytest tests/integration/test_train_smoke.py -q
 """
 
 from __future__ import annotations
@@ -47,7 +47,6 @@ _SMOKE_FLAGS = [
 ]
 
 
-@pytest.mark.usefixtures("require_gpu")
 def test_train_smoke(cluster_paths, run_pipeline, saved_run_display_tag, record_smoke_model):
     data_path, model_path, output_path = cluster_paths
     if not os.path.isdir(os.path.join(data_path, "training")):
@@ -77,4 +76,3 @@ def test_train_smoke(cluster_paths, run_pipeline, saved_run_display_tag, record_
         assert os.path.isfile(os.path.join(checkpoints, artifact)), f"missing {artifact}"
 
     record_smoke_model(tag)
-    print(f"Training smoke passed. Model tag: {tag}")  # noqa: T201

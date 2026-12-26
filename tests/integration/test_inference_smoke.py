@@ -7,7 +7,7 @@ Runs subset CSV inference against a persisted smoke model as a subprocess of
 subset CSV's raw .h5 files live under /datag (blpc3 only). Bind it explicitly:
 
     AETHERSCAN_EXTRA_BINDS=/datag ./utils/run_container.sh python -m pytest \
-        tests/integration/test_inference_smoke.py -s -q
+        tests/integration/test_inference_smoke.py -q
 
 or rely on the resume path: preprocessing skips any cadence whose stamp .npy already exists.
 Since #412 the default stamp cache is content-addressed ({data_path}/cache/stamps/
@@ -28,7 +28,9 @@ pytestmark = [pytest.mark.integration, pytest.mark.gpu, pytest.mark.cluster]
 _CSV_NAME = "subset_test.csv"  # 2 complete 6-observation cadences
 
 
-def test_inference_smoke(cluster_paths, run_pipeline, saved_run_display_tag, smoke_model):
+def test_inference_smoke(
+    cluster_paths, run_pipeline, saved_run_display_tag, smoke_model, report_smoke
+):
     data_path, _, output_path = cluster_paths
     model_tag, encoder, rf, saved_config = smoke_model
     csv_path = os.path.join(data_path, "inference", _CSV_NAME)
@@ -72,4 +74,4 @@ def test_inference_smoke(cluster_paths, run_pipeline, saved_run_display_tag, smo
     # End-of-run benchmark report: pins the #203 _post_benchmark_report hook's real
     # db.flush -> render path end-to-end (output_path/plots/benchmark_report_{tag}.png).
     assert os.path.isfile(os.path.join(output_path, "plots", f"benchmark_report_{tag}.png"))
-    print(f"Inference smoke passed. Model tag: {model_tag}. Run tag: {tag}")  # noqa: T201
+    report_smoke(f"Inference smoke passed. Model tag: {model_tag}. Run tag: {tag}")

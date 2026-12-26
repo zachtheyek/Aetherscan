@@ -33,7 +33,7 @@ Pytest suite in `tests/`: unit (the CI surface) + `gpu`/`cluster`-marked integra
 pytest -m "not gpu and not cluster" -q
 # gpu/cluster integration smokes on blpc3 with the cluster data and release container:
 AETHERSCAN_EXTRA_BINDS=/datag ./utils/run_container.sh python -m pytest \
-    tests/integration -m "gpu or cluster" -s -q
+    tests/integration -m "gpu or cluster" -q
 ```
 
 - **Run the suite before claiming a change works**, and **ship unit tests with new logic**.
