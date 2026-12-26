@@ -129,14 +129,17 @@ process, via the manager, unlinks.
 
 ### Signal handling
 
-`_register_cleanup_handlers()` registers `cleanup_all` with `atexit` and installs a handler
-for SIGINT/SIGTERM:
+The ResourceManager registers `cleanup_all` with `atexit` and handles SIGINT and SIGTERM
+in both commands (#463):
 
-- **First signal**: run `cleanup_all()` once, then `sys.exit(0)`.
-- **Second signal** while cleanup is still running: reset both handlers to `SIG_IGN` and
-  `os._exit(130)` — a hard exit. Re-entering `cleanup_all` from the same (main) thread would
-  self-deadlock on the non-reentrant `_cleanup_lock`, so the force-quit is the only safe
-  response to an impatient double Ctrl-C.
+- **First signal**. The handler starts a 25-second watchdog and lets one cleanup run.
+  Cleanup runs on a separate thread when a signal starts it, so the handler emits no log
+  records and the interrupted pipeline stays paused. Cleanup drains the DB and logger and
+  flushes stdout and stderr before `os._exit(128 + signum)` (130 for SIGINT, 143 for SIGTERM).
+  That exit bypasses Python exception unwinding and `atexit` hooks.
+- **Second signal**. The process exits immediately with `128 + signum` for that signal.
+  If the watchdog expires first, the process exits with the first signal's status.
+  Either forced exit can interrupt resource cleanup and leave queued writes unflushed.
 - Signals delivered to forked workers are ignored by the handler (PID check) — workers have
   their own SIGINT-ignore + SIGTERM-cleanup handlers installed by their pool initializers.
 
@@ -265,8 +268,8 @@ plus a PNG gallery.
   publish to the host's loopback with `-p 127.0.0.1:8501:8501`.
 - **Fully guarded.** A missing `streamlit` (it lives in the optional `dashboard` extra) or any
   spawn failure only warns and never aborts the run — the dashboard is optional observability.
-  Teardown is registered via `atexit` and the `SIGTERM`/`SIGINT` handlers so the server is
-  reaped with the run.
+  The main command registers dashboard teardown with the ResourceManager so it runs
+  within the same shutdown deadline. The launcher also registers an `atexit` fallback.
 - **Manual runs against a saved DB.** The `aetherscan-dashboard` console script
   ([`src/aetherscan/dashboard_cli.py`](../src/aetherscan/dashboard_cli.py), registered under
   `[project.scripts]`) forwards dashboard arguments to `dashboard.py`'s argparse:

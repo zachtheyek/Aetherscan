@@ -232,7 +232,7 @@ With 96+ child processes being recreated every interval, the majority reported `
 
 ### Symptom
 
-During shutdown or between training rounds, the pipeline may hang when cleaning up multiprocessing pools. Logs may show:
+Pool teardown can stall during shutdown or between training rounds. Logs may show:
 
 ```
 Terminating pool 'data_generation'
@@ -250,8 +250,10 @@ Python's `multiprocessing.Pool` has internal threads (feeder thread, result hand
 
 ### Impact
 
-**Moderate.** Can cause slow shutdowns or require manual process termination. For a run
-interrupted by a signal, check its persisted output as described in
+**Moderate.** A stuck pool can delay cleanup. Since #463, the main process exits with
+status 130 for SIGINT or 143 for SIGTERM even if cleanup stalls. The 25-second deadline or
+a second signal can end the process before resource cleanup and queued writes finish. For a
+run interrupted by a signal, check its persisted output as described in
 [entry 29](#29-sigint-and-sigterm-can-leave-runs-alive).
 
 ### Workaround
@@ -263,11 +265,14 @@ The pipeline uses a timeout-based escalation strategy:
 3. `pool.join()` with timeout
 4. Log warning and continue if join times out
 
-If the pipeline hangs completely, [`utils/kill_pipeline.sh`](utils/kill_pipeline.sh)
-can find the main process and its workers, then try SIGTERM before escalating to SIGKILL.
-The script selects by command line across the node. Use it only when no other Aetherscan
-run shares the node. On shared nodes, target the affected run by PID as described in
-[entry 29](#29-sigint-and-sigterm-can-leave-runs-alive).
+To stop a stalled run, use [`utils/kill_pipeline.sh`](utils/kill_pipeline.sh)
+from a separate shell on the same machine. It finds the main process and all its
+workers on its own (no PID needed), works for both the container and source run
+modes, and tries a graceful SIGTERM first (letting the `ResourceManager` close
+pools / shared memory) before escalating to SIGKILL. The script selects by command line
+across the node. Use it only when no other Aetherscan run shares the node. On shared nodes,
+target the affected run by PID as described in
+[entry 29](#29-sigint-and-sigterm-can-leave-runs-alive):
 
 ```bash
 # Graceful stop, escalating to SIGKILL after a timeout (default 30s)

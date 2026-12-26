@@ -547,6 +547,10 @@ The manifest is on disk, so the in-process retry loop resumes off it automatical
 crash-and-relaunch resumes identically **only when re-invoked with `--load-tag {full-tag}`** (a
 bare relaunch mints a fresh datetime tag and starts a new run).
 
+SIGINT and SIGTERM stop training after bounded cleanup and exit with status 130 and 143,
+respectively. Automatic retries apply to training failures. See
+[`RUNTIME_SERVICES.md`](RUNTIME_SERVICES.md#signal-handling).
+
 Non-critical plot stages (`vae_plots`, `rf_plots`) never trigger a retry: each plot in the
 group is attempted even if a sibling fails (`_run_plot_group`), failures are recorded in
 `stages_failed`, and `train_command` exits **nonzero at the very end** if any recorded failure

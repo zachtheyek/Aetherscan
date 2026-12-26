@@ -7,6 +7,7 @@ and background threads (e.g. database, monitor, logger)
 
 from __future__ import annotations
 
+import _thread
 import atexit
 import contextlib
 import logging
@@ -25,9 +26,11 @@ import psutil
 
 from aetherscan.config import get_config
 from aetherscan.logger import get_logger
-from aetherscan.monitor import get_process_tree_stats
 
 logger = logging.getLogger(__name__)
+
+# Leave time for the launcher to observe exit before kill_pipeline.sh's default 30 s escalation.
+SIGNAL_CLEANUP_TIMEOUT = 25.0
 
 
 @dataclass
@@ -373,9 +376,8 @@ class ResourceManager:
         self._main_process_pid = os.getpid()
         self._cleanup_executed = False
         self._cleanup_lock = threading.Lock()
-        # Guards the signal handler against re-entrancy: a second Ctrl-C/SIGTERM while the
-        # first is still running cleanup_all() must not re-enter it (see _signal_handler).
-        self._shutdown_initiated = False
+        self._cleanup_on_main_thread = False
+        self._signal_exit_status: int | None = None
 
         # NOTE: should these be strong or weak references? import weakref ...
         # Track resources
@@ -387,6 +389,7 @@ class ResourceManager:
         self._db = None
         self._logger = None
         self._monitor = None
+        self._stop_dashboard: Callable[[], None] | None = None
 
         # Track statistics
         self.stats = ResourceStats()
@@ -425,61 +428,68 @@ class ResourceManager:
         atexit.register(self.cleanup_all)
 
         # Register signal handlers to fire on interruptions and terminations
-        signal.signal(signal.SIGINT, self._signal_handler)  # Ctrl+C
-        signal.signal(signal.SIGTERM, self._signal_handler)  # kill/docker stop
+        self._install_signal_handlers()
 
         logger.info("Cleanup handlers registered")
 
+    def _install_signal_handlers(self):
+        signal.signal(signal.SIGINT, self._signal_handler)  # Ctrl+C
+        signal.signal(signal.SIGTERM, self._signal_handler)  # kill/docker stop
+
+    def set_dashboard_cleanup(self, stop_dashboard: Callable[[], None]):
+        """Bring dashboard teardown under the manager's shutdown deadline."""
+        self._stop_dashboard = stop_dashboard
+        self._install_signal_handlers()
+
     def _signal_handler(self, signum, frame):
-        """Handle SIGINT and SIGTERM.
-
-        Signals are delivered to the main thread and interrupt it wherever it is, so a
-        second signal arriving while the first is still inside cleanup_all() would re-enter
-        this handler on the same thread. cleanup_all() holds the non-reentrant
-        _cleanup_lock, so re-acquiring it from the same thread self-deadlocks — the process
-        then hangs until SIGKILL. To make repeated Ctrl-C behave predictably instead:
-
-        - First Ctrl-C / SIGTERM: run graceful cleanup once, then exit.
-        - Second: skip the (possibly still-running) cleanup and hard-exit immediately, and
-          reset both handlers to SIG_IGN so any further Ctrl-C is ignored rather than
-          re-triggering anything.
-        """
-        # Ignore signals from worker processes entirely
+        """Stop the main process after one bounded cleanup attempt."""
         if os.getpid() != self._main_process_pid:
             return
 
-        if self._shutdown_initiated:
-            # Second signal while the first cleanup is in flight: ignore all further
-            # signals and force-quit now rather than re-entering cleanup_all() (deadlock).
-            signal.signal(signal.SIGINT, signal.SIG_IGN)
-            signal.signal(signal.SIGTERM, signal.SIG_IGN)
-            os._exit(130)  # 128 + SIGINT(2); skip remaining Python teardown
-        self._shutdown_initiated = True
+        status = 128 + signum
+        if self._signal_exit_status is not None:
+            os._exit(status)
+        self._signal_exit_status = status
 
-        # TEST: This logger.info() violates CLAUDE.md's hard rule "Never log inside SIGTERM
-        # handlers (deadlock)". A signal interrupts the main thread wherever it is; if it lands
-        # while that thread already holds the logging lock (mid-logger call elsewhere), calling
-        # logger.info() here re-acquires the same non-reentrant lock on the same thread and
-        # self-deadlocks — hanging until SIGKILL. The contextlib.suppress(Exception) below does
-        # NOT help: a deadlock raises nothing. Verify whether this actually bites: under active
-        # logging load, send SIGINT/SIGTERM (plus a rapid second one) and confirm the process
-        # shuts down cleanly instead of hanging. If it does hang, drop the log from the handler —
-        # remove it, use a signal-safe os.write(2, b"...") to stderr, or defer the message to
-        # after cleanup_all() returns (outside the handler).
-        with contextlib.suppress(Exception):
-            logger.info(
-                f"Received signal {signum}, initiating cleanup (Ctrl-C again to force-quit - NOT RECOMMENDED)..."
-            )
+        try:
+            # Thread.start() waits for the new thread to enter threading's bookkeeping.
+            # The interrupted main thread could be holding one of those locks.
+            _thread.start_new_thread(self._watch_signal_cleanup, (status,))
 
-        self.cleanup_all()
-        # Properly terminate with sys.exit() after handling the signal inside main process
-        # Note, sys.exit() triggers the following cleanup handlers (in order):
-        # 1. finally blocks in active try/except statements
-        # 2. context managers (__exit__ methods)
-        # 3. atexit registered functions
-        # sys.exit(0): exit with successful termination status
-        # sys.exit(1): exit with failed termination status
-        sys.exit(0)
+            if self._cleanup_on_main_thread:
+                # Let the interrupted cleanup finish. Its finally block will exit.
+                return
+
+            # Keep logging and resource teardown off the handler's call stack. The main
+            # thread must stay here so training/inference cannot resume with closed services.
+            _thread.start_new_thread(self._cleanup_after_signal, (status,))
+            while True:
+                # A process-directed signal can land on another thread. Give the main
+                # thread frequent chances to run the second signal's Python handler.
+                time.sleep(0.1)
+        except BaseException:
+            os._exit(status)
+
+    @staticmethod
+    def _watch_signal_cleanup(status: int):
+        time.sleep(SIGNAL_CLEANUP_TIMEOUT)
+        os._exit(status)
+
+    def _cleanup_after_signal(self, status: int):
+        try:
+            self.cleanup_all()
+        finally:
+            self._exit_after_cleanup(status)
+
+    @staticmethod
+    def _exit_after_cleanup(status: int):
+        try:
+            for stream in (sys.stdout, sys.stderr):
+                with contextlib.suppress(Exception):
+                    stream.flush()
+        finally:
+            # SystemExit can be swallowed by callbacks or wait on threads during unwind.
+            os._exit(status)
 
     def cleanup_all(self):
         """
@@ -507,15 +517,28 @@ class ResourceManager:
             if self._cleanup_executed:
                 # If so, we return from the function immediately and do nothing
                 return
+            self._cleanup_on_main_thread = _thread.get_ident() == threading.main_thread().ident
             # Otherwise, the current thread marks cleanup as complete and executes the rest of the routine
             self._cleanup_executed = True
 
+        try:
+            self._cleanup_resources()
+        finally:
+            on_main_thread = self._cleanup_on_main_thread
+            self._cleanup_on_main_thread = False
+            if on_main_thread and self._signal_exit_status is not None:
+                self._exit_after_cleanup(self._signal_exit_status)
+
+    def _cleanup_resources(self):
         logger.info("=" * 60)
         logger.info("Starting ResourceManager cleanup...")
 
         # Log initial stats
         start_time = time.time()
         initial_memory = self._get_memory_usage()
+
+        if self._stop_dashboard is not None:
+            self._stop_dashboard()
 
         # Close managed processes
         logger.info("Closing managed processes...")
@@ -525,13 +548,13 @@ class ResourceManager:
 
         # Close managed pools
         logger.info("Closing multiprocessing pools...")
-        for managed in self._pools:
+        for managed in list(self._pools):
             if not managed.closed:
                 self._close_managed_pool(managed)
 
         # Close managed shared memory
         logger.info("Closing shared memory...")
-        for managed in self._shared_memories:
+        for managed in list(self._shared_memories):
             if not managed.closed:
                 self._close_managed_shared_memory(managed)
 
@@ -583,13 +606,28 @@ class ResourceManager:
                 from aetherscan.logger import shutdown_logger  # noqa: PLC0415
 
                 shutdown_logger()
-                # Note, we can't log after stopping the listener thread, so no final message here
+                # The listener has drained its queue. Close its local handlers explicitly
+                # because os._exit skips logging's atexit hook. Logger.stop closed Slack.
+                for handler in self._logger.log_listener.handlers:
+                    if handler is not self._logger.slack_handler:
+                        with contextlib.suppress(Exception):
+                            try:
+                                handler.flush()
+                            finally:
+                                handler.close()
 
     def _get_memory_usage(self) -> float:
         """Get process tree's current memory usage (in Gb)"""
+        if self._monitor is None:
+            return 0.0
+
+        from aetherscan.monitor import get_process_tree_stats  # noqa: PLC0415
+
         process = psutil.Process(self._main_process_pid)
-        stats = get_process_tree_stats(process)
-        return stats["ram_gb"]
+        # psutil exposes PSS on Linux. Cleanup must also run where PSS is unavailable.
+        with contextlib.suppress(AttributeError):
+            return get_process_tree_stats(process)["ram_gb"]
+        return 0.0
 
     def create_pool(
         self,
