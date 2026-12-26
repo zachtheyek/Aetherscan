@@ -379,7 +379,10 @@ needs a retrain that holds out plates of the same targets.
 | F-12 | MED | Catalog-mode inference fails if the unused default test array is absent (breaks fresh installs elsewhere). | reproduction and code reading |
 | F-38 | MED, security | The auto-launched dashboard listens on all interfaces (`*:8501`), unauthenticated, on every run. | socket inspection (`ss -ltnp`) |
 | F-21 | MED | The per-band plot is skipped on full-catalog and on warm-cache runs. | run logs |
+| F-52 | LOW | The manifest counts scores above the cutoff in float64, while the candidate decision compares in float32. A score equal to `float32(0.99)` can count toward the manifest's `n_above_threshold` without qualifying as a candidate. | physical-injection test and database (read-only) |
+| F-53 | LOW–MED | In the one-cadence physical-injection test, 26 of 1,312 distinct stamp starts were emitted twice. The baseline without injections duplicated 1 of 98 distinct starts. Each copy got its own Monte-Carlo draws, giving the same start another chance to pass the threshold. | physical-injection test stamp records |
 | F-20, F-24, F-33, F-45 | LOW | Monitor thread does not stop cleanly (every run); pool terminate escalates to SIGKILL; write paths are validated after the 4.5-minute background load; producer pool respawns workers after shared memory is unlinked. | run logs and reproduction |
+| F-39 | LOW | The training smoke emitted 14 Matplotlib `tight_layout` warnings and 9 colour-override warnings. The random forest plotting stage took about 9 minutes even at smoke scale. | training smoke logs and stage timings |
 
 Root cause: the handler's only exit is `sys.exit(0)`, which fails differently in the two modes.
 In inference it unwinds into the prefetch thread-pool join while those threads
@@ -513,7 +516,7 @@ Per item:
 [Known Issues](../../KNOWN_ISSUES.md) covers findings that change what a v1.2.0 user gets or
 what they need to do when running the release or interpreting its results.
 
-The remaining findings are tracked in
+The findings without an issue row above (F-24, F-28, and F-49) are tracked in
 [#445](https://github.com/zachtheyek/Aetherscan/issues/445).
 The audit discussion is [#444](https://github.com/zachtheyek/Aetherscan/discussions/444).
 

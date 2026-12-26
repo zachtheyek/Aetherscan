@@ -1101,7 +1101,7 @@ cadence together.
 
 ### Impact
 
-**Medium–high (secondary).** In the section 1.5 test on held-out backgrounds, applying
+**Moderate–high (secondary).** In the section 1.5 test on held-out backgrounds, applying
 training's per-observation normalisation in place of inference's per-cadence normalisation
 raised clean-signal recall through the production rule from 0.97% to 9.0% and the screen's
 false-positive rate from 1.8% to 6.5%.
@@ -1231,15 +1231,19 @@ by that local version.
 ### Impact
 
 **Moderate.** In the section 1.1 comparison on 30,000 matched clean ON-only cadences, the
-production rule passed 79.8% with v1.1.0 weights and 0.84% with v1.2.0 weights.
+production rule passed 79.8% with v1.1.0 weights and 0.84% with v1.2.0 weights. It produced
+11 synthetic false positives out of 60,000 with v1.1.0 weights and 0 with v1.2.0 weights.
+On these data, v1.2.0 performed better at the deterministic operating point.
 
 ### Workaround
 
-Use the pipeline release that matches the intended weights. For Hub downloads, pin the
-model with `--hf-revision` (for example, `--hf-revision v1.2.0`) and check the startup message
-that names the Hugging Face repository and revision. For local artifacts, pass all three
-of `--encoder-path`, `--rf-path`, and `--config-path` from the same model release or training
-run.
+Use the pipeline release that matches the intended weights. For newer weights, upgrade the
+pipeline first. To select an older compatible release from a newer checkout, use
+`--hf-revision`, for example `--hf-revision v1.2.0` to reproduce the September runs. Pinning
+above the checkout's version bypasses the compatibility ceiling (#424) and can load newer
+weights under older code. Check the startup message for the Hugging Face repository and
+revision. For local artifacts, pass `--encoder-path`, `--rf-path`, and `--config-path` from
+the same model release or training run.
 
 ### Status
 
@@ -1259,7 +1263,8 @@ values and a different listing appears first.
 ### Cause
 
 Candidate provenance converts the catalog `Cadence ID` to an integer and stores NULL
-when parsing fails. Catalog planning keeps the first group for each ordered file list,
+with a warning when parsing fails. If the grouping columns omit `Cadence ID`, it stores
+NULL without a warning. Catalog planning keeps the first group for each ordered file list,
 so that group's `Frequency` value becomes part of the stored key with default grouping.
 
 ### Impact
