@@ -289,6 +289,9 @@ the same prefixes, so never remove by pattern.
 ### Status
 
 **Open.** Investigating root cause. May be related to Slack logger connections in child processes.
+The two audit observations above are tracked in
+[#482](https://github.com/zachtheyek/Aetherscan/issues/482).
+[Audit section 4](docs/audits/2026-12-pre-roadmap-audit.md#4-operations-and-robustness).
 
 ### Related Code
 
@@ -1273,7 +1276,8 @@ the same model release or training run.
 
 ### Status
 
-**Open.** Weight selection is tracked in [#474](https://github.com/zachtheyek/Aetherscan/issues/474).
+**Open.** Weight selection is tracked in
+[#474](https://github.com/zachtheyek/Aetherscan/issues/474).
 The measured decision-rule change is tracked in
 [#447](https://github.com/zachtheyek/Aetherscan/issues/447) and the training-time check in
 [#448](https://github.com/zachtheyek/Aetherscan/issues/448).
@@ -1515,10 +1519,13 @@ run can still leave part of the catalog unprocessed.
 
 ### Workaround
 
-Compare the number of cadences in the catalog with the manifest rows for the run's tag,
-excluding superseded rows, to spot coverage gaps. Search for `Failed to process cadence`
-in the log to identify failed reads. Other skips, such as cadences with no stamps, can
-also leave no manifest row.
+Compare the number of cadences in the catalog with the number of distinct cadences that
+have a live `inferred` row in the manifest for the run's tag (`status = 'inferred'` and
+`superseded = 0`, counted by distinct `npy_path`). Do not count all live rows: the manifest
+holds one row per stage transition, and a cadence whose scoring failed keeps its
+`preprocessed` row and one `failed` row per attempt, so a row count can hide a missing
+cadence. Search for `Failed to process cadence` in the log to identify failed reads. Other
+skips, such as cadences with no stamps, can also leave no manifest row.
 
 ### Status
 

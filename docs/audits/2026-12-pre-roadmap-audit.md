@@ -197,10 +197,11 @@ is about 0.13, so harness 50 is about 46, inside the range, and energy detection
 27% of those. Either way the front end passes little that lies inside the classifier's training
 distribution.
 
-**F-50 (HIGH).** The lower-threshold analysis counted injections with a covering window above
-the threshold. The statistic recorded in the pilot matched the proposal decision at 2048 on
-all 40,572 rows. Production then merges hits. The audit measured end-to-end recovery at 512 and
-128 separately because the window statistic alone cannot predict which hits survive merging.
+**F-50 (HIGH).** The lower-threshold analysis counted injections with at least one covering
+window above the threshold. The statistic recorded in the pilot matched the proposal decision
+at 2048 on all 40,572 rows. Production then merges hits. The audit measured end-to-end
+recovery at 512 and 128 separately because the window statistic alone cannot predict which
+hits survive merging.
 
 | harness SNR (training-range signals) | k² > 2048 (today) | > 1024 | > 512 | > 256 | > 128 |
 |---|---|---|---|---|---|
@@ -252,6 +253,8 @@ production rule. The operating-point study will need to measure how lower thresh
 false-candidate queue on real data under a deterministic rule
 ([#447](https://github.com/zachtheyek/Aetherscan/issues/447),
 [#451](https://github.com/zachtheyek/Aetherscan/issues/451)).
+
+Also in energy detection:
 
 | ID | Sev | Finding | Evidence |
 |---|---|---|---|
@@ -411,7 +414,7 @@ the same as success. Minimal fix: `os._exit(128 + signum)` after cleanup.
 - **Unit suite: green** (1,333 passed in the v1.2.0 container, real TensorFlow).
 - **F-30 (HIGH).** The cluster integration suite is broken. `test_train_smoke` passes a
   `--save-tag` the CLI has rejected since #272. `test_inference_smoke` and `test_model_behavior`
-  skip because the `test_v17` model is unavailable. When run, the inference smoke fails on a
+  skip because the `test_v17` model is unavailable. Un-skipped, the inference smoke fails on a
   plain-tag config filename. The hand-run pipeline worked end to end (training smoke 17 min
   47 s, 144 GB peak; inference on 2 cadences).
 - **Reproducibility of preprocessing and pass 1: confirmed** four months on, on a fresh clone
@@ -419,11 +422,14 @@ the same as success. Minimal fix: `os._exit(128 + signum)` after cleanup.
   stamps after every interrupted-and-relaunched case; cache fingerprint unchanged).
 - **F-14 (LOW).** The benchmark rerun reproduced the baselines except for `bench_injection`
   (5.8 -> 19.6/s). It added baselines for RF on blpc3, the injection index, DB index shapes
-  (the new index was slower for three training queries), and bf16 (+13.5%). July's 5-GPU input-step
-  number reproduced (12,245 vs 12,317 cadences/s, three repeats), so there is no regression
-  there. `TF_GPU_THREAD_MODE` had no measurable effect over three interleaved repeats (7,219 vs
-  7,259 cadences/s); the A/B the docs list as pending can be closed as "no effect".
-- **F-41 (LOW).** The 5-GPU arms of `bench_gpu.py` aborted in NCCL.
+  (the new index was slower for three training queries), and bf16 (+13.5%). July's 5-GPU
+  `bench_input_pipeline.py` step number reproduced (12,245 vs 12,317 cadences/s, three
+  repeats), so there is no regression there. `TF_GPU_THREAD_MODE` had no measurable effect
+  over three interleaved repeats (7,219 vs 7,259 cadences/s); the A/B the docs list as pending
+  can be closed as "no effect".
+- **F-41 (LOW).** `bench_gpu.py --num-gpus 5`, a different benchmark, aborted in NCCL,
+  although the pipeline itself trained on 5 GPUs and the `bench_input_pipeline.py` step arm
+  above ran.
 - **F-35 (MED).** The probe utility leaves TensorFlow unseeded (identical runs differ in the
   third decimal) and falls back to spline with only a warning when the PFB cache file is missing.
 - **F-15 (not rated).** Three scheduled workflows remain disabled for inactivity. Before
