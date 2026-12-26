@@ -46,11 +46,12 @@ the compiler samples distinct coarse channels, up to the number available.
 `--exclude-targets` and `--exclude-targets-file` (one name per line) match the catalog
 target and every observation header's `source_name`. Target matching folds case and removes
 whitespace, underscores and hyphens. `--exclude-groups` matches partition column values after
-trimming and folding case. Each unmatched entry is logged and listed in the manifest.
-After publishing the sampled shards, the compiler checks still-unmatched target entries
-against the catalog headers, skipping cadences whose six headers were already checked in
-the invocation. It stops as soon as all targets match. The manifest reports header read
-failures during this check.
+trimming and folding case. A target exclusion is unmatched when it matches no catalog
+target and no header among cadences examined for sampling. A group exclusion is unmatched
+when it matches no catalog partition group. Warnings and the manifest report this scope
+and the number of cadences examined. That count includes skipped sampling candidates
+with a recorded outcome. The compiler opens headers only for sampling candidates and
+finalizes the manifest without a separate header audit.
 
 ## Stamps and provenance
 

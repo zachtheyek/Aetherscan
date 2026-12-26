@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import csv
 import fcntl
 import hashlib
@@ -70,6 +71,8 @@ _FIELDS = [
     "near_edge",
 ]
 _READ_FAILURES = {"read_timeout", "read_error", "reader_crashed"}
+_CATALOG_SKIPS = {"duplicate_source", "excluded_group", "excluded_target", "observation_count"}
+_HEADER_EXCLUSION = "header source_name matches "
 _CATALOG_FIELDS = ("target", "session", "band", "cadence_id", "catalog_frequency")
 
 
@@ -416,14 +419,6 @@ def _normalized_target(name):
     return re.sub(r"[\s_-]+", "", str(name)).casefold()
 
 
-def _header_target_matches(observations, excluded):
-    if not excluded:
-        return set()
-    return {
-        _normalized_target(header.get("source_name", "")) for _, header, _ in observations
-    } & excluded
-
-
 def _absolute_h5(path, input_base):
     return os.path.normpath(os.path.join(input_base, path))
 
@@ -442,19 +437,22 @@ def _compile_cadence(paths, metadata, args, settings, scratch):
     counts = {"random": 0, "hit": 0}
     time_bins, stamp_width = settings["time_bins"], settings["stamp_width"]
     matched = set()
-    headers_checked = False
+    excluded_targets = set(args["excluded_targets"])
     try:
         with (
             TemporaryFile(dir=scratch) as raw,
             _observation_reader(args, CadenceSkipError) as read,
         ):
-            observations = [read(path) for path in paths]
-            matched = _header_target_matches(observations, set(args["excluded_targets"]))
-            headers_checked = True
+            observations = []
+            for path in paths:
+                observation = read(path)
+                observations.append(observation)
+                if excluded_targets:
+                    name = _normalized_target(observation[1].get("source_name"))
+                    if name in excluded_targets:
+                        matched.add(name)
             if matched:
-                raise CadenceSkipError(
-                    "excluded_target", f"header source_name matches {sorted(matched)}"
-                )
+                raise CadenceSkipError("excluded_target", f"{_HEADER_EXCLUSION}{sorted(matched)}")
             try:
                 geometry = resolve_cadence_geometry(
                     observations,
@@ -532,7 +530,7 @@ def _compile_cadence(paths, metadata, args, settings, scratch):
         skip = {"reason": exc.reason, "detail": str(exc)}
         if isinstance(exc, _ReadError):
             skip["path"] = exc.path
-        return None, skip, matched, headers_checked
+        return None, skip, matched
     return (
         {
             **metadata,
@@ -543,7 +541,6 @@ def _compile_cadence(paths, metadata, args, settings, scratch):
         },
         None,
         matched,
-        headers_checked,
     )
 
 
@@ -579,7 +576,10 @@ def _write_manifest(path, manifest):
     _fsync_dir(path.parent)
 
 
-def _catalog_attrs(catalog, settings, input_base, partition_by, stratify_by):
+def _catalog_attrs(catalog, settings, input_base, args):
+    partition_by, stratify_by = args["partition_by"], args["stratify_by"]
+    excluded_targets, excluded_groups = set(args["excluded_targets"]), set(args["excluded_groups"])
+    target_matches, group_matches = set(), set()
     columns = settings["group_by_cols"]
     path_col = settings["h5_path_col"]
     by_cadence = defaultdict(set)
@@ -590,11 +590,17 @@ def _catalog_attrs(catalog, settings, input_base, partition_by, stratify_by):
         if missing:
             raise ValueError(f"Catalog {catalog} is missing columns: {', '.join(sorted(missing))}")
         for row in reader:
+            if excluded_targets:
+                target = _normalized_target(row["Target"])
+                if target in excluded_targets:
+                    target_matches.add(target)
+            partition_group = (row[partition_by] or "").strip()
+            if partition_group.casefold() in excluded_groups:
+                group_matches.add(partition_group.casefold())
             path = row[path_col]
             if not path or not path.strip():
                 continue
             key = tuple(row[col] for col in columns)
-            partition_group = (row[partition_by] or "").strip()
             stratum = (row[stratify_by] or "").strip()
             if not partition_group or not stratum:
                 raise ValueError(f"Empty {partition_by} or {stratify_by} for catalog path {path}")
@@ -612,7 +618,11 @@ def _catalog_attrs(catalog, settings, input_base, partition_by, stratify_by):
     for key, pairs in by_cadence.items():
         if len(pairs) != 1:
             raise ValueError(f"Cadence {key} has multiple {partition_by} or {stratify_by} values")
-    return {key: next(iter(pairs)) for key, pairs in by_cadence.items()}, by_path
+    return (
+        {key: next(iter(pairs)) for key, pairs in by_cadence.items()},
+        target_matches,
+        group_matches,
+    )
 
 
 def _round_robin(entries, seed, band):
@@ -634,14 +644,11 @@ def _plan_catalog(catalog, settings, args, input_base):
     from aetherscan.preprocessing import group_observations_from_csv  # noqa: PLC0415
 
     columns = settings["group_by_cols"]
-    attrs, all_paths = _catalog_attrs(
-        catalog, settings, input_base, args["partition_by"], args["stratify_by"]
-    )
+    attrs, target_matches, group_matches = _catalog_attrs(catalog, settings, input_base, args)
     valid, flagged = group_observations_from_csv(
         str(catalog), columns, settings["h5_path_col"], expected_obs=6
     )
     excluded_targets, excluded_groups = set(args["excluded_targets"]), set(args["excluded_groups"])
-    target_matches, group_matches = set(), set()
     excluded_sources = {}
     entries = []
     for group in [*valid, *flagged]:
@@ -661,13 +668,11 @@ def _plan_catalog(catalog, settings, args, input_base):
         entries.append((paths, metadata, group.is_valid))
         target, group_name = _normalized_target(key["Target"]), partition_group.casefold()
         if target in excluded_targets:
-            target_matches.add(target)
             excluded_sources[metadata["source_id"]] = (
                 "excluded_target",
                 f"catalog target {key['Target']} matches",
             )
         if group_name in excluded_groups:
-            group_matches.add(group_name)
             excluded_sources[metadata["source_id"]] = (
                 "excluded_group",
                 f"partition group {partition_group} matches",
@@ -693,7 +698,7 @@ def _plan_catalog(catalog, settings, args, input_base):
         band: list(_round_robin(entries, args["seed"], band))
         for band, entries in sorted(candidates.items())
     }
-    return plan, skipped, target_matches, group_matches, all_paths
+    return plan, skipped, target_matches, group_matches
 
 
 def _check_shard(out_dir, shard):
@@ -725,38 +730,6 @@ def _count_shard(manifest, shard):
         totals[category] += count
 
 
-def _check_unmatched(paths, targets, args, checked_paths):
-    """Resolve still-unmatched target names against unvisited catalog headers."""
-    from aetherscan.preprocessing import CadenceSkipError  # noqa: PLC0415
-
-    missing = set(targets)
-    consecutive = errors = 0
-    if missing:
-        logger.info(
-            f"Checking remaining catalog headers for {len(missing)} unmatched target exclusions"
-        )
-        with _observation_reader(args, CadenceSkipError) as read:
-            for path in paths:
-                if path in checked_paths:
-                    continue
-                try:
-                    missing -= _header_target_matches([read(path)], missing)
-                except CadenceSkipError:
-                    consecutive = 0
-                except _ReadError as exc:
-                    errors += 1
-                    consecutive += 1
-                    if consecutive >= args["max_consecutive_read_failures"]:
-                        raise ValueError(
-                            f"Exclusion audit stopped after {consecutive} read failures: {path}: {exc}"
-                        ) from exc
-                else:
-                    consecutive = 0
-                if not missing:
-                    break
-    return missing, errors
-
-
 def _report_exclusions(manifest, args):
     matched_targets = set(manifest["matched_targets"])
     matched_groups = set(manifest["matched_groups"])
@@ -770,12 +743,22 @@ def _report_exclusions(manifest, args):
             name for name in args["group_entries"] if name.casefold() not in matched_groups
         ),
     }
-    for kind, names in manifest["unmatched_exclusions"].items():
-        for name in names:
-            logger.warning(f"Unmatched exclusion ({kind}): {name}")
-    audit_errors = manifest["exclusion_audit_read_failures"]
-    if audit_errors:
-        logger.warning(f"Could not check {audit_errors} catalog headers for unmatched exclusions")
+    manifest["exclusion_match_scope"] = {
+        "targets": "catalog targets and headers of cadences examined for sampling",
+        "groups": "catalog partition groups",
+    }
+    count = manifest["cadences_examined"]
+    examined = f"{count} {'cadence' if count == 1 else 'cadences'}"
+    for name in manifest["unmatched_exclusions"]["targets"]:
+        logger.warning(
+            f"Unmatched target exclusion {name!r}: matched no catalog target and no header "
+            f"among the {examined} examined for sampling"
+        )
+    for name in manifest["unmatched_exclusions"]["groups"]:
+        logger.warning(
+            f"Unmatched group exclusion {name!r}: matched no catalog partition group "
+            f"({examined} examined for sampling)"
+        )
 
 
 def _run_compile(catalog, out_dir, args, settings):
@@ -804,8 +787,15 @@ def _run_compile(catalog, out_dir, args, settings):
             raise ValueError(
                 "Cannot resume with different content arguments, settings, catalog or version"
             )
+        if "cadences_examined" not in manifest:
+            manifest["cadences_examined"] = len(manifest["shards"]) + sum(
+                skip["reason"] not in _CATALOG_SKIPS or skip["detail"].startswith(_HEADER_EXCLUSION)
+                for skip in manifest["skipped"]
+            )
         shards = [s for s in manifest["shards"] if _check_shard(out_dir, s)]
-        if len(shards) != len(manifest["shards"]):
+        damaged = len(manifest["shards"]) - len(shards)
+        if damaged:
+            manifest["cadences_examined"] -= damaged
             manifest.update(shards=shards, counts={}, complete=False)
             for shard in shards:
                 _count_shard(manifest, shard)
@@ -819,16 +809,31 @@ def _run_compile(catalog, out_dir, args, settings):
             "runs": [],
             "input_base": args["working_directory"],
             "matched_targets": [],
+            "cadences_examined": 0,
         }
     manifest["runs"].append({**args, "git_commit": _git_commit()})
+    legacy_audit = "exclusion_audit_read_failures" in manifest
+    if not manifest["complete"] or legacy_audit:
+        plan, static_skips, target_matches, group_matches = _plan_catalog(
+            catalog, settings, args, manifest["input_base"]
+        )
+        if legacy_audit:
+            # Previously completed manifests also counted matches found outside sampling.
+            for skip in manifest["skipped"]:
+                if skip["detail"].startswith(_HEADER_EXCLUSION):
+                    target_matches.update(
+                        ast.literal_eval(skip["detail"][len(_HEADER_EXCLUSION) :])
+                    )
+            del manifest["exclusion_audit_read_failures"]
+        else:
+            target_matches.update(manifest["matched_targets"])
+        manifest["matched_targets"] = sorted(target_matches)
+        manifest["matched_groups"] = sorted(group_matches)
     if manifest["complete"]:
         _report_exclusions(manifest, args)
         _write_manifest(manifest_path, manifest)
         return manifest
 
-    plan, static_skips, target_matches, group_matches, paths = _plan_catalog(
-        catalog, settings, args, manifest["input_base"]
-    )
     done = {
         tuple(item[field] for field in _CATALOG_FIELDS)
         for item in [*manifest["shards"], *manifest["skipped"]]
@@ -836,24 +841,23 @@ def _run_compile(catalog, out_dir, args, settings):
     manifest["skipped"].extend(
         skip for skip in static_skips if tuple(skip[field] for field in _CATALOG_FIELDS) not in done
     )
-    target_matches.update(manifest["matched_targets"])
-    manifest["matched_targets"] = sorted(target_matches)
     _write_manifest(manifest_path, manifest)
 
     scratch = out_dir / ".staging"
     scratch.mkdir(exist_ok=True)
     read_failures = []
-    checked_paths = set()
     with ThreadPoolExecutor(max_workers=args["workers"]) as executor:
         for band, entries in plan.items():
+            remaining = args["cadences_per_band"] - sum(
+                s["band"] == band for s in manifest["shards"]
+            )
+            if remaining <= 0:
+                continue
             pending = [
                 (rank, paths, metadata)
                 for rank, (paths, metadata) in enumerate(entries)
                 if tuple(metadata[field] for field in _CATALOG_FIELDS) not in done
             ]
-            remaining = args["cadences_per_band"] - sum(
-                s["band"] == band for s in manifest["shards"]
-            )
             cursor = 0
             while remaining and cursor < len(pending):
                 batch = pending[cursor : cursor + min(remaining, args["workers"])]
@@ -862,10 +866,8 @@ def _run_compile(catalog, out_dir, args, settings):
                     executor.submit(_compile_cadence, paths, metadata, args, settings, scratch)
                     for _, paths, metadata in batch
                 ]
-                for (rank, cadence_paths, metadata), future in zip(batch, futures, strict=True):
-                    shard, skip, matches, headers_checked = future.result()
-                    if headers_checked:
-                        checked_paths.update(cadence_paths)
+                for (rank, _, metadata), future in zip(batch, futures, strict=True):
+                    shard, skip, matches = future.result()
                     target_matches.update(matches)
                     manifest["matched_targets"] = sorted(target_matches)
                     if skip is not None and skip["reason"] in _READ_FAILURES:
@@ -876,6 +878,7 @@ def _run_compile(catalog, out_dir, args, settings):
                                 f"Last failure: {skip['path']}: {skip['detail']}. Resume to retry this streak."
                             )
                         continue
+                    manifest["cadences_examined"] += 1 + len(read_failures)
                     manifest["skipped"].extend(read_failures)
                     read_failures.clear()
                     if skip is not None:
@@ -887,18 +890,12 @@ def _run_compile(catalog, out_dir, args, settings):
                         _count_shard(manifest, shard)
                         remaining -= 1
                     _write_manifest(manifest_path, manifest)
+    manifest["cadences_examined"] += len(read_failures)
     manifest["skipped"].extend(read_failures)
-    _write_manifest(manifest_path, manifest)
-    missing, audit_errors = _check_unmatched(
-        paths, set(args["excluded_targets"]) - target_matches, args, checked_paths
-    )
-    manifest["exclusion_audit_read_failures"] = audit_errors
-    manifest["matched_targets"] = sorted(set(args["excluded_targets"]) - missing)
-    manifest["matched_groups"] = sorted(group_matches)
     _report_exclusions(manifest, args)
-    shutil.rmtree(scratch)
     manifest["complete"] = True
     _write_manifest(manifest_path, manifest)
+    shutil.rmtree(scratch)
     return manifest
 
 
