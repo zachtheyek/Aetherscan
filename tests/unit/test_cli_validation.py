@@ -5,10 +5,12 @@ apply_saved_config precedence (defaults < saved config < CLI args)."""
 
 from __future__ import annotations
 
+import argparse
 import collections
 import json
 import logging
 
+import numpy as np
 import pytest
 
 from aetherscan import cli
@@ -25,6 +27,7 @@ from aetherscan.cli import (
     setup_argument_parser,
 )
 from aetherscan.config import TRANSFORM_VERSIONS, get_config
+from aetherscan.normalization import normalize_for_inference, normalize_for_training
 
 # The blpc3 smoke config from the repo's known-good runbook: divisible for exactly 5 replicas.
 # Mirrored by _SMOKE_FLAGS in tests/integration/test_train_smoke.py (which runs it for real on
@@ -759,16 +762,15 @@ class TestApplySavedConfigPrecedence:
         assert config.rf.n_jobs == default_n_jobs
         assert config.rf.seed == default_seed
 
-    def test_allowlist_derived_from_fingerprint_key_sets(self):
-        """Check the data/inference allowlists against the fingerprint fields minus an
-        explicit exception list. This catches drift between the lists. It does not
-        determine which fields should be fingerprinted or exempt from model restore."""
+    def test_inference_and_data_allowlists(self):
+        """Pin the scored inference settings and the restored data contract. This catches
+        drift between the lists. It does not determine which fields should be fingerprinted
+        or exempt from model restore."""
         from dataclasses import fields as dc_fields  # noqa: PLC0415
 
         from aetherscan.cli import _SAVED_CONFIG_FIELD_ALLOWLIST  # noqa: PLC0415
         from aetherscan.config import InferenceConfig  # noqa: PLC0415
         from aetherscan.run_state import (  # noqa: PLC0415
-            _INFERENCE_FINGERPRINT_DATA_KEYS,
             _INFERENCE_FINGERPRINT_EXCLUDE_INFERENCE_KEYS,
         )
 
@@ -785,10 +787,17 @@ class TestApplySavedConfigPrecedence:
             }
             == _SAVED_CONFIG_FIELD_ALLOWLIST["inference"]
         )
-        assert _SAVED_CONFIG_FIELD_ALLOWLIST["data"] == frozenset(_INFERENCE_FINGERPRINT_DATA_KEYS)
+        assert _SAVED_CONFIG_FIELD_ALLOWLIST["data"] == {
+            "downsample_factor",
+            "width_bin",
+            "num_observations",
+            "time_bins",
+            "normalization",
+            "normalization_version",
+        }
 
     def test_rf_and_beta_vae_allowlists_pinned_to_literals(self):
-        """#305 note: the inference/data sub-allowlists are derived-and-drift-pinned above,
+        """#305 note: the inference/data sub-allowlists are pinned above,
         but the rf field allowlist and the beta_vae SECTION allowlist are hardcoded literals
         (rf is not in any fingerprint), so nothing else pins them. Freeze them here: a change
         to the deployed-representation contract must be a deliberate test edit, not silent."""
@@ -1272,6 +1281,20 @@ def test_normalization_is_train_only_and_follows_saved_model(tmp_path):
     model.write_text(json.dumps({"data": {"normalization": "unknown"}}))
     with pytest.raises(ValueError, match="normalization"):
         apply_saved_config(str(model))
+
+
+def test_all_normalization_flag_choices_can_be_dispatched():
+    parser = setup_argument_parser()
+    subparsers = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
+    flag = next(
+        a for a in subparsers.choices["train"]._actions if "--normalization" in a.option_strings
+    )
+    cadence = np.arange(1, 25, dtype=np.float32).reshape(6, 2, 2)
+    for choice in flag.choices:
+        mode = parser.parse_args(["train", "--normalization", choice]).normalization
+        trained, _ = normalize_for_training(mode, cadence)
+        inferred = normalize_for_inference(mode, cadence)
+        assert trained.shape == inferred.shape == cadence.shape
 
 
 @pytest.mark.parametrize("mode", ["legacy_split", "observation_robust_log"])

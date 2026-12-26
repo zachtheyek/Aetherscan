@@ -2,16 +2,28 @@
 
 from __future__ import annotations
 
+import tracemalloc
 from functools import partial
+from inspect import Parameter, signature
 
 import numpy as np
 import pytest
 
-from aetherscan import data_generation, preprocessing
-from aetherscan.config import get_config
-from aetherscan.normalization import TRANSFORMS, invert, normalize
+from aetherscan import data_generation, normalization, preprocessing
+from aetherscan.config import LEGACY_NORMALIZATION, get_config
+from aetherscan.normalization import TRANSFORM_VERSIONS, TRANSFORMS, invert, normalize
 
 _NAMES = ("observation_minmax_log", "cadence_minmax_log", "observation_robust_log")
+
+
+def test_transform_versions_cover_every_mode():
+    assert set(TRANSFORM_VERSIONS) == set(TRANSFORMS) | {LEGACY_NORMALIZATION}
+
+
+def test_create_false_requires_normalization():
+    assert signature(data_generation.create_false).parameters["normalization"].default is (
+        Parameter.empty
+    )
 
 
 def _reference(name, cadence):
@@ -101,15 +113,68 @@ def test_legacy_inverse_broadcasts_observation_pairs():
     np.testing.assert_array_equal(invert("legacy_split", values, pairs), expected)
 
 
-@pytest.mark.parametrize("mode", (*_NAMES, "legacy_split"))
-def test_generator_and_all_inference_paths(mode, tmp_path, monkeypatch):
+@pytest.fixture
+def adversarial_powers():
     rng = np.random.default_rng(14)
     powers = rng.uniform(1, 2, (2, 6, 16, 64)).astype(np.float32)
     powers *= np.array([50, 3, 400, 1, 9, 0.2], dtype=np.float32)[None, :, None, None]
     powers[0, 3] = 7 + rng.normal(0, 1e-6, size=(16, 64))
     powers[1] *= 1e6
     powers[1, 5] = 4.0
+    return powers
 
+
+@pytest.mark.parametrize("leading_shape", [(6,), (2, 3)])
+@pytest.mark.parametrize("inplace", [False, True])
+def test_robust_scratch_limit_is_bit_identical(
+    adversarial_powers, leading_shape, inplace, monkeypatch
+):
+    cadence_shape = adversarial_powers.shape[1:]
+    powers = np.tile(adversarial_powers, (3, 1, 1, 1))
+    powers *= np.arange(1, 7, dtype=np.float32)[:, None, None, None]
+    powers[0, 0, :, 30] += 1e6
+    powers[4, 1, :, :40] = 0
+    powers = powers.reshape(*leading_shape, *cadence_shape)
+    cadence_bytes = adversarial_powers[0].nbytes
+    mode = "observation_robust_log"
+    monkeypatch.setattr(normalization, "_ROBUST_SCRATCH_BYTES", 7 * cadence_bytes)
+    expected, expected_params = normalize(mode, powers)
+
+    for limit in (1, 4 * cadence_bytes):
+        monkeypatch.setattr(normalization, "_ROBUST_SCRATCH_BYTES", limit)
+        source = powers.copy()
+        actual, params = normalize(mode, source, inplace=inplace)
+        assert np.shares_memory(actual, source) == inplace
+        np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
+        np.testing.assert_array_equal(params.view(np.uint32), expected_params.view(np.uint32))
+
+
+def test_robust_inplace_scratch_is_bounded(monkeypatch):
+    limit = 256 * 1024
+    # Allow 94 KiB for returned parameter pairs and up to 98 KiB for reductions and overhead.
+    margin = 192 * 1024
+    monkeypatch.setattr(normalization, "_ROBUST_SCRATCH_BYTES", limit)
+    powers = np.random.default_rng(13).random((2000, 6, 4, 32), dtype=np.float32)
+
+    tracemalloc.start()
+    try:
+        result, _ = normalize("observation_robust_log", powers, inplace=True)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert result is powers
+    assert peak <= limit + margin
+
+
+def test_robust_loader_handles_a_chunk_without_valid_stamps():
+    chunk = np.zeros((2, 6, 16, 64), dtype=np.float32)
+    result, valid = preprocessing._log_norm_chunk_vectorized(chunk, "observation_robust_log")
+    assert result.shape == (0, 6, 16, 64)
+    assert not valid.any()
+
+
+@pytest.mark.parametrize("mode", (*_NAMES, "legacy_split"))
+def test_generator_and_all_inference_paths(mode, tmp_path, monkeypatch, adversarial_powers):
     def inject(data, snr, *_args):
         cadence = data.copy()
         if snr == 10:
@@ -126,7 +191,7 @@ def test_generator_and_all_inference_paths(mode, tmp_path, monkeypatch):
         (partial(data_generation.create_true_double, dynamic_range=2), True, True),
     )
     generated, raw_stamps, sidecars = [], [], []
-    for power in powers:
+    for power in adversarial_powers:
         for create, rfi, eti in cases:
             result, info = create(
                 power[None], 10 if rfi else 20, 0, 64, 2.8, 18.0, normalization=mode

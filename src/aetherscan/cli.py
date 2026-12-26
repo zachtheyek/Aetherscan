@@ -26,8 +26,8 @@ from aetherscan.config import (
     get_config,
 )
 from aetherscan.run_state import (
-    _INFERENCE_FINGERPRINT_DATA_KEYS,
     _INFERENCE_FINGERPRINT_EXCLUDE_INFERENCE_KEYS,
+    _INFERENCE_SAVED_CONFIG_DATA_KEYS,
 )
 
 logger = logging.getLogger(__name__)
@@ -1164,7 +1164,7 @@ def _add_inference_flags_to(parser):
 # - data: stamp/encoder geometry and the model's normalization.
 _SAVED_CONFIG_SECTION_ALLOWLIST = frozenset({"beta_vae"})
 _SAVED_CONFIG_FIELD_ALLOWLIST: dict[str, frozenset[str]] = {
-    "data": frozenset(_INFERENCE_FINGERPRINT_DATA_KEYS),
+    "data": _INFERENCE_SAVED_CONFIG_DATA_KEYS,
     "inference": frozenset(f.name for f in dataclass_fields(InferenceConfig))
     - _INFERENCE_FINGERPRINT_EXCLUDE_INFERENCE_KEYS
     - frozenset(
@@ -1219,6 +1219,7 @@ def apply_saved_config(config_path: str) -> None:
     if config is None:
         raise ValueError("get_config() returned None")
 
+    # Validate name/version and supply missing defaults before the allowlist reapplies saved values.
     saved_data = saved.get("data")
     if not isinstance(saved_data, dict):
         saved_data = {}

@@ -143,7 +143,7 @@ _INFERENCE_FINGERPRINT_EXCLUDE_INFERENCE_KEYS = frozenset(
 _PREPROCESSING_FINGERPRINT_DATA_KEYS = frozenset(
     {"downsample_factor", "width_bin", "num_observations", "time_bins"}
 )
-_INFERENCE_FINGERPRINT_DATA_KEYS = _PREPROCESSING_FINGERPRINT_DATA_KEYS | _NORMALIZATION_DATA_KEYS
+_INFERENCE_SAVED_CONFIG_DATA_KEYS = _PREPROCESSING_FINGERPRINT_DATA_KEYS | _NORMALIZATION_DATA_KEYS
 # Scoring/model keys excluded ON TOP of the inference denylist for the PREPROCESSING
 # fingerprint (#298 I3): energy detection is deterministic given (csv files, h5 files, ED
 # config), so a changed encoder/RF/threshold must REUSE stamps — that is the whole point of

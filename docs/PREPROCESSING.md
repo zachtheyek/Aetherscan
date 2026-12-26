@@ -327,7 +327,7 @@ streaming per-cadence path uses it so the loader never competes with the persist
 energy-detection pool for cores. On that branch an already-downsampled file loads as **one
 chunk** (#301): the chunking bounds the SHM block on the pooled path and RAM on legacy
 full-width loads, but here it only split one cadence's stamps into blocks that then paid a
-full-array `np.concatenate` re-copy — peak transient is ~2× the array either way.
+full-array `np.concatenate` re-copy — peak transient with min-max is ~2× the array either way.
 
 ## Normalisation
 
@@ -362,6 +362,11 @@ and an omitted version means version 1. Non-legacy generation normalises the ass
 cadence once after injection. In those modes, training and inference produce identical
 normalisation bits for the same input on one machine and NumPy build. Across machines with
 different vector instruction sets, float32 `log` and `arcsinh` can differ in the last place.
+In the vectorised loader, `observation_robust_log` normalises blocks of complete cadences
+with a reusable float32 scratch buffer of at most 256 MiB (or one cadence if larger), plus
+small per-block reductions. This workspace is independent of the chunk or file size.
+The loader still keeps the input and normalised stamps, and the transform returns a
+parameter pair per observation.
 The [latent traversal](TRAINING_PIPELINE.md) uses the recorded pairs
 for approximate display inversion. The robust transform loses information at the clip bounds.
 

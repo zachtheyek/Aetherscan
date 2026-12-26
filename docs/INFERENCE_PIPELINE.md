@@ -217,19 +217,23 @@ paths:
   was trained with. Layering is **allowlist-only** (#303): exactly the
   model-contract / result-affecting fields layer — the whole `beta_vae` section, the RF's
   deployed-representation contract (`latent_variant` / `active_dims` / `calibration_active`
-  / `calibration_method`), the data geometry keys and `data.normalization`, and the inference
-  fields the resume fingerprints hash (thresholds, `mc_draws`, ED params) minus the artifact paths.
+  / `calibration_method`), the data fields `downsample_factor`, `width_bin`,
+  `num_observations`, `time_bins`, `normalization`, and `normalization_version`, and the
+  fingerprinted inference settings (such as thresholds, `mc_draws`, and ED parameters)
+  except `encoder_path` and `rf_path`, which are resolved for the current host.
   Everything else — paths, `gpu`, `manager`, `db`/`logger`/`monitor`, `hf`, `training`,
   `reproducibility`, and `checkpoint` (most damagingly `save_tag`: layering it would make an
   inference run masquerade under the training run's tag, corrupting DB provenance and
   output paths) — never layers, so a config saved on a bigger host can no longer import its
   pool sizing or batching; every ignored saved field whose value differs from the resolved
-  one is logged as a startup diff line. The allowlist is derived from `run_state.py`'s
-  fingerprint key sets and test-pinned, so `cli.py` and `run_state.py` can never silently
-  disagree about what is result-affecting (see [`CONFIG_AND_CLI.md`](CONFIG_AND_CLI.md)).
+  one is logged as a startup diff line. Both inference fingerprints include the four data
+  geometry fields. Inference always restores the normalisation mode and version, using
+  `legacy_split` and version 1 for omitted keys. The scoring fingerprint includes those
+  two fields only for non-legacy modes, so existing legacy runs retain their resume
+  fingerprints. The preprocessing fingerprint covers raw power stamps, which can be
+  reused across normalisation modes (see [`CONFIG_AND_CLI.md`](CONFIG_AND_CLI.md)).
   This run's resolved save_tag (the `{command}_{datetime}` tag set once in `main()`) stays
-  authoritative. Normalisation is part of the model contract and comes from its saved config.
-  Configs that predate the field use `legacy_split` (cadence min-max in inference).
+  authoritative.
 
 `collect_validation_errors` enforces the trio all-or-none (a partial set is the error above);
 every path that *is* set must exist on disk. The three artifacts should carry the same training
@@ -309,7 +313,11 @@ proportionally longer.)
    content is unchanged, and resume/queries key on `(tag, npy_path)`, never on order. Each unit of depth overlaps disk-bound energy
    detection with decompression-bound extraction and the serial per-cadence sections, at
    the cost of one in-flight cadence of RAM (up to ~65 GB for RFI-dense C-band
-   cadences). A catalog-derived RAM preflight (#408) runs at startup: it estimates
+   cadences). Each in-flight `observation_robust_log` transform uses a reusable float32
+   scratch buffer of up to 256 MiB (or one cadence if larger) plus small block-local
+   reductions, independent of the chunk or file size. The input, normalised stamps,
+   and returned parameter pairs still scale with the number of stamps loaded.
+   A catalog-derived RAM preflight (#408) runs at startup: it estimates
    (depth + 1) in-flight cadences of the largest per-band worst-case footprint among the
    bands actually present in the pending catalog (C ~65 GB / L ~15 / S ~12 / X ~8,
    observed tails from the subset benchmark; unknown bands assume the C figure) and logs

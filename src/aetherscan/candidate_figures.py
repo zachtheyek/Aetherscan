@@ -31,7 +31,6 @@ from concurrent.futures import ProcessPoolExecutor
 import numpy as np
 from matplotlib.figure import Figure
 
-from aetherscan.config import LEGACY_NORMALIZATION
 from aetherscan.normalization import normalize_for_inference
 
 logger = logging.getLogger(__name__)
@@ -83,12 +82,10 @@ def _load_snippet_from_sidecar(npy_path: str, snippet_index: int) -> np.ndarray:
         return np.array(sidecar["stamps"][int(match[0])], dtype=np.float32)
 
 
-def load_display_cadence(
-    npy_path: str, snippet_index: int, normalization: str = LEGACY_NORMALIZATION
-) -> np.ndarray:
+def load_display_cadence(npy_path: str, snippet_index: int, normalization: str) -> np.ndarray:
     """Load one snippet's (num_obs, time_bins, width) stamp from its .npy — falling back
-    to the candidate snippet sidecar when the .npy was pruned (#302) — and log-normalize
-    it for display (the same transform the model input path applies)."""
+    to the candidate snippet sidecar when the .npy was pruned (#302). The stamp is
+    normalised for display with the model's transform."""
     try:
         stamps = np.load(npy_path, mmap_mode="r")
     except OSError:
@@ -219,7 +216,8 @@ def render_candidate_figure(
     tag: str,
     plots_dir: str,
     freq_range_mhz: tuple[float, float] | None = None,
-    normalization: str = LEGACY_NORMALIZATION,
+    *,
+    normalization: str,
 ) -> str:
     """
     Build and save one candidate's figure (the long-standing inference.py stub): 6-panel
@@ -293,7 +291,7 @@ def _render_task(args: tuple) -> tuple[int, str | None]:
     row, index, tag, plots_dir, freq_range_mhz, normalization = args
     try:
         return index, render_candidate_figure(
-            row, index, tag, plots_dir, freq_range_mhz, normalization
+            row, index, tag, plots_dir, freq_range_mhz, normalization=normalization
         )
     except Exception as e:
         logger.error(f"Candidate figure {index} failed (suite continues without it): {e}")
@@ -306,7 +304,7 @@ def render_candidate_figures(
     plots_dir: str,
     n_workers: int | None = None,
     *,
-    normalization: str = LEGACY_NORMALIZATION,
+    normalization: str,
 ) -> list[tuple[int, str | None]]:
     """
     Render one figure per (row, index) pair — in index order in the returned list — across

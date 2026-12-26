@@ -420,9 +420,9 @@ class TestLogNormChunkVectorized:
         assert not valid.any()
 
     def test_mode_is_required_on_both_paths(self):
-        with pytest.raises(TypeError):
+        with pytest.raises(TypeError, match="normalization"):
             _log_norm_chunk_vectorized(self._chunk())
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="not enough values to unpack"):
             _lognorm_worker((0,))
 
 

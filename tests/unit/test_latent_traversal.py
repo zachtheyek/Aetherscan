@@ -9,7 +9,7 @@ import os
 import numpy as np
 import pytest
 
-from aetherscan.config import get_config
+from aetherscan.config import LEGACY_NORMALIZATION, get_config
 from aetherscan.data_generation import log_norm
 from aetherscan.train import (
     TrainingPipeline,
@@ -137,25 +137,27 @@ class TestUnpreprocessTraversalPanels:
         rng = np.random.default_rng(0)
         panels = rng.random((2, 3, 4, 8))
         min_log, range_log = -2.0, 3.0
-        out, inverted = unpreprocess_traversal_panels(panels, (min_log, range_log), 1)
+        out, inverted = unpreprocess_traversal_panels(
+            panels, (min_log, range_log), 1, LEGACY_NORMALIZATION
+        )
         assert inverted is True
         np.testing.assert_allclose(out, np.exp(panels * range_log + min_log))
 
     def test_no_params_stays_in_normalized_space(self):
         panels = np.random.default_rng(1).random((2, 3, 4, 8))
-        out, inverted = unpreprocess_traversal_panels(panels, None, 1)
+        out, inverted = unpreprocess_traversal_panels(panels, None, 1, LEGACY_NORMALIZATION)
         assert inverted is False
         np.testing.assert_array_equal(out, panels)
 
     def test_degenerate_range_skips_inversion(self):
         panels = np.random.default_rng(2).random((2, 3, 4, 8))
-        out, inverted = unpreprocess_traversal_panels(panels, (0.5, 0.0), 1)
+        out, inverted = unpreprocess_traversal_panels(panels, (0.5, 0.0), 1, LEGACY_NORMALIZATION)
         assert inverted is False
         np.testing.assert_array_equal(out, panels)
 
     def test_downsample_undone_by_nearest_neighbor_repeat(self):
         panels = np.arange(2 * 3 * 4 * 8, dtype=float).reshape(2, 3, 4, 8)
-        out, _ = unpreprocess_traversal_panels(panels, None, 8)
+        out, _ = unpreprocess_traversal_panels(panels, None, 8, LEGACY_NORMALIZATION)
         assert out.shape == (2, 3, 4, 64)
         np.testing.assert_array_equal(out, np.repeat(panels, 8, axis=-1))
         # Nearest-neighbor: each source bin becomes a constant run of 8.
@@ -167,7 +169,9 @@ class TestUnpreprocessTraversalPanels:
         rng = np.random.default_rng(3)
         data = rng.chisquare(df=4, size=(16, 32))
         normalized, params = log_norm(data, return_params=True)
-        out, inverted = unpreprocess_traversal_panels(normalized[None, None], params, 1)
+        out, inverted = unpreprocess_traversal_panels(
+            normalized[None, None], params, 1, LEGACY_NORMALIZATION
+        )
         assert inverted is True
         np.testing.assert_allclose(out[0, 0], data + 1e-10, rtol=1e-6)
 

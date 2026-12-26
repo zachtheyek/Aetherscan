@@ -598,7 +598,7 @@ def unpreprocess_traversal_panels(
     panels: np.ndarray,
     lognorm_params: tuple[float, float] | None,
     downsample_factor: int,
-    normalization: str = LEGACY_NORMALIZATION,
+    normalization: str,
 ) -> tuple[np.ndarray, bool]:
     """
     Approximately undo generation-time preprocessing on decoded panels, for display only.

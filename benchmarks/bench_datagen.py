@@ -36,6 +36,7 @@ from multiprocessing.shared_memory import SharedMemory
 import numpy as np
 from _common import default_bench_data_dir, write_result
 
+from aetherscan.config import LEGACY_NORMALIZATION
 from aetherscan.data_generation import _init_worker, generate_round_to_memmap
 from aetherscan.round_data import RoundDataPaths
 
@@ -139,6 +140,7 @@ def main() -> None:
             round_num=1,
             seed=args.seed,
             stats_cb=stats_cb,
+            normalization=LEGACY_NORMALIZATION,
         )
         wall = time.time() - wall_start
     finally:

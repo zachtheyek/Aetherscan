@@ -28,7 +28,7 @@ import setigen as stg
 from astropy import units as u
 from scipy import stats as scipy_stats
 
-from aetherscan.config import LEGACY_NORMALIZATION, NORMALIZATION_CHOICES, get_config
+from aetherscan.config import NORMALIZATION_CHOICES, get_config
 from aetherscan.db import get_db
 from aetherscan.logger import init_worker_logging
 from aetherscan.manager import get_manager
@@ -394,7 +394,7 @@ def create_false(
     inject: bool = True,
     dynamic_range: float | None = None,
     *,
-    normalization: str = LEGACY_NORMALIZATION,
+    normalization: str,
 ) -> tuple[np.ndarray, dict]:
     """
     Create a false-class cadence and return (final, sample_info). final has shape
@@ -444,6 +444,8 @@ def create_false(
     else:
         # No injection: Stage B = Stage A, no signal_info
         stats_b = stats_a.copy()
+        # NOTE: This view shares the plate with other workers. In-place normalization would
+        # corrupt their backgrounds and subsequent samples.
         raw = base
 
     final, lognorm_params = normalize_for_training(normalization, raw)
@@ -473,7 +475,7 @@ def create_true_single(
     inject: bool | None = None,
     dynamic_range: float | None = None,
     *,
-    normalization: str = LEGACY_NORMALIZATION,
+    normalization: str,
 ) -> tuple[np.ndarray, dict]:
     """
     Create a true-single-class cadence (ETI injected into ON observations only) and return
@@ -545,7 +547,7 @@ def create_true_double(
     inject: bool | None = None,
     dynamic_range: float = 1,
     *,
-    normalization: str = LEGACY_NORMALIZATION,
+    normalization: str,
 ) -> tuple[np.ndarray, dict]:
     """
     Create a true-double-class cadence (non-intersecting ETI and RFI signals injected into
@@ -754,7 +756,8 @@ def build_segment_tasks(
     time_resolution: float,
     seed_rng: np.random.Generator,
     lognorm_path: str | None = None,
-    normalization: str = LEGACY_NORMALIZATION,
+    *,
+    normalization: str,
 ) -> list[tuple]:
     """
     Partition one segment into batched worker tasks of at most `task_size` cadences each.
@@ -1025,7 +1028,7 @@ def generate_round_to_memmap(
     stats_cb=None,
     progress_cb=None,
     array_dtype: str = "float32",
-    normalization: str = LEGACY_NORMALIZATION,
+    normalization: str,
 ) -> dict:
     """
     Generate one round's triplet dataset straight into disk-backed .npy memmaps.

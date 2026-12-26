@@ -174,7 +174,8 @@ def build_manifest(
     wall_time_s: float,
     chunk_count: int,
     array_dtype: str = "float32",
-    normalization: str = LEGACY_NORMALIZATION,
+    *,
+    normalization: str,
 ) -> dict:
     """Assemble the .done manifest dict by re-opening the finished arrays read-only.
     `array_dtype` is the requested cadence-array dtype; the per-array `dtypes` map records
@@ -218,7 +219,8 @@ def validate_done_manifest(
     paths: RoundDataPaths,
     expected_n_samples: int | None = None,
     expected_array_dtype: str | None = None,
-    expected_normalization: str = LEGACY_NORMALIZATION,
+    *,
+    expected_normalization: str,
 ) -> dict | None:
     """
     Validate a round dir's .done manifest against the arrays on disk. Returns the manifest
@@ -379,7 +381,8 @@ def prepare_round_data_dir(
     base_dir: str,
     start_round: int,
     expected_array_dtype: str = "float32",
-    expected_normalization: str = LEGACY_NORMALIZATION,
+    *,
+    expected_normalization: str,
 ) -> None:
     """
     Startup cleanup of a tag's round-data directory, mirroring checkpoint-archiving semantics
@@ -456,7 +459,7 @@ def _default_generate(paths, round_idx, snr_base, snr_range, pool, params, stats
         stats_cb=stats_cb,
         progress_cb=progress_cb,
         array_dtype=params.get("array_dtype", "float32"),
-        normalization=params.get("normalization", LEGACY_NORMALIZATION),
+        normalization=params["normalization"],
     )
 
 
@@ -622,7 +625,7 @@ def _producer_main(
                 paths,
                 expected_n_samples=n_samples,
                 expected_array_dtype=params.get("array_dtype", "float32"),
-                expected_normalization=params.get("normalization", LEGACY_NORMALIZATION),
+                expected_normalization=params["normalization"],
             )
             if existing is not None:
                 logger.info(f"RoundDataProducer: reusing validated round {round_idx} data")
@@ -693,7 +696,7 @@ class RoundDataProducer:
         tag: str,
         seed: int | None = None,
         array_dtype: str = "float32",
-        normalization: str = LEGACY_NORMALIZATION,
+        normalization: str,
     ):
         self._params = {
             "base_dir": base_dir,

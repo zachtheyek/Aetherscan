@@ -1291,7 +1291,7 @@ def plot_candidate(row: dict, index: int) -> str | None:
         display_tag_value,
         _plots_dir(tag),
         candidate_frequency_range_mhz(row),
-        config.data.normalization,
+        normalization=config.data.normalization,
     )
     logger.info(f"Inference viz saved: {save_path}")
     _uploader.submit(save_path, f"Candidate {index} - ({display_tag_value})")

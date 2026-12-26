@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from functools import partial
+from math import prod
 
 import numpy as np
 
@@ -12,6 +13,7 @@ from aetherscan.config import TRANSFORM_VERSIONS as TRANSFORM_VERSIONS  # noqa: 
 _EPSILON = 1e-10
 _C_LO = np.arcsinh(np.float32(10 / 3))
 _C_HI = np.arcsinh(np.float32(100))
+_ROBUST_SCRATCH_BYTES = 256 * 1024**2
 
 
 def log_norm(
@@ -65,25 +67,36 @@ def _observation_robust_log(
     up to the clip at 300 noise units.
     """
     data = _log_power(cadence, inplace)
+    cadence_shape = data.shape[-3:]
+    rows = data.reshape(prod(data.shape[:-3]), *cadence_shape)
+    params = np.empty((len(rows), cadence_shape[0], 2), dtype=np.float32)
+    row_bytes = prod(cadence_shape) * data.itemsize
+    block_rows = max(1, _ROBUST_SCRATCH_BYTES // max(1, row_bytes))
+    # Median partitioning reorders pixels. Reuse one work buffer for both reductions
+    # and across blocks, with room for at least one complete cadence.
+    work = np.empty_like(rows[:block_rows])
     axes = (-2, -1)
-    # Partitioning can reorder pixels. Reuse one scratch array for both median reductions.
-    work = data.copy()
-    center = np.median(work, axis=axes, overwrite_input=True, keepdims=True)
-    data -= center
-    np.abs(data, out=work)
-    scale = np.median(work, axis=axes, overwrite_input=True, keepdims=True)
-    del work
-    scale *= np.float32(1.4826)
-    scale[scale == 0] = 1
+    for start in range(0, len(rows), block_rows):
+        stop = start + block_rows
+        block = rows[start:stop]
+        scratch = work[: len(block)]
+        np.copyto(scratch, block)
+        center = np.median(scratch, axis=axes, overwrite_input=True, keepdims=True)
+        block -= center
+        np.abs(block, out=scratch)
+        scale = np.median(scratch, axis=axes, overwrite_input=True, keepdims=True)
+        scale *= np.float32(1.4826)
+        scale[scale == 0] = 1
 
-    data /= scale
-    data /= np.float32(3)
-    np.arcsinh(data, out=data)
-    data += _C_LO
-    data /= _C_LO + _C_HI
-    np.clip(data, 0, 1, out=data)
-    params = np.stack((center[..., 0, 0], scale[..., 0, 0]), axis=-1)
-    return data, params
+        block /= scale
+        block /= np.float32(3)
+        np.arcsinh(block, out=block)
+        block += _C_LO
+        block /= _C_LO + _C_HI
+        np.clip(block, 0, 1, out=block)
+        params[start:stop, :, 0] = center[..., 0, 0]
+        params[start:stop, :, 1] = scale[..., 0, 0]
+    return data, params.reshape(*data.shape[:-2], 2)
 
 
 TRANSFORMS = {
