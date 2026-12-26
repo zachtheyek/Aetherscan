@@ -204,7 +204,10 @@ def test_two_replica_split_matches_global_batch_order():
     env = dict(os.environ)
     repo_src = os.path.join(os.path.dirname(__file__), "..", "..", "src")
     env["PYTHONPATH"] = os.path.abspath(repo_src) + os.pathsep + env.get("PYTHONPATH", "")
-    env.setdefault("CUDA_VISIBLE_DEVICES", "")  # CPU-only: logical-device split of CPU:0
+    # CPU-only: the script splits CPU:0 into two logical devices. Force it rather than
+    # setdefault: an inherited CUDA_VISIBLE_DEVICES naming one GPU (a pinned job on a shared
+    # node) made the child see that GPU and the two-replica split fail (#464).
+    env["CUDA_VISIBLE_DEVICES"] = ""
     result = subprocess.run(  # noqa: PLW1510 — returncode asserted below
         [sys.executable, "-c", _SCRIPT],
         capture_output=True,
