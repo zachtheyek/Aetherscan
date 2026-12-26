@@ -655,10 +655,16 @@ class TestStreamingResumeStateMachine:
         )
         attempts = []
 
-        def fail_cadence(group, npy_path):
+        def fail_cadence(group, npy_path, h5_file_stats=None):
             attempts.append(npy_path)
             raise error_type("database failed while recording stamps")
 
+        # The stub cadence's observations do not exist; their pre-read statistics are not
+        # what this test is about.
+        monkeypatch.setattr(
+            "aetherscan.preprocessing._observation_file_stats",
+            lambda paths: [{"size": 1, "mtime": 0.0} for _ in paths],
+        )
         monkeypatch.setattr(preprocessor, "_process_cadence", fail_cadence, raising=False)
         monkeypatch.setattr(main, "setup_gpu_strategy", object)
         monkeypatch.setattr(main, "DataPreprocessor", lambda: preprocessor)
