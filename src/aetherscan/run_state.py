@@ -107,7 +107,7 @@ def config_fingerprint(config_dict: dict) -> str:
             **{
                 k: v
                 for k, v in data.items()
-                if k not in _NORMALIZATION_DATA_KEYS and (is_v2 or k != "background_dir")
+                if k not in _NORMALIZATION_DATA_KEYS and k != "background_dir"
             },
             **_normalization_fingerprint_fields(data),
         }

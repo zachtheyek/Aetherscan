@@ -55,8 +55,10 @@ modulo `training.partition_period` determines its partition. VAE rounds place th
 `round(train_val_split * period)` positions in train and the remainder in validation.
 RF rounds use cumulative pool fractions of 70%, 85% and 100%. Python rounds cuts to the
 nearest integer and ties to even, so period 20 yields 14/3/3 RF positions. v2 refuses a
-period or sample count that leaves a required partition empty. The batch preparation
-function keeps its existing index-array contract. It permutes indices with the dataset
+period or sample count that leaves a required partition empty. Each configured injection
+chunk's quarter must be a multiple of the period so full chunks cover the same partition
+positions in every subtype. The batch preparation function keeps its existing index-array
+contract. It permutes indices with the dataset
 seed when trimming is necessary, drops the trailing excess, and sorts the retained indices
 for gathering. The RF evaluation pass gathers both held-out partitions. It splits only
 the validation positions into selection and calibration in the configured ratio, with
@@ -65,8 +67,9 @@ ties rounded to even, and uses all retained test positions for test metrics.
 The generator draws physical signals using each plate's signed channel step, row
 duration and observation start times. Both slopes and widths enter the double-signal
 coincidence check. A placement failure or exhausted pairing attempts redraws the plate and
-signals. The VAE clustering arrays use all-panel interference with unit panel factors.
-The main array and RF dataset use the configured pattern probabilities and amplitudes.
+signals. The VAE clustering arrays use all-panel interference with unit amplitudes so
+their clustering loss sees interference of equal strength across panels, while the main
+array and RF dataset use the configured probabilities and amplitudes to model real variation.
 Within each array, subtype quarters and halves follow the legacy chunk layout.
 
 The renderer adds a signal to native float32 pixels with one line power based on the
@@ -85,7 +88,8 @@ bound, and all stages retain the spec maximum. Epoch and segment stats carry the
 bounds, including for specs that draw in line S/N.
 
 Each `injections_{main,true,false}.npy` row records the plate's 64 ASCII hex digits in
-a fixed-length bytes field, its partition byte, category, band, and reference noise.
+a fixed-length bytes field, its partition byte, category, band (up to 16 UTF-8 bytes),
+and reference noise.
 It includes a signal count and two signal slots containing kind, signed sky frequency
 offset and drift, FWHM, line and matched S/N, six panel factors and line power.
 Unoccupied slots are zero-filled. `labels.npy` labels main-array rows.
@@ -93,9 +97,11 @@ The generator seeds each row from the round seed, array and row index, so worker
 and task size leave the results byte-identical. The atomic manifest records the request,
 source hashes, dropped plate IDs and counts, per-generation retry and fallback totals, and
 sidecar hashes. It omits wall-clock fields so seeded manifests also replay byte-for-byte.
-On reuse, a mismatch logs its first differing field and regenerates the round. A matching
-round retains its arrays. The generator replays only the database statistics with the
-stored round seed, so retries can refresh statistics that were superseded or interrupted.
+Within a run, the trainer can reuse a matching producer round. A mismatch logs the first
+differing field and triggers generation. On resume, startup deletes the RF directory and
+round directories at or after the resume point. Generation writes fresh statistics, and
+repeating the same seeded request regenerates identical files. Valid completed rounds
+before the resume point can remain on disk for inspection.
 
 
 ## Round lifecycle

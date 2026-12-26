@@ -1702,7 +1702,7 @@ class TrainingPipeline:
             start_round,
             expected_array_dtype=self.config.training.round_array_dtype,
             expected_normalization=self.config.data.normalization,
-            preserve_v2_candidates=getattr(self, "_v2_generation", None) is not None,
+            expected_v2=getattr(self, "_v2_generation", None) is not None,
         )
 
         logger.info("Setup directories complete")
@@ -1892,11 +1892,7 @@ class TrainingPipeline:
         # Obtain this round's disk-backed data: reuse a validated on-disk dataset if one
         # exists, otherwise wait on the background producer (which was asked to generate it
         # while the previous round trained) or generate in-process (overlap disabled)
-        if (
-            getattr(self, "_v2_generation", None) is None
-            and self._validated_round(paths, n_samples, snr_base, snr_range, round_number)
-            is not None
-        ):
+        if self._validated_round(paths, n_samples, snr_base, snr_range, round_number) is not None:
             logger.info(f"Reusing validated round {round_number} data at {paths.round_dir}")
         elif self._round_producer is not None:
             logger.info(f"Waiting for round {round_number} data from the background producer")
@@ -2949,7 +2945,6 @@ class TrainingPipeline:
         mark_superseded or the DB schema. The producer path carries the sentinel as its
         request id, which reaches generation as the same round_num.
         """
-        producer_completed = False
         if self._round_producer is not None:
             try:
                 if self._rf_producer_request is not None:
@@ -2957,7 +2952,6 @@ class TrainingPipeline:
                     wait_start = time.time()
                     try:
                         self._round_producer.await_round(self._rf_producer_request)
-                        producer_completed = True
                         logger.info(f"RF dataset ready (waited {time.time() - wait_start:.1f}s)")
                     except RuntimeError as e:
                         logger.warning(
@@ -2967,7 +2961,7 @@ class TrainingPipeline:
             finally:
                 self._shutdown_round_producer()
 
-        if (producer_completed or getattr(self, "_v2_generation", None) is None) and (
+        if (
             self._validated_round(
                 rf_paths,
                 n_samples,

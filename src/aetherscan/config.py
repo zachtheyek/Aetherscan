@@ -287,12 +287,6 @@ class DataConfig:
     background_dir: str | None = None
 
 
-def _default_injection_spec() -> dict:
-    from aetherscan.signal_model import InjectionSpec  # noqa: PLC0415
-
-    return InjectionSpec().to_dict()
-
-
 @dataclass
 class TrainingConfig:
     # Reproducibility now lives in ReproducibilityConfig (#279): one root seed shared by both
@@ -304,7 +298,7 @@ class TrainingConfig:
     partition_period: int = 20
     v2_snr_min_initial: float = 30.0
     v2_snr_min_final: float | None = None
-    injection_spec: dict | None = field(default_factory=_default_injection_spec)
+    injection_spec: dict | None = None
     epochs_per_round: int = 100
 
     # Posterior-collapse guard (#282): a latent dim counts ACTIVE while its batch-mean KL
@@ -814,6 +808,13 @@ class Config:
 
     def to_dict(self) -> dict:
         """Convert config to dictionary for serialization"""
+        injection_spec = None
+        if self.training.generator == "v2":
+            injection_spec = self.training.injection_spec
+            if injection_spec is None:
+                from aetherscan.signal_model import InjectionSpec  # noqa: PLC0415
+
+                injection_spec = InjectionSpec().to_dict()
         return {
             "paths": {
                 "data_path": self.data_path,
@@ -930,7 +931,7 @@ class Config:
                 "partition_period": self.training.partition_period,
                 "v2_snr_min_initial": self.training.v2_snr_min_initial,
                 "v2_snr_min_final": self.training.v2_snr_min_final,
-                "injection_spec": self.training.injection_spec or _default_injection_spec(),
+                "injection_spec": injection_spec,
                 "num_training_rounds": self.training.num_training_rounds,
                 "epochs_per_round": self.training.epochs_per_round,
                 "posterior_collapse_kl_epsilon": self.training.posterior_collapse_kl_epsilon,

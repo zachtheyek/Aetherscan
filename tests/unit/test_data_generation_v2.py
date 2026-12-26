@@ -5,6 +5,8 @@ from __future__ import annotations
 import csv
 import json
 import multiprocessing
+import subprocess
+import sys
 from dataclasses import replace
 from pathlib import Path
 
@@ -19,23 +21,41 @@ from aetherscan.data_generation_v2 import (
     GenerationV2,
     generate_round_v2,
     init_v2_worker,
+    open_background_pool,
     partition_rows,
 )
-from aetherscan.normalization import normalize
-from aetherscan.round_data import RoundDataPaths, load_round_arrays, validate_done_manifest
+from aetherscan.normalization import invert, normalize
+from aetherscan.round_data import (
+    RoundDataPaths,
+    load_round_arrays,
+    prepare_round_data_dir,
+    validate_done_manifest,
+)
 from aetherscan.run_state import config_fingerprint
 from aetherscan.seeding import STREAM_RF, derive_rng
-from aetherscan.signal_model import SignalParams, StampGeometry, render_signal, tracks_coincide
+from aetherscan.signal_model import (
+    InjectionSpec,
+    SignalParams,
+    StampGeometry,
+    line_power_for_snr,
+    render_signal,
+    tracks_coincide,
+)
 
 
-def write_shards(root, n_sessions=16, n_per_session=2, invalid=False):
+def write_shards(root, n_sessions=16, n_per_session=2, invalid=False, *, uniform_noise=False):
+    """Use known Gaussian noise and both channel orientations on native plates."""
     root.mkdir()
     rng = np.random.default_rng(19)
     manifest = {"catalog_sha256": "a" * 64, "shards": []}
     for session in range(n_sessions):
         name = f"session_{session}"
         rows = []
-        array = rng.uniform(19, 21, (n_per_session, 6, 16, 4096)).astype(np.float32)
+        scale = 10.0 ** (2 * (session % 4) - 2)
+        factors = np.ones(6) if uniform_noise else np.array([0.4, 8, 1, 2, 3, 50])
+        noise = scale * factors
+        sigma = noise[None, :, None, None]
+        array = rng.normal(32 * sigma, sigma, (n_per_session, 6, 16, 4096)).astype(np.float32)
         for row in range(n_per_session):
             info = {
                 "plate_id": f"{session * n_per_session + row:064x}",
@@ -44,10 +64,10 @@ def write_shards(root, n_sessions=16, n_per_session=2, invalid=False):
                 "partition_stratum": "L",
                 "session": name,
                 "band": "L",
-                "foff_hz": -2.79,
-                "tsamp_s": 18.0,
+                "foff_hz": 2.79 if session % 2 else -2.79,
+                "tsamp_s": 15.0 if session % 2 else 20.0,
                 "observation_start_mjd": json.dumps([60000 + i * 330 / 86400 for i in range(6)]),
-                "noise_std": "[1,1,1,1,1,1]",
+                "noise_std": json.dumps(noise.tolist()),
                 "category": "hit" if row % 2 else "random",
             }
             if invalid and session == 0 and row == 0:
@@ -113,18 +133,59 @@ def _recreate_signal(signal):
     )
 
 
-def test_deterministic_round_and_injection_replay(prepared, tmp_path):
-    config, settings = prepared
-    first, second, third = [RoundDataPaths(str(tmp_path / str(i)), 1) for i in range(3)]
-    manifest = generate_round_v2(settings, first, 80, 30, 270, 1)
+def _file_bytes(paths):
+    return {file.name: file.read_bytes() for file in Path(paths.round_dir).iterdir()}
+
+
+def _metadata_geometry(info):
+    starts = np.asarray(json.loads(info.observation_start_mjd))
+    return StampGeometry(
+        6, 16, 4096, info.foff_hz, info.tsamp_s, tuple((starts - starts[0]) * 86400)
+    )
+
+
+def _average_panels(stamp):
+    return np.stack([downscale_local_mean(panel, (1, 8)) for panel in stamp])
+
+
+def test_round_bytes_invariant_to_workers_and_regeneration(prepared, tmp_path):
+    _, settings = prepared
+    rounds = tmp_path / "rounds"
+    first = RoundDataPaths.for_round(str(rounds), 1)
+    other = RoundDataPaths.for_round(str(rounds), 2)
+    generate_round_v2(settings, first, 80, 30, 270, 1)
+    original = _file_bytes(first)
     with multiprocessing.get_context("spawn").Pool(
         4, initializer=init_v2_worker, initargs=(settings.background,)
     ) as pool:
-        generate_round_v2(replace(settings, task_size=11), second, 80, 30, 270, 1, pool=pool)
-    generate_round_v2(replace(settings, seed=42), third, 80, 30, 270, 1)
-    for file in Path(first.round_dir).iterdir():
-        assert file.read_bytes() == (Path(second.round_dir) / file.name).read_bytes(), file
-    assert Path(first.main_path).read_bytes() != Path(third.main_path).read_bytes()
+        generate_round_v2(replace(settings, task_size=11), first, 80, 30, 270, 1, pool=pool)
+    assert _file_bytes(first) == original
+    generate_round_v2(replace(settings, seed=42), other, 80, 30, 270, 1)
+    assert Path(other.main_path).read_bytes() != original["main.npy"]
+
+    # A relaunch retains completed rounds for inspection and cleans the pending round and RF.
+    rf = rounds / "rf"
+    rf.mkdir()
+    prepare_round_data_dir(
+        str(rounds),
+        start_round=2,
+        expected_array_dtype=settings.array_dtype,
+        expected_normalization=settings.normalization,
+        expected_v2=True,
+    )
+    assert _file_bytes(first) == original
+    assert not Path(other.round_dir).exists()
+    assert not rf.exists()
+    prepare_round_data_dir(str(rounds), start_round=1, expected_v2=True)
+    assert not Path(first.round_dir).exists()
+    generate_round_v2(settings, first, 80, 30, 270, 1)
+    assert _file_bytes(first) == original
+
+
+def test_injection_replay_and_calibration(prepared, tmp_path):
+    config, settings = prepared
+    paths = RoundDataPaths(str(tmp_path / "round"), 1)
+    manifest = generate_round_v2(settings, paths, 80, 30, 270, 1)
     assert manifest["rejection_counts"] == {
         "invalid_foff": 1,
         "invalid_noise_std": 1,
@@ -141,74 +202,193 @@ def test_deterministic_round_and_injection_replay(prepared, tmp_path):
     lookup = dict(zip(metadata.plate_id, metadata.itertuples(index=False), strict=True))
     assignment, _ = assign_partitions(metadata)
     plates = {p.plate_id: p for group in settings.background.indices.values() for p in group}
-    round_data = load_round_arrays(first)
+    round_data = load_round_arrays(paths)
     assert list(np.unique(round_data["labels"], return_counts=True)[1]) == [20] * 4
-    assert list(read_records(first, "true")["n_signals"]) == [1] * 40 + [2] * 40
-    assert list(read_records(first, "false")["n_signals"]) == [0] * 40 + [1] * 40
+    assert list(read_records(paths, "true")["n_signals"]) == [1] * 40 + [2] * 40
+    assert list(read_records(paths, "false")["n_signals"]) == [0] * 40 + [1] * 40
     for name in ("main", "true", "false"):
-        records = read_records(first, name)
+        records = read_records(paths, name)
+        assert records.dtype["band"] == np.dtype("S16")
         np.testing.assert_array_equal(records["partition"], round_data["partition"])
         for row, record in enumerate(records):
             plate_id = record["plate_id"].decode()
+            info = lookup[plate_id]
             plate = plates[plate_id]
-            assert PARTITIONS[record["partition"]] == assignment[lookup[plate_id].session]
-            assert record["category"].decode() == plate.category
+            geometry = _metadata_geometry(info)
+            reference = np.median(json.loads(info.noise_std))
+            assert plate.geometry == geometry
+            assert record["noise_ref"] == reference
+            assert PARTITIONS[record["partition"]] == assignment[info.session]
+            assert record["category"].decode() == info.category
+            assert record["band"].decode() == info.band
             signals = record["signals"][: record["n_signals"]]
+            injected = arrays[plate.shard][plate.row].copy()
             for signal in signals:
                 if signal["kind"] == b"eti":
                     np.testing.assert_array_equal(signal["panel_amplitude"], [1, 0, 1, 0, 1, 0])
                 elif name != "main":
                     assert signal["kind"] == b"rfi_all"
                     np.testing.assert_array_equal(signal["panel_amplitude"], np.ones(6))
+                assert signal["line_power"] == pytest.approx(
+                    line_power_for_snr(signal["line_snr"], reference, 16), rel=1e-12, abs=0
+                )
+                rendered = render_signal(_recreate_signal(signal), geometry, signal["line_power"])
+                injected = (injected + rendered).astype(np.float32)
             if len(signals) == 2:
-                assert not tracks_coincide(*map(_recreate_signal, signals), plate.geometry, 0, 0)
-            if len(signals) != 1:
-                continue
-            signal = signals[0]
-            native = arrays[plate.shard][plate.row]
-            rendered = render_signal(_recreate_signal(signal), plate.geometry, signal["line_power"])
-            injected = (native + rendered).astype(np.float32)
-            averaged = np.stack([downscale_local_mean(panel, (1, 8)) for panel in injected])
-            replay, _ = normalize(settings.normalization, averaged)
+                assert not tracks_coincide(*map(_recreate_signal, signals), geometry, 0, 0)
+            replay, _ = normalize(settings.normalization, _average_panels(injected))
             stored = round_data["concatenated" if name == "main" else name][row]
             np.testing.assert_array_equal(replay.astype(np.float16), stored)
 
 
-def test_matched_snr_measured_at_model_resolution(prepared, tmp_path):
+@pytest.mark.parametrize("snr_definition", ["matched", "line"])
+def test_matched_snr_measured_at_model_resolution(prepared, tmp_path, snr_definition):
     _, settings = prepared
-    spec = replace(settings.spec, snr_definition="line", matched_downsample=1)
-    settings = replace(settings, spec=spec)
-    paths = RoundDataPaths(str(tmp_path / "line"), 1)
+    directory = tmp_path / "gaussian"
+    write_shards(directory, uniform_noise=True)
+    background = open_background_pool(str(directory), 8, 4096)
+    spec = replace(
+        settings.spec,
+        snr_definition=snr_definition,
+        matched_downsample=1 if snr_definition == "line" else 8,
+    )
+    settings = replace(settings, spec=spec, background=background, array_dtype="float32")
+    paths = RoundDataPaths(str(tmp_path / "gaussian_round"), 1)
     generate_round_v2(settings, paths, 80, 30, 270, 1)
     records = read_records(paths, "main")
-    geom = StampGeometry(6, 16, 4096, -2.79, 18.0, (0, 330, 660, 990, 1320, 1650))
-    flat = np.full((6, 16, 4096), 20.0, dtype=np.float32)
-    for record in records[40:60]:
-        (signal,) = record["signals"][:1]
-        injected = flat + render_signal(_recreate_signal(signal), geom, signal["line_power"])
-        diff = (injected - flat).reshape(6, 16, 512, 8).mean(axis=-1)
-        measured = (np.linalg.norm(diff[::2].reshape(3, -1), axis=1) * np.sqrt(8)).mean()
-        # MJD starts are round-tripped through the shard CSV, so allow 1 ppm.
-        np.testing.assert_allclose(measured, signal["matched_snr"], rtol=1e-6)
+    arrays, metadata = load_background_shards(directory)
+    lookup = {info.plate_id: info for info in metadata.itertuples(index=False)}
+    plates = {p.plate_id: p for group in background.indices.values() for p in group}
+    data = load_round_arrays(paths)
+    linear = invert(
+        settings.normalization, data["concatenated"].astype(np.float64), data["lognorm"]
+    )
+    kinds_seen = {1: set(), 2: set()}
+    for row, record in enumerate(records):
+        signals = record["signals"][: record["n_signals"]]
+        if not len(signals):
+            continue
+        key = record["plate_id"].decode()
+        plate, info = plates[key], lookup[key]
+        sigma = json.loads(info.noise_std)[0]
+        noise_averaged = sigma / np.sqrt(8)
+        residual = linear[row] - _average_panels(arrays[plate.shard][plate.row])
+        geometry = _metadata_geometry(info)
+        templates = np.stack(
+            [
+                _average_panels(render_signal(_recreate_signal(signal), geometry, 1.0))
+                for signal in signals
+            ]
+        )
+        measured = np.zeros((len(signals), 6))
+        for obs in range(6):
+            design = templates[:, obs].reshape(len(signals), -1).T
+            norms = np.linalg.norm(design, axis=0)
+            active = norms > 0
+            if active.any():
+                # Fit both unit-norm tracks jointly: each coefficient is its matched S/N.
+                measured[active, obs] = np.linalg.lstsq(
+                    design[:, active] / norms[active],
+                    residual[obs].ravel() / noise_averaged,
+                    rcond=None,
+                )[0]
+        for signal, per_obs in zip(signals, measured, strict=True):
+            kind = signal["kind"]
+            kinds_seen[len(signals)].add(kind)
+            active_snr = (
+                per_obs[::2] if kind == b"rfi_weak_off" else per_obs[signal["panel_amplitude"] > 0]
+            )
+            # A unit matched filter has noise standard deviation 1. Subtracting the
+            # actual Gaussian draw cancels it, so allow 1% of that sigma for rounding.
+            np.testing.assert_allclose(active_snr.mean(), signal["matched_snr"], rtol=0, atol=0.01)
+    for kinds in kinds_seen.values():
+        assert b"eti" in kinds and any(kind.startswith(b"rfi_") for kind in kinds)
 
 
-def test_manifest_covers_request_and_sidecars(prepared, tmp_path):
+@pytest.fixture(scope="module")
+def manifest_case(tmp_path_factory):
+    directory = tmp_path_factory.mktemp("v2_manifest")
+    write_shards(directory / "shards")
+    settings = GenerationV2(
+        background=open_background_pool(str(directory / "shards"), 8, 4096),
+        spec=InjectionSpec(),
+        downsample=8,
+        normalization="cadence_minmax_log",
+        train_fraction=0.8,
+        period=20,
+        hit_fraction=0.5,
+        chunk_size=80,
+        task_size=7,
+        workers=1,
+        array_dtype="float16",
+        seed=11,
+    )
+    paths = RoundDataPaths.for_round(str(directory), 1)
+    generate_round_v2(settings, paths, 80, 30, 270, 1)
+    return settings, paths
+
+
+_REQUEST_KEYS = (
+    "generator_version",
+    "injection_spec",
+    "clustering_override",
+    "background",
+    "rejected_plates",
+    "rejection_counts",
+    "partition_period",
+    "partition_fractions",
+    "hit_fraction",
+    "snr",
+    "snr_base",
+    "snr_range",
+    "downsample_factor",
+    "seed",
+    "seed_round",
+    "chunk_size",
+    "round_seed",
+)
+
+
+@pytest.mark.parametrize("field", _REQUEST_KEYS)
+def test_manifest_refuses_each_changed_request_field(manifest_case, field):
+    settings, paths = manifest_case
+    request = settings.request(paths, 30, 270, 1)
+    assert field in request
+    assert set(request) == set(_REQUEST_KEYS)
+    assert validate_done_manifest(paths, 80, settings.array_dtype, settings.normalization, request)
+    changed = {**request, field: {"changed": field}}
+    assert (
+        validate_done_manifest(paths, 80, settings.array_dtype, settings.normalization, changed)
+        is None
+    )
+
+
+def test_manifest_covers_generator_normalisation_and_sidecars(prepared, tmp_path):
     _, settings = prepared
     paths = RoundDataPaths(str(tmp_path / "round"), 1)
     generate_round_v2(settings, paths, 80, 30, 270, 1)
     assert settings.validate(paths, 80, 30, 270, 1)
-    for variant in (
-        replace(settings, seed=2),
-        replace(settings, spec=replace(settings.spec, fwhm_max_hz=100)),
-        replace(settings, background=replace(settings.background, identity={"shards": ["other"]})),
-        replace(settings, normalization="observation_minmax_log"),
-    ):
-        assert variant.validate(paths, 80, 30, 270, 1) is None
-    assert settings.validate(paths, 80, 25, 275, 1) is None
-    assert settings.validate(paths, 80, 30, 270, 2) is None
+    assert (
+        replace(settings, normalization="observation_minmax_log").validate(paths, 80, 30, 270, 1)
+        is None
+    )
     assert validate_done_manifest(paths, expected_normalization=settings.normalization) is None
     np.save(paths.partition_path, np.zeros(80, dtype=np.uint8))
     assert settings.validate(paths, 80, 30, 270, 1) is None
+
+
+@pytest.mark.parametrize("fraction", [0.0, 0.25, 1.0])
+def test_realised_hit_fraction(prepared, tmp_path, fraction):
+    _, settings = prepared
+    paths = RoundDataPaths(str(tmp_path / "hits"), 1)
+    generate_round_v2(replace(settings, hit_fraction=fraction), paths, 160, 30, 270, 1)
+    hits = sum(
+        np.count_nonzero(read_records(paths, name)["category"] == b"hit")
+        for name in ("main", "true", "false")
+    )
+    size = 3 * 160
+    # Five binomial standard deviations across all three arrays. Endpoints are exact.
+    assert abs(hits - size * fraction) <= 5 * np.sqrt(size * fraction * (1 - fraction))
 
 
 def test_rf_partitions_trimming_curriculum_and_legacy_indices(prepared, tmp_path):
@@ -284,17 +464,23 @@ def test_startup_and_legacy_fingerprint(prepared):
         GenerationV2.from_config(config)
 
 
-def test_spawned_producer_reuses_round_and_republishes_stats(prepared, tmp_path):
+def test_spawned_producer_generates_encoder_and_forest(prepared, tmp_path, monkeypatch):
     from unittest.mock import Mock  # noqa: PLC0415
 
     from aetherscan.round_data import RoundDataProducer  # noqa: PLC0415
 
     _, settings = prepared
-    settings = replace(settings, workers=1, seed=None)
+    settings = replace(settings, workers=2)
+    record_stage = Mock()
+    monkeypatch.setattr("aetherscan.round_data.record_stage", record_stage)
     base_dir = tmp_path / "overlap"
     base_dir.mkdir()
     paths = RoundDataPaths.for_round(str(base_dir), 1)
-    manifest = generate_round_v2(settings, paths, 80, 30, 270, 1)
+    forest = RoundDataPaths(str(base_dir / "rf"), 0)
+    encoder_expected = RoundDataPaths.for_round(str(tmp_path / "direct"), 1)
+    forest_expected = RoundDataPaths(str(tmp_path / "direct" / "rf"), 0)
+    encoder_manifest = generate_round_v2(settings, encoder_expected, 80, 30, 270, 1)
+    forest_manifest = generate_round_v2(settings, forest_expected, 80, 3.5, 296.5, 2)
     db = Mock()
     producer = RoundDataProducer(
         base_dir=str(base_dir),
@@ -302,7 +488,7 @@ def test_spawned_producer_reuses_round_and_republishes_stats(prepared, tmp_path)
         shm_name=None,
         background_shape=(),
         background_dtype="float32",
-        n_processes=1,
+        n_processes=2,
         width_bin=512,
         num_observations=6,
         time_bins=16,
@@ -319,10 +505,18 @@ def test_spawned_producer_reuses_round_and_republishes_stats(prepared, tmp_path)
     producer.start()
     try:
         producer.request_generation(1, 30, 270)
-        assert producer.await_round(1) == manifest
+        assert producer.await_round(1) == encoder_manifest
+        producer.request_generation(2, 3.5, 296.5, dir_name="rf", n_samples=80)
+        assert producer.await_round(2) == forest_manifest
+        assert db.write_injection_stats_bulk.call_count == 16
+        producer.request_generation(1, 30, 270)
+        assert producer.await_round(1) == encoder_manifest
     finally:
         producer.shutdown()
-    assert db.write_injection_stats_bulk.call_count == 8
+    assert db.write_injection_stats_bulk.call_count == 16
+    assert record_stage.call_count == 2
+    assert _file_bytes(paths) == _file_bytes(encoder_expected)
+    assert _file_bytes(forest) == _file_bytes(forest_expected)
     records = read_records(paths, "main")
     matched = next(
         row
@@ -397,3 +591,151 @@ def test_train_entrypoint_uses_v2_before_legacy_background_loader(prepared, monk
     with pytest.raises(SystemExit, match="1"):
         main.train_command()
     train.assert_not_called()
+
+
+def test_trimming_uses_only_supplied_rng():
+    from aetherscan.train import _training_indices  # noqa: PLC0415
+
+    partition = partition_rows(80, 20, 0.8, True)
+    labels = np.repeat("true_only_eti", len(partition))
+    global_before = np.random.get_state()
+    first = _training_indices(labels, partition, 0.8, 10, 7, np.random.default_rng(11))
+    again = _training_indices(labels, partition, 0.8, 10, 7, np.random.default_rng(11))
+    other = _training_indices(labels, partition, 0.8, 10, 7, np.random.default_rng(92))
+    global_after = np.random.get_state()
+    assert global_before[0] == global_after[0]
+    np.testing.assert_array_equal(global_before[1], global_after[1])
+    assert global_before[2:] == global_after[2:]
+    for actual, repeated, changed in zip(first[:2], again[:2], other[:2], strict=True):
+        np.testing.assert_array_equal(actual, repeated)
+        assert not np.array_equal(actual, changed)
+
+
+def _rewrite_shard_table(path, change):
+    with path.open(newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    change(rows)
+    with path.open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=rows[0])
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def test_pool_refuses_session_spanning_two_partitions(prepared):
+    config, _ = prepared
+    directory = Path(config.data.background_dir)
+    _, metadata = load_background_shards(directory)
+    assignments, _ = assign_partitions(metadata)
+    train = next(group for group, part in assignments.items() if part == "train")
+    val = next(group for group, part in assignments.items() if part == "validation")
+    _rewrite_shard_table(directory / f"{val}.csv", lambda rows: rows[0].update(session=train))
+    with pytest.raises(ValueError, match=f"Session '{train}' spans partitions"):
+        open_background_pool(str(directory), 8, 4096)
+
+
+def test_metadata_column_missing_in_one_shard_is_reported(prepared):
+    config, _ = prepared
+    directory = Path(config.data.background_dir)
+
+    def drop_session(rows):
+        for row in rows:
+            del row["session"]
+
+    _rewrite_shard_table(directory / "session_0.csv", drop_session)
+    with pytest.raises(ValueError, match="session_0.csv is missing metadata columns: session"):
+        open_background_pool(str(directory), 8, 4096)
+
+
+def test_band_limit_is_in_utf8_bytes(prepared):
+    config, _ = prepared
+    directory = Path(config.data.background_dir)
+    _rewrite_shard_table(directory / "session_4.csv", lambda rows: rows[0].update(band="é" * 9))
+    with pytest.raises(ValueError, match="band exceeds 16 UTF-8 bytes"):
+        open_background_pool(str(directory), 8, 4096)
+
+
+def test_compiler_pixel_checks_skip_only_the_pixel_scan(prepared, caplog):
+    config, settings = prepared
+    directory = Path(config.data.background_dir)
+    caplog.set_level("INFO", logger="aetherscan.data_generation_v2")
+    open_background_pool(str(directory), 8, 4096)
+    assert "Background pixel checks took" in caplog.text
+    manifest_path = directory / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["plate_checks"] = {"version": 2}
+    manifest_path.write_text(json.dumps(manifest))
+    trusted = open_background_pool(str(directory), 8, 4096)
+    assert "Trusting compiler plate checks version 2; skipping pixel scan" in caplog.text
+    pixel_reasons = {"nonfinite_pixels", "negative_pixels", "zero_observation"}
+    assert trusted.rejected == {
+        reason: plates
+        for reason, plates in settings.background.rejected.items()
+        if reason not in pixel_reasons
+    }
+
+
+@pytest.mark.parametrize("initial,final", [(20, 30), (30, 0), (300, 20), (30, float("nan"))])
+def test_startup_recognises_invalid_snr_curricula(prepared, initial, final):
+    config, _ = prepared
+    config.training.v2_snr_min_initial = initial
+    config.training.v2_snr_min_final = final
+    with pytest.raises(ValueError, match="v2_snr_min_final <= v2_snr_min_initial < snr_max"):
+        GenerationV2.from_config(config)
+
+
+def test_startup_rejects_unbalanced_chunk_period(prepared):
+    config, _ = prepared
+    config.training.signal_injection_chunk_size = 40
+    with pytest.raises(ValueError, match="chunk_size 40.*partition_period 20.*such as 80"):
+        GenerationV2.from_config(config)
+
+
+def test_training_fingerprint_allows_moving_background_dir(prepared):
+    config, settings = prepared
+    original = config.to_dict()
+    original["training"]["background_identity"] = settings.background.identity
+    moved = {**original, "data": {**original["data"], "background_dir": "/new/location"}}
+    assert config_fingerprint(moved) == config_fingerprint(original)
+    moved["training"] = {**original["training"], "background_identity": {"catalog_sha256": "new"}}
+    assert config_fingerprint(moved) != config_fingerprint(original)
+
+
+def test_cli_help_and_legacy_config_without_scientific_dependencies():
+    command = """
+import runpy
+import sys
+
+sys.path.insert(0, 'src')
+def check_science_import(event, arguments):
+    if event == 'import' and arguments[0].split('.')[0] in {'numpy', 'scipy'}:
+        raise AssertionError(f'unexpected import: {arguments[0]}')
+sys.addaudithook(check_science_import)
+from aetherscan.config import init_config
+config = init_config()
+assert config.training.injection_spec is None
+assert 'numpy' not in sys.modules and 'scipy' not in sys.modules
+# Bypass the existing numpy-derived RF seed to isolate legacy spec serialization.
+config.resolved_rf_seed = lambda: 17
+assert config.to_dict()['training']['injection_spec'] is None
+sys.argv = ['utils/print_cli_help.py', 'train']
+runpy.run_path(sys.argv[0], run_name='__main__')
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", command], check=False, capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+    assert "usage: train" in result.stdout
+
+
+def test_v2_module_import_without_tensorflow():
+    command = """
+import sys
+
+sys.path.insert(0, 'src')
+sys.modules['tensorflow'] = None
+import aetherscan.data_generation_v2
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", command], check=False, capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr

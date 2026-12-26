@@ -146,10 +146,12 @@ fraction below half or above twice the target in any stratum logs a warning.
 ### Consuming the compiled set in training
 
 Pass the compiler output directory as `--background-dir` to `train --generator v2`
-with an explicit shared `--normalization`. The generator re-checks the native pixels
-for non-finite values, negatives and all-zero observations. It also checks all six start
-times, their order and overlap, the sample duration, signed channel step and all six
-noise estimates. Each rejection reason has a count in the log and affected plate IDs
+with an explicit shared `--normalization`. When the manifest declares
+`plate_checks.version >= 1`, training trusts the compiler's pixel checks. For older
+manifests, it checks for non-finite values, negatives and all-zero observations and logs
+the scan duration. It always checks the metadata, including all six start times, their
+order and overlap, the sample duration, signed channel step and all six noise estimates.
+Each rejection reason has a count in the log and affected plate IDs
 in the round manifest. A plate can contribute to several reason counts. Start-up requires
 usable plates in all three session partitions. Use `--partition-by Session` when compiling,
 or a grouping that keeps every observing session in just one assigned partition.

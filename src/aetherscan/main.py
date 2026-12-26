@@ -18,49 +18,40 @@ import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
-# Spawned v2 workers import the entry point before unpickling their CPU-only target.
-if __name__ != "__mp_main__" or os.environ.get("AETHERSCAN_V2_GENERATION_CHILD") != "1":
-    import numpy as np
-    import tensorflow as tf
-    from dotenv import find_dotenv, load_dotenv
+import numpy as np
+import tensorflow as tf
+from dotenv import find_dotenv, load_dotenv
 
-    from aetherscan.benchmark import stage_timer
-    from aetherscan.candidate_figures import write_candidate_snippet_sidecar
-    from aetherscan.candidate_triage import (
-        partition_candidates_by_frequency,
-        report_exclusion_ranges,
-    )
-    from aetherscan.cli import (
-        apply_args_to_config,
-        apply_saved_config,
-        resolve_save_tag,
-        setup_argument_parser,
-        validate_args,
-    )
-    from aetherscan.config import get_config, init_config
-    from aetherscan.dashboard_launcher import launch_dashboard
-    from aetherscan.db import get_db, get_machine_name, init_db
-    from aetherscan.display_tag import display_tag
-    from aetherscan.hf_hub import resolve_inference_artifacts
-    from aetherscan.inference import (
-        InferencePipeline,
-        run_inference_pipeline,
-        summarize_confidences,
-    )
-    from aetherscan.inference_viz import InferenceVizCollector, render_inference_visualizations
-    from aetherscan.logger import get_logger, init_logger
-    from aetherscan.manager import get_manager, init_manager, register_logger
-    from aetherscan.monitor import init_monitor
-    from aetherscan.preprocessing import (
-        CadenceResult,
-        DataPreprocessor,
-        PendingCadence,
-        derive_cadence_provenance,
-        refusal_provenance_matches,
-    )
-    from aetherscan.run_state import inference_config_fingerprint
-    from aetherscan.tag_guards import enforce_tag_guards
-    from aetherscan.train import run_training_pipeline
+from aetherscan.benchmark import stage_timer
+from aetherscan.candidate_figures import write_candidate_snippet_sidecar
+from aetherscan.candidate_triage import partition_candidates_by_frequency, report_exclusion_ranges
+from aetherscan.cli import (
+    apply_args_to_config,
+    apply_saved_config,
+    resolve_save_tag,
+    setup_argument_parser,
+    validate_args,
+)
+from aetherscan.config import get_config, init_config
+from aetherscan.dashboard_launcher import launch_dashboard
+from aetherscan.db import get_db, get_machine_name, init_db
+from aetherscan.display_tag import display_tag
+from aetherscan.hf_hub import resolve_inference_artifacts
+from aetherscan.inference import InferencePipeline, run_inference_pipeline, summarize_confidences
+from aetherscan.inference_viz import InferenceVizCollector, render_inference_visualizations
+from aetherscan.logger import get_logger, init_logger
+from aetherscan.manager import get_manager, init_manager, register_logger
+from aetherscan.monitor import init_monitor
+from aetherscan.preprocessing import (
+    CadenceResult,
+    DataPreprocessor,
+    PendingCadence,
+    derive_cadence_provenance,
+    refusal_provenance_matches,
+)
+from aetherscan.run_state import inference_config_fingerprint
+from aetherscan.tag_guards import enforce_tag_guards
+from aetherscan.train import run_training_pipeline
 
 logger = logging.getLogger(__name__)
 
