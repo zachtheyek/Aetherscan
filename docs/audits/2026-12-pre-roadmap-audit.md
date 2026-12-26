@@ -12,7 +12,8 @@ experiment could resolve a review objection, the audit ran it and cites the resu
 
 - **MLc** refers to the eight candidates of Ma et al. (2023).
 - **The Ma catalog** contains the 2016–2017 L-band cadences that paper searched.
-- **Rev 1A** refers to the 2016 files with 1,033,216 fine channels per coarse channel.
+- **Rev 1A** refers to the files with 1,033,216 fine channels per coarse channel. All of those
+  found in the census were from 2016 AGBT16A sessions.
 - **Harness SNR** is the injection tool's per-pixel signal-to-noise ratio at native resolution.
   Section 1.3 explains the conversion to training SNR.
 - **The September runs** are the three science runs of August–September 2026 (survey, recovery,
@@ -75,7 +76,7 @@ occurred).
    while reporting success; inference cannot resume its tag; the dashboard listens on all
    interfaces.
 7. **Tests and automation (section 5).** The cluster integration suite does not run as written,
-   and three scheduled workflows remain disabled. PRs #428 and #442 merged on 2026-12-26 (UTC).
+   and three scheduled workflows remain disabled.
 
 **What this means for the roadmap.** Items 1–3 come first because every later step (a retrain
 for Parkes or SRT, a more diverse training set, active learning, the archival run) is judged
@@ -277,7 +278,8 @@ the parameter ranges match), ON only:
 - Slow drifters (|drift| <= 0.1 Hz/s) rarely passed even the screen (4–8% for narrow signals;
   87–100% from 1 Hz/s). Training contains no zero drift (F-04).
 - The rule rejected the all-six control (0 candidates of 3,036).
-- Pure-noise quiet locations sometimes scored high on the screen (5 of 187 tried above 0.5).
+- **F-49.** Pure-noise quiet locations sometimes scored high on the deterministic screen
+  (5 of 187 tried above 0.5).
 - The pilot used quiet, correctly tiled locations away from channel edges and the DC bin, with
   the signal centred on a fine channel (46 of 187 tried). One saturated cadence accounted for
   the low C-band count. The rates apply to that sample. The pilot did not estimate whole-survey
@@ -414,8 +416,7 @@ the same as success. Minimal fix: `os._exit(128 + signum)` after cleanup.
 - **Probe utility (F-35):** unseeded (identical runs differ in the third decimal) and falls back
   to spline with only a warning when the PFB cache file is missing.
 - **Scheduled CI (F-15).** Three scheduled workflows remain disabled for inactivity. Before
-  that they failed in ~2 s (credential or quota) or hit a 20-minute timeout. PRs #428 and #442
-  merged on 2026-12-26 (UTC).
+  that they failed in ~2 s (credential or quota) or hit a 20-minute timeout.
 - **Docs (F-16):** 32 drift findings from the read-only audit, plus `ARCHITECTURE.md` placing
   round data under the output path (it is under the data path).
 - **Fresh install path:** pull + image build + first start took 8 min 02 s. The container ships
@@ -457,7 +458,8 @@ Per item:
   inherited; the paper says they came from above-average-RFI sub-bands). Needs a compiler
   module, per-telescope profiles, and 1.
 - **Full archival run:** 3.2–13.3 blpc3 node-days per 10,000 cadences; needs a catalog compiler,
-  geometry preflight (Rev 1A is all of 2016), 3 and 4, and a merge path (`merge_db()` is empty).
+  geometry preflight for the different channelisations (the census found Rev 1A files in
+  2016 AGBT16A sessions), 3 and 4, and a merge path (`merge_db()` is empty).
 - **Interferometers and Stelline/Nexus:** the six-panel ABACAD layout is structural (loss pair
   weights, feature order, plots). Each model needs a declared panel layout. The encoder-to-ONNX
   step can proceed independently of that layout change.
@@ -513,18 +515,25 @@ Per item:
 | [#489](https://github.com/zachtheyek/Aetherscan/issues/489) | Candidate review product and event deduplication | No finding ID cited |
 | [#490](https://github.com/zachtheyek/Aetherscan/issues/490) | Scripted MLc and Choza et al. acceptance checks | No finding ID cited |
 
-[Known Issues](../../KNOWN_ISSUES.md) covers findings that change what a v1.2.0 user gets or
-what they need to do when running the release or interpreting its results.
+[Known Issues](../../KNOWN_ISSUES.md) covers audit findings rated Moderate or higher that affect
+use or verification of the published release, plus Low findings that affect science coverage,
+result interpretation, safe recovery, or whether a reported error indicates failure.
 
 The findings without an issue row above (F-24, F-28, and F-49) are tracked in
 [#445](https://github.com/zachtheyek/Aetherscan/issues/445).
 The audit discussion is [#444](https://github.com/zachtheyek/Aetherscan/discussions/444).
 
+After the audit, [PR #468](https://github.com/zachtheyek/Aetherscan/pull/468) fixed #465 on
+master by binding the dashboard to loopback by default and adding `--dashboard-address`.
+The fix is unreleased. See [Live dashboard access](../../SECURITY.md#live-dashboard-access).
+[PR #492](https://github.com/zachtheyek/Aetherscan/pull/492) merged the standalone signal-model
+module (#491). The training pipeline still uses the generator described in section 2.
+
 ## 8. Method and reproducibility
 
 The audit ran on blpc3 (5x RTX PRO 6000 Blackwell) against master `b2600ea` (1.2.1.dev0),
 using the `ghcr.io/zachtheyek/aetherscan:v1.2.0` image and the v1.2.0 weights
-(`train_bla0_20260806_063117`). Production data, models, outputs and shared archive storage
+(`train_20260806_063117`, the database tag). Production data, models, outputs and archive storage
 were mounted read-only, and the production database was opened read-only. The audit made no
 changes to the repository or production tree. The six archive files used for the physical
 injection test were checked afterwards. The audit account could not write to them, and their

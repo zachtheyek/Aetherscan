@@ -236,7 +236,9 @@ Python's `multiprocessing.Pool` has internal threads (feeder thread, result hand
 
 ### Impact
 
-**Moderate.** Can cause slow shutdowns or require manual process termination. Training state is checkpointed, so data loss is minimal.
+**Moderate.** Can cause slow shutdowns or require manual process termination. For a run
+interrupted by a signal, check its persisted output as described in
+[entry 29](#29-sigint-and-sigterm-can-leave-runs-alive).
 
 ### Workaround
 
@@ -247,11 +249,11 @@ The pipeline uses a timeout-based escalation strategy:
 3. `pool.join()` with timeout
 4. Log warning and continue if join times out
 
-If the pipeline hangs completely, run [`utils/kill_pipeline.sh`](utils/kill_pipeline.sh)
-from a separate shell on the same machine. It finds the main process and all its
-workers on its own (no PID needed), works for both the container and source run
-modes, and tries a graceful SIGTERM first (letting the `ResourceManager` close
-pools / shared memory) before escalating to SIGKILL:
+If the pipeline hangs completely, [`utils/kill_pipeline.sh`](utils/kill_pipeline.sh)
+can find the main process and its workers, then try SIGTERM before escalating to SIGKILL.
+The script selects by command line across the node. Use it only when no other Aetherscan
+run shares the node. On shared nodes, target the affected run by PID as described in
+[entry 29](#29-sigint-and-sigterm-can-leave-runs-alive).
 
 ```bash
 # Graceful stop, escalating to SIGKILL after a timeout (default 30s)
@@ -272,27 +274,13 @@ When no main process is found, `kill_pipeline.sh` sweeps
 trees left behind by an ungraceful main-process death, and reaps any that are
 still alive.
 
-A forced kill skips `ResourceManager` cleanup, so clean up any orphaned shared
-memory afterwards (the script prints a reminder):
-
-```bash
-# List shared memory segments, then remove stale ones (be careful!)
-ls /dev/shm/
-rm /dev/shm/psm_*
-```
-
-To do it by hand instead: `ps aux | grep aetherscan`, then `kill -9 <pid>`.
-
-A separate, benign class of leftover can also appear: `/dev/shm/sem.loky-*` POSIX
-semaphores. These come from joblib's loky reusable-executor resource-tracker (pulled in
-transitively, e.g. via scikit-learn), not from the pipeline's own shared memory — Aetherscan's
-`SharedMemory` lifecycle is clean (creator-only `unlink()`, `ResourceManager`-registered, and
-verified). Like the blocks above they leak only on a non-clean teardown (SIGKILL / OOM /
-container exit); they are harmless and safe to remove:
-
-```bash
-rm -f /dev/shm/sem.loky-*
-```
+A forced kill skips `ResourceManager` cleanup and can leave two kinds of file in `/dev/shm`:
+`psm_*` segments (the pipeline's shared memory) and `sem.loky-*` semaphores (from joblib's
+executor, pulled in through scikit-learn; harmless). The audit also observed an interrupted
+training run respawn producer workers after shared memory had been unlinked, leaving such
+semaphores behind. After the affected run and its workers have stopped, list the directory
+(`ls -l /dev/shm`) and remove only the files you own and can attribute to that run. Other
+runs on the same node use the same prefixes, so never remove by pattern.
 
 ### Status
 
@@ -425,28 +413,27 @@ Race condition or measurement timing issue when calculating memory before and af
 
 ### Symptom
 
-Calling `sys.exit()` in the main process may hang or not exit cleanly.
+After a signal, inference can hang even after the resource cleanup has finished.
 
 ### Cause
 
-Non-daemon threads (such as database writer threads, resource monitor threads, or Slack logger threads) prevent the process from exiting. `sys.exit()` waits for all non-daemon threads to complete before actually terminating.
+The signal handler calls `sys.exit(0)`. The exit path joins the Python prefetch pool,
+whose threads are still waiting on the terminated worker pool. This is the inference
+case of [entry 29](#29-sigint-and-sigterm-can-leave-runs-alive).
 
 ### Impact
 
-**Minor.** May require force-killing the process. Workaround exists by calling `manager.cleanup_all()` directly.
+**High.** The process can remain alive until it is forcibly stopped.
 
 ### Workaround
 
-Instead of relying on `sys.exit()`, explicitly call `manager.cleanup_all()` before exiting to ensure all threads and pools are properly terminated.
+Follow the process and output checks in [entry 29](#29-sigint-and-sigterm-can-leave-runs-alive).
 
 ### Status
 
-**Open.** Behavior is inconsistent and needs further testing.
-
-### Related Code
-
-- `src/aetherscan/main.py:491-493` (BUG comment)
-- `src/aetherscan/main.py:478`
+**Open.** The audit traced the hang to the prefetch join. The fix is tracked in
+[#463](https://github.com/zachtheyek/Aetherscan/issues/463).
+[Audit section 4](docs/audits/2026-12-pre-roadmap-audit.md#4-operations-and-robustness).
 
 ---
 
@@ -700,6 +687,9 @@ The final rule averages 32 Monte-Carlo scores and requires the mean to exceed 0.
 **Critical.** The v1.2.0 rule rejected most clean ON-only injections that passed the
 deterministic cutoff in the audit.
 
+High deterministic screening scores also occurred at pure-noise locations in the
+quiet-location pilot. Five of 187 locations tried exceeded the 0.5 screen threshold.
+
 ### Workaround
 
 Pass `--classification-threshold 0.90` to keep the Monte-Carlo rule and lower its final cutoff.
@@ -730,6 +720,8 @@ The energy detector uses a default statistic threshold of 2048.
 **High.** The detector proposed no injection below harness SNR 50 (the injection tool's
 per-pixel signal-to-noise ratio at native resolution) at the quiet locations in the pilot.
 See the audit section linked below for the conversion to training SNR.
+In the main pilot, end-to-end recovery at the deployed settings was 2.6–10.6% at
+harness SNR 50–200 for ON-only signals in the tested training range.
 
 ### Workaround
 
@@ -806,7 +798,8 @@ it separately. A proper split requires #450.
 
 ### Symptom
 
-Recorded injection drift and width are 8 times smaller than the rendered values.
+Recorded injection drift and width from the training pipeline are 8 times smaller than
+the rendered values.
 
 ### Cause
 
@@ -831,7 +824,8 @@ Check drift and width on the rendered track before using the metadata as physica
 
 ### Symptom
 
-Tracks crossed in an ON panel in 18–20% of accepted true-double cadences in the audit sample.
+Tracks crossed in an ON panel in 18–20% of true-double cadences accepted by the training
+generator in the audit sample.
 
 ### Cause
 
@@ -862,7 +856,7 @@ Narrow, slowly drifting injections rarely passed the classifier screen in the au
 
 ### Cause
 
-The generator omits zero drift and provides little coverage of slow drifts.
+The training pipeline's generator omits zero drift and provides little coverage of slow drifts.
 
 ### Impact
 
@@ -945,7 +939,9 @@ SIGTERM. A clean exit after a signal reports status 0 in v1.2.0.
 ### Cause
 
 The signal handler calls `sys.exit(0)`. In inference the resulting exit can block while joining
-prefetch threads. In training CPython can ignore the exit inside a weakref callback.
+prefetch threads as described in
+[entry 12](#12-sysexit-blocked-by-non-daemon-threads). In training CPython can ignore the exit
+inside a weakref callback.
 
 ### Impact
 
@@ -984,7 +980,10 @@ The writer can log and swallow a database error, then clear the buffer.
 ### Workaround
 
 Check logs for database errors or timeouts and reconcile persisted rows with the run manifest
-before trusting completion or deleting inputs. Rerun affected work if rows are missing.
+before trusting completion or deleting inputs. Check whether a `mark_superseded()` timeout
+left stale rows active. A score exactly at the float32 threshold can count toward the
+manifest's `n_above_threshold` without meeting the candidate rule (F-52). That count
+difference alone does not indicate a lost write. Rerun affected work if rows are missing.
 
 ### Status
 
@@ -1025,11 +1024,12 @@ and frequencies against the original stamps and coordinates before using them.
 
 ### Symptom
 
-The auto-launched dashboard listens on all interfaces without authentication.
+In the published v1.2.0, the auto-launched dashboard listens on all interfaces without
+authentication.
 
 ### Cause
 
-The launcher leaves Streamlit's bind address at its default. In v1.2.0 the
+The v1.2.0 launcher leaves Streamlit's bind address at its default. In that release, the
 `aetherscan-dashboard` shim passes arguments to `dashboard.py`, so it cannot set Streamlit's
 server flags.
 
@@ -1039,8 +1039,9 @@ server flags.
 
 ### Workaround
 
-Pass `--no-dashboard` to disable automatic launch. To view the dashboard over SSH forwarding,
-run Streamlit directly with the packaged `aetherscan/dashboard.py` file and bind it to loopback.
+On v1.2.0, pass `--no-dashboard` to disable automatic launch. To view the dashboard over SSH
+forwarding, run Streamlit directly with the packaged `aetherscan/dashboard.py` file and bind it
+to loopback.
 
 ```sh
 python -m streamlit run /path/to/aetherscan/dashboard.py --server.address 127.0.0.1 \
@@ -1052,7 +1053,11 @@ source checkout it is `src/aetherscan/dashboard.py`.
 
 ### Status
 
-**Open.** The bind-address fix is tracked in [#465](https://github.com/zachtheyek/Aetherscan/issues/465).
+**Closed.** Fixed by [#468](https://github.com/zachtheyek/Aetherscan/pull/468) (on master,
+unreleased), closing [#465](https://github.com/zachtheyek/Aetherscan/issues/465). Master binds to
+loopback by default and adds `--dashboard-address`. See
+[Live dashboard access](SECURITY.md#live-dashboard-access).
+The workaround above applies to the published v1.2.0.
 [Audit section 4](docs/audits/2026-12-pre-roadmap-audit.md#4-operations-and-robustness).
 
 ---
@@ -1341,6 +1346,127 @@ downloaded and inference completed successfully.
 
 **Open.** Tracked in [#482](https://github.com/zachtheyek/Aetherscan/issues/482).
 [Audit section 5](docs/audits/2026-12-pre-roadmap-audit.md#5-tests-ci-benchmarks-documentation).
+
+---
+
+## 42. Energy Detection Leaves a Gap at Each Coarse-Channel Edge
+
+### Symptom
+
+With the default coarse-channel width and window settings, energy detection never tests
+the last 128 fine channels of each coarse channel.
+
+### Cause
+
+The sliding-window loop excludes the last start position where a window fits.
+
+### Impact
+
+**Minor.** Signals confined to those bins can be missed by energy detection. The audit
+pilot sampled locations away from channel edges.
+
+### Workaround
+
+The released detector has no setting that covers the final bin. Account for the gap when
+interpreting a non-detection, or check those frequencies with a detector that covers the
+channel edge.
+
+### Status
+
+**Open.** Tracked in [#481](https://github.com/zachtheyek/Aetherscan/issues/481).
+[Audit section 2](docs/audits/2026-12-pre-roadmap-audit.md#2-training-data-generator).
+
+---
+
+## 43. Duplicate Stamp Starts Get Separate Monte-Carlo Draws
+
+### Symptom
+
+The same stamp start can appear more than once in a cadence. In the audit's one-cadence
+physical-injection test, 26 of 1,312 distinct starts were emitted twice. The baseline
+without injections duplicated 1 of 98 distinct starts.
+
+### Cause
+
+Overlap offsets can give different detection hits the same stamp start. The pipeline keeps
+both rows and draws Monte-Carlo samples separately for each row that passes the screen.
+
+### Impact
+
+**Minor to moderate.** The same start can get another chance to pass the final threshold
+and appear more than once in the candidate list. See
+[entry 22](#22-candidate-verdicts-can-change-when-a-catalog-is-reordered) for the separate
+effect of catalog order on the random draws.
+
+### Workaround
+
+For review, group candidates by cadence and stamp start using `stamp_starts` in the
+cadence's metadata sidecar. If loading rejected any stamp rows, verify the row mapping as
+described in
+[entry 31](#31-a-rejected-stamp-row-can-shift-candidate-snippet-indices).
+Grouping the results leaves the extra scoring trials in the original run.
+
+### Status
+
+**Open.** Tracked in [#481](https://github.com/zachtheyek/Aetherscan/issues/481).
+[Audit section 4](docs/audits/2026-12-pre-roadmap-audit.md#4-operations-and-robustness).
+
+---
+
+## 44. Local Model Artifacts Can Come From Different Runs
+
+### Symptom
+
+Inference can accept an encoder, forest, and config from different training runs when
+their feature shapes are compatible.
+
+### Cause
+
+Inference checks the supplied paths and model compatibility, but has no manifest binding
+the artifacts to one training run.
+
+### Impact
+
+**Moderate.** Scores can come from a combination of artifacts that was never trained or
+validated together.
+
+### Workaround
+
+Use the encoder, forest, and config from one training run or one model release. If the
+config requires calibration, keep its matching calibrator beside the forest.
+
+### Status
+
+**Open.** Tracked in [#457](https://github.com/zachtheyek/Aetherscan/issues/457).
+[Audit section 3](docs/audits/2026-12-pre-roadmap-audit.md#3-data-geometry-and-provenance).
+
+---
+
+## 45. Inference Cannot Resume Its Tag From a New Process
+
+### Symptom
+
+Relaunching an interrupted inference command starts a fresh run tag.
+
+### Cause
+
+`--load-tag` is a training option. An inference relaunch cannot adopt the previous
+process's manifest as its own.
+
+### Impact
+
+**Moderate.** A relaunch can reuse matching, retained stamps, but it scores them again as
+part of a new run.
+
+### Workaround
+
+Relaunch with the same inputs and preprocessing settings to reuse retained, compatible
+stamps. Use the new run tag when checking completion or collecting results.
+
+### Status
+
+**Open.** Tracked in [#471](https://github.com/zachtheyek/Aetherscan/issues/471).
+[Audit section 4](docs/audits/2026-12-pre-roadmap-audit.md#4-operations-and-robustness).
 
 ---
 
