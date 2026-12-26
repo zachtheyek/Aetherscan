@@ -813,6 +813,20 @@ class TestApplySavedConfigPrecedence:
         assert config.reproducibility.seed == 11
         assert config.reproducibility.tf_deterministic_ops is True
 
+    @pytest.mark.parametrize("monitor", [{}, {"dashboard_address": "0.0.0.0"}])
+    def test_snapshot_dashboard_address_is_run_local(self, tmp_path, monitor):
+        saved = {
+            "monitor": {"dashboard_enabled": True, "dashboard_port": 8501, **monitor},
+            "inference": {"classification_threshold": 0.42},
+        }
+        path = tmp_path / "saved_config.json"
+        path.write_text(json.dumps(saved))
+        apply_saved_config(str(path))
+
+        config = get_config()
+        assert config.inference.classification_threshold == 0.42
+        assert config.monitor.dashboard_address == "127.0.0.1"
+
     def test_missing_file_raises(self):
         with pytest.raises(ValueError, match="does not exist"):
             apply_saved_config("/nonexistent/config.json")
@@ -947,6 +961,26 @@ class TestApplyArgsToConfig:
         assert config.monitor.benchmark_report_enabled is False
         apply_args_to_config(_parse(["inference", "--benchmark-report"]))
         assert config.monitor.benchmark_report_enabled is True
+
+
+@pytest.mark.parametrize("command", ["train", "inference"])
+@pytest.mark.parametrize(
+    ("address", "valid"),
+    [("localhost", True), ("0.0.0.0", True), ("::1", True), ("", False), ("example.org", False)],
+)
+def test_dashboard_address_flag(command, address, valid):
+    args = _parse([command, "--dashboard-address", address])
+    errors = collect_validation_errors(args, num_replicas=None)
+    address_errors = [e for e in errors if e.field == "monitor.dashboard_address"]
+    if valid:
+        assert not address_errors
+        apply_args_to_config(args)
+        config = get_config()
+        assert config.monitor.dashboard_address == address
+        assert config.to_dict()["monitor"]["dashboard_address"] == address
+    else:
+        assert len(address_errors) == 1
+        assert "IP address or localhost" in address_errors[0].message
 
 
 class TestLatentTraversalFlags:

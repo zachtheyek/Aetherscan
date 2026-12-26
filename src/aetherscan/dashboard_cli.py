@@ -7,8 +7,10 @@ dashboard.py's docstring with:
 
     aetherscan-dashboard --db-path /path/to/aetherscan.db --tag train_20260101_120000
 
-Everything on the command line is forwarded verbatim to dashboard.py's argparse (--db-path, --tag,
---plots-dir, --refresh). Streamlit must OWN the process (`streamlit run <file>`) for the `st.*`
+The dashboard binds to 127.0.0.1 by default. The shim handles only Streamlit's `--server.address`
+option (space or equals form) before the first optional `--`. The remaining arguments on both
+sides of that separator are forwarded to dashboard.py's argparse (--db-path, --tag, --plots-dir,
+--refresh). Streamlit must OWN the process (`streamlit run <file>`) for the `st.*`
 calls to render, so this execs `python -m streamlit run` in place — a plain
 `python -m aetherscan.dashboard` would call `st.*` outside a ScriptRunContext and render nothing.
 In a source checkout / the container (no installed entry point), the same shim runs as
@@ -17,9 +19,11 @@ In a source checkout / the container (no installed entry point), the same shim r
 
 from __future__ import annotations
 
+import argparse
 import importlib.util
 import os
 import sys
+from ipaddress import ip_address
 from pathlib import Path
 
 # Same resolution as dashboard_launcher._DASHBOARD_SCRIPT — not imported from there, so this shim
@@ -28,9 +32,32 @@ _DASHBOARD_SCRIPT = Path(__file__).resolve().parent / "dashboard.py"
 
 
 def build_exec_argv(argv: list[str]) -> list[str]:
-    """`python -m streamlit run <packaged dashboard.py> -- <argv>` — build_dashboard_command's
-    shape, with the caller's args forwarded verbatim to dashboard.py's argparse. Pure/testable."""
-    return [sys.executable, "-m", "streamlit", "run", str(_DASHBOARD_SCRIPT), "--", *argv]
+    """Build Streamlit's argv with the bind address ahead of the dashboard arguments."""
+    separator = argv.index("--") if "--" in argv else len(argv)
+    parser = argparse.ArgumentParser(
+        prog="aetherscan-dashboard", add_help=False, allow_abbrev=False
+    )
+    parser.add_argument("--server.address", dest="address", default="127.0.0.1", metavar="ADDRESS")
+    options, dashboard_args = parser.parse_known_args(argv[:separator])
+    if options.address != "localhost":
+        try:
+            ip_address(options.address)
+        except ValueError:
+            parser.error(
+                f"--server.address must be an IP address or localhost, got {options.address!r}"
+            )
+    return [
+        sys.executable,
+        "-m",
+        "streamlit",
+        "run",
+        str(_DASHBOARD_SCRIPT),
+        "--server.address",
+        options.address,
+        "--",
+        *dashboard_args,
+        *argv[separator + 1 :],
+    ]
 
 
 def main(argv: list[str] | None = None) -> None:

@@ -238,8 +238,9 @@ An auto-launched Streamlit app ([`src/aetherscan/dashboard.py`](../src/aethersca
 gives a live view of a run without waiting for the shutdown plot. `launch_dashboard()`
 ([`src/aetherscan/dashboard_launcher.py`](../src/aetherscan/dashboard_launcher.py)) spawns it
 from `main.py` at run start, gated on `config.monitor.dashboard_enabled` (default `True`) and
-served on `config.monitor.dashboard_port` (default `8501`). It reads every plot the DB can
-reconstruct plus a PNG gallery.
+bound to `config.monitor.dashboard_address` (default `127.0.0.1`) and
+`config.monitor.dashboard_port` (default `8501`). It reads every plot the DB can reconstruct
+plus a PNG gallery.
 
 - **First-class RF tab.** Alongside the beta-VAE views, the dashboard surfaces the RF stage's
   eval metrics as a dedicated **RF** tab: metric tiles (accuracy, ROC-AUC, average precision,
@@ -249,25 +250,26 @@ reconstruct plus a PNG gallery.
   `training_stats` under `model_name='rf'` (see [`DATABASE.md`](DATABASE.md) and
   [`TRAINING_PIPELINE.md`](TRAINING_PIPELINE.md)); the SHAP, decision-boundary, and
   calibration figures stay available under the PNG gallery.
-- **Served headless.** The subprocess runs `--server.headless`, so on a cluster you
-  SSH-forward the port to view it locally (`ssh -L 8501:localhost:8501 ...`); the launcher logs
-  the exact forward instructions.
-- **Opt out with `--no-dashboard`.** The `--dashboard` / `--no-dashboard` flag (and
-  `--dashboard-port`) is on both subcommands.
+- **Served headless.** Use `ssh -L 8501:localhost:8501 <cluster-host>` to reach the default bind
+  from your local browser. The launcher logs the bind address and prints the forwarding command
+  for loopback addresses.
+- **Configure the launcher.** Both subcommands accept `--dashboard` / `--no-dashboard`,
+  `--dashboard-port`, and `--dashboard-address`. A non-loopback bind exposes an unauthenticated
+  dashboard and triggers a warning.
 - **Fully guarded.** A missing `streamlit` (it lives in the optional `dashboard` extra) or any
   spawn failure only warns and never aborts the run — the dashboard is optional observability.
   Teardown is registered via `atexit` and the `SIGTERM`/`SIGINT` handlers so the server is
   reaped with the run.
 - **Manual runs against a saved DB.** The `aetherscan-dashboard` console script
   ([`src/aetherscan/dashboard_cli.py`](../src/aetherscan/dashboard_cli.py), registered under
-  `[project.scripts]`) forwards its args verbatim to `dashboard.py`'s argparse:
+  `[project.scripts]`) forwards dashboard arguments to `dashboard.py`'s argparse:
   `aetherscan-dashboard --db-path /path/to/aetherscan.db --tag train_20260101_120000`. In a source checkout /
   the container (no installed entry point), run the same shim as
   `PYTHONPATH=src python -m aetherscan.dashboard_cli <args>`. Either way it re-execs
-  `python -m streamlit run <packaged dashboard.py> -- <args>` — Streamlit must own the process,
-  so `python -m aetherscan.dashboard` does **not** work (`st.*` calls outside a
-  ScriptRunContext render nothing). Everything after the script is forwarded to `dashboard.py`'s
-  argparse (`--db-path` / `--tag` / `--plots-dir` / `--refresh`), so `aetherscan-dashboard` does
-  **not** expose Streamlit's own `--server.*` flags; to set those (e.g. a custom `--server.port`),
-  run the verbose form directly:
-  `python -m streamlit run <packaged dashboard.py> --server.port 9000 -- --db-path … --tag …`.
+  `python -m streamlit run <packaged dashboard.py> --server.address 127.0.0.1 -- <args>`
+  by default. Streamlit owns the process so `st.*` calls run inside its `ScriptRunContext`.
+  To override the bind, pass `--server.address <address>` or
+  `--server.address=<address>` before the optional `--`. The shim forwards dashboard arguments
+  (`--db-path` / `--tag` / `--plots-dir` / `--refresh`) to the dashboard script. For other
+  Streamlit options, run Streamlit directly and specify the bind address:
+  `python -m streamlit run <packaged dashboard.py> --server.address 127.0.0.1 --server.port 9000 -- --db-path … --tag …`.

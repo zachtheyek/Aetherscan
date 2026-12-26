@@ -13,6 +13,7 @@ import shutil
 from dataclasses import dataclass, field, is_dataclass
 from dataclasses import fields as dataclass_fields
 from datetime import datetime
+from ipaddress import ip_address
 from math import gcd, lcm
 from typing import Any
 
@@ -280,6 +281,18 @@ def _add_runtime_flags_to(parser):
     )
 
 
+def _add_dashboard_address_flag_to(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--dashboard-address",
+        default=None,
+        help=(
+            "Bind address for the live dashboard (IP address or localhost, default: loopback "
+            "127.0.0.1). Reach it with ssh -L <port>:localhost:<port> <host>. A non-loopback "
+            "address exposes an unauthenticated server and is the operator's responsibility."
+        ),
+    )
+
+
 def _add_train_flags_to(parser):
     """
     Add all training-mode CLI flags to `parser`. Defined separately from the subparser wrapper
@@ -321,6 +334,7 @@ def _add_train_flags_to(parser):
         default=None,
         help="Port for the auto-launched live dashboard (default: 8501)",
     )
+    _add_dashboard_address_flag_to(parser)
     parser.add_argument(
         "--benchmark-report",
         action=argparse.BooleanOptionalAction,
@@ -819,6 +833,7 @@ def _add_inference_flags_to(parser):
         default=None,
         help="Port for the auto-launched live dashboard (default: 8501)",
     )
+    _add_dashboard_address_flag_to(parser)
     parser.add_argument(
         "--benchmark-report",
         action=argparse.BooleanOptionalAction,
@@ -1238,6 +1253,8 @@ def apply_args_to_config(args: argparse.Namespace) -> None:
         config.monitor.dashboard_enabled = args.dashboard
     if hasattr(args, "dashboard_port") and args.dashboard_port is not None:
         config.monitor.dashboard_port = args.dashboard_port
+    if hasattr(args, "dashboard_address") and args.dashboard_address is not None:
+        config.monitor.dashboard_address = args.dashboard_address
     if hasattr(args, "benchmark_report") and args.benchmark_report is not None:
         config.monitor.benchmark_report_enabled = args.benchmark_report
 
@@ -1629,6 +1646,20 @@ def collect_validation_errors(
     # ============================================================================
     # COMMON CHECKS — flags shared by both subcommands
     # ============================================================================
+    dashboard_address = _resolve(args, "dashboard_address", config.monitor.dashboard_address)
+    if dashboard_address != "localhost":
+        try:
+            ip_address(dashboard_address)
+        except ValueError:
+            errors.append(
+                ValidationError(
+                    field="monitor.dashboard_address",
+                    current=dashboard_address,
+                    message=f"--dashboard-address must be an IP address or localhost, got {dashboard_address!r}",
+                    fix_kind="format",
+                )
+            )
+
     # --hf-repo-id must look like an HF "namespace/name" repo id (shared Pattern B flag).
     hf_repo_id = _resolve(args, "hf_repo_id", config.hf.repo_id)
     if hf_repo_id is not None and not _HF_REPO_ID_PATTERN.match(hf_repo_id):
