@@ -21,6 +21,7 @@ This module owns:
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import logging
 import math
@@ -43,10 +44,31 @@ import psutil
 from aetherscan.benchmark import record_stage, round_stage_name
 from aetherscan.config import LEGACY_NORMALIZATION
 from aetherscan.logger import init_worker_logging
-from aetherscan.manager import get_manager
 from aetherscan.normalization import TRANSFORM_VERSIONS
 
 logger = logging.getLogger(__name__)
+
+
+@contextlib.contextmanager
+def v2_child_environment():
+    """Keep the CLI's training imports out of v2 spawn bootstraps."""
+    name = "AETHERSCAN_V2_GENERATION_CHILD"
+    previous = os.environ.get(name)
+    os.environ[name] = "1"
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = previous
+
+
+def get_manager():
+    from aetherscan.manager import get_manager as read_manager  # noqa: PLC0415
+
+    return read_manager()
+
 
 # The producer process is started with the SPAWN method, not fork: the training parent holds
 # deep TF / NCCL / gRPC / CUDA thread state whose locks a forked child can inherit in a locked
@@ -100,6 +122,17 @@ class RoundDataPaths:
     @property
     def labels_path(self) -> str:
         return os.path.join(self.round_dir, "labels.npy")
+
+    @property
+    def partition_path(self) -> str:
+        return os.path.join(self.round_dir, "partition.npy")
+
+    @property
+    def injection_paths(self) -> dict[str, str]:
+        return {
+            name: os.path.join(self.round_dir, f"injections_{name}.npy")
+            for name in self.array_paths
+        }
 
     @property
     def done_path(self) -> str:
@@ -166,6 +199,24 @@ def _manifest_paths(paths: RoundDataPaths) -> dict[str, str]:
     }
 
 
+def v2_sidecar_hashes(paths: RoundDataPaths) -> dict[str, str]:
+    """Fingerprint the small, row-aligned provenance sidecars in full."""
+    sidecars = {
+        "labels": paths.labels_path,
+        "partition": paths.partition_path,
+        **{f"injections_{name}": path for name, path in paths.injection_paths.items()},
+    }
+    return {name: _file_digest(path) for name, path in sidecars.items()}
+
+
+def _file_digest(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
 def build_manifest(
     paths: RoundDataPaths,
     n_samples: int,
@@ -219,6 +270,7 @@ def validate_done_manifest(
     expected_n_samples: int | None = None,
     expected_array_dtype: str | None = None,
     expected_normalization: str = LEGACY_NORMALIZATION,
+    expected_v2: dict | None = None,
 ) -> dict | None:
     """
     Validate a round dir's .done manifest against the arrays on disk. Returns the manifest
@@ -241,6 +293,10 @@ def validate_done_manifest(
         with open(paths.done_path) as f:
             manifest = json.load(f)
 
+        generator = "legacy" if expected_v2 is None else "v2"
+        if manifest.get("generator", "legacy") != generator:
+            logger.warning(f"Manifest generator mismatch in {paths.done_path}; regenerating")
+            return None
         if manifest.get("round_idx") != paths.round_idx:
             logger.warning(f"Manifest round_idx mismatch in {paths.done_path}")
             return None
@@ -261,6 +317,21 @@ def validate_done_manifest(
                 f"in {paths.done_path}"
             )
             return None
+        if expected_v2 is not None:
+            for key, value in expected_v2.items():
+                if manifest.get(key) != value:
+                    logger.warning(f"Manifest {key} mismatch in {paths.done_path}; regenerating")
+                    return None
+            if not isinstance(manifest.get("round_seed"), int) or not isinstance(
+                manifest.get("generation_counts"), dict
+            ):
+                logger.warning(
+                    f"Manifest v2 generation metadata missing in {paths.done_path}; regenerating"
+                )
+                return None
+            if manifest.get("sidecar_hashes") != v2_sidecar_hashes(paths):
+                logger.warning(f"Manifest sidecar mismatch in {paths.done_path}; regenerating")
+                return None
         # Cadence-array dtype gate: a dir generated under a different round_array_dtype must
         # not be silently reused (a float16 round fed to a float32-config resume — or vice
         # versa — changes input numerics mid-run). Manifests predating the dtypes key are all
@@ -318,13 +389,16 @@ def load_round_arrays(paths: RoundDataPaths) -> dict[str, np.ndarray]:
     the main array's log-norm parameters ("lognorm", consumed by the latent-traversal plot)
     are small (~24 MB for the main array at full scale) and loaded eagerly.
     """
-    return {
+    arrays = {
         "concatenated": np.load(paths.main_path, mmap_mode="c"),
         "true": np.load(paths.true_path, mmap_mode="c"),
         "false": np.load(paths.false_path, mmap_mode="c"),
         "labels": np.load(paths.labels_path),
         "lognorm": np.load(paths.lognorm_paths["main"]),
     }
+    if os.path.isfile(paths.partition_path):
+        arrays["partition"] = np.load(paths.partition_path, mmap_mode="r", allow_pickle=False)
+    return arrays
 
 
 def _reap_stale_producer(base_dir: str, term_timeout: float = 5.0) -> None:
@@ -380,6 +454,7 @@ def prepare_round_data_dir(
     start_round: int,
     expected_array_dtype: str = "float32",
     expected_normalization: str = LEGACY_NORMALIZATION,
+    preserve_v2_candidates: bool = False,
 ) -> None:
     """
     Startup cleanup of a tag's round-data directory, mirroring checkpoint-archiving semantics
@@ -401,6 +476,9 @@ def prepare_round_data_dir(
         if not os.path.isdir(entry_path):
             continue
         match = _ROUND_DIR_PATTERN.match(entry)
+        if preserve_v2_candidates and (match is not None or entry == "rf"):
+            # The round/RF request checks its exact curriculum and source identity before reuse.
+            continue
         if match is None:
             logger.info(f"Deleting stale round-data entry: {entry_path}")
             shutil.rmtree(entry_path, ignore_errors=True)
@@ -434,6 +512,21 @@ _PRODUCER_POOL = None
 
 def _default_generate(paths, round_idx, snr_base, snr_range, pool, params, stats_cb, progress_cb):
     """Real generation entry point for the producer process (test hooks can replace it)."""
+    if (v2 := params.get("v2")) is not None:
+        from aetherscan.data_generation_v2 import generate_round_v2  # noqa: PLC0415
+
+        return generate_round_v2(
+            v2,
+            paths,
+            params["n_samples"],
+            snr_base,
+            snr_range,
+            round_idx,
+            pool=pool,
+            stats_cb=stats_cb,
+            progress_cb=progress_cb,
+            reuse=params.get("reuse"),
+        )
     # Deferred import: data_generation pulls in setigen/scipy, which the parent may not need
     # at round_data import time (cli.py must stay stdlib-importable via config/cli only).
     from aetherscan.data_generation import generate_round_to_memmap  # noqa: PLC0415
@@ -555,21 +648,28 @@ def _producer_main(
     pool = None
     if generate_fn is None:
         generate_fn = _default_generate
-        # Deferred import (setigen/scipy) — only the real producer needs it.
-        from aetherscan.data_generation import _init_worker  # noqa: PLC0415
+        if (v2 := params.get("v2")) is not None:
+            from aetherscan.data_generation_v2 import init_v2_worker  # noqa: PLC0415
 
-        # Plain fork-context Pool: this spawned process is single-threaded, so forking its
-        # workers is safe — and they attach to the parent-created background SHM by name.
-        pool = multiprocessing.Pool(
-            processes=max(1, params["n_processes"]),
-            initializer=_init_worker,
-            initargs=(
-                params["shm_name"],
-                tuple(params["background_shape"]),
-                np.dtype(params["background_dtype"]),
-                log_queue,
-            ),
-        )
+            if v2.workers > 1:
+                pool = multiprocessing.Pool(
+                    processes=v2.workers,
+                    initializer=init_v2_worker,
+                    initargs=(v2.background, log_queue),
+                )
+        else:
+            from aetherscan.data_generation import _init_worker  # noqa: PLC0415
+
+            pool = multiprocessing.Pool(
+                processes=max(1, params["n_processes"]),
+                initializer=_init_worker,
+                initargs=(
+                    params["shm_name"],
+                    tuple(params["background_shape"]),
+                    np.dtype(params["background_dtype"]),
+                    log_queue,
+                ),
+            )
         _PRODUCER_POOL = pool
 
     logger.info(f"RoundDataProducer started (PID {os.getpid()})")
@@ -623,12 +723,19 @@ def _producer_main(
                 expected_n_samples=n_samples,
                 expected_array_dtype=params.get("array_dtype", "float32"),
                 expected_normalization=params.get("normalization", LEGACY_NORMALIZATION),
+                expected_v2=(
+                    params["v2"].request(paths, snr_base, snr_range, round_idx)
+                    if params.get("v2") is not None
+                    else None
+                ),
             )
-            if existing is not None:
+            if existing is not None and params.get("v2") is None:
                 logger.info(f"RoundDataProducer: reusing validated round {round_idx} data")
                 result_queue.put(("done", round_idx, existing))
                 continue
 
+            if existing is not None:
+                request_params = {**request_params, "reuse": existing}
             try:
                 logger.info(
                     f"RoundDataProducer: generating round {round_idx} data "
@@ -678,7 +785,7 @@ class RoundDataProducer:
         *,
         base_dir: str,
         n_samples: int,
-        shm_name: str,
+        shm_name: str | None,
         background_shape: tuple,
         background_dtype: str,
         n_processes: int,
@@ -694,6 +801,7 @@ class RoundDataProducer:
         seed: int | None = None,
         array_dtype: str = "float32",
         normalization: str = LEGACY_NORMALIZATION,
+        v2=None,
     ):
         self._params = {
             "base_dir": base_dir,
@@ -716,6 +824,7 @@ class RoundDataProducer:
             # On-disk dtype for the cadence arrays (config.training.round_array_dtype)
             "array_dtype": str(array_dtype),
             "normalization": normalization,
+            "v2": v2,
         }
         self._db = db
         self._tag = tag
@@ -777,7 +886,11 @@ class RoundDataProducer:
         original_cuda_visible = os.environ.get("CUDA_VISIBLE_DEVICES")
         os.environ["CUDA_VISIBLE_DEVICES"] = ""
         try:
-            self._process.start()
+            if self._params.get("v2") is None:
+                self._process.start()
+            else:
+                with v2_child_environment():
+                    self._process.start()
         finally:
             if original_cuda_visible is None:
                 os.environ.pop("CUDA_VISIBLE_DEVICES", None)

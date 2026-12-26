@@ -498,6 +498,8 @@ usage: train [-h] [--seed SEED] [--unseeded]
              [--gpu-memory-limit-mb GPU_MEMORY_LIMIT_MB]
              [--nccl-num-packs NCCL_NUM_PACKS]
              [--async-allocator | --no-async-allocator]
+             [--generator {legacy,v2}] [--background-dir BACKGROUND_DIR]
+             [--injection-spec INJECTION_SPEC]
              [--normalization {legacy_split,cadence_minmax_log,observation_robust_log,observation_minmax_log}]
              [--num-observations NUM_OBSERVATIONS] [--width-bin WIDTH_BIN]
              [--downsample-factor DOWNSAMPLE_FACTOR] [--time-bins TIME_BINS]
@@ -651,6 +653,12 @@ options:
                         Toggle TF_GPU_ALLOCATOR=cuda_malloc_async (default:
                         enabled). Pass --no-async-allocator as a workaround
                         for NGC 25.02 multi-GPU OOM bugs.
+  --generator {legacy,v2}
+                        Training-data generator (default: legacy)
+  --background-dir BACKGROUND_DIR
+                        Compiled native background shard directory (v2)
+  --injection-spec INJECTION_SPEC
+                        JSON file overriding v2 injection spec defaults
   --normalization {legacy_split,cadence_minmax_log,observation_robust_log,observation_minmax_log}
                         Model input normalization saved with the trained model
                         (default: legacy_split)

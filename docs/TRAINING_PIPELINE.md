@@ -34,6 +34,70 @@ as done, so the in-process retry loop resumes exactly where the last attempt die
 across a full process relaunch is explicit: pass `--load-tag {full-tag}` (a bare re-run mints a
 fresh datetime tag and starts a new run).
 
+## Generator v2
+
+Train on compiled native-resolution backgrounds by choosing a shared input transform:
+
+```bash
+python -m aetherscan.main train --generator v2 --background-dir /path/to/shards \
+    --normalization observation_robust_log --save-tag train
+```
+
+The [background compiler and loader](TRAINING_DATA.md) retain raw power. v2 checks the
+catalog once at start-up and assigns each observing session to train, validation or test.
+Workers open read-only shard maps on demand and keep up to eight open per worker. Each of
+the three arrays independently draws a background from the row's partition. It chooses
+a hit with probability `training.hit_fraction` and switches category when the chosen
+category has no plates in that partition.
+
+`partition.npy` uses one byte per row (0 train, 1 validation, 2 test). The row position
+modulo `training.partition_period` determines its partition. VAE rounds place the first
+`round(train_val_split * period)` positions in train and the remainder in validation.
+RF rounds use cumulative pool fractions of 70%, 85% and 100%. Python rounds cuts to the
+nearest integer and ties to even, so period 20 yields 14/3/3 RF positions. v2 refuses a
+period or sample count that leaves a required partition empty. The batch preparation
+function keeps its existing index-array contract. It permutes indices with the dataset
+seed when trimming is necessary, drops the trailing excess, and sorts the retained indices
+for gathering. The RF evaluation pass gathers both held-out partitions. It splits only
+the validation positions into selection and calibration in the configured ratio, with
+ties rounded to even, and uses all retained test positions for test metrics.
+
+The generator draws physical signals using each plate's signed channel step, row
+duration and observation start times. Both slopes and widths enter the double-signal
+coincidence check. A placement failure or exhausted pairing attempts redraws the plate and
+signals. The VAE clustering arrays use all-panel interference with unit panel factors.
+The main array and RF dataset use the configured pattern probabilities and amplitudes.
+Within each array, subtype quarters and halves follow the legacy chunk layout.
+
+The renderer adds a signal to native float32 pixels with one line power based on the
+median of the six plate noise estimates. It averages adjacent channels by
+`data.downsample_factor` to 512 bins, applies the shared transform once per cadence,
+and writes the rows and per-observation normalisation parameters. The matched S/N record
+is the arithmetic mean over active observations at model resolution, using ON observations
+only for weak-OFF interference. This is the [signal model's matched S/N definition](PREPROCESSING.md#signal-model-v2).
+Matched specs must use the model's averaging factor. Line specs still draw in native line
+S/N, with matched S/N evaluated at model resolution.
+
+The existing curriculum shapes schedule the lower bound from
+`training.v2_snr_min_initial` (30) to `training.v2_snr_min_final` (the spec minimum
+when unset). A single VAE round uses the initial bound. RF generation uses the final
+bound, and all stages retain the spec maximum. Epoch and segment stats carry the draw
+bounds, including for specs that draw in line S/N.
+
+Each `injections_{main,true,false}.npy` row records the plate's 64 ASCII hex digits in
+a fixed-length bytes field, its partition byte, category, band, and reference noise.
+It includes a signal count and two signal slots containing kind, signed sky frequency
+offset and drift, FWHM, line and matched S/N, six panel factors and line power.
+Unoccupied slots are zero-filled. `labels.npy` labels main-array rows.
+The generator seeds each row from the round seed, array and row index, so worker count
+and task size leave the results byte-identical. The atomic manifest records the request,
+source hashes, dropped plate IDs and counts, per-generation retry and fallback totals, and
+sidecar hashes. It omits wall-clock fields so seeded manifests also replay byte-for-byte.
+On reuse, a mismatch logs its first differing field and regenerates the round. A matching
+round retains its arrays. The generator replays only the database statistics with the
+stored round seed, so retries can refresh statistics that were superseded or interrupted.
+
+
 ## Round lifecycle
 
 `TrainingPipeline.train_beta_vae()` runs `training.num_training_rounds` rounds (default 50) of
@@ -107,6 +171,8 @@ round_02/
 ├── main.npy  true.npy  false.npy        # (n, 6, 16, 512) round_array_dtype memmaps
 ├── main_lognorm.npy  true_lognorm.npy  false_lognorm.npy   # (n, 6, 2) normalisation params
 ├── labels.npy                            # (n,) signal-type strings
+├── partition.npy                         # v2 session partition per row
+├── injections_{main,true,false}.npy      # v2 physical parameters and background IDs
 └── round_02.done                         # atomic JSON manifest
 ```
 

@@ -49,6 +49,7 @@ from tensorflow.keras.layers import Conv2D, Dense
 from aetherscan.benchmark import round_stage_name, stage_timer
 from aetherscan.config import LEGACY_NORMALIZATION, get_config
 from aetherscan.data_generation import DataGenerator
+from aetherscan.data_generation_v2 import TEST, TRAIN, VALIDATION, DataGeneratorV2, GenerationV2
 from aetherscan.db import get_db, get_machine_name
 from aetherscan.display_tag import display_tag
 from aetherscan.hf_hub import upload_run_to_hf
@@ -709,6 +710,58 @@ def _as_cpu_tensor(array: np.ndarray) -> tf.Tensor:
         return tf.convert_to_tensor(array)
 
 
+def _training_indices(labels, partition, train_fraction, train_batch, val_batch, rng):
+    if partition is None:
+        train, val = [], []
+        for label in np.unique(labels):
+            indices = np.where(labels == label)[0]
+            rng.shuffle(indices)
+            cut = int(len(indices) * train_fraction)
+            train.append(indices[:cut])
+            val.append(indices[cut:])
+        train, val = np.concatenate(train), np.concatenate(val)
+    else:
+        train = np.flatnonzero(partition == TRAIN)
+        val = np.flatnonzero((partition == VALIDATION) | (partition == TEST))
+
+    n_train, n_val = len(train), len(val)
+    train_size, val_size = n_train // train_batch * train_batch, n_val // val_batch * val_batch
+    if partition is None:
+        if train_size < n_train:
+            train = rng.choice(train, size=train_size, replace=False)
+        if val_size < n_val:
+            val = rng.choice(val, size=val_size, replace=False)
+    else:
+        if train_size == 0 or val_size == 0:
+            raise ValueError("v2 session partitions must each supply at least one full batch")
+        if train_size < n_train:
+            train = rng.permutation(train)[:train_size]
+        if val_size < n_val:
+            val = rng.permutation(val)[:val_size]
+    return np.sort(train), np.sort(val), n_train, n_val
+
+
+def _rf_evaluation_indices(n_rows, partitions, selection_fraction, calibration_fraction, rng):
+    if partitions is None:
+        order = rng.permutation(n_rows)
+        n_selection = round(selection_fraction * n_rows)
+        n_calibration = round(calibration_fraction * n_rows)
+        return (
+            order[:n_selection],
+            order[n_selection : n_selection + n_calibration],
+            order[n_selection + n_calibration :],
+            "row_shuffle",
+        )
+
+    order = rng.permutation(np.flatnonzero(partitions == VALIDATION))
+    test = np.flatnonzero(partitions == TEST)
+    total_fraction = selection_fraction + calibration_fraction
+    n_selection = round(selection_fraction / total_fraction * len(order))
+    if not len(test) or not 0 < n_selection < len(order):
+        raise ValueError("v2 RF evaluation needs rows for selection, calibration and held-out test")
+    return order[:n_selection], order[n_selection:], test, "session_partition"
+
+
 def prepare_distributed_train_dataset(
     data: dict,
     train_val_split: float,
@@ -803,45 +856,21 @@ def prepare_distributed_train_dataset(
     labels = np.asarray(data["labels"])
     unique_labels = np.unique(labels)
 
-    train_indices = []
-    val_indices = []
-
-    for label in unique_labels:
-        label_indices = np.where(labels == label)[0]
-        rng.shuffle(label_indices)
-        n_label_train = int(len(label_indices) * train_val_split)
-        train_indices.append(label_indices[:n_label_train])
-        val_indices.append(label_indices[n_label_train:])
-
-    train_indices = np.concatenate(train_indices)
-    val_indices = np.concatenate(val_indices)
-
-    n_train = len(train_indices)
-    n_val = len(val_indices)
-
-    # Trim datasets to fit train/val batch sizes (prevents uneven batches on final step)
-    # Note, n_train should already be divisible by effective_batch_size and
-    # per_replica_batch_size * num_replicas
-    # As well, n_val should also already be divisible by per_replica_val_batch_size * num_replicas
-    # Trimming here is just a defensive measure to doubly ensure divisibility before creating &
-    # distributing our datasets
-    # Alternatively, we could also pad the data instead of trimming
-    n_train_trimmed = (n_train // effective_batch_size) * effective_batch_size
-    n_val_trimmed = (n_val // global_val_batch_size) * global_val_batch_size
-
-    # Randomly subsample to trimmed size (avoids positional bias from slicing the tail)
-    if n_train_trimmed < n_train:
-        train_indices = rng.choice(train_indices, size=n_train_trimmed, replace=False)
-    if n_val_trimmed < n_val:
-        val_indices = rng.choice(val_indices, size=n_val_trimmed, replace=False)
-
-    # Sort both index sets ascending. For shuffle=False this pins the generators' yield order
-    # to the returned train_indices/val_indices arrays (the alignment contract
-    # train_random_forest depends on) while giving monotone memmap reads; for shuffle=True the
-    # epoch-level reshuffle below supplies the randomness anyway. Stratification is a property
-    # of index *membership*, not order, so sorting doesn't affect it.
-    train_indices = np.sort(train_indices)
-    val_indices = np.sort(val_indices)
+    train_indices, val_indices, n_train, n_val = _training_indices(
+        labels,
+        data.get("partition"),
+        train_val_split,
+        effective_batch_size,
+        global_val_batch_size,
+        rng,
+    )
+    n_train_trimmed, n_val_trimmed = len(train_indices), len(val_indices)
+    if "partition" in data:
+        for name, indices in (("train", train_indices), ("validation pass", val_indices)):
+            counts = {
+                label: int(np.count_nonzero(labels[indices] == label)) for label in unique_labels
+            }
+            logger.info(f"Session partition subtype counts for {name}: {counts}")
 
     logger.info(f"Data alignment: Train {n_train}→{n_train_trimmed}, Val {n_val}→{n_val_trimmed}")
 
@@ -1310,10 +1339,15 @@ class TrainingPipeline:
         # self.start_time (wall clock of attempt 1 — used by every DB query/plot, so retries
         # see the whole run), self._start_round (where the beta-VAE loop resumes), and marks
         # stale DB rows from a previously failed attempt as superseded.
+        self._v2_generation = background_data if isinstance(background_data, GenerationV2) else None
         self._init_run_state()
 
         # Initialize data generator
-        self.data_generator = DataGenerator(background_data)
+        self.data_generator = (
+            DataGeneratorV2(self._v2_generation, self.db, self.config.checkpoint.save_tag)
+            if self._v2_generation is not None
+            else DataGenerator(background_data)
+        )
 
         # Set distributed strategy
         self.strategy = strategy or tf.distribute.get_strategy()
@@ -1498,7 +1532,10 @@ class TrainingPipeline:
         # config (reused --save-tag with changed hyperparameters, or a manifest that predates
         # fingerprinting), do NOT silently resume/skip and ship the stale model — warn loudly
         # and downgrade to a fresh run (the previous attempt's outputs get overwritten).
-        current_fingerprint = config_fingerprint(self.config.to_dict())
+        config_dict = self.config.to_dict()
+        if (v2 := getattr(self, "_v2_generation", None)) is not None:
+            config_dict["training"]["background_identity"] = v2.background.identity
+        current_fingerprint = config_fingerprint(config_dict)
         if config_changed(state, current_fingerprint):
             logger.warning("=" * 60)
             logger.warning(
@@ -1665,6 +1702,7 @@ class TrainingPipeline:
             start_round,
             expected_array_dtype=self.config.training.round_array_dtype,
             expected_normalization=self.config.data.normalization,
+            preserve_v2_candidates=getattr(self, "_v2_generation", None) is not None,
         )
 
         logger.info("Setup directories complete")
@@ -1724,26 +1762,36 @@ class TrainingPipeline:
         # (--no-overlap-data-generation) or when the DataGenerator has no shared memory for
         # producer workers to attach to (n_processes == 1).
         if self.config.training.overlap_data_generation:
-            if self.data_generator.shm is not None:
+            v2 = getattr(self, "_v2_generation", None)
+            if v2 is not None or self.data_generator.shm is not None:
                 self._round_producer = RoundDataProducer(
                     base_dir=self._round_data_base_dir,
                     n_samples=self.config.training.num_samples_beta_vae,
-                    shm_name=self.data_generator.shm.name,
-                    background_shape=self.data_generator._background_shape,
-                    background_dtype=str(self.data_generator._background_dtype),
-                    n_processes=self.data_generator.n_processes,
-                    width_bin=self.data_generator.width_bin,
+                    shm_name=None if v2 is not None else self.data_generator.shm.name,
+                    background_shape=()
+                    if v2 is not None
+                    else self.data_generator._background_shape,
+                    background_dtype="float32"
+                    if v2 is not None
+                    else str(self.data_generator._background_dtype),
+                    n_processes=v2.workers if v2 is not None else self.data_generator.n_processes,
+                    width_bin=512 if v2 is not None else self.data_generator.width_bin,
                     num_observations=self.config.data.num_observations,
                     time_bins=self.config.data.time_bins,
                     chunk_size=self.config.training.signal_injection_chunk_size,
                     task_size=self.config.training.data_gen_task_size,
-                    freq_resolution=self.data_generator.freq_resolution,
-                    time_resolution=self.data_generator.time_resolution,
+                    freq_resolution=self.config.data.freq_resolution
+                    if v2 is not None
+                    else self.data_generator.freq_resolution,
+                    time_resolution=self.config.data.time_resolution
+                    if v2 is not None
+                    else self.data_generator.time_resolution,
                     db=self.db,
                     tag=self.config.checkpoint.save_tag,
                     seed=self.config.reproducibility.seed,
                     array_dtype=self.config.training.round_array_dtype,
                     normalization=self.config.data.normalization,
+                    v2=v2,
                 )
                 self._round_producer.start()
                 # Kick off the first round's data right away (nothing to overlap with yet —
@@ -1845,12 +1893,8 @@ class TrainingPipeline:
         # exists, otherwise wait on the background producer (which was asked to generate it
         # while the previous round trained) or generate in-process (overlap disabled)
         if (
-            validate_done_manifest(
-                paths,
-                expected_n_samples=n_samples,
-                expected_array_dtype=self.config.training.round_array_dtype,
-                expected_normalization=self.config.data.normalization,
-            )
+            getattr(self, "_v2_generation", None) is None
+            and self._validated_round(paths, n_samples, snr_base, snr_range, round_number)
             is not None
         ):
             logger.info(f"Reusing validated round {round_number} data at {paths.round_dir}")
@@ -1887,10 +1931,11 @@ class TrainingPipeline:
                 )
             else:
                 self._rf_producer_request = self.config.training.num_training_rounds + 1
+                rf_base, rf_span = self._rf_snr_range()
                 self._round_producer.request_generation(
                     self._rf_producer_request,
-                    self.config.training.snr_base,
-                    self.config.training.initial_snr_range,
+                    rf_base,
+                    rf_span,
                     dir_name="rf",
                     n_samples=self.config.training.num_samples_rf,
                     stage_name="train.rf",
@@ -2639,7 +2684,7 @@ class TrainingPipeline:
         finally:
             gc.collect()
 
-    def _calculate_curriculum_snr(self, round_idx: int) -> tuple[int, int]:
+    def _calculate_curriculum_snr(self, round_idx: int) -> tuple[float, float]:
         """
         Compute the (snr_base, snr_range) for the round at 0-indexed `round_idx`, narrowing the
         range from initial_snr_range to final_snr_range across config.training.num_training_rounds.
@@ -2654,9 +2699,15 @@ class TrainingPipeline:
         initial_snr_range = self.config.training.initial_snr_range
         final_snr_range = self.config.training.final_snr_range
         schedule = self.config.training.curriculum_schedule
+        v2 = getattr(self, "_v2_generation", None)
+        if v2 is not None:
+            initial_snr_range = self.config.training.v2_snr_min_initial
+            final_snr_range, _ = self._rf_snr_range()
 
         # Edge case: use initial snr range if only training for 1 round
         if total_rounds == 1:
+            if v2 is not None:
+                return initial_snr_range, v2.spec.snr_max - initial_snr_range
             return snr_base, initial_snr_range
 
         # Progress through curriculum: 0.0 (easy) -> 1.0 (hard)
@@ -2701,7 +2752,27 @@ class TrainingPipeline:
                 f"'{schedule} is invalid. Accepted values: 'linear', 'exponential', 'step'"
             )
 
+        if v2 is not None:
+            return float(current_range), float(v2.spec.snr_max - current_range)
         return snr_base, int(current_range)
+
+    def _rf_snr_range(self) -> tuple[float, float]:
+        v2 = getattr(self, "_v2_generation", None)
+        if v2 is None:
+            return self.config.training.snr_base, self.config.training.initial_snr_range
+        minimum = self.config.training.v2_snr_min_final
+        minimum = v2.spec.snr_min if minimum is None else minimum
+        return minimum, v2.spec.snr_max - minimum
+
+    def _validated_round(self, paths, n_samples, snr_base, snr_range, round_num):
+        if (v2 := getattr(self, "_v2_generation", None)) is not None:
+            return v2.validate(paths, n_samples, snr_base, snr_range, round_num)
+        return validate_done_manifest(
+            paths,
+            expected_n_samples=n_samples,
+            expected_array_dtype=self.config.training.round_array_dtype,
+            expected_normalization=self.config.data.normalization,
+        )
 
     def _update_learning_rate(self, val_losses):
         """
@@ -2878,6 +2949,7 @@ class TrainingPipeline:
         mark_superseded or the DB schema. The producer path carries the sentinel as its
         request id, which reaches generation as the same round_num.
         """
+        producer_completed = False
         if self._round_producer is not None:
             try:
                 if self._rf_producer_request is not None:
@@ -2885,6 +2957,7 @@ class TrainingPipeline:
                     wait_start = time.time()
                     try:
                         self._round_producer.await_round(self._rf_producer_request)
+                        producer_completed = True
                         logger.info(f"RF dataset ready (waited {time.time() - wait_start:.1f}s)")
                     except RuntimeError as e:
                         logger.warning(
@@ -2894,12 +2967,13 @@ class TrainingPipeline:
             finally:
                 self._shutdown_round_producer()
 
-        if (
-            validate_done_manifest(
+        if (producer_completed or getattr(self, "_v2_generation", None) is None) and (
+            self._validated_round(
                 rf_paths,
-                expected_n_samples=n_samples,
-                expected_array_dtype=self.config.training.round_array_dtype,
-                expected_normalization=self.config.data.normalization,
+                n_samples,
+                snr_base,
+                snr_range,
+                self.config.training.num_training_rounds + 1,
             )
             is not None
         ):
@@ -3002,10 +3076,7 @@ class TrainingPipeline:
             logger.warning("Proceeding with current encoder weights")
 
         n_samples = self.config.training.num_samples_rf
-        snr_base = self.config.training.snr_base
-        snr_range = (
-            self.config.training.initial_snr_range
-        )  # NOTE: should we use initial_snr_range or final_snr_range?
+        snr_base, snr_range = self._rf_snr_range()
 
         latent_dim = self.config.beta_vae.latent_dim
         num_observations = self.config.data.num_observations
@@ -3053,6 +3124,7 @@ class TrainingPipeline:
 
         # NOTE: come back to this later
         rf_subtypes_full = rf_data["labels"]
+        rf_partitions = rf_data.get("partition")
 
         # Free the dict shell (original arrays stay alive via the shared train_holder)
         del rf_data
@@ -3187,13 +3259,19 @@ class TrainingPipeline:
             # fit) / test (held-out release metrics — best-of-8 on the selection split alone
             # would be optimistically biased). Seeded so the partition reproduces.
             n_val_rows = len(val_binary_labels)
-            partition_rng = derive_rng(root_seed, STREAM_RF, 1)
-            permutation = partition_rng.permutation(n_val_rows)
-            n_selection = int(round(self.config.rf.val_selection_fraction * n_val_rows))
-            n_calibration = int(round(self.config.rf.val_calibration_fraction * n_val_rows))
-            selection_idx = permutation[:n_selection]
-            calibration_idx = permutation[n_selection : n_selection + n_calibration]
-            test_idx = permutation[n_selection + n_calibration :]
+            selection_idx, calibration_idx, test_idx, split_rule = _rf_evaluation_indices(
+                n_val_rows,
+                None if rf_partitions is None else rf_partitions[val_indices],
+                self.config.rf.val_selection_fraction,
+                self.config.rf.val_calibration_fraction,
+                derive_rng(root_seed, STREAM_RF, 1),
+            )
+            if split_rule == "session_partition":
+                logger.info(
+                    f"RF split: selection={len(selection_idx)}, calibration={len(calibration_idx)}, "
+                    f"test={len(test_idx)}"
+                )
+                logger.info("RF test rows come from held-out observing sessions")
 
             # Train EVERY variant on the same data and split; evaluate each under its
             # DETERMINISTIC inference-time form (z_mean in the lead slot — for the z/z_aug
@@ -3485,6 +3563,7 @@ class TrainingPipeline:
                     "max_ece": self.config.rf.max_ece,
                 },
                 "val_partition": {
+                    "split_rule": split_rule,
                     "selection_idx": selection_idx,
                     "calibration_idx": calibration_idx,
                     "test_idx": test_idx,
@@ -3535,6 +3614,7 @@ class TrainingPipeline:
                 rf_metrics["classification_threshold"] = float(classification_threshold)
                 rf_metrics["screening_threshold"] = float(self.config.inference.screening_threshold)
                 rf_metrics["active_units"] = float(len(active_dims))
+                rf_metrics[f"split_rule_{split_rule}"] = 1.0
                 rf_metrics.update({k: float(v) for k, v in release_metrics.items()})
                 rf_metrics.update({k: float(v) for k, v in screen_stats.items()})
                 for variant_name, metrics in variant_metrics.items():
@@ -4634,6 +4714,7 @@ class TrainingPipeline:
             window_end = min(window_end, span[1] + 1.0)
 
         # Figure 1: Injected signal characteristics
+        is_v2 = self.config.training.generator == "v2"
         signal_stats = [
             "snr",
             "drift_rate",
@@ -4642,6 +4723,9 @@ class TrainingPipeline:
             "slope_pixel",
             "y_intercept",
         ]
+        if is_v2:
+            signal_stats = signal_stats[:4]
+            logger.info("Skipping legacy slope and intercept distributions for v2 injections")
         eti_stats = {}
         rfi_stats = {}
 
@@ -4757,22 +4841,25 @@ class TrainingPipeline:
 
         # Compute clamping rate per round using SQL-level aggregation
         clamping_rates_by_round: dict[int, float] = {}
-        clamping_results = self.db.query_injection_stat_stability(
-            stat_name="global_mean",  # Slope is the same for all stats. Use "global_mean" to reduce rows queried
-            injection_stage="A",  # Slope is the same for all stages. Use "A" to reduce rows queried
-            start_round_number=start_round_number,
-            end_round_number=end_round_number,
-            tag=self.config.checkpoint.save_tag,
-            start_time=window_start,
-            end_time=window_end,
-        )
-        for row in clamping_results:
-            round_num = row["round_number"]
-            total = row["total_count"]
-            clamped = row["clamped_count"]
-            if round_num is not None:
-                clamping_rates_by_round[round_num] = clamped / total if total > 0 else 0.0
-        del clamping_results
+        if is_v2:
+            logger.info("Skipping slope-clamping panel for v2 injections")
+        else:
+            clamping_results = self.db.query_injection_stat_stability(
+                stat_name="global_mean",  # Slope is the same for all stats. Use "global_mean" to reduce rows queried
+                injection_stage="A",  # Slope is the same for all stages. Use "A" to reduce rows queried
+                start_round_number=start_round_number,
+                end_round_number=end_round_number,
+                tag=self.config.checkpoint.save_tag,
+                start_time=window_start,
+                end_time=window_end,
+            )
+            for row in clamping_results:
+                round_num = row["round_number"]
+                total = row["total_count"]
+                clamped = row["clamped_count"]
+                if round_num is not None:
+                    clamping_rates_by_round[round_num] = clamped / total if total > 0 else 0.0
+            del clamping_results
 
         save_path = os.path.join(
             save_dir, f"injection_stability_{display_tag(tag, machine_name)}.png"
@@ -4924,6 +5011,9 @@ class TrainingPipeline:
             "slope_pixel",
             "y_intercept",
         ]
+        is_v2 = self.config.training.generator == "v2"
+        if is_v2:
+            signal_stats = signal_stats[:4]
         # NOTE: are these units correct?
         stat_display_names = {
             "snr": "SNR",
@@ -4933,6 +5023,8 @@ class TrainingPipeline:
             "slope_pixel": "Slope (px)",
             "y_intercept": "Y-Intercept",
         }
+        if is_v2:
+            stat_display_names.update(snr="Matched S/N", signal_width="FWHM (Hz)")
         signal_colors = {"ETI": "blue", "RFI": "orange"}
 
         # Use GridSpec for flexible layout
@@ -5093,12 +5185,15 @@ class TrainingPipeline:
         base_width = 15
         fig_width = base_width * (1 + max(0, num_rounds - 10) * 0.05)  # +5% width per round over 10
 
-        # Create figure with GridSpec layout
-        fig = plt.figure(figsize=(fig_width, 10))
-        gs = fig.add_gridspec(2, 1, height_ratios=[1, 1], hspace=0.3)
-
+        is_v2 = self.config.training.generator == "v2"
+        fig = plt.figure(figsize=(fig_width, 5 if is_v2 else 10))
+        gs = (
+            fig.add_gridspec(1, 1)
+            if is_v2
+            else fig.add_gridspec(2, 1, height_ratios=[1, 1], hspace=0.3)
+        )
         ax_sanitization = fig.add_subplot(gs[0])
-        ax_clamping = fig.add_subplot(gs[1])
+        ax_clamping = None if is_v2 else fig.add_subplot(gs[1])
 
         fig.suptitle(
             f"Injection Stability ({display_tag(tag, machine_name)})",
@@ -5108,7 +5203,8 @@ class TrainingPipeline:
 
         # Add SNR range shading to both axes
         for ax in [ax_sanitization, ax_clamping]:
-            self._add_snr_range_shading(ax, snr_by_round, use_rounds=True)
+            if ax is not None:
+                self._add_snr_range_shading(ax, snr_by_round, use_rounds=True)
 
         # Top plot: Sanitization rate per statistic (grouped bar chart)
         rounds = sorted(
@@ -5142,25 +5238,28 @@ class TrainingPipeline:
         ax_sanitization.grid(True, alpha=0.3, axis="y")
         ax_sanitization.set_ylim(bottom=0)
 
-        # Bottom plot: Slope clamping rate (single bar chart)
-        if clamping_rates_by_round:
-            rounds_clamping = sorted(clamping_rates_by_round.keys())
-            values = [clamping_rates_by_round[r] for r in rounds_clamping]
+        if ax_clamping is None:
+            ax_sanitization.set_xlabel("Round", fontsize=12, fontweight="bold")
+        else:
+            # Bottom plot: Slope clamping rate (single bar chart)
+            if clamping_rates_by_round:
+                rounds_clamping = sorted(clamping_rates_by_round.keys())
+                values = [clamping_rates_by_round[r] for r in rounds_clamping]
 
-            ax_clamping.bar(
-                rounds_clamping,
-                values,
-                width=0.6,
-                color="blue",
-                edgecolor="black",
-                linewidth=0.5,
-            )
-            ax_clamping.set_xticks(rounds_clamping)
+                ax_clamping.bar(
+                    rounds_clamping,
+                    values,
+                    width=0.6,
+                    color="blue",
+                    edgecolor="black",
+                    linewidth=0.5,
+                )
+                ax_clamping.set_xticks(rounds_clamping)
 
-        ax_clamping.set_title("Slope Clamping Rate", fontsize=14, fontweight="bold")
-        ax_clamping.set_xlabel("Round", fontsize=12, fontweight="bold")
-        ax_clamping.grid(True, alpha=0.3, axis="y")
-        ax_clamping.set_ylim(bottom=0)
+            ax_clamping.set_title("Slope Clamping Rate", fontsize=14, fontweight="bold")
+            ax_clamping.set_xlabel("Round", fontsize=12, fontweight="bold")
+            ax_clamping.grid(True, alpha=0.3, axis="y")
+            ax_clamping.set_ylim(bottom=0)
 
         # Create unified legend using patches for bar charts
         legend_handles = [
@@ -8197,7 +8296,7 @@ def _execute_training_stages(pipeline) -> None:
 
 
 def run_training_pipeline(
-    background_data: np.ndarray, strategy: tf.distribute.Strategy = None
+    background_data: np.ndarray | GenerationV2, strategy: tf.distribute.Strategy = None
 ) -> TrainingPipeline:
     """
     End-to-end training entry point: construct a TrainingPipeline from preprocessed background

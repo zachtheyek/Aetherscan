@@ -284,6 +284,13 @@ class DataConfig:
     inference_files: list[str] | None = field(default_factory=lambda: None)
     normalization: str = LEGACY_NORMALIZATION
     normalization_version: int = TRANSFORM_VERSIONS[LEGACY_NORMALIZATION]
+    background_dir: str | None = None
+
+
+def _default_injection_spec() -> dict:
+    from aetherscan.signal_model import InjectionSpec  # noqa: PLC0415
+
+    return InjectionSpec().to_dict()
 
 
 @dataclass
@@ -292,6 +299,12 @@ class TrainingConfig:
     # pipelines instead of a training-only seed plus an independent rf.seed.
 
     num_training_rounds: int = 50
+    generator: str = "legacy"
+    hit_fraction: float = 0.5
+    partition_period: int = 20
+    v2_snr_min_initial: float = 30.0
+    v2_snr_min_final: float | None = None
+    injection_spec: dict | None = field(default_factory=_default_injection_spec)
     epochs_per_round: int = 100
 
     # Posterior-collapse guard (#282): a latent dim counts ACTIVE while its batch-mean KL
@@ -896,6 +909,7 @@ class Config:
             "data": {
                 "normalization": self.data.normalization,
                 "normalization_version": self.data.normalization_version,
+                "background_dir": self.data.background_dir,
                 "num_observations": self.data.num_observations,
                 "width_bin": self.data.width_bin,
                 "downsample_factor": self.data.downsample_factor,
@@ -911,6 +925,12 @@ class Config:
                 "inference_files": self.data.inference_files,
             },
             "training": {
+                "generator": self.training.generator,
+                "hit_fraction": self.training.hit_fraction,
+                "partition_period": self.training.partition_period,
+                "v2_snr_min_initial": self.training.v2_snr_min_initial,
+                "v2_snr_min_final": self.training.v2_snr_min_final,
+                "injection_spec": self.training.injection_spec or _default_injection_spec(),
                 "num_training_rounds": self.training.num_training_rounds,
                 "epochs_per_round": self.training.epochs_per_round,
                 "posterior_collapse_kl_epsilon": self.training.posterior_collapse_kl_epsilon,

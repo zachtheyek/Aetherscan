@@ -441,6 +441,11 @@ def _add_train_flags_to(parser):
 
     # Data configuration
     parser.add_argument(
+        "--generator", choices=("legacy", "v2"), help="Training-data generator (default: legacy)"
+    )
+    parser.add_argument("--background-dir", help="Compiled native background shard directory (v2)")
+    parser.add_argument("--injection-spec", help="JSON file overriding v2 injection spec defaults")
+    parser.add_argument(
         "--normalization",
         choices=NORMALIZATION_CHOICES,
         default=None,
@@ -1343,6 +1348,20 @@ def apply_args_to_config(args: argparse.Namespace) -> None:
         config.gpu.use_async_allocator = args.async_allocator
 
     # Data configuration
+    if getattr(args, "command", None) == "train":
+        if getattr(args, "generator", None) is not None:
+            config.training.generator = args.generator
+        if getattr(args, "background_dir", None) is not None:
+            config.data.background_dir = args.background_dir
+        if getattr(args, "injection_spec", None) is not None:
+            from aetherscan.signal_model import InjectionSpec  # noqa: PLC0415
+
+            with open(args.injection_spec, encoding="utf-8") as stream:
+                overrides = json.load(stream)
+            if not isinstance(overrides, dict):
+                raise ValueError("--injection-spec must contain a JSON object")
+            spec = InjectionSpec.from_dict({**InjectionSpec().to_dict(), **overrides})
+            config.training.injection_spec = spec.to_dict()
     if (
         getattr(args, "command", None) == "train"
         and getattr(args, "normalization", None) is not None
@@ -1821,7 +1840,10 @@ def collect_validation_errors(
         # TODO: Deferred -- time_bin & width_bin must match data shape — requires
         # loading actual data files; validated at runtime by the data loader.
         data_path = _resolve(args, "data_path", config.data_path)
-        train_files = _resolve(args, "train_files", config.data.train_files) or []
+        is_v2 = _resolve(args, "generator", config.training.generator) == "v2"
+        train_files = (
+            [] if is_v2 else (_resolve(args, "train_files", config.data.train_files) or [])
+        )
         for f in train_files:
             full = config.get_training_file_path(f, data_path)
             if not os.path.exists(full):
@@ -1980,6 +2002,10 @@ def collect_validation_errors(
             round_nbytes = _estimate_round_data_nbytes(
                 nsb, nob, tb, wb // df, bytes_per_element=element_bytes
             )
+            if is_v2:
+                from aetherscan.data_generation_v2 import INJECTION_DTYPE  # noqa: PLC0415
+
+                round_nbytes += nsb * (1 + 3 * INJECTION_DTYPE.itemsize)
             required_factor = 2.2 if overlap else 1.1
             required_bytes = required_factor * round_nbytes
             try:
@@ -2217,6 +2243,27 @@ def collect_validation_errors(
             else:
                 train_samples = nsb * tvs
                 val_samples = nsb * (1 - tvs)
+                rf_val_samples = round(nsr * (1 - tvs))
+                rf_train_samples = int(nsr * tvs)
+                if is_v2 and min(nsb, nsr) > 0 and 0 < tvs < 1:
+                    from aetherscan.data_generation_v2 import TRAIN, partition_rows  # noqa: PLC0415
+
+                    period = config.training.partition_period
+                    try:
+                        train_samples = int(
+                            (partition_rows(nsb, period, tvs, False) == TRAIN).sum()
+                        )
+                        rf_train_samples = int(
+                            (partition_rows(nsr, period, tvs, True) == TRAIN).sum()
+                        )
+                    except ValueError as exc:
+                        errors.append(
+                            ValidationError(
+                                field="training.partition_period", current=period, message=str(exc)
+                            )
+                        )
+                    val_samples = nsb - train_samples
+                    rf_val_samples = nsr - rf_train_samples
                 global_train_batch = prb * num_replicas
                 global_val_batch = prvb * num_replicas
                 latent_total = lvc * 4
@@ -2250,13 +2297,19 @@ def collect_validation_errors(
                 # trims it to a multiple of the global val batch. Validate that val portion,
                 # not raw nsr — otherwise train_random_forest fails at runtime with
                 # "val_steps < 1: n_val_trimmed (0) ..." when the val split is too small.
-                rf_val_samples = round(nsr * (1 - tvs))
                 if global_val_batch > rf_val_samples:
+                    allocation = (
+                        f"v2 RF validation and test rows ({rf_val_samples})"
+                        if is_v2
+                        else (
+                            f"num_samples_rf * (1 - train_val_split) ({nsr} * {1 - tvs:.4f} = {rf_val_samples})"
+                        )
+                    )
                     errors.append(
                         ValidationError(
                             field="training.num_samples_rf",
                             current=nsr,
-                            message=f"num_samples_rf * (1 - train_val_split) ({nsr} * {1 - tvs:.4f} = {rf_val_samples}) must be >= per_replica_val_batch_size * num_replicas ({prvb} * {num_replicas} = {global_val_batch})",
+                            message=f"{allocation} must be >= per_replica_val_batch_size * num_replicas ({prvb} * {num_replicas} = {global_val_batch})",
                             fix_kind="cross_param",
                         )
                     )
@@ -2271,13 +2324,19 @@ def collect_validation_errors(
                 # the total still over-estimates the per-label sum by at most
                 # (n_labels - 1) samples — negligible against a multi-thousand-row batch
                 # and covered by the runtime backstop for exact-floor pathologies.
-                rf_train_samples = int(nsr * tvs)
                 if eb > rf_train_samples:
+                    allocation = (
+                        f"v2 RF train rows ({rf_train_samples})"
+                        if is_v2
+                        else (
+                            f"num_samples_rf * train_val_split ({nsr} * {tvs:.4f} = {rf_train_samples})"
+                        )
+                    )
                     errors.append(
                         ValidationError(
                             field="training.num_samples_rf",
                             current=nsr,
-                            message=f"num_samples_rf * train_val_split ({nsr} * {tvs:.4f} = {rf_train_samples}) must be >= --effective-batch-size ({eb}) — the RF train split trims to a multiple of the effective batch, so below one batch it trims to zero and rf_train fails at runtime",
+                            message=f"{allocation} must be >= --effective-batch-size ({eb}) — the RF train split trims to a multiple of the effective batch, so below one batch it trims to zero and rf_train fails at runtime",
                             fix_kind="cross_param",
                         )
                     )
@@ -2306,7 +2365,7 @@ def collect_validation_errors(
                 # counts survive the cast.
                 train_samples_i = round(train_samples)
                 val_samples_i = round(val_samples)
-                if train_samples_i % eb != 0:
+                if not is_v2 and train_samples_i % eb != 0:
                     errors.append(
                         ValidationError(
                             field="training.num_samples_beta_vae",
@@ -2316,7 +2375,7 @@ def collect_validation_errors(
                             divisor=eb,
                         )
                     )
-                if val_samples_i % global_val_batch != 0:
+                if not is_v2 and val_samples_i % global_val_batch != 0:
                     errors.append(
                         ValidationError(
                             field="training.num_samples_beta_vae",
@@ -2326,7 +2385,7 @@ def collect_validation_errors(
                             divisor=global_val_batch,
                         )
                     )
-                if nsr % global_val_batch != 0:
+                if not is_v2 and nsr % global_val_batch != 0:
                     errors.append(
                         ValidationError(
                             field="training.num_samples_rf",

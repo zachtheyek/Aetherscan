@@ -36,7 +36,6 @@ from multiprocessing.shared_memory import SharedMemory
 import numpy as np
 from _common import default_bench_data_dir, write_result
 
-from aetherscan.data_generation import _init_worker, generate_round_to_memmap
 from aetherscan.round_data import RoundDataPaths
 
 # Production cadence geometry (DataConfig defaults after 8x downsampling)
@@ -58,6 +57,7 @@ def _sha256(path: str) -> str:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--n-samples", type=int, default=8192, help="Cadences per array (%%4==0)")
+    parser.add_argument("--background-dir", help="Benchmark v2 using these native compiled shards")
     parser.add_argument("--n-plates", type=int, default=4096, help="Synthetic background plates")
     parser.add_argument("--chunk-size", type=int, default=4096, help="Samples per chunk (%%4==0)")
     parser.add_argument("--task-size", type=int, default=64, help="Cadences per pool task")
@@ -93,6 +93,12 @@ def main() -> None:
         import tensorflow  # noqa: F401, PLC0415
 
         print("Preloaded TensorFlow into the parent (workers fork with the full import graph)")
+
+    if args.background_dir:
+        _benchmark_v2(args)
+        return
+
+    from aetherscan.data_generation import _init_worker, generate_round_to_memmap  # noqa: PLC0415
 
     # Synthetic chi2 plates — seeded, so identical across arms with identical args
     rng = np.random.default_rng(args.seed)
@@ -189,6 +195,81 @@ def main() -> None:
 
     if not args.keep:
         shutil.rmtree(paths.round_dir, ignore_errors=True)
+
+
+def _benchmark_v2(args) -> None:
+    from contextlib import nullcontext  # noqa: PLC0415
+    from multiprocessing import get_context  # noqa: PLC0415
+
+    from aetherscan.config import init_config  # noqa: PLC0415
+    from aetherscan.data_generation_v2 import (  # noqa: PLC0415
+        GenerationV2,
+        generate_round_v2,
+        init_v2_worker,
+    )
+    from aetherscan.signal_model import InjectionSpec  # noqa: PLC0415
+
+    config = init_config()
+    config.data.background_dir = args.background_dir
+    config.data.normalization = "observation_robust_log"
+    config.training.num_samples_beta_vae = args.n_samples
+    config.training.num_samples_rf = args.n_samples
+    config.training.signal_injection_chunk_size = args.chunk_size
+    config.training.data_gen_task_size = args.task_size
+    config.training.v2_snr_min_initial = args.snr_base
+    config.training.injection_spec = InjectionSpec(
+        snr_min=args.snr_base, snr_max=args.snr_base + args.snr_range
+    ).to_dict()
+    config.manager.n_processes = args.workers
+    config.reproducibility.seed = args.seed
+    settings = GenerationV2.from_config(config)
+    paths = RoundDataPaths.for_round(args.data_dir, 1)
+    stats_samples = 0
+
+    def stats_cb(segment):
+        nonlocal stats_samples
+        stats_samples += len(segment["stats_list"])
+
+    pool_context = (
+        get_context("spawn").Pool(
+            args.workers, initializer=init_v2_worker, initargs=(settings.background,)
+        )
+        if args.workers > 1
+        else nullcontext()
+    )
+    with pool_context as pool:
+        start = time.monotonic()
+        generate_round_v2(
+            settings,
+            paths,
+            args.n_samples,
+            args.snr_base,
+            args.snr_range,
+            1,
+            pool=pool,
+            stats_cb=stats_cb,
+        )
+        wall = time.monotonic() - start
+    checksums = {
+        name: _sha256(os.path.join(paths.round_dir, name))
+        for name in sorted(os.listdir(paths.round_dir))
+    }
+    per_second = args.n_samples / wall
+    print(f"Wall: {wall:.2f} s ({per_second:.1f} triplets/s, {3 * per_second:.1f} cadences/s)")
+    write_result(
+        "bench_datagen_v2",
+        {"n_samples": args.n_samples, "workers": args.workers, "seed": args.seed},
+        {
+            "wall_s": wall,
+            "triplets_per_s": per_second,
+            "cadences_per_s": 3 * per_second,
+            "stats_samples": stats_samples,
+            "checksums": checksums,
+        },
+        args.output,
+    )
+    if not args.keep:
+        shutil.rmtree(paths.round_dir)
 
 
 if __name__ == "__main__":

@@ -18,40 +18,49 @@ import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
-import numpy as np
-import tensorflow as tf
-from dotenv import find_dotenv, load_dotenv
+# Spawned v2 workers import the entry point before unpickling their CPU-only target.
+if __name__ != "__mp_main__" or os.environ.get("AETHERSCAN_V2_GENERATION_CHILD") != "1":
+    import numpy as np
+    import tensorflow as tf
+    from dotenv import find_dotenv, load_dotenv
 
-from aetherscan.benchmark import stage_timer
-from aetherscan.candidate_figures import write_candidate_snippet_sidecar
-from aetherscan.candidate_triage import partition_candidates_by_frequency, report_exclusion_ranges
-from aetherscan.cli import (
-    apply_args_to_config,
-    apply_saved_config,
-    resolve_save_tag,
-    setup_argument_parser,
-    validate_args,
-)
-from aetherscan.config import get_config, init_config
-from aetherscan.dashboard_launcher import launch_dashboard
-from aetherscan.db import get_db, get_machine_name, init_db
-from aetherscan.display_tag import display_tag
-from aetherscan.hf_hub import resolve_inference_artifacts
-from aetherscan.inference import InferencePipeline, run_inference_pipeline, summarize_confidences
-from aetherscan.inference_viz import InferenceVizCollector, render_inference_visualizations
-from aetherscan.logger import get_logger, init_logger
-from aetherscan.manager import get_manager, init_manager, register_logger
-from aetherscan.monitor import init_monitor
-from aetherscan.preprocessing import (
-    CadenceResult,
-    DataPreprocessor,
-    PendingCadence,
-    derive_cadence_provenance,
-    refusal_provenance_matches,
-)
-from aetherscan.run_state import inference_config_fingerprint
-from aetherscan.tag_guards import enforce_tag_guards
-from aetherscan.train import run_training_pipeline
+    from aetherscan.benchmark import stage_timer
+    from aetherscan.candidate_figures import write_candidate_snippet_sidecar
+    from aetherscan.candidate_triage import (
+        partition_candidates_by_frequency,
+        report_exclusion_ranges,
+    )
+    from aetherscan.cli import (
+        apply_args_to_config,
+        apply_saved_config,
+        resolve_save_tag,
+        setup_argument_parser,
+        validate_args,
+    )
+    from aetherscan.config import get_config, init_config
+    from aetherscan.dashboard_launcher import launch_dashboard
+    from aetherscan.db import get_db, get_machine_name, init_db
+    from aetherscan.display_tag import display_tag
+    from aetherscan.hf_hub import resolve_inference_artifacts
+    from aetherscan.inference import (
+        InferencePipeline,
+        run_inference_pipeline,
+        summarize_confidences,
+    )
+    from aetherscan.inference_viz import InferenceVizCollector, render_inference_visualizations
+    from aetherscan.logger import get_logger, init_logger
+    from aetherscan.manager import get_manager, init_manager, register_logger
+    from aetherscan.monitor import init_monitor
+    from aetherscan.preprocessing import (
+        CadenceResult,
+        DataPreprocessor,
+        PendingCadence,
+        derive_cadence_provenance,
+        refusal_provenance_matches,
+    )
+    from aetherscan.run_state import inference_config_fingerprint
+    from aetherscan.tag_guards import enforce_tag_guards
+    from aetherscan.train import run_training_pipeline
 
 logger = logging.getLogger(__name__)
 
@@ -419,6 +428,22 @@ def train_command():
     logger.info(f"  Number of rounds: {config.training.num_training_rounds}")
     logger.info(f"  Epochs per round: {config.training.epochs_per_round}")
 
+    background_data = None
+    if config.training.generator not in ("legacy", "v2"):
+        logger.error(
+            f"Unknown training generator {config.training.generator!r}. Choose legacy or v2"
+        )
+        sys.exit(1)
+    if config.training.generator == "v2":
+        from aetherscan.data_generation_v2 import GenerationV2  # noqa: PLC0415
+
+        try:
+            with stage_timer("train.load_backgrounds"):
+                background_data = GenerationV2.from_config(config)
+        except (ValueError, OSError) as exc:
+            logger.error(f"Failed to load v2 train backgrounds: {exc}")
+            sys.exit(1)
+
     # Setup GPU strategy
     try:
         strategy = setup_gpu_strategy()
@@ -438,9 +463,10 @@ def train_command():
     # However, if we decide to trade off reduced memory pressure for slower startup times in future,
     # then we should consider moving this into TrainingPipeline proper
     try:
-        preprocessor = DataPreprocessor()
-        with stage_timer("train.load_backgrounds"):
-            background_data = preprocessor.load_train_data().astype(np.float32)
+        if background_data is None:
+            preprocessor = DataPreprocessor()
+            with stage_timer("train.load_backgrounds"):
+                background_data = preprocessor.load_train_data().astype(np.float32)
         # NOTE: do we need to close preprocessing pools and/or shared memory?
     except Exception as e:
         logger.error(f"Failed to load train backgrounds: {e}")
