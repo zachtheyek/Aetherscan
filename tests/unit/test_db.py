@@ -18,7 +18,6 @@ import numpy as np
 import pytest
 
 from aetherscan.config import get_config
-from aetherscan.db import db as db_module
 from aetherscan.db.db import (
     _SCHEMA_VERSION,
     Database,
@@ -78,6 +77,21 @@ class TestWriterThreadLifecycle:
         db.write_training_stat("beta_vae", "total_loss", 1.0, tag="test_v1")
         assert db.flush(timeout=10) is True
         assert len(db.query_training_stat(tag="test_v1")) == 1
+
+    def test_writes_after_stop_are_counted_without_enqueueing(self, db, caplog):
+        db.stop()
+        db.write_training_stat("m", "s", 1.0, tag="late")
+        db.write_training_stat("m", "s", 2.0, tag="late")
+        db.write_injection_stats_bulk(_bulk_rows(3), tag="late")
+        assert db.write_queue.empty()
+        assert db.bulk_queue.empty()
+        assert db._pending_rows == 0
+        assert db._post_stop_dropped_rows == 5
+        errors = [r.message for r in caplog.records if "after database shutdown" in r.message]
+        assert len(errors) == 1
+        assert "1 row(s)" in errors[0]
+        assert db.query_training_stat(tag="late") == []
+        assert db.query_injection_stat(tag="late") == []
 
     def test_singleton_semantics(self, db):
         assert Database() is db
@@ -149,8 +163,8 @@ class TestFlushSentinel:
             "second",
         ]
 
-    @pytest.mark.parametrize("command", ["flush", "mark_superseded"])
-    def test_writer_timeout_is_a_failure(self, db, monkeypatch, caplog, command):
+    @pytest.mark.parametrize("command", ["flush", "mark_superseded", "cadence"])
+    def test_queued_request_is_withdrawn_on_timeout(self, db, monkeypatch, caplog, command):
         entered = Event()
         resume = Event()
         real_flush = db._flush_buffer
@@ -167,14 +181,49 @@ class TestFlushSentinel:
             assert entered.wait(timeout=10)
             if command == "flush":
                 assert db.flush(timeout=0.01) is False
-            else:
+            elif command == "mark_superseded":
                 assert db.mark_superseded("training_stats", "timeout", timeout=0.01) is False
+            else:
+                rows = []
+                db.write_inference_cadence(
+                    "/queued.npy", "inferred", tag="timeout", write_buffer=rows
+                )
+                assert not db.commit_inference_cadence(
+                    rows, tag="timeout", npy_path="/queued.npy", timeout=0.01
+                )
         finally:
             resume.set()
 
         assert db.flush(timeout=10) is True
         assert len(db.query_training_stat(tag="timeout")) == 1
+        assert db.query_inference_cadences(tag="timeout") == []
         assert any(r.levelname == "ERROR" and "timed out" in r.message for r in caplog.records)
+
+    def test_background_rejections_are_reported_only_by_flush(self, db, monkeypatch, caplog):
+        flushed = Event()
+        auto_flush = db._flush_automatically
+
+        def signal_flush():
+            auto_flush()
+            flushed.set()
+
+        monkeypatch.setattr(db, "_flush_automatically", signal_flush)
+        db.write_buffer_max_size = 3
+        db.write_training_stat("m", "s", 1.0, 1, 1, tag="rejected")
+        db.write_training_stat(None, "s", 1.0, 1, 1, tag="rejected")
+        db.write_training_stat(None, "s", 1.0, 1, 1, tag="rejected")
+        assert flushed.wait(5)
+
+        rows = []
+        db.write_inference_cadence("/good.npy", "inferred", tag="rejected", write_buffer=rows)
+        assert db.commit_inference_cadence(rows, tag="rejected", npy_path="/good.npy")
+        assert db.mark_superseded("training_stats", "rejected")
+        assert db.query_training_stat(tag="rejected") == []
+        assert len(db.query_inference_cadences(tag="rejected", status="inferred")) == 1
+        assert db.flush() is False
+        assert "Database flush covered 2 rejected row(s)" in caplog.text
+        assert "timed out" not in caplog.text
+        assert db.flush() is True
 
     @pytest.mark.parametrize("command", ["flush", "mark_superseded"])
     def test_command_runs_after_recovering_from_background_failure(self, db, monkeypatch, command):
@@ -268,8 +317,7 @@ class TestFlushSentinel:
                 proxy.commit.side_effect = commit
                 yield proxy
 
-        monkeypatch.setattr(db_module, "_COMMIT_WAIT_MARGIN", 0.15)
-        db.get_connection_timeout = 0.1
+        db.request_hard_timeout_s = 0.3
         monkeypatch.setattr(db, "_get_connection", stalled_commit)
         db.write_training_stat("m", "first", 1.0, 1, 1, tag="unknown")
         try:
@@ -512,6 +560,65 @@ class TestQueryFiltersAndWhitelists:
 
 
 class TestMarkSuperseded:
+    @pytest.mark.parametrize("hit_hard_cap", [False, True])
+    def test_started_update_can_outlast_queue_timeout(self, db, monkeypatch, hit_hard_cap):
+        db.write_training_stat("m", "s", 1.0, 1, 1, tag="slow_update")
+        assert db.flush()
+
+        entered = Event()
+        release = Event()
+        finished = Event()
+        real_connection = db._get_connection
+
+        @contextmanager
+        def slow_connection():
+            with real_connection() as conn:
+                cursor = conn.cursor()
+                proxy = Mock(wraps=conn)
+                proxy.cursor.return_value = Mock(wraps=cursor)
+
+                def execute(sql, params):
+                    if sql.startswith("UPDATE"):
+                        entered.set()
+                        assert release.wait(5)
+                    return cursor.execute(sql, params)
+
+                proxy.cursor.return_value.execute.side_effect = execute
+                yield proxy
+
+        monkeypatch.setattr(db, "_get_connection", slow_connection)
+        if hit_hard_cap:
+            db.request_hard_timeout_s = 0.4
+        outcomes = []
+
+        def caller():
+            try:
+                outcomes.append(db.mark_superseded("training_stats", "slow_update", timeout=0.2))
+            except DatabaseCommitOutcomeUnknownError as error:
+                outcomes.append(error)
+            finally:
+                finished.set()
+
+        thread = Thread(target=caller)
+        thread.start()
+        try:
+            assert entered.wait(2)
+            if hit_hard_cap:
+                assert finished.wait(2)
+            else:
+                assert not finished.wait(0.3)
+        finally:
+            release.set()
+            thread.join(5)
+        if hit_hard_cap:
+            assert len(outcomes) == 1 and isinstance(outcomes[0], DatabaseCommitOutcomeUnknownError)
+            db.writer_thread.join(5)
+        else:
+            assert outcomes == [True]
+        monkeypatch.setattr(db, "_get_connection", real_connection)
+        rows = db.query_training_stat(tag="slow_update", include_superseded=True)
+        assert [row["superseded"] for row in rows] == [0 if hit_hard_cap else 1]
+
     def _write_rounds(self, db, tag, rounds=(1, 2, 3)):
         for round_number in rounds:
             db.write_training_stat("beta_vae", "total_loss", 1.0, round_number, 1, tag=tag)
@@ -750,7 +857,7 @@ class TestInferenceCadences:
         assert [r["status"] for r in db.query_inference_cadences(tag=tag)] == ["inferred"]
 
     @pytest.mark.parametrize("operation", ["cadence", "mark", "flush"])
-    def test_lock_beyond_timeout_abandons_transaction(self, db, monkeypatch, operation):
+    def test_busy_timeout_rolls_back_started_transaction(self, db, caplog, operation):
         path = "/locked.npy"
         tag = "locked"
         db.write_inference_cadence(path, "preprocessed", tag=tag)
@@ -761,18 +868,7 @@ class TestInferenceCadences:
         if operation == "flush":
             db.write_inference_result(path, 0, 1, 0.99, tag=tag)
 
-        entered = Event()
-        finished = Event()
-        real_process = db._process_write_command
-
-        def process(request):
-            entered.set()
-            try:
-                real_process(request)
-            finally:
-                finished.set()
-
-        monkeypatch.setattr(db, "_process_write_command", process)
+        db.get_connection_timeout = 0.3
         lock = sqlite3.connect(db.db_path, isolation_level=None)
         try:
             lock.execute("BEGIN IMMEDIATE")
@@ -784,10 +880,10 @@ class TestInferenceCadences:
                 assert db.mark_superseded("inference_cadences", tag, timeout=0.15) is False
             else:
                 assert db.flush(timeout=0.15) is False
-            assert entered.is_set() and not finished.is_set()
         finally:
             lock.close()
-        assert finished.wait(5)
+        assert "database is locked" in caplog.text
+        assert "timed out waiting" not in caplog.text
         assert db.query_inference_result(tag=tag, include_superseded=True) == []
         assert [row["status"] for row in db.query_inference_cadences(tag=tag)] == ["preprocessed"]
         if operation == "flush":
@@ -796,6 +892,21 @@ class TestInferenceCadences:
         else:
             assert db.commit_inference_cadence(rows, tag=tag, npy_path=path, timeout=5) is True
             assert [row["status"] for row in db.query_inference_cadences(tag=tag)] == ["inferred"]
+
+    def test_failed_cadence_with_no_retained_rows_does_not_start_retry_timer(self, db):
+        db.get_connection_timeout = 0.05
+        db.write_retry_timeout = 0.1
+        rows = []
+        db.write_inference_cadence("/retry.npy", "inferred", tag="retry", write_buffer=rows)
+        lock = sqlite3.connect(db.db_path, isolation_level=None)
+        try:
+            lock.execute("BEGIN IMMEDIATE")
+            assert not db.commit_inference_cadence(rows, tag="retry", npy_path="/retry.npy")
+        finally:
+            lock.close()
+        assert db._retry_error is None
+        assert not db.stop_event.wait(0.2)
+        assert db.commit_inference_cadence(rows, tag="retry", npy_path="/retry.npy")
 
     def test_supersede_on_retry_flow(self, db):
         """The manifest state machine on a retried cadence: 'preprocessed' + 'failed' rows

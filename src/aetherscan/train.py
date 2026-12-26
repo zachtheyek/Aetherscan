@@ -3961,14 +3961,8 @@ class TrainingPipeline:
         # Flush database to ensure all training stats are written before plotting
         logger.info("Flushing database before plotting...")
         if not self.db.flush():
-            # #277: never render a partial result set as if it were complete. The rows are
-            # still queued (nothing is lost) and the figure is regenerable once the writer
-            # catches up; callers treat plot failures as non-critical, so raising skips the
-            # figure without failing the run.
-            raise RuntimeError(
-                "Database flush timed out with training stats still queued - skipping the "
-                "beta-VAE loss curves plot rather than rendering an incomplete result set"
-            )
+            # #277: skip the figure when the writer cannot acknowledge a complete result set.
+            raise RuntimeError("Database flush failed for the beta-VAE loss curves plot")
         logger.info("Database flushed")
 
         # NOTE: how to handle retries under current implementation?
@@ -4153,10 +4147,7 @@ class TrainingPipeline:
         logger.info("Flushing database before plotting...")
         if not self.db.flush():
             # #277: same skip-don't-render-partial contract as plot_beta_vae_loss_curves
-            raise RuntimeError(
-                "Database flush timed out with training stats still queued - skipping the "
-                "training stability plot rather than rendering an incomplete result set"
-            )
+            raise RuntimeError("Database flush failed for the training stability plot")
         logger.info("Database flushed")
 
         # Query training stats from database
@@ -4477,10 +4468,7 @@ class TrainingPipeline:
 
         logger.info("Flushing database before plotting...")
         if not self.db.flush():
-            raise RuntimeError(
-                "Database flush timed out with training stats still queued - skipping the "
-                "posterior-collapse plot rather than rendering an incomplete result set"
-            )
+            raise RuntimeError("Database flush failed for the posterior-collapse plot")
         logger.info("Database flushed")
 
         latent_dim = self.config.beta_vae.latent_dim
@@ -4614,10 +4602,7 @@ class TrainingPipeline:
         # Flush the foreground lane too (covers direct write_injection_stat callers)
         logger.info("Flushing database before plotting...")
         if not self.db.flush():
-            raise RuntimeError(
-                "Database flush timed out with writes still queued - skipping injection "
-                "plots rather than rendering an incomplete result set"
-            )
+            raise RuntimeError("Database flush failed for the injection plots")
         logger.info("Database flushed")
 
         # Tighten the timestamp window to the queried rounds' actual row span:

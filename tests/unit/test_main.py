@@ -503,6 +503,40 @@ class TestStreamingResumeStateMachine:
         assert os.path.exists(path)
         assert "Commit outcome is unknown for cadence" in caplog.text
 
+    @pytest.mark.parametrize(
+        "error_type", [main.DatabaseWriteError, main.DatabaseCommitOutcomeUnknownError]
+    )
+    def test_prefetched_database_failure_exits_nonzero(
+        self, stubbed_streaming, monkeypatch, caplog, error_type
+    ):
+        db, make_preprocessor = stubbed_streaming
+        config = get_config()
+        config.data.inference_files = ["test.csv"]
+        config.inference.max_retries = 2
+        preprocessor = make_preprocessor(keys=[("A", "1")])
+        preprocessor.process_pending_cadence = types.MethodType(
+            DataPreprocessor.process_pending_cadence, preprocessor
+        )
+        attempts = []
+
+        def fail_cadence(group, npy_path):
+            attempts.append(npy_path)
+            raise error_type("database failed while recording stamps")
+
+        monkeypatch.setattr(preprocessor, "_process_cadence", fail_cadence, raising=False)
+        monkeypatch.setattr(main, "setup_gpu_strategy", object)
+        monkeypatch.setattr(main, "DataPreprocessor", lambda: preprocessor)
+        with (
+            caplog.at_level(logging.INFO, logger="aetherscan.main"),
+            pytest.raises(SystemExit) as exc,
+        ):
+            main.inference_command()
+        assert exc.value.code == 1
+        assert attempts == [preprocessor.units[0].npy_path]
+        assert "Inference failed permanently: database failed while recording stamps" in caplog.text
+        assert "no stamps produced" not in caplog.text
+        assert db.query_inference_cadences() == []
+
     def test_prefetch_depth_2_completes_all_cadences(self, stubbed_streaming):
         """#298 N2 + #401: at depth 2 every cadence is inferred exactly once and the
         totals/manifest are complete — consumption order is completion order, so only

@@ -29,7 +29,6 @@ from aetherscan.manager import register_db
 
 logger = logging.getLogger(__name__)
 
-_COMMIT_WAIT_MARGIN = 60.0  # seconds beyond SQLite's connection timeout
 _ROW_ERRORS = (
     sqlite3.IntegrityError,
     sqlite3.InterfaceError,
@@ -44,62 +43,79 @@ class DatabaseWriteError(RuntimeError):
 
 
 class DatabaseCommitOutcomeUnknownError(DatabaseWriteError):
-    """SQLite did not return from commit before the acknowledgement deadline."""
-
-
-class _WriteAbandonedError(Exception):
-    """The caller abandoned this transaction before it could commit."""
+    """A started writer request did not finish before its hard deadline."""
 
 
 class _WriteState(Enum):
     PENDING = auto()
-    COMMITTING = auto()
+    STARTED = auto()
     DONE = auto()
     ABANDONED = auto()
 
 
 class _WriteRequest:
-    def __init__(self, operation: str, payload: tuple, row_count: int):
+    def __init__(self, operation: str, payload: tuple, row_count: int, queue_timeout: float):
         self.operation = operation
         self.payload = payload
         self.row_count = row_count
         self.condition = threading.Condition()
         self.state = _WriteState.PENDING
-        self.commit_started = 0.0
+        self.queue_timeout = queue_timeout
+        self.start_deadline = time.monotonic() + queue_timeout
+        self.started_at: float | None = None
+        self.finished_at = 0.0
         self.success = False
 
-    def begin_commit(self) -> None:
+    def start(self) -> bool:
         with self.condition:
-            if self.state is _WriteState.ABANDONED:
-                raise _WriteAbandonedError
-            self.commit_started = time.monotonic()
-            self.state = _WriteState.COMMITTING
+            now = time.monotonic()
+            if self.state is not _WriteState.PENDING:
+                return False
+            if now >= self.start_deadline:
+                self.state = _WriteState.ABANDONED
+                self.condition.notify_all()
+                return False
+            self.started_at = now
+            self.state = _WriteState.STARTED
             self.condition.notify_all()
+            return True
 
     def finish(self, success: bool) -> None:
         with self.condition:
             if self.state is not _WriteState.ABANDONED:
                 self.success = success
+                self.finished_at = time.monotonic()
                 self.state = _WriteState.DONE
                 self.condition.notify_all()
 
-    def wait(self, timeout: float, commit_wait: float) -> bool:
-        deadline = time.monotonic() + timeout
+    def wait(self, hard_timeout: float) -> bool:
         with self.condition:
-            while self.state is not _WriteState.DONE:
-                committing = self.state is _WriteState.COMMITTING
-                end = self.commit_started + commit_wait if committing else deadline
-                remaining = end - time.monotonic()
+            while self.state is _WriteState.PENDING:
+                remaining = self.start_deadline - time.monotonic()
                 if remaining <= 0:
-                    if committing:
-                        raise DatabaseCommitOutcomeUnknownError(
-                            f"Database {self.operation} commit outcome is unknown"
-                        )
                     self.state = _WriteState.ABANDONED
-                    logger.error(f"Database {self.operation} timed out after {timeout} seconds")
-                    return False
+                    break
                 self.condition.wait(remaining)
-            return self.success
+
+            if self.started_at is not None:
+                deadline = self.started_at + hard_timeout
+                while self.state is _WriteState.STARTED:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self.condition.wait(remaining)
+                if self.state is _WriteState.DONE and self.finished_at <= deadline:
+                    return self.success
+                raise DatabaseCommitOutcomeUnknownError(
+                    f"Database {self.operation} commit outcome is unknown after "
+                    f"the {hard_timeout}s request deadline"
+                )
+            if self.state is _WriteState.DONE:
+                return self.success
+        logger.error(
+            f"Database {self.operation} timed out waiting {self.queue_timeout}s for the writer to start"
+        )
+        return False
 
 
 # Current schema version, stored in SQLite's PRAGMA user_version (0 on any pre-versioning db).
@@ -303,6 +319,7 @@ class Database:
         self.write_retry_timeout = self.config.db.write_retry_timeout
         self.write_retry_max_rows = self.config.db.write_retry_max_rows
         self.flush_timeout = self.config.db.flush_timeout
+        self.request_hard_timeout_s = self.config.db.request_hard_timeout_s
         self.bulk_chunk_rows = self.config.db.bulk_chunk_rows
         self.stop_drain_timeout = self.config.db.stop_drain_timeout
 
@@ -321,8 +338,9 @@ class Database:
         self._retry_error: Exception | None = None
         self._retry_deadline = 0.0
         self._write_failure: DatabaseWriteError | None = None
-        self._unreported_row_loss = False
+        self._unreported_row_loss = 0
         self._drain_deadline = 0.0
+        self._post_stop_dropped_rows = 0
         self._system_resource_rejects = 0
         self._next_resource_reject_log = 0.0
         self._bulk_pending_by_round: dict[int, int] = {}
@@ -823,8 +841,8 @@ class Database:
         with self._write_lock:
             if self._write_failure is not None:
                 return
-        self.stop_event.clear()
-        self.drain_event.clear()
+            self.stop_event.clear()
+            self.drain_event.clear()
         # A stuck SQLite COMMIT must not prevent the process exiting after an unknown outcome.
         # Normal shutdown explicitly drains via the resource manager.
         self.writer_thread = threading.Thread(target=self._writer_loop, daemon=True)
@@ -833,13 +851,13 @@ class Database:
 
     def stop(self):
         """Retry pending writes until committed, terminal failure, or the drain deadline."""
-        if self.writer_thread is None or not self.writer_thread.is_alive():
-            return
-
         with self._write_lock:
             self._drain_deadline = time.monotonic() + self.stop_drain_timeout
             self.drain_event.set()
             self._write_lock.notify_all()
+        if self.writer_thread is None or not self.writer_thread.is_alive():
+            return
+
         while self.writer_thread.is_alive():
             with self._write_lock:
                 if isinstance(self._write_failure, DatabaseCommitOutcomeUnknownError):
@@ -891,14 +909,28 @@ class Database:
         with self._write_lock:
             self._check_writable_locked()
 
-    def _enqueue_row(self, row: tuple[str, tuple]) -> None:
+    def _drop_after_stop_locked(self, row_count: int) -> bool:
+        if not self.drain_event.is_set():
+            return False
+        previous_count = self._post_stop_dropped_rows
+        self._post_stop_dropped_rows += row_count
+        if previous_count == 0 and row_count:
+            logger.error(f"Dropped {row_count} row(s) received after database shutdown began")
+        return True
+
+    def _enqueue_row(self, row: tuple[str, tuple]) -> bool:
         with self._write_lock:
+            if self._drop_after_stop_locked(1):
+                return False
             self._check_writable_locked(1)
             self._pending_rows += 1
             self.write_queue.put_nowait(row)
+            return True
 
     def _record_write_error(self, error: Exception) -> None:
         with self._write_lock:
+            if not self.buffer:
+                return
             if self._retry_error is None:
                 self._retry_deadline = time.monotonic() + self.write_retry_timeout
                 logger.error(f"Database write failed, retrying pending rows: {error}")
@@ -931,6 +963,7 @@ class Database:
 
     def _inactive_writer_is_clean(self, operation: str) -> bool:
         with self._write_lock:
+            row_loss = operation == "flush" and self._report_row_loss_locked()
             if self._write_failure is not None:
                 return False
             if self._pending_rows:
@@ -938,29 +971,35 @@ class Database:
                     f"Database {operation} failed: writer stopped with unacknowledged writes"
                 )
                 return False
-            if self._unreported_row_loss:
-                self._unreported_row_loss = False
-                return False
-            return True
+            return not row_loss
+
+    def _report_row_loss_locked(self) -> bool:
+        rejected = self._unreported_row_loss
+        if rejected:
+            self._unreported_row_loss = 0
+            logger.error(f"Database flush covered {rejected} rejected row(s)")
+        return bool(rejected)
 
     def _submit_write_command(
         self, operation: str, payload: tuple, timeout: float | None, row_count: int = 0
     ) -> bool:
         if timeout is None:
             timeout = self.flush_timeout
-        request = _WriteRequest(operation, payload, row_count)
         with self._write_lock:
+            if row_count and self._drop_after_stop_locked(row_count):
+                return False
             self._check_retry_limit_locked(row_count)
             if self._write_failure is not None:
                 return False
             if self.stop_event.is_set() or self.drain_event.is_set():
                 logger.error(f"Database {operation} called during shutdown")
                 return False
+            request = _WriteRequest(operation, payload, row_count, timeout)
             self._pending_rows += row_count
             self.write_queue.put_nowait(request)
 
         try:
-            return request.wait(timeout, self.get_connection_timeout + _COMMIT_WAIT_MARGIN)
+            return request.wait(self.request_hard_timeout_s)
         except DatabaseCommitOutcomeUnknownError as error:
             with self._write_lock:
                 self._fail_writes_locked(str(error), error)
@@ -1042,7 +1081,7 @@ class Database:
         """Atomically replace a cadence's results and manifest with the staged rows."""
         if self.writer_thread is None or not self.writer_thread.is_alive():
             with self._write_lock:
-                if self._write_failure is None:
+                if not self._drop_after_stop_locked(len(rows)) and self._write_failure is None:
                     logger.error("Cannot commit inference cadence without a database writer")
             return False
         return self._submit_write_command(
@@ -1055,12 +1094,10 @@ class Database:
         tag: str,
         round_ge: int | None,
         npy_path: str | None,
-        *,
-        request: _WriteRequest | None = None,
     ) -> None:
         with self._get_connection() as conn:
             count = self._execute_mark_superseded(conn, table, tag, round_ge, npy_path)
-            self._commit(conn, request)
+            self._commit(conn)
         logger.info(
             f"Marked {count} row(s) superseded in {table} "
             f"(tag={tag}, round_ge={round_ge}, npy_path={npy_path})"
@@ -1083,45 +1120,36 @@ class Database:
 
         return conn.cursor().execute(query, params).rowcount
 
-    def _commit(self, conn, request: _WriteRequest | None) -> None:
+    def _commit(self, conn) -> None:
         with self._write_lock:
             self._check_writable_locked()
-            if request is not None:
-                request.begin_commit()
         conn.commit()
 
     def _process_write_command(self, request: _WriteRequest) -> None:
         success = False
+        started = request.start()
         try:
-            with request.condition:
-                if request.state is _WriteState.ABANDONED:
-                    return
-            self.raise_if_failed()
-
-            is_flush = request.operation == "flush"
-            self._flush_pending(request if is_flush else None)
-            if self._unreported_row_loss:
-                self._unreported_row_loss = False
+            if not started:
                 return
+            self.raise_if_failed()
+            self._flush_pending()
 
             if request.operation == "mark_superseded":
-                self._commit_superseded(*request.payload, request=request)
+                self._commit_superseded(*request.payload)
             elif request.operation == "commit_inference_cadence":
                 rows, cadence = request.payload
-                self._flush_buffer(rows, supersede_cadence=cadence, request=request)
-            if not is_flush:
-                with self._write_lock:
-                    self._retry_error = None
+                self._flush_buffer(rows, supersede_cadence=cadence)
             success = True
-        except (_WriteAbandonedError, DatabaseWriteError):
+        except DatabaseWriteError:
             pass
         except Exception as error:
-            if self.buffer or not isinstance(error, _ROW_ERRORS):
-                self._record_write_error(error)
+            self._record_write_error(error)
             logger.error(f"Database {request.operation} failed: {error}")
         finally:
             with self._write_lock:
                 self._pending_rows -= request.row_count
+                if started and request.operation == "flush" and self._report_row_loss_locked():
+                    success = False
             request.finish(success)
 
     def _settle_bulk_rows_locked(self, round_counts: dict[int, int]) -> None:
@@ -1132,19 +1160,17 @@ class Database:
             else:
                 self._bulk_pending_by_round.pop(round_key, None)
 
-    def _flush_pending(self, request: _WriteRequest | None = None) -> None:
+    def _flush_pending(self) -> None:
         if not self.buffer:
             return
-        rejected = (
-            self._flush_buffer(request=request) if request is not None else self._flush_buffer()
-        )
+        rejected = self._flush_buffer()
         with self._write_lock:
             self._pending_rows -= len(self.buffer)
             self.buffer.clear()
             self._settle_bulk_rows_locked(self._buffered_bulk_counts)
             self._buffered_bulk_counts = {}
             self._retry_error = None
-            self._unreported_row_loss |= bool(rejected)
+            self._unreported_row_loss += rejected
 
     def _flush_automatically(self) -> None:
         try:
@@ -1261,7 +1287,6 @@ class Database:
         buffer: list[tuple[str, tuple]] | None = None,
         *,
         supersede_cadence: tuple[str, str] | None = None,
-        request: _WriteRequest | None = None,
     ) -> int:
         """
         Write buffered data to database in a single transaction using executemany().
@@ -1416,7 +1441,7 @@ class Database:
                     isolate,
                 )
 
-            self._commit(conn, request)
+            self._commit(conn)
 
         for table, count in rejected.items():
             if count:
@@ -1451,7 +1476,7 @@ class Database:
                 and (tag is None or isinstance(tag, str))
             ):
                 raise ValueError("invalid resource row")
-            self._enqueue_row(
+            return self._enqueue_row(
                 (
                     "system_resources",
                     (
@@ -1476,7 +1501,6 @@ class Database:
                     )
                     self._next_resource_reject_log = now + 60.0
             return False
-        return True
 
     # TODO: write checks to sanitize values before writing to db. raise error if problematic value passed
     def write_injection_stat(
@@ -1559,7 +1583,10 @@ class Database:
         from the training-critical path. With no writer thread running the rows are written
         inline, mirroring mark_superseded's no-writer path.
         """
-        self.raise_if_failed()
+        with self._write_lock:
+            if self._drop_after_stop_locked(len(stats)):
+                return
+            self._check_writable_locked()
         metadata_json = get_system_metadata()
         now = time.time()
 
@@ -1598,7 +1625,11 @@ class Database:
         if not rows:
             return
 
-        if self.writer_thread is None or not self.writer_thread.is_alive():
+        with self._write_lock:
+            if self._drop_after_stop_locked(len(rows)):
+                return
+            writer = self.writer_thread
+        if writer is None or not writer.is_alive():
             self._write_bulk_inline(rows)
             return
 
@@ -1610,7 +1641,14 @@ class Database:
                 chunk_counts[round_key] = chunk_counts.get(round_key, 0) + 1
 
             with self._write_lock:
-                while self.writer_thread.is_alive() and not self.stop_event.is_set():
+                while True:
+                    if self._drop_after_stop_locked(len(rows) - start):
+                        return
+                    if not writer.is_alive() or self.stop_event.is_set():
+                        self._check_writable_locked()
+                        # This chunk has no pending count to settle if the inline write fails.
+                        chunk_counts = None
+                        break
                     self._check_writable_locked(len(chunk))
                     try:
                         self.bulk_queue.put_nowait(("injection_stats", chunk, chunk_counts))
@@ -1623,10 +1661,6 @@ class Database:
                         )
                     self._pending_rows += len(chunk)
                     break
-                else:
-                    self._check_writable_locked()
-                    # No row/count was published for this chunk. Release the lock for SQLite.
-                    chunk_counts = None
             if chunk_counts is None:
                 self._write_bulk_inline(chunk)
 

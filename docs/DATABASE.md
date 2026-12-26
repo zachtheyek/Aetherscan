@@ -54,13 +54,14 @@ node.
   raised during insertion trigger per-row isolation. The writer rolls back the failed
   table batch to its savepoint, retries individual rows, and commits the good rows in one
   transaction. It excludes rejected rows from future retries, logs their exact count per
-  table at ERROR, and returns `False` to the request covering the loss. If an automatic
-  flush found the bad rows, the next request reports the loss once. Later requests proceed
-  normally. Streaming cadence commits roll back the entire cadence if any row fails.
+  table at ERROR. The next explicit `flush()` reports the accumulated reject count and
+  returns `False` once. Supersede and cadence commands report the outcome of their own
+  transactions. Streaming cadence commits roll back the entire cadence if any row fails.
 - **Transient write errors.** SQLite operational errors such as lock contention, I/O
   errors, and a read-only database roll back the transaction. The writer retains queued
   rows and retries the batch after `db.write_retry_delay` (1 s). A queued request can retry
-  the retained batch and proceed with its own transaction if recovery succeeds.
+  the retained batch and proceed with its own transaction if recovery succeeds. The retry
+  timer runs while the writer has a failed batch to retry.
 - **Failed writer.** After a write failure, the retry window is capped at
   `db.write_retry_timeout` (120 s) and `db.write_retry_max_rows` (2,000,000 pending rows
   across the foreground and bulk queues, writer buffer, and queued cadence transactions).
@@ -85,16 +86,18 @@ a full lane **blocks the enqueuer**, which is deliberately the round-data draine
 foreground lane with strict priority and consumes bulk chunks whenever it is idle.
 `data_generation.write_segment_stats` batches each generated class-segment's rows into one
 bulk call. The backlog counts only accepted rows and is settled when their transaction
-commits or the writer discards them on terminal failure. With no writer thread running,
+commits or the writer discards them on terminal failure. Before starting the writer,
 bulk rows are written inline and errors propagate to the producer.
 
 Lifecycle: `init_db()` constructs the singleton (schema init + migration) and `start()`s the
 writer thread; the ResourceManager stops it during `cleanup_all()` — after the monitor (which
 still writes samples) and before the logger (see
-[`RUNTIME_SERVICES.md`](RUNTIME_SERVICES.md)). `stop()` drains both lanes and retries transient failures until the pending writes
-commit, the retry limit is reached, or the `db.stop_drain_timeout` deadline (600 s) expires.
-An unresolved commit exception permits shutdown to proceed even if SQLite is still inside
-the commit.
+[`RUNTIME_SERVICES.md`](RUNTIME_SERVICES.md)). `stop()` drains both lanes and retries
+transient failures until the pending writes commit, the retry limit is reached, or the
+`db.stop_drain_timeout` deadline (600 s) expires. From the start of shutdown, late rows
+are dropped and counted. The first such drop logs an ERROR with the count, and late
+producers can return without raising. Shutdown can proceed after an unknown outcome even
+if SQLite is still executing the request.
 
 ### Flush protocol
 
@@ -103,18 +106,15 @@ Reads that require a foreground write barrier call `db.flush(timeout=...)`.
 row rejection, write failure, abandonment, or shutdown. Training plots that require a
 complete snapshot can skip the figure when the flush fails.
 
-Flush, supersede, and cadence commit requests start in `PENDING`. Under a shared request
-lock, the writer moves a request to `COMMITTING` immediately before SQLite commit and
-records the result in `DONE`. When the caller's wait expires (default `db.flush_timeout`,
-10 s), it moves a pending request to `ABANDONED`. The writer rolls back that request,
-even if a statement was already running. A timed-out flush leaves its buffered rows
-available for a later independent flush. A supersede or cadence command can also flush
-earlier buffered writes in a separate transaction before starting its own transaction.
-
-A caller that finds its request committing waits for the actual result. The commit has
-`db.get_connection_timeout` plus a 60 s margin from the time it entered `COMMITTING`.
-If that expires, the caller raises `DatabaseCommitOutcomeUnknownError` and the pipeline
-exits nonzero. This outcome is distinct from a timeout that safely abandons a transaction.
+Flush, supersede, and cadence commit requests start in `PENDING`. If the queue wait
+expires (default `db.flush_timeout`, 10 s), the pending request moves to `ABANDONED`,
+returns `False`, and executes no statements. The writer takes a pending request under
+its lock, moves it to `STARTED`, and records the result in `DONE`. The caller waits
+through statements and commit up to `db.request_hard_timeout_s` (3,600 s from start).
+SQLite lock contention still uses the connection's busy timeout. If the hard deadline
+expires, the caller raises `DatabaseCommitOutcomeUnknownError` and the pipeline exits
+nonzero. A supersede or cadence request can flush earlier buffered writes in a separate
+transaction before executing its own transaction.
 
 `flush()` covers the **foreground lane only** — it must never queue behind a round's worth
 of bulk injection rows. Readers of `injection_stats` gate on
@@ -162,8 +162,8 @@ and the `inferred` manifest row. The transaction supersedes stale results and ma
 for `(tag, npy_path)` and inserts both sets of fresh rows. It uses `synchronous=FULL`
 so SQLite syncs the WAL before acknowledging the commit. A transaction error rolls back
 the supersede and inserts together. Inference reports a failed cadence and keeps its stamps
-so it can recompute the batch on retry. A timeout before commit rolls back the transaction.
-If the outcome of an in-progress commit becomes unknown, inference logs the affected
+so it can recompute the batch on retry. A queue timeout withdraws the request before it starts.
+If the outcome of a started request becomes unknown, inference logs the affected
 cadence, exits nonzero, keeps the stamps, and leaves the manifest alone. On restart the
 manifest determines whether to reuse the committed cadence or retry it from the stamps.
 

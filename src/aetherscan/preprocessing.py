@@ -39,6 +39,7 @@ from aetherscan.benchmark import stage_timer
 from aetherscan.config import get_config
 from aetherscan.data_generation import log_norm
 from aetherscan.db import get_db, get_machine_name
+from aetherscan.db.db import DatabaseWriteError
 from aetherscan.display_tag import display_tag
 from aetherscan.logger import init_worker_logging
 from aetherscan.manager import get_manager
@@ -1754,9 +1755,8 @@ class DataPreprocessor:
         """
         Resume-or-process one cadence work unit. Returns a CadenceResult when a stamp .npy is
         available (freshly written or already on disk), or None when the cadence produced no
-        hits or failed — single-cadence failures are logged and swallowed so one bad cadence
-        can't abort the whole catalog (the retry loop at the inference_command level handles
-        broader recovery).
+        hits or failed. Cadence-local failures are logged and skipped. Fatal database
+        failures propagate to the inference command.
         """
         group, npy_path = unit.group, unit.npy_path
 
@@ -1798,6 +1798,8 @@ class DataPreprocessor:
             # via thread-local naming. The resume path above records nothing (no work done)
             with stage_timer(f"inference.preprocess_cadence_{unit.index:03d}"):
                 return self._process_cadence(group, npy_path)
+        except DatabaseWriteError:
+            raise
         except Exception as e:
             logger.error(f"Failed to process cadence {group.key}: {e}")
             return None

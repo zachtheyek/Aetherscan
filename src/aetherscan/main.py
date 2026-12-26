@@ -779,7 +779,7 @@ def _infer_cadence(
             ) from error
         if not committed:
             db.raise_if_failed()
-            raise RuntimeError(f"Database commit unacknowledged for cadence {cadence_result.key}")
+            raise RuntimeError(f"Database write failed for cadence {cadence_result.key}")
 
     results["provenance"] = provenance
     results["duration_s"] = duration_s
@@ -1001,10 +1001,8 @@ def _run_streaming_csv_inference(
                     done, _ = wait(in_flight, return_when=FIRST_COMPLETED)
                     # NOTE: an exception inside a prefetched preprocessing task surfaces
                     # at .result() below, when its future completes — and then propagates
-                    # to inference_command's retry loop. In practice
-                    # process_pending_cadence swallows per-cadence failures (returns
-                    # None) and _prefetch_cadence contains load failures, so only
-                    # infrastructure-level errors (e.g. a broken worker pool) raise.
+                    # to inference_command. Preprocessing handles cadence-local failures,
+                    # but fatal database failures propagate through the future.
                     future = next(iter(done))
                     unit = in_flight.pop(future)
                     cadence_result, cadence_data = future.result()
