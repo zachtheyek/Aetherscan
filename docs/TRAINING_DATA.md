@@ -3,8 +3,8 @@
 Use [`utils/compile_backgrounds.py`](../utils/compile_backgrounds.py) to cut native-resolution
 stamps from real cadences for training and evaluation. The compiler runs on the CPU and reads
 the catalog and HDF5 inputs in place. It uses the
-[inference catalog format](INFERENCE_PIPELINE.md) and preserves the catalog's ABACAD row
-order. The library lives in [`backgrounds.py`](../src/aetherscan/backgrounds.py).
+[inference catalog format](INFERENCE_PIPELINE.md) and preserves ABACAD row order.
+The library lives in [`backgrounds.py`](../src/aetherscan/backgrounds.py).
 
 ## Cluster smoke run
 
@@ -14,78 +14,119 @@ HDF5 paths accessible under `/datag`:
 ```bash
 AETHERSCAN_EXTRA_BINDS=/datag ./utils/run_container.sh sh -c '
   python utils/compile_backgrounds.py --catalog complete_cadences_catalog.csv \
-    --out-dir "$AETHERSCAN_OUTPUT_PATH/backgrounds_466_smoke" \
+    --out-dir "$AETHERSCAN_OUTPUT_PATH/backgrounds_466_session_smoke" \
     --cadences-per-band 2 --channels-per-cadence 2 \
     --random-per-channel 5 --hits-per-channel 5 --seed 466 \
-    --workers 2 --read-timeout-s 60
+    --workers 2 --read-timeout-s 60 \
+    --exclude-targets HIP13402 --exclude-groups AGBT16A_999_212
 '
 ```
 
-Run with the active Aetherscan environment when launching Python directly. The module
+Run with the active Aetherscan environment when launching Python directly. The library
 and `--help` import without TensorFlow. Compilation imports the shared inference
 preprocessing module, which imports TensorFlow through its runtime monitor. The
 compiler uses neither models nor accelerators.
 
-The compiler visits a seeded order of six-observation groups in each band, replacing
-skipped groups with the next available group until the quota is met or the band is
-exhausted. It samples distinct coarse channels, up to the number available. Use
-`--exclude-targets` for names to exclude and `--exclude-targets-file` for a file with
-one name per line. Both lists are combined and matched case-insensitively.
+## Cadence selection and exclusions
 
-Each read takes the first `data.time_bins` rows of polarization 0 across a full coarse
-channel. Each worker holds one coarse channel from six observations at a time. A timed-out
-header or channel read skips the entire cadence. The compiler uses the shared geometry
-resolver and production detection window, step, DC interpolation and bandpass method.
-PFB response generation is serialized and shared across workers. Its first use for a
-geometry incurs the same full-band FFT workspace as inference.
+Partition by observing session to keep shared observations and same-epoch interference in
+one split. Sliding cadences can share observations even when their ordered path lists differ.
+`--partition-by` selects the grouping column (default `Session`), and `--stratify-by`
+selects the stratification column (default `Band`). Both values must be constant within a
+cadence. Compilation fails with a list of paths if any catalog path belongs to more than
+one partition group.
 
-Random starts are uniform without replacement, including the edges and DC region.
-Hit stamps use strict ON-observation k² exceedances (default threshold 512). The compiler
-samples across logarithmic k² strata, clamps edge starts inside the coarse channel, and
-keeps hit starts at least one stamp width apart. The statistic uses a processed copy.
-The saved stamps contain the original power in file frequency order.
+The compiler visits groups round-robin within each band, with seeded group and within-group
+orders. Each pass visits up to one cadence per group. A skipped cadence leaves room for
+another cadence until the band quota is met or the band runs out. Identical ordered
+path lists are deduplicated, including aliases of an excluded cadence. Within a cadence,
+the compiler samples distinct coarse channels, up to the number available.
 
-## Outputs and checks
+`--exclude-targets` and `--exclude-targets-file` (one name per line) match the catalog
+target and every observation header's `source_name`. Target matching folds case and removes
+whitespace, underscores and hyphens. `--exclude-groups` matches partition column values after
+trimming and folding case. Each unmatched entry is logged and listed in the manifest.
+Target entries still unmatched after sampling are checked against the remaining catalog
+headers. The manifest reports header read failures during this check.
 
-- `backgrounds_<source_id>.npy` and its paired `.csv` form one shard per cadence. The
-  array is float32 and has shape `(n, 6, 16, 4096)` at production defaults. CSV row
-  `i` describes array row `i`.
-- `source_id` hashes the ordered HDF5 path list. `plate_id` hashes that source ID and
-  the zero-based starting fine channel in the file. The CSV holds the catalog
-  fields, ordered paths, header timing and row counts, signed frequency spacing, and
-  centre-bin frequency on the first observation's grid. Path, MJD, row-count and
-  noise-standard-deviation lists are JSON in the CSV.
-- `max_k2_on` and `max_k2_all` are maxima over finite detection windows fully
-  contained in the stamp. A missing maximum is blank. Noise standard deviations
-  use the saved power and the shared 3-sigma clipping definition. `covers_dc`
-  includes either interpolated DC bin, and `near_edge` tests whether the nearest
-  stamp boundary is within 5% of the coarse-channel width.
-- `manifest.json` records the compiler version and git commit, run arguments, effective
-  settings, catalog SHA-256, band/category counts, skipped cadences with reasons, and
-  both file hashes for every shard. It registers a shard after both files land.
-  Rerun the same command from the same directory to resume. Keep the catalog and
-  source files fixed across attempts. The loader reads only registered shards.
+## Stamps and provenance
 
-For the smoke run, check `complete` in the manifest and expect up to two shards per
-band, with ten random stamps per cadence that has two available coarse channels.
-Hit counts can range from zero to ten per such cadence. Check skip reasons if a band
-falls short, verify both hashes for each shard, and compare an array row with the
-raw HDF5 slice named in the corresponding CSV row. Check that ON k² exceeds 512
-for every hit row. Rerun the exact command and check that registered shard files
-retain their hashes and modification times.
+Each coarse-channel read takes the first `data.time_bins` rows of polarization 0. The
+compiler uses shared geometry validation and the production detection window, step, DC
+interpolation and bandpass correction. PFB response generation is serialized and shared
+across workers. Its first use for a geometry incurs inference's full-band FFT workspace.
 
-## Splitting by source
+Random stamp centres are uniform across the sampled coarse channel. Hit stamp centres are
+the **start bins** of windows that strictly exceed the ON k² threshold (default 512).
+Both categories discard placements outside the file. A valid stamp can span coarse
+channels. Workers keep one coarse channel per observation in memory and read any missing
+stamp slices directly. Hit sampling visits populated logarithmic k² bins in seeded random
+order and separates hit starts by at least one stamp width within a sampled coarse channel.
+Dense hits can yield fewer than requested. The detection statistic uses a processed copy.
+The stamps contain original power in file frequency order.
+
+- `backgrounds_<source_id>.npy` and its paired `.csv` form one shard per cadence. The array
+  is float32 with shape `(n, 6, 16, 4096)` at production defaults. CSV row `i` describes
+  array row `i`. Cadences yielding no plates are recorded as `no_stamps`.
+- `source_id` hashes the ordered absolute HDF5 paths. `plate_id` hashes that source ID
+  and the zero-based starting fine channel in the file. `partition_group` and
+  `partition_stratum` carry the chosen catalog values in plate and shard metadata.
+  The CSV also stores catalog fields, path and timing lists, available row counts, signed
+  channel spacing, and centre frequency on the first observation's grid.
+- `hit_window_start` is the absolute triggering window index. `hit_observation` is the
+  ABACAD position (0, 2 or 4) with the largest k² for that window. Both are blank for
+  random plates. `k2_windows` counts complete detection windows of the sampled coarse
+  channel that fall within the stamp. A crossing stamp can have fewer windows than an
+  interior stamp. `max_k2_on` and `max_k2_all` summarize finite statistics from those
+  windows. A missing maximum is blank.
+- Per-observation noise uses the shared 3-sigma clipping definition on saved power.
+  `covers_dc` includes either interpolated DC bin. `near_edge` marks stamps crossing
+  a coarse-channel boundary or lying within 5% of the sampled coarse-channel edge.
+
+## Read failures and resume
+
+Each header or data read has a `--read-timeout-s` deadline. After a timeout, HDF5 error,
+or reader exit, the compiler uses a fresh reader to retry the failed read up to
+`--read-retries` times (default 2). A final failure records its path and error as
+`read_timeout`, `read_error` or `reader_crashed`. If the number of consecutive cadence
+read failures reaches `--max-consecutive-read-failures` (default 10), compilation stops
+and leaves that streak pending. Resume attempts the streak again in the same order.
+
+The manifest records the tool version, catalog SHA-256, effective sampling arguments
+and settings, counts, skipped cadences, and SHA-256 hashes for each registered shard.
+The compiler fsyncs shard files and directories before registering them. Resume verifies the
+recorded hashes, rebuilding missing or corrupt shards. The tool version, catalog hash and
+content-changing settings must match. Worker count, timeout, retries, paths and git
+commit are recorded per invocation. Relative observation paths resolve against the
+working directory of the original invocation.
+
+For the smoke run, check that the manifest is complete, that the exclusions matched or
+are listed as unmatched, and that there are up to two shards per band from distinct
+sessions where available. Expect up to ten random and ten hit plates per two-channel
+cadence. Check the hashes and compare a CSV row and array row against the listed HDF5
+slice. For hits, check that `hit_window_start == start_fine_channel + 2048` and
+`hit_observation` is ON. Check that crossing stamps have valid file bounds and fewer
+`k2_windows` than interior stamps. Rerun and confirm healthy shards retain their hashes
+and modification times.
+
+## Splitting by partition group
 
 ```python
 from aetherscan.backgrounds import assign_partitions, load_background_shards
 
-shards, metadata = load_background_shards("backgrounds_466_smoke")
-partitions = assign_partitions(metadata["source_id"], seed=466)
-metadata["partition"] = metadata["source_id"].map(partitions)
+shards, metadata = load_background_shards("backgrounds_466_session_smoke")
+partitions, summary = assign_partitions(metadata, salt=466)
+metadata["partition"] = metadata["partition_group"].map(partitions)
 ```
 
-`shards` is a list of read-only memmaps in manifest order. The metadata table
-concatenates the CSVs in that same order. The default source fractions are 70%
-train, 10% validation, 5% selection, 5% calibration and 10% test. The fractions
-are probabilities, so realized counts vary. A source keeps its assignment when
-other sources are added and the fractions and seed stay fixed.
+The loader opens read-only memmaps and concatenates their CSV rows in manifest order.
+The default probabilities are 70% train, 15% validation, and 15% test. The initial
+assignment hashes each group with the salt independently. A group belongs to the stratum
+where it has the most distinct cadences, with alphabetical ties. In a stratum with at
+least three groups, each empty evaluation partition receives the available train group
+with the smallest hash. This repair is the only case where adding groups can change an
+existing assignment.
+
+The summary reports overall and per-stratum group, cadence and plate counts and realised
+fractions, and lists any repairs. Cadences and plates count in their own strata. A plate
+fraction below half or above twice the target in any stratum logs a warning.

@@ -10,6 +10,7 @@ import subprocess
 import sys
 from collections import Counter
 from pathlib import Path
+from unittest.mock import Mock
 
 import h5py
 import hdf5plugin
@@ -85,6 +86,7 @@ def compile_fixture(catalog, out_dir, **overrides):
         "hits_per_channel": 2,
         "workers": 2,
         "read_timeout_s": 0.75,
+        "read_retries": 0,
         "seed": 17,
     }
     options.update(overrides)
@@ -99,7 +101,10 @@ def test_compile_round_trip(catalog, tmp_path):
     arrays, metadata = backgrounds.load_background_shards(out)
 
     assert manifest["catalog_sha256"] == hashlib.sha256(catalog[0].read_bytes()).hexdigest()
-    assert manifest["counts"] == {"L": {"random": 6, "hit": 2}, "S": {"random": 6, "hit": 2}}
+    assert set(manifest["counts"]) == {"L", "S"}
+    assert all(
+        count["hit"] == 2 and 0 <= count["random"] <= 6 for count in manifest["counts"].values()
+    )
     assert {item["target"]: item["reason"] for item in manifest["skipped"]} == {
         "Short": "short_observation",
         "Mismatch": "grid_mismatch",
@@ -108,12 +113,12 @@ def test_compile_round_trip(catalog, tmp_path):
         "Timeout": "read_timeout",
     }
     assert len(arrays) == 2
-    assert len(set(metadata.plate_id)) == len(metadata) == 16
+    assert len(set(metadata.plate_id)) == len(metadata)
     assert metadata.groupby("target").source_id.nunique().to_dict() == {"Alpha": 1, "Beta": 1}
     for shard, array in zip(manifest["shards"], arrays, strict=True):
         assert isinstance(array, np.memmap)
         assert not array.flags.writeable
-        assert array.shape == (8, 6, ROWS, STAMP)
+        assert array.shape == (sum(shard["counts"].values()), 6, ROWS, STAMP)
         assert array.dtype == np.float32
         for filename, digest in shard["sha256"].items():
             assert hashlib.sha256((out / filename).read_bytes()).hexdigest() == digest
@@ -122,7 +127,8 @@ def test_compile_round_trip(catalog, tmp_path):
             for stamp, row in zip(array, csv.DictReader(stream), strict=True):
                 start = int(row["start_fine_channel"])
                 coarse = int(row["coarse_channel"])
-                assert coarse * WIDTH <= start <= (coarse + 1) * WIDTH - STAMP
+                assert 0 <= start <= 2 * WIDTH - STAMP
+                assert (start + STAMP // 2) // WIDTH == coarse
                 assert float(row["centre_frequency_mhz"]) == pytest.approx(
                     1400 - (start + STAMP // 2) * 0.0001
                 )
@@ -139,9 +145,9 @@ def test_compile_round_trip(catalog, tmp_path):
                     with h5py.File(path, "r") as hf:
                         base = coarse * WIDTH
                         raw = hf["data"][:ROWS, 0, base : base + WIDTH]
-                    np.testing.assert_array_equal(
-                        stamp[obs], raw[:, start - base : start - base + STAMP]
-                    )
+                        np.testing.assert_array_equal(
+                            stamp[obs], hf["data"][:ROWS, 0, start : start + STAMP]
+                        )
                     if (coarse, obs) not in all_stats:
                         _remove_dc_spike(raw, WIDTH, 1)
                         adjusted = equalize_passband(raw, gen_coarse_channel_response(WIDTH, 2, 12))
@@ -149,6 +155,7 @@ def test_compile_round_trip(catalog, tmp_path):
                     offsets = np.arange(len(all_stats[coarse, obs])) * 128 + base
                     inside = (offsets >= start) & (offsets + 256 <= start + STAMP)
                     stats.append(np.nanmax(all_stats[coarse, obs][inside]))
+                assert int(row["k2_windows"]) == int(inside.sum())
                 assert len(json.loads(row["noise_std"])) == 6
                 stop = start + STAMP
                 centre = coarse * WIDTH + WIDTH // 2
@@ -164,6 +171,14 @@ def test_compile_round_trip(catalog, tmp_path):
                 if row["category"] == "hit":
                     assert float(row["max_k2_on"]) > 512
                     assert start <= coarse * WIDTH + HIT < start + STAMP
+                    hit_window = int(row["hit_window_start"])
+                    assert hit_window == start + STAMP // 2
+                    on_values = [
+                        all_stats[coarse, obs][(hit_window - base) // 128] for obs in (0, 2, 4)
+                    ]
+                    assert int(row["hit_observation"]) == np.argmax(on_values) * 2
+                else:
+                    assert row["hit_window_start"] == row["hit_observation"] == ""
 
 
 def test_seed_exclusions_and_resume(catalog, tmp_path, monkeypatch):
@@ -208,7 +223,23 @@ def test_seed_exclusions_and_resume(catalog, tmp_path, monkeypatch):
     original_mtime = shard.stat().st_mtime_ns
     stage = resumed_dir / ".staging" / reference["shards"][1]["npy"]
     assert stage.exists() and not (resumed_dir / stage.name).exists()
-    resumed = compile_fixture(catalog, resumed_dir, **options)
+    moved = resumed_dir.rename(tmp_path / "moved")
+    shard = moved / shard.name
+    with monkeypatch.context() as patch:
+        patch.chdir(tmp_path)
+        patch.setattr(backgrounds, "_git_commit", lambda: "simulated-new-commit")
+        resumed = compile_fixture(
+            catalog,
+            moved,
+            **options,
+            workers=1,
+            read_timeout_s=1,
+            read_retries=1,
+            max_consecutive_read_failures=5,
+        )
+    resumed_dir = moved
+    assert resumed["runs"][-1]["workers"] == 1
+    assert resumed["runs"][-1]["git_commit"] == "simulated-new-commit"
     assert resumed["complete"] and shard.stat().st_mtime_ns == original_mtime
     assert resumed["shards"] == reference["shards"]
     for entry in reference["shards"]:
@@ -224,27 +255,71 @@ def test_seed_exclusions_and_resume(catalog, tmp_path, monkeypatch):
 
 def test_hit_sampling_log_strata_and_spacing():
     stats = np.zeros(128)
-    stats[[3, 4, 42, 83, 118]] = [512, 560, 3000, 30000, 40000]
-    starts = backgrounds._hit_starts(stats, 130, 10, 2, 1, 3, 512, set(), np.random.default_rng(42))
-    assert starts[:2] == [0, 38]
-    assert starts[-1] in [79, 114]
-    assert min(np.diff(starts)) >= 10
+    stats[[3, 4, 42, 46, 118]] = [512, 560, 700, 30000, 40000]
+    chosen = set()
+    for salt in range(20):
+        starts = backgrounds._hit_starts(
+            stats, 0, 130, 10, 1, 3, 512, set(), np.random.default_rng(salt)
+        )
+        assert starts[-1] == (113, 118)
+        assert len(starts) == 2
+        chosen.add(starts[0][1])
+    assert chosen == {42, 46}  # Either conflicting logarithmic bin can be visited first.
+
+
+def partition_rows(groups, stratum="L"):
+    return [
+        {"partition_group": group, "partition_stratum": stratum, "source_id": f"{group}-one"}
+        for group in groups
+    ]
 
 
 def test_assign_partitions():
-    sources = [f"source-{i}" for i in range(20_000)]
-    names = backgrounds.assign_partitions(sources, seed=42)
+    sources = [f"session-{i}" for i in range(20_000)]
+    rows = partition_rows(sources)
+    names, summary = backgrounds.assign_partitions(rows, salt=42)
     assert len(names) == len(sources)
-    extended = backgrounds.assign_partitions(["new", *reversed(sources), sources[0]], seed=42)
+    extended, expanded = backgrounds.assign_partitions(
+        [*partition_rows(["new"]), *reversed(rows), rows[0]], salt=42
+    )
     assert {key: extended[key] for key in sources} == names
-    assert names != backgrounds.assign_partitions(sources, seed=43)
+    assert names != backgrounds.assign_partitions(rows, salt=43)[0]
+    assert not summary["repairs"] and not expanded["repairs"]
+    assert sum(c["plates"] for c in expanded["overall"].values()) == len(sources) + 2
     counts = Counter(names.values())
-    assert counts == {name: counts[name] for name in backgrounds.DEFAULT_FRACTIONS}
     for name, fraction in backgrounds.DEFAULT_FRACTIONS.items():
         assert counts[name] / len(names) == pytest.approx(fraction, abs=0.012)
-    assert backgrounds.assign_partitions(sources[:2], {"one": 1, "zero": 0}) == dict.fromkeys(
+    assert backgrounds.assign_partitions(rows[:2], {"one": 1, "zero": 0})[0] == dict.fromkeys(
         sources[:2], "one"
     )
+
+
+def test_partition_repair_dominant_stratum_and_warnings(caplog):
+    group_names = [f"session-{i}" for i in range(40)]
+    baseline, _ = backgrounds.assign_partitions(partition_rows(group_names), salt=32)
+    train = sorted(
+        (g for g in group_names if baseline[g] == "train"),
+        key=lambda g: backgrounds._digest(32, g),
+    )[:3]
+    rows = partition_rows(train)
+    # A large S-band plate count does not outweigh two distinct L-band cadences for the group.
+    rows += [{**rows[0], "source_id": "second"}]
+    rows += partition_rows(train[:1], "S") * 20
+    assigned, stats = backgrounds.assign_partitions(rows, salt=32)
+    assert set(assigned.values()) == {"train", "test", "validation"}
+    assert [fix["group"] for fix in stats["repairs"]] == train[:2]
+    assert stats["strata"]["S"][assigned[train[0]]] == {
+        "groups": 0,
+        "groups_fraction": 0,
+        "cadences": 1,
+        "cadences_fraction": 1.0,
+        "plates": 20,
+        "plates_fraction": 1.0,
+    }
+    assert "S:" in caplog.text and "plate fraction" in caplog.text
+    before, _ = backgrounds.assign_partitions(partition_rows(train[1:]), salt=32)
+    assert set(before.values()) == {"train"}
+    assert any(before[group] != assigned[group] for group in before)
 
 
 def test_help_and_import_without_tensorflow():
@@ -261,3 +336,272 @@ def test_help_and_import_without_tensorflow():
         check=True,
         env={**os.environ, "PYTHONPATH": str(CLI.parents[1] / "src")},
     )
+
+
+def test_partition_group_metadata(catalog, tmp_path):
+    manifest = compile_fixture(catalog, tmp_path / "groups")
+    assert {shard["partition_group"] for shard in manifest["shards"]} == {"session"}
+
+
+def test_no_stamps_does_not_publish(catalog, tmp_path):
+    manifest = compile_fixture(
+        catalog, tmp_path / "no-stamps", random_per_channel=0, hit_threshold=1e9
+    )
+    assert manifest["shards"] == []
+    assert {item["target"] for item in manifest["skipped"] if item["reason"] == "no_stamps"} == {
+        "Alpha",
+        "Beta",
+    }
+
+
+def write_catalog(path, cadences):
+    with path.open("w", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(
+            [
+                "Target",
+                "Session",
+                "Band",
+                "Cadence ID",
+                "Frequency",
+                ".h5 path",
+                "Epoch",
+                "Receiver",
+            ]
+        )
+        for index, (target, group, paths) in enumerate(cadences):
+            for h5_path in paths:
+                writer.writerow([target, "session", "L", index, 1400, h5_path, group, "r1"])
+    return path, {}
+
+
+def test_shared_files_round_robin_and_duplicate(catalog, tmp_path):
+    a, b = catalog[1]["Alpha"], catalog[1]["Beta"]
+    # Use a new set of paths for G2, which has no observations in common with G1.
+    other = [tmp_path / f"other{i}.h5" for i in range(6)]
+    for src, dst in zip(a, other, strict=True):
+        os.link(src, dst)
+    shared = a[:4] + b[4:]
+    entries = [("A", "G1", a), ("Alias", "G1", a), ("Sliding", "G1", shared), ("B", "G2", other)]
+    source = write_catalog(tmp_path / "shared.csv", entries)
+    options = {"partition_by": "Epoch", "stratify_by": "Receiver", "cadences_per_band": 2}
+    manifest = compile_fixture(source, tmp_path / "two", **options)
+    assert {s["partition_group"] for s in manifest["shards"]} == {"G1", "G2"}
+    assert [skip["reason"] for skip in manifest["skipped"]] == ["duplicate_source"]
+
+    out = tmp_path / "all"
+    manifest = compile_fixture(source, out, **{**options, "cadences_per_band": 3})
+    assert len(manifest["shards"]) == 3
+    _, table = backgrounds.load_background_shards(out)
+    assert set(table.partition_stratum) == {"r1"}
+    assignments, _ = backgrounds.assign_partitions(table, salt=3)
+    valid = table.set_index("target").partition_group
+    assert {assignments[group] for group in valid.loc[["A", "Sliding"]]} == {assignments["G1"]}
+
+    bad = write_catalog(tmp_path / "bad.csv", [("A", "G1", a), ("Sliding", "G2", shared)])
+    with pytest.raises(ValueError, match="multiple Epoch partition groups") as conflict:
+        compile_fixture(bad, tmp_path / "conflict", **options)
+    assert all(str(path) in str(conflict.value) for path in a[:4])
+
+
+def test_excluded_names_alias_header_and_group(catalog, tmp_path, caplog):
+    a, b = catalog[1]["Alpha"], catalog[1]["Beta"]
+    sky = [tmp_path / f"sky{i}.h5" for i in range(6)]
+    for src, dst in zip(a, sky, strict=True):
+        os.link(src, dst)
+    with h5py.File(sky[3], "r+") as hf:
+        hf["data"].attrs["source_name"] = np.bytes_("PSR 05-21")
+    with h5py.File(catalog[1]["Mismatch"][5], "r+") as hf:
+        hf["data"].attrs["source_name"] = "Audit Only"
+    entries = [
+        ("HIP 13402", "ignore", b),
+        ("Alias", "ignore", b),
+        ("Sky", "keep", sky),
+        ("Bright", "Drop_Me", catalog[1]["Mismatch"]),
+    ]
+    source = write_catalog(tmp_path / "exclusions.csv", entries)
+    result = compile_fixture(
+        source,
+        tmp_path / "excluded",
+        partition_by="Epoch",
+        exclude_targets=["hip_134-02", "psr0521", "Audit-Only", "Not Found"],
+        exclude_groups=["  DROP_ME  ", "absent"],
+    )
+    assert result["shards"] == []
+    assert {item["target"]: item["reason"] for item in result["skipped"]} == {
+        "HIP 13402": "excluded_target",
+        "Alias": "duplicate_source",
+        "Sky": "excluded_target",
+        "Bright": "excluded_group",
+    }
+    assert result["unmatched_exclusions"] == {"targets": ["Not Found"], "groups": ["absent"]}
+    assert "Not Found" in caplog.text and "absent" in caplog.text
+
+
+@pytest.mark.parametrize("coarse_count", [1, 2])
+def test_hits_match_production_extraction(coarse_count, tmp_path):
+    from aetherscan.config import get_config  # noqa: PLC0415
+    from aetherscan.preprocessing import CadenceGroup, DataPreprocessor  # noqa: PLC0415
+
+    rng = np.random.default_rng(13)
+    paths = []
+    for obs in range(6):
+        path = tmp_path / f"obs{obs}.h5"
+        paths.append(str(path))
+        raw = rng.normal(20, 1, (ROWS, 1, coarse_count * WIDTH)).astype(np.float32)
+        if obs % 2 == 0:
+            positions = [900, 6000] if coarse_count == 1 else [900, 6000, WIDTH + 800]
+            raw[:, 0, positions] = 200 + obs
+        with h5py.File(path, "w") as hf:
+            data = hf.create_dataset("data", data=raw, chunks=(1, 1, WIDTH))
+            data.attrs.update(nfpc=WIDTH, fch1=1400.0, foff=0.0001)
+    source = write_catalog(tmp_path / "parity.csv", [("Hit", "group", paths)])
+
+    config = get_config()
+    config.inference.bandpass_method = "pfb" if coarse_count == 1 else "spline"
+    config.inference.detection_step_size = 256
+    config.inference.stat_threshold = 512
+    config.inference.overlap_search = False
+    config.inference.store_downsampled_stamps = False
+    preprocessor = DataPreprocessor.__new__(DataPreprocessor)
+    preprocessor.config, preprocessor.db = config, Mock()
+    preprocessor._ed_pool, preprocessor._extracted_this_run = None, set()
+    group = CadenceGroup(("Hit", "session", "L", "0", "1400"), paths, str(source[0]), 6, True)
+    production = preprocessor._process_cadence(group, str(tmp_path / "production.npy"))
+    production_starts = json.loads(Path(production.metadata_path).read_text())["stamp_starts"]
+
+    out = tmp_path / "compiled"
+    compile_fixture(source, out, random_per_channel=0, channels_per_cadence=8)
+    arrays, rows = backgrounds.load_background_shards(out)
+    expected = [3840] if coarse_count == 1 else [3840, 6912]
+    assert production_starts == list(rows.start_fine_channel) == expected
+    assert list(rows.hit_window_start) == [start + STAMP // 2 for start in expected]
+    assert set(rows.foff_hz) == {100}
+    if coarse_count == 2:
+        assert rows.k2_windows.iloc[1] < rows.k2_windows.iloc[0]
+    np.testing.assert_array_equal(arrays[0], np.load(production.npy_path))
+
+
+def test_retries_and_outage_resume(catalog, tmp_path, monkeypatch):
+    source = write_catalog(
+        tmp_path / "outage.csv",
+        [(letter, letter, [tmp_path / f"{letter}_{i}.h5" for i in range(6)]) for letter in "AB"],
+    )
+    out = tmp_path / "outage"
+    opened = []
+
+    base_popen = subprocess.Popen
+
+    def track(command, *args, **kwargs):
+        if "_h5_reader" in " ".join(command):
+            opened.append(command)
+        return base_popen(command, *args, **kwargs)
+
+    monkeypatch.setattr(backgrounds.subprocess, "Popen", track)
+    options = {"cadences_per_band": 2, "read_retries": 1, "max_consecutive_read_failures": 2}
+    with pytest.raises(ValueError, match="2 consecutive cadence read failures"):
+        compile_fixture(source, out, **options)
+    manifest = json.loads((out / "manifest.json").read_text())
+    assert not manifest["complete"] and not manifest["skipped"]
+    assert len(opened) == 4  # Each missing file got a fresh process for its retry.
+    final = compile_fixture(source, tmp_path / "final-errors", read_retries=0)
+    assert len(final["skipped"]) == 2
+    assert all(
+        skip["reason"] == "read_error" and skip["path"] and skip["detail"]
+        for skip in final["skipped"]
+    )
+
+    for letter in "AB":
+        for i, path in enumerate(catalog[1]["Alpha"]):
+            os.link(path, tmp_path / f"{letter}_{i}.h5")
+    resumed = compile_fixture(source, out, **options, workers=1)
+    reference = compile_fixture(source, tmp_path / "reference", **options, workers=2)
+    assert resumed["shards"] == reference["shards"]
+    assert len(resumed["shards"]) == 2
+
+
+def test_reader_crash_before_ready_retried_then_skipped(catalog, tmp_path, monkeypatch):
+    source = write_catalog(tmp_path / "crash.csv", [("A", "G", catalog[1]["Alpha"])])
+    out = tmp_path / "crash"
+    opened = []
+    base_popen = subprocess.Popen
+
+    def crash(command, *args, **kwargs):
+        if "_h5_reader" in " ".join(command):
+            opened.append(command)
+            command = [sys.executable, "-c", "raise SystemExit(3)"]
+        return base_popen(command, *args, **kwargs)
+
+    monkeypatch.setattr(backgrounds.subprocess, "Popen", crash)
+    result = compile_fixture(source, out, read_retries=2)
+    assert not result["shards"] and len(opened) == 3
+    (skip,) = result["skipped"]
+    assert skip["reason"] == "reader_crashed"
+    assert skip["path"] == str(catalog[1]["Alpha"][0])
+    assert "closed" in skip["detail"]
+
+
+def test_resume_rebuilds_corrupt_artifacts_only(catalog, tmp_path, monkeypatch):
+    source = write_catalog(
+        tmp_path / "checksums.csv", [(name, name, catalog[1][name]) for name in ("Alpha", "Beta")]
+    )
+    out = tmp_path / "checksums"
+    flushed = []
+    original_fsync = os.fsync
+
+    def sync(fd):
+        flushed.append(os.fstat(fd).st_ino)
+        original_fsync(fd)
+
+    monkeypatch.setattr(backgrounds.os, "fsync", sync)
+    result = compile_fixture(source, out, cadences_per_band=2)
+    broken, good = result["shards"]
+    flushed_files = [out / name for shard in result["shards"] for name in shard["sha256"]]
+    assert all(path.stat().st_ino in flushed for path in [out, *flushed_files])
+    good_mtimes = {name: (out / name).stat().st_mtime_ns for name in good["sha256"]}
+    (out / broken["npy"]).write_bytes(b"corrupt")
+    resumed = compile_fixture(source, out, cadences_per_band=2, workers=1)
+    assert resumed["shards"] == result["shards"]
+    for name, digest in broken["sha256"].items():
+        assert hashlib.sha256((out / name).read_bytes()).hexdigest() == digest
+    (out / broken["csv"]).unlink()
+    assert compile_fixture(source, out, cadences_per_band=2)["shards"] == result["shards"]
+    assert {name: (out / name).stat().st_mtime_ns for name in good_mtimes} == good_mtimes
+
+
+def test_random_center_can_cross_coarse_boundary_and_no_stamps_leaves_quota(
+    catalog, tmp_path, monkeypatch
+):
+    entries = [(name, "G", catalog[1][name]) for name in ("Alpha", "Beta")]
+    source = write_catalog(tmp_path / "edges.csv", entries)
+    source_ids = {name: backgrounds._digest(list(map(str, paths))) for name, _, paths in entries}
+    first = min(source_ids, key=lambda name: backgrounds._digest(17, "L", source_ids[name]))
+
+    class Draws:
+        def __init__(self, only_out_of_bounds):
+            self.only_out_of_bounds = only_out_of_bounds
+
+        def choice(self, width, count, *, replace):
+            assert not replace
+            if width == 2:
+                assert count == 1
+                return np.array([0])
+            return np.array([0, 1 if self.only_out_of_bounds else WIDTH - 1])
+
+    monkeypatch.setattr(
+        backgrounds, "_seeded_rng", lambda seed, source: Draws(source == source_ids[first])
+    )
+    out = tmp_path / "edges"
+    result = compile_fixture(
+        source, out, channels_per_cadence=1, random_per_channel=2, hits_per_channel=0
+    )
+    assert [(skip["target"], skip["reason"]) for skip in result["skipped"]] == [
+        (first, "no_stamps")
+    ]
+    arrays, table = backgrounds.load_background_shards(out)
+    row = table.iloc[0]
+    start = WIDTH - 1 - STAMP // 2
+    assert len(table) == 1 and row.start_fine_channel == start
+    assert row.k2_windows < 30 and row.near_edge
+    with h5py.File(catalog[1][row.target][0], "r") as hf:
+        np.testing.assert_array_equal(arrays[0][0, 0], hf["data"][:ROWS, 0, start : start + STAMP])
