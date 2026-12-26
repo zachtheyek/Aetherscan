@@ -740,7 +740,7 @@ class TestApplySavedConfigPrecedence:
     def test_allowlist_derived_from_fingerprint_key_sets(self):
         """Drift pin (#303): the allowlist is DERIVED from run_state.py's fingerprint key
         sets, with explicit exclusions for artifact paths and the data-derived coarse
-        width. The data allowlist must equal the geometry
+        width and bandwidth. The data allowlist must equal the geometry
         keys the fingerprints hash. If this fails, cli.py and run_state.py disagree about
         what is result-affecting; reconcile them, never silently."""
         from dataclasses import fields as dc_fields  # noqa: PLC0415
@@ -755,7 +755,14 @@ class TestApplySavedConfigPrecedence:
         inference_fields = {f.name for f in dc_fields(InferenceConfig)}
         fingerprinted = inference_fields - _INFERENCE_FINGERPRINT_EXCLUDE_INFERENCE_KEYS
         assert (
-            fingerprinted - {"encoder_path", "rf_path", "config_path", "coarse_channel_width"}
+            fingerprinted
+            - {
+                "encoder_path",
+                "rf_path",
+                "config_path",
+                "coarse_channel_width",
+                "coarse_channel_bandwidth_mhz",
+            }
             == _SAVED_CONFIG_FIELD_ALLOWLIST["inference"]
         )
         assert _SAVED_CONFIG_FIELD_ALLOWLIST["data"] == frozenset(_INFERENCE_FINGERPRINT_DATA_KEYS)

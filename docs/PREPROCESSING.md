@@ -50,16 +50,23 @@ The estimate must divide `nchans` and have less than `1e-4` relative rounding er
 default 2.9296875 MHz backend bandwidth resolves both archive widths (1 048 576 and
 1 033 216 fine bins). If both calculations yield valid widths and disagree, preprocessing
 warns with the file name and both widths, and uses `nfpc`. If the files do not resolve to
-one width, preprocessing records `skipped_unresolved_channelisation`. Released-weights runs
-use the 2016 files' own width of 1 033 216 by default. Any integer width in the saved model
-config is ignored. An explicit `--coarse-channel-width` applies to every complete coarse
-channel and logs one warning per cadence if any resolved file width differs.
+one width, preprocessing records `skipped_unresolved_channelisation` and logs the per-file
+header values and the assumed bandwidth. Use `--coarse-channel-width` when you know the fine
+channels per coarse channel. This skip reason also applies when the resolved or overridden
+width is smaller than `--detection-window-size`, since the coarse channel must fit a full
+detection window.
 
-All six observations must have the same `nchans`, signed `foff` to `1e-9` relative
-tolerance, and `fch1` values within half a fine bin of one another. A larger difference
-records `skipped_grid_mismatch` and names the files. Accepted offsets are logged at INFO.
-Stamp frequency labels use the first ON observation's axis and the files are read at
-matching indices without re-gridding.
+Released-weights runs use the 2016 files' own width of 1 033 216 by default. Any integer
+width in the saved model config is ignored. An explicit `--coarse-channel-width` applies
+to every complete coarse channel and logs one warning per cadence if any resolved file
+width differs.
+
+All six observations must have the same `nchans` and signed `foff` to `1e-9` relative
+tolerance. Each file's first and last channel must be within half a fine bin of the first
+ON observation's corresponding channel, allowing for floating-point rounding. A larger
+difference records `skipped_grid_mismatch` and names the files. Accepted `fch1` offsets
+are logged at INFO. Stamp frequency labels use the first ON observation's axis and the
+files are read at matching indices without re-gridding.
 
 Detection and extraction both use the first `data.time_bins` rows (16 by default). Any
 observation with fewer rows records `skipped_short_observation` for the cadence. If a file

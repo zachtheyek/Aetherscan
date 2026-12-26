@@ -36,11 +36,11 @@ def _headers(width=1048576, **attrs):
     return [(f"obs{i}.h5", header.copy(), (16, 1, header["nchans"])) for i in range(6)]
 
 
-def _resolve(observations, override=None):
+def _resolve(observations, override=None, bandwidth_mhz=_BANDWIDTH_MHZ):
     from aetherscan.preprocessing import resolve_cadence_geometry  # noqa: PLC0415
 
     return resolve_cadence_geometry(
-        observations, time_bins=16, bandwidth_mhz=_BANDWIDTH_MHZ, width_override=override
+        observations, time_bins=16, bandwidth_mhz=bandwidth_mhz, width_override=override
     )
 
 
@@ -91,6 +91,21 @@ def test_grid_offset_boundary(offset, accepted):
     assert geometry.fch1_offsets_mhz[1] == pytest.approx(offset * abs(geometry.foff), abs=1e-12)
 
 
+@pytest.mark.parametrize("direction", [1, -1])
+def test_grid_checks_last_channel_after_foff_drift(direction):
+    observations = _headers(nchans=536870912)
+    reference, shifted = observations[0][1], observations[1][1]
+    fine_channel = abs(reference["foff"])
+    shifted["fch1"] += 0.5 * fine_channel
+    shifted["foff"] += direction * fine_channel * 9e-10
+    if direction < 0:
+        assert _resolve(observations).nchans == 536870912
+        return
+    with pytest.raises(ValueError, match=r"obs0\.h5.*obs1\.h5") as failure:
+        _resolve(observations)
+    assert failure.value.reason == "grid_mismatch"
+
+
 @pytest.mark.parametrize(
     ("attr", "value"), [("nchans", 2097152), ("fch1", 2300.0), ("foff", 2.7939677238464355e-6)]
 )
@@ -102,10 +117,20 @@ def test_rejects_grid_mismatch(attr, value):
     assert failure.value.reason == "grid_mismatch"
 
 
-def test_rejects_unresolvable_channelisation():
+def test_rejects_unresolvable_channelisation_with_header_details():
+    observations = _headers(foff=-0.073)
+    observations[1][1]["nfpc"] = 3
     with pytest.raises(ValueError, match="obs0.h5") as failure:
-        _resolve(_headers(foff=-0.073))
+        _resolve(observations)
     assert failure.value.reason == "unresolved_channelisation"
+    message = str(failure.value)
+    for path, header, _ in observations:
+        details = f"{path} (nchans={header['nchans']}, foff=-0.073 MHz"
+        if "nfpc" in header:
+            details += ", nfpc=3"
+        assert f"{details})" in message
+    assert "2.9296875 MHz" in message
+    assert "--coarse-channel-width N" in message
 
 
 def test_saved_integer_width_is_ignored(tmp_path, caplog):
@@ -122,6 +147,20 @@ def test_saved_integer_width_is_ignored(tmp_path, caplog):
     assert geometry.width_disagreements == ()
 
 
+def test_saved_backend_bandwidth_is_ignored(tmp_path, caplog):
+    config = get_config()
+    snapshot = tmp_path / "config.json"
+    snapshot.write_text(json.dumps({"inference": {"coarse_channel_bandwidth_mhz": 1.46484375}}))
+    with caplog.at_level(logging.INFO, logger="aetherscan.cli"):
+        apply_saved_config(str(snapshot))
+    assert "inference.coarse_channel_bandwidth_mhz: saved=1.46484375 ignored" in caplog.text
+    assert config.inference.coarse_channel_bandwidth_mhz == _BANDWIDTH_MHZ
+    geometry = _resolve(
+        _headers(1033216), bandwidth_mhz=config.inference.coarse_channel_bandwidth_mhz
+    )
+    assert geometry.coarse_channel_width == 1033216
+
+
 def test_bandwidth_participates_in_the_stamp_fingerprint():
     current = get_config().to_dict()
     before = preprocessing_config_fingerprint(current)
@@ -129,11 +168,10 @@ def test_bandwidth_participates_in_the_stamp_fingerprint():
     assert preprocessing_config_fingerprint(current) != before
 
 
-def test_half_bin_policy_invalidates_previous_stamps_and_manifest():
-    # These config keys were in both old fingerprints. Before the policy version, the
-    # hash covered only the two serialized sections and missed tolerance changes.
+def test_band_end_policy_invalidates_previous_stamps_and_manifest():
     config = {"inference": {"coarse_channel_width": None}, "data": {"time_bins": 16}}
-    previous = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
+    old_payload = {"cadence_grid_policy_version": 2, **config}
+    previous = hashlib.sha256(json.dumps(old_payload, sort_keys=True).encode()).hexdigest()
     assert preprocessing_config_fingerprint(config) != previous
     assert inference_config_fingerprint(config) != previous
 
@@ -246,6 +284,43 @@ def test_manifest_records_skip_reason(cadence, reason):
     span_metadata = json.loads(span["metadata"])
     assert span_metadata["status"] == "skipped"
     assert span_metadata["reason"] == reason
+
+
+@pytest.mark.parametrize("override", [None, 16])
+def test_rejects_width_smaller_than_detection_window(cadence, caplog, override):
+    unit = cadence(nfpc=16 if override is None else 128)
+    get_config().inference.coarse_channel_width = override
+
+    assert DataPreprocessor().process_pending_cadence(unit) is None
+    assert get_db().flush()
+    [row] = get_db().query_inference_cadences(npy_path=unit.npy_path)
+    assert row["status"] == "skipped_unresolved_channelisation"
+    assert "width 16 is smaller than the detection window (32 fine channels)" in caplog.text
+
+
+def test_geometry_skip_supersedes_previous_candidates_at_same_path(cadence):
+    unit = cadence(rows=15)
+    db = get_db()
+    tag = get_config().checkpoint.save_tag
+    db.write_inference_cadence(
+        npy_path=unit.npy_path, tag=tag, status="inferred", config_fingerprint="old"
+    )
+    db.write_inference_result(unit.npy_path, 0, 1, 0.99, tag=tag)
+    db.write_inference_result(unit.npy_path, 0, 1, 0.98, tag="other_run")
+    assert db.flush()
+    assert len(db.query_inference_result(tag=tag, npy_path=unit.npy_path)) == 1
+
+    assert DataPreprocessor().process_pending_cadence(unit) is None
+    assert db.flush()
+
+    assert db.query_inference_result(tag=tag, npy_path=unit.npy_path) == []
+    [old_result] = db.query_inference_result(
+        tag=tag, npy_path=unit.npy_path, include_superseded=True
+    )
+    assert old_result["superseded"] == 1
+    assert len(db.query_inference_result(tag="other_run", npy_path=unit.npy_path)) == 1
+    [status] = db.query_inference_cadences(tag=tag, npy_path=unit.npy_path)
+    assert status["status"] == "skipped_short_observation"
 
 
 def test_detection_despikes_centers_at_resolved_width(cadence, monkeypatch):

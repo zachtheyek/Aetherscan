@@ -111,15 +111,16 @@ pin a different directory (reuse is still guarded).
 
 > **Migrating to file-derived cadence geometry (#458/#459).** The serialized inference
 > config now includes the backend bandwidth and defaults to a file-derived coarse width.
-> Inference ignores coarse widths stored with the model. Released weights therefore tile
-> the affected 2016 files at 1 033 216 fine channels per coarse channel by default, with
-> either Hub artifacts or `--config-path`. The half-bin grid tolerance also changes the
-> stamp-cache and manifest fingerprints, including for runs with an explicit override.
-> Old default cache directories are orphaned in place. Cadences are re-extracted
-> under a new `ed_<fingerprint12>` directory. A pinned `--preprocess-output-dir` checks
-> the new fingerprint against the old sidecars and re-extracts in place. Start a fresh
-> `--save-tag` after upgrading. Resuming an old tag can leave its old-path manifest and
-> candidate rows live alongside rows keyed to the new stamp paths.
+> Inference ignores coarse widths and backend bandwidths stored with the model. Released
+> weights therefore tile the affected 2016 files at 1 033 216 fine channels per coarse
+> channel by default, with either Hub artifacts or `--config-path`. The half-bin tolerance
+> applies at both ends of the band and changes the stamp-cache and manifest fingerprints,
+> including for runs with an explicit override. Old default cache directories are orphaned
+> in place. Cadences are re-extracted under a new `ed_<fingerprint12>` directory. A pinned
+> `--preprocess-output-dir` checks the new fingerprint against old sidecars and re-extracts
+> in place. Use a fresh `--save-tag` after upgrading to keep rows keyed to the earlier
+> stamp paths separate. At the same tag and stamp path, a preprocessing skip supersedes
+> the prior manifest and candidate rows.
 
 ## Model loading
 
