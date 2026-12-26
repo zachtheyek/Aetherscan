@@ -685,6 +685,263 @@ export TF_USE_LEGACY_KERAS=1
 
 ---
 
+## 20. The Production Decision Rule Rejects Clean ON-Only Signals
+
+### Impact
+
+The final rule averages 32 Monte-Carlo scores and requires the mean to exceed 0.99. On held-out
+synthetic backgrounds, the rule rejected most clean ON-only injections that passed the
+deterministic score cutoff.
+
+### Workaround
+
+Treat a v1.2.0 non-detection as conditional on this rule. For a separate sensitivity study,
+evaluate the deterministic scores on held-out injections and measure the review queue on real
+data before adopting a different decision rule.
+
+### Status
+
+**Open.** [#447](https://github.com/zachtheyek/Aetherscan/issues/447)
+
+---
+
+## 21. The Default Energy Threshold Misses Fainter Signals
+
+### Impact
+
+At the default threshold of 2048, no injection below harness SNR 50 produced a proposal at the
+quiet pilot locations. Changing the energy threshold still leaves the final decision rule in
+place.
+
+### Workaround
+
+For a controlled comparison, try `--stat-threshold 512`. Measure the recovery, stamp volume and
+review load on representative data before using it for a survey.
+
+### Status
+
+**Open.** [#451](https://github.com/zachtheyek/Aetherscan/issues/451)
+
+---
+
+## 22. Candidate Verdicts Can Change When a Catalog Is Reordered
+
+### Impact
+
+The Monte-Carlo stream depends on each cadence's position in the catalog. A reordered or
+filtered catalog can change near-threshold verdicts with the same weights and stamps.
+
+### Workaround
+
+Archive the ordered input catalog, configuration and weights. Use the full catalog in the same
+order for a rerun. Compare deterministic scores when diagnosing changed verdicts.
+
+### Status
+
+**Open.** [#449](https://github.com/zachtheyek/Aetherscan/issues/449)
+
+---
+
+## 23. Validation Shares Backgrounds With Training
+
+### Impact
+
+The row-level split allows the same background plates in both partitions. Some validation noise
+rows are exact copies of training rows.
+
+### Workaround
+
+Use independently held-out backgrounds for model selection and comparisons. When preparing a
+retrain, hold out background sources before generating any rows.
+
+### Status
+
+**Open.** [#450](https://github.com/zachtheyek/Aetherscan/issues/450)
+
+---
+
+## 24. Generator Drift and Width Labels Use the Wrong Units
+
+### Impact
+
+The released generator uses the native frequency spacing when injecting into downsampled plates,
+so recorded drift and width are 8 times smaller than the rendered values.
+
+### Workaround
+
+Verify drift and width against the rendered track before using generator metadata as physical
+ground truth.
+
+### Status
+
+**Open.** [#454](https://github.com/zachtheyek/Aetherscan/issues/454)
+
+---
+
+## 25. The True-Double Gate Allows Crossing Tracks
+
+### Impact
+
+The gate checks different lines from the rendered tracks. Some accepted pairs cross in an ON
+panel, and the recorded gate line can differ from the rendered track.
+
+### Workaround
+
+Check both rendered tracks in every ON panel before using an accepted pair as a non-crossing
+example.
+
+### Status
+
+**Open.** [#455](https://github.com/zachtheyek/Aetherscan/issues/455)
+
+---
+
+## 26. Training Lacks Zero Drift and Has Poor Slow-Drift Coverage
+
+### Impact
+
+The generator never draws zero drift. Narrow, slowly drifting injections rarely passed the
+classifier screen in the audit pilot.
+
+### Workaround
+
+Treat sensitivity to near-stationary signals as unestablished. Test it separately with
+controlled zero- and slow-drift injections or use a search validated for that range.
+
+### Status
+
+**Open.** [#456](https://github.com/zachtheyek/Aetherscan/issues/456)
+
+---
+
+## 27. Fixed Channelisation and Mixed Frequency Grids
+
+### Impact
+
+The default coarse-channel width mis-tiles the 2016 archive files studied in the audit.
+Inference uses the first ON file's frequency grid for all files in a cadence.
+
+### Workaround
+
+Check the headers of all six files and exclude mixed-grid cadences unless separately realigned
+and validated. Run each channelisation separately. Use `--coarse-channel-width 1033216` for
+verified 2016 files with that width.
+
+### Status
+
+**Open.** [#458](https://github.com/zachtheyek/Aetherscan/issues/458)
+
+---
+
+## 28. Short Files Are Skipped and Longer Files Are Truncated
+
+### Impact
+
+A file with 15 time rows drops its cadence. For a file with 32 rows, inference reads only the
+first 16.
+
+### Workaround
+
+Check row counts up front and record exclusions and partial coverage. Process unsupported rows
+separately with a method validated for their geometry.
+
+### Status
+
+**Open.** [#459](https://github.com/zachtheyek/Aetherscan/issues/459)
+
+---
+
+## 29. SIGINT and SIGTERM Can Leave Runs Alive
+
+### Impact
+
+Inference can hang after cleanup. Training can continue and checkpoint after SIGTERM has closed
+the database and logger, leaving a completed round without its statistics.
+
+### Workaround
+
+Check the specific process from another shell after signalling. If forced termination is needed,
+target that run's processes by PID. The bundled kill script can select other runs on the same
+node. Check manifests, statistics and checkpoints before reusing interrupted output.
+
+### Status
+
+**Open.** [#463](https://github.com/zachtheyek/Aetherscan/issues/463)
+
+---
+
+## 30. Database Write Failures Can Be Reported as Success
+
+### Impact
+
+A failed transaction can lose rows even when `flush()` or `mark_superseded()` reports success.
+The manifest can then disagree with persisted results.
+
+### Workaround
+
+Check logs for database errors or timeouts and reconcile persisted rows with the run manifest
+before trusting completion or deleting inputs. Rerun affected work if rows are missing.
+
+### Status
+
+**Open.** [#462](https://github.com/zachtheyek/Aetherscan/issues/462)
+
+---
+
+## 31. A Rejected Stamp Row Can Shift Candidate Snippet Indices
+
+### Impact
+
+Rejections during stamp loading compact the rows. Later `snippet_index` values can point to the
+wrong stamp in figures or sidecars, and the candidate frequency can be missing.
+
+### Workaround
+
+Check logs for load-time row rejections. For affected cadences, verify candidate plots, sidecars
+and frequencies against the original stamps and coordinates before using them.
+
+### Status
+
+**Open.** [#461](https://github.com/zachtheyek/Aetherscan/issues/461)
+
+---
+
+## 32. The Dashboard Listens on All Interfaces
+
+### Impact
+
+The dashboard starts by default and listens on all interfaces without authentication.
+
+### Workaround
+
+Pass `--no-dashboard` on shared or remotely reachable hosts. If you need the dashboard, launch
+it separately bound to loopback and access it over SSH forwarding.
+
+### Status
+
+**Open.** [#465](https://github.com/zachtheyek/Aetherscan/issues/465)
+
+---
+
+## 33. Cluster Integration Tests Fail or Skip
+
+### Impact
+
+The training smoke passes an unsupported save tag. The inference and model-behaviour smokes
+depend on an unavailable fixture, and the inference smoke also expects the wrong config
+filename.
+
+### Workaround
+
+Run a small training job and then inference by hand in the release container with valid tags and
+the model from that training run. Check the resulting artifacts and inference output.
+
+### Status
+
+**Open.** [#464](https://github.com/zachtheyek/Aetherscan/issues/464)
+
+---
+
 ## Pre-#283 saved configs: `training.seed` / `training.tf_deterministic_ops` are silently skipped on restore
 
 PR #283 (issue #279) moved the root seed to `reproducibility.seed` (new default **11**) and
