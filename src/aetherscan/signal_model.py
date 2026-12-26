@@ -5,6 +5,10 @@ linearly in real time, including observation gaps. Each pixel receives the
 integral over its channel box averaged over the row's exposure. Line power is
 the total signal power per row before channelisation, smearing or band loss.
 
+The signed channel step sets array orientation. Channel i is centred at
+i * df_hz relative to channel zero. The line offset and drift are measured on
+the sky frequency axis for both ascending and descending stamps.
+
 For one observation, snr = sqrt(n_rows) * line_power / noise_std, where noise_std
 is the native per-row, per-channel standard deviation. This is the matched
 de-Doppler S/N of an unresolved channel-centred tone and agrees with setigen's
@@ -16,7 +20,6 @@ averaging, then convert to the native line S/N needed to produce it.
 
 from __future__ import annotations
 
-import logging
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, fields, replace
@@ -27,14 +30,17 @@ import numpy as np
 from numpy.typing import ArrayLike, NDArray
 from scipy.special import erf
 
-logger = logging.getLogger(__name__)
-
 MIN_FWHM_HZ = 1e-9
 _FWHM_PER_SIGMA = 2 * math.sqrt(2 * math.log(2))
 _INV_SQRT_PI = 1 / math.sqrt(math.pi)
 _SMALL_SMEAR = 0.04
 _TAIL_SIGMA = 8.0
 _ON_ONLY = (1.0, 0.0, 1.0, 0.0, 1.0, 0.0)
+_ON_ONLY_MASK = np.asarray(_ON_ONLY, dtype=bool)
+
+
+class SignalPlacementError(RuntimeError):
+    """Placement attempts were exhausted. The caller redraws the whole sample."""
 
 
 @dataclass(frozen=True)
@@ -52,8 +58,10 @@ class StampGeometry:
         counts = (self.n_obs, self.n_rows, self.n_chan)
         if any(not isinstance(count, (int, np.integer)) or count < 1 for count in counts):
             raise ValueError("Observation, row and channel counts must be positive integers")
-        if not all(math.isfinite(step) and step > 0 for step in (self.df_hz, self.dt_s)):
-            raise ValueError("Channel width and row duration must be finite and positive")
+        if not math.isfinite(self.df_hz) or self.df_hz == 0:
+            raise ValueError("Channel step must be finite and non-zero")
+        if not math.isfinite(self.dt_s) or self.dt_s <= 0:
+            raise ValueError("Integration row duration must be finite and positive")
         starts = tuple(self.obs_start_s)
         if len(starts) != self.n_obs or starts[0] != 0 or not all(map(math.isfinite, starts)):
             raise ValueError("Provide one finite start per observation, beginning at zero")
@@ -97,10 +105,30 @@ class SignalParams:
             raise ValueError(f"FWHM must be at least {MIN_FWHM_HZ:g} Hz and S/N non-negative")
         if not (math.isnan(self.matched_snr) or 0 <= self.matched_snr < math.inf):
             raise ValueError("Matched S/N must be finite and non-negative, or NaN")
-        amplitude = tuple(self.panel_amplitude)
+        amplitude = tuple(map(float, self.panel_amplitude))
         if any(not math.isfinite(value) or value < 0 for value in amplitude):
             raise ValueError("Panel amplitudes must be finite and non-negative")
         object.__setattr__(self, "panel_amplitude", amplitude)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to JSON-friendly values, with null for unmeasured matched S/N."""
+        return {
+            "f0_hz": float(self.f0_hz),
+            "drift_hz_s": float(self.drift_hz_s),
+            "fwhm_hz": float(self.fwhm_hz),
+            "snr": float(self.snr),
+            "panel_amplitude": self.panel_amplitude,
+            "kind": self.kind,
+            "matched_snr": None if math.isnan(self.matched_snr) else float(self.matched_snr),
+        }
+
+    @classmethod
+    def from_dict(cls, values: Mapping[str, Any]) -> SignalParams:
+        """Restore the panel tuple and the NaN sentinel for unmeasured matched S/N."""
+        payload = dict(values)
+        if payload.get("matched_snr") is None:
+            payload["matched_snr"] = math.nan
+        return cls(**payload)
 
 
 def line_power_for_snr(snr: float, noise_std: float, n_rows: int) -> float:
@@ -128,6 +156,11 @@ def robust_noise_std(array: ArrayLike) -> float:
 
 def _row_start_s(geometry: StampGeometry) -> NDArray[np.float64]:
     return np.asarray(geometry.obs_start_s)[:, None] + geometry.dt_s * np.arange(geometry.n_rows)
+
+
+def _lowest_channel_hz(geometry: StampGeometry) -> float:
+    """Return the lowest channel centre relative to channel zero."""
+    return min(0.0, (geometry.n_chan - 1) * geometry.df_hz)
 
 
 def track_hz(params: SignalParams, geometry: StampGeometry) -> NDArray[np.float64]:
@@ -190,8 +223,9 @@ def _smeared_cdf(offset: NDArray[np.float64], smear: float, scale: float) -> NDA
 def fraction_in_band(params: SignalParams, geometry: StampGeometry) -> NDArray[np.float64]:
     """Return geometric in-band line power fractions per observation, including OFFs."""
     smear = params.drift_hz_s * geometry.dt_s
-    low = params.f0_hz + params.drift_hz_s * _row_start_s(geometry) + min(0, smear)
-    edges = geometry.df_hz * (np.array([0, geometry.n_chan]) - 0.5)
+    f0 = params.f0_hz - _lowest_channel_hz(geometry)
+    low = f0 + params.drift_hz_s * _row_start_s(geometry) + min(0, smear)
+    edges = abs(geometry.df_hz) * (np.array([0, geometry.n_chan]) - 0.5)
     scale = params.fwhm_hz / _FWHM_PER_SIGMA * math.sqrt(2)
     cdf = _smeared_cdf(edges - low[..., None], abs(smear), scale)
     return np.clip((cdf[..., 1] - cdf[..., 0]).mean(axis=1), 0, 1)
@@ -201,16 +235,18 @@ def _signal_windows(
     params: SignalParams, geometry: StampGeometry, active: NDArray[np.intp]
 ) -> tuple[NDArray[np.intp], NDArray[np.float64]]:
     """Return native channel indices and unit-power pixel fractions for active rows."""
+    # NOTE: The generator can reuse these unit-power windows for S/N and injection.
     rows = np.arange(geometry.n_rows)
     start_s = np.asarray(geometry.obs_start_s)[active, None] + geometry.dt_s * rows
     drift_step = params.drift_hz_s * geometry.dt_s
-    low = params.f0_hz + params.drift_hz_s * start_s + min(0, drift_step)
+    f0 = params.f0_hz - _lowest_channel_hz(geometry)
+    low = f0 + params.drift_hz_s * start_s + min(0, drift_step)
     smear = abs(drift_step)
     sigma = params.fwhm_hz / _FWHM_PER_SIGMA
-    df = geometry.df_hz
+    df = abs(geometry.df_hz)
     padding = _TAIL_SIGMA * sigma
 
-    # Use a common window size but a separate first channel per active row.
+    # Compute identical windows on the ascending sky grid for either array order.
     first = np.floor((low - padding) / df + 0.5).clip(0, geometry.n_chan).astype(np.intp)
     width = min(geometry.n_chan, math.ceil((smear + 2 * padding) / df) + 2)
     edges = first[..., None] + np.arange(width + 1)
@@ -218,7 +254,10 @@ def _signal_windows(
     cdf = _smeared_cdf(offsets, smear, sigma * math.sqrt(2))
     power = cdf[..., 1:] - cdf[..., :-1]
     np.maximum(power, 0, out=power)
-    return edges[..., :-1], power
+    channels = edges[..., :-1]
+    if geometry.df_hz < 0:
+        return geometry.n_chan - 1 - channels[..., ::-1], power[..., ::-1]
+    return channels, power
 
 
 def add_signal(
@@ -245,14 +284,14 @@ def add_signal(
     power *= (amplitude[active] * line_power)[:, None, None]
     obs_index = active[:, None, None]
     row_index = np.arange(geometry.n_rows)[None, :, None]
-    if channels[..., -1].max() < geometry.n_chan:
+    if channels[..., 0].min() >= 0 and channels[..., -1].max() < geometry.n_chan:
         if stamp.flags.c_contiguous:
             indices = (obs_index * geometry.n_rows + row_index) * geometry.n_chan + channels
             stamp.ravel()[indices] += power
         else:
             stamp[obs_index, row_index, channels] += power
     else:
-        inside = channels < geometry.n_chan
+        inside = (channels >= 0) & (channels < geometry.n_chan)
         obs_index, row_index, channels = np.broadcast_arrays(obs_index, row_index, channels)
         stamp[obs_index[inside], row_index[inside], channels[inside]] += power[inside]
 
@@ -271,8 +310,10 @@ def matched_snr_per_obs(
 ) -> NDArray[np.float64]:
     """Return matched S/N in each observation for independent native-pixel noise.
 
-    Groups begin at channel zero. Pixels outside the band contribute zero
-    signal, including in the last group if the factor does not divide the band.
+    Groups begin at array index zero in either orientation, so reversing a
+    stamp can change S/N if the groups cover different sky channels. A trailing
+    partial group uses zero padding and divides by the full factor to match the
+    pipeline's skimage.transform.downscale_local_mean.
     """
     _check_panels(params, geometry)
     if not math.isfinite(noise_std) or noise_std <= 0:
@@ -286,8 +327,8 @@ def matched_snr_per_obs(
         return snr
 
     channels, power = _signal_windows(params, geometry, active)
-    if channels[..., -1].max() >= geometry.n_chan:
-        power[channels >= geometry.n_chan] = 0.0
+    if channels[..., 0].min() < 0 or channels[..., -1].max() >= geometry.n_chan:
+        power[(channels < 0) | (channels >= geometry.n_chan)] = 0.0
     if downsample != 1:
         # Convert native indices to channel-zero-aligned groups, then pack each
         # row's local groups into a distinct part of the histogram.
@@ -342,7 +383,10 @@ class InjectionSpec:
             or self.matched_downsample < 1
         ):
             raise ValueError("Matched downsample factor must be a positive integer")
-        if not isinstance(self.max_drift_attempts, int) or self.max_drift_attempts < 1:
+        if (
+            not isinstance(self.max_drift_attempts, (int, np.integer))
+            or self.max_drift_attempts < 1
+        ):
             raise ValueError("Maximum drift attempts must be a positive integer")
         if self.edge_margin_hz is not None and (
             not math.isfinite(self.edge_margin_hz) or self.edge_margin_hz < 0
@@ -430,6 +474,7 @@ def draw_signal(
     Each drift attempt draws a component index then one offset within its
     bounds in Hz/s. Geometry already contains observation timing. Matched S/N
     calibration after placement does not consume any random draws.
+    On SignalPlacementError, the caller redraws the whole sample.
     """
     if geometry.n_obs != len(_ON_ONLY):
         raise ValueError("The injection spec's panel patterns require six observations")
@@ -444,30 +489,34 @@ def draw_signal(
         pattern = rng.choice(3, p=spec.rfi_probabilities)
         kind = ("rfi_all", "rfi_partial", "rfi_weak_off")[pattern]
         if pattern == 0:
-            amplitude = tuple(rng.uniform(*spec.rfi_amplitude_range, size=geometry.n_obs))
+            amplitude = tuple(
+                map(float, rng.uniform(*spec.rfi_amplitude_range, size=geometry.n_obs))
+            )
         elif pattern == 1:
             mask = rng.random(geometry.n_obs) < spec.rfi_partial_on_probability
-            while not mask.any() or np.array_equal(mask, _ON_ONLY):
+            # The exact ON-only pattern would be indistinguishable from the technosignature class.
+            while not mask.any() or np.array_equal(mask, _ON_ONLY_MASK):
                 mask = rng.random(geometry.n_obs) < spec.rfi_partial_on_probability
             values = np.zeros(geometry.n_obs)
             values[mask] = rng.uniform(*spec.rfi_amplitude_range, size=np.count_nonzero(mask))
-            amplitude = tuple(values)
+            amplitude = tuple(map(float, values))
         else:
-            weak = rng.uniform(*spec.rfi_weak_off_range)
+            weak = float(rng.uniform(*spec.rfi_weak_off_range))
             amplitude = (1.0, weak) * 3
             if not use_matched_snr:
                 snr = max(snr, spec.snr_min / weak)
-                if snr * weak < spec.snr_min:
+                while snr * weak < spec.snr_min:
                     snr = math.nextafter(snr, math.inf)
 
     active = np.flatnonzero(amplitude)
     start = geometry.obs_start_s[active[0]]
     end = geometry.obs_start_s[active[-1]] + geometry.n_rows * geometry.dt_s
+    df = abs(geometry.df_hz)
     margin = spec.edge_margin_hz
     if margin is None:
-        margin = 3 * fwhm / _FWHM_PER_SIGMA + 2 * geometry.df_hz
-    band_low = -0.5 * geometry.df_hz + margin
-    band_high = (geometry.n_chan - 0.5) * geometry.df_hz - margin
+        margin = 3 * fwhm / _FWHM_PER_SIGMA + 2 * df
+    band_low = -0.5 * df + margin
+    band_high = (geometry.n_chan - 0.5) * df - margin
     weights = tuple(component[0] for component in spec.drift_mixture)
     for _ in range(spec.max_drift_attempts):
         component = rng.choice(len(weights), p=weights)
@@ -476,10 +525,12 @@ def draw_signal(
         f0_min = band_low - min(drift * start, drift * end)
         f0_max = band_high - max(drift * start, drift * end)
         if f0_min <= f0_max:
-            f0 = rng.uniform(f0_min, f0_max)
+            f0 = rng.uniform(f0_min, f0_max) + _lowest_channel_hz(geometry)
             break
     else:
-        raise ValueError(f"Signal track did not fit after {spec.max_drift_attempts} drift attempts")
+        raise SignalPlacementError(
+            f"Signal track did not fit after {spec.max_drift_attempts} drift attempts"
+        )
 
     reference_snr = math.sqrt(spec.matched_downsample) if use_matched_snr else snr
     params = SignalParams(f0, drift, fwhm, reference_snr, amplitude, kind)

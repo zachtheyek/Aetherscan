@@ -369,17 +369,19 @@ keys on.
 
 [`signal_model.py`](../src/aetherscan/signal_model.py) defines the physical model and renderer.
 A native stamp has six observations, 16 integration rows per observation, and 4096
-frequency channels. `StampGeometry` carries these counts, channel width `df_hz` (about
-2.79 Hz), row duration `dt_s` (about 18.25 s), and observation starts `obs_start_s` measured
-in seconds from the first start. Observation gaps run from the end of one observation
-to the start of the next. Channel centres increase as `fₖ = k · df`. Callers reverse
-descending-frequency arrays before using the renderer.
+frequency channels. `StampGeometry` carries these counts, signed channel step `df_hz`
+(about 2.79 Hz in magnitude), row duration `dt_s` (about 18.25 s), and observation starts
+`obs_start_s` measured in seconds from the first start. Observation gaps run from the
+end of one observation to the start of the next. Channel `k` is centred at `fₖ = k · df`
+relative to channel 0. A negative step describes descending-frequency arrays in their
+existing order, including Breakthrough Listen data.
 
 `SignalParams` gives the line centre `f0_hz` at time zero relative to channel 0's centre,
 the linear drift `drift_hz_s`, the intrinsic Gaussian `fwhm_hz` (with a 10⁻⁹ Hz floor),
 the native line S/N `snr`, the recorded model-resolution `matched_snr`, one non-negative
 `panel_amplitude` per observation, and a `kind` label. The centre is `ν(t) = f0 + D · t`,
-where `D` is the drift rate.
+where `D` is the drift rate. Both `f0` and `D` are measured along the sky frequency axis
+regardless of array orientation.
 Every row starts at `tᵢᵣ = obs_start_s[i] + r · dt`, so the line moves through the gaps.
 `track_hz` and `track_channels` report both row endpoints.
 
@@ -388,7 +390,7 @@ With `σ = FWHM / (2√(2 ln 2))`, let `G` be a unit-area Gaussian of standard d
 
 ```text
 P[i,r,k] = panel_amplitude[i] · line_power / dt
-           · ∫₀ᵈᵗ ds ∫[fₖ−df/2, fₖ+df/2] df′ G(f′ − ν(tᵢᵣ + s); σ)
+           · ∫₀ᵈᵗ ds ∫[fₖ−|df|/2, fₖ+|df|/2] df′ G(f′ − ν(tᵢᵣ + s); σ)
 ```
 
 For an edge at offset `x` from the centre at the start of the row, define
@@ -414,15 +416,17 @@ The native line S/N is `snr = √n_rows · line_power / noise_std`. For one unre
 stationary, channel-centred tone with unit panel amplitude, this is the matched-filter
 S/N at native resolution. Its per-row power `snr · noise_std / √n_rows` agrees with
 setigen's `get_intensity`. For a broad setigen Gaussian sampled at channel centres,
-the peak level corresponds to `line_power ≈ level · σ√(2π) / df`. The cadence uses one
+the peak level corresponds to `line_power ≈ level · σ√(2π) / |df|`. The cadence uses one
 reference noise level (the mean robust noise of the ON observations for real data).
 `robust_noise_std` estimates the native per-pixel deviation by applying up to five
 rounds of 3-sigma clipping around the median.
 
 At the classifier's frequency resolution, `matched_snr_per_obs` averages the unit-line-power
-template in groups of `d` adjacent channels aligned to channel 0. Let `t_d` be this
-averaged template including the panel factor. For independent native noise, the
-per-observation matched S/N is `line_power · √Σ(t_d²) / (noise_std / √d)`, summed over all
+template in groups of `d` adjacent channels starting at array index 0 in either
+orientation. Reversing the grid preserves matched S/N when the groups span the same
+sky channels. Let `t_d` be this averaged template including the panel factor. For
+independent native noise, the per-observation matched S/N is
+`line_power · √Σ(t_d²) / (noise_std / √d)`, summed over all
 rows and frequency groups. With `d = 1` it gives the native matched-filter S/N. With
 `d = 8`, an unresolved stationary channel-centred line with a unit panel factor
 has matched S/N `snr / √8`. Broader lines and drift smearing can lower this ratio.
@@ -475,7 +479,14 @@ The start-frequency rule conditions the accepted drift distribution on the track
 fitting the stamp. The default drifts fit the default 4096-channel stamp, so this
 has no effect there. Fast drifts are strongly under-represented on a 1024-channel
 stamp with the same timing and channel width. Narrow the drift mixture when using a
-narrower stamp.
+narrower stamp. If placement attempts are exhausted, `draw_signal` raises
+`SignalPlacementError` and the caller redraws the whole sample.
+
+For the widest default line (200 Hz FWHM, `σ ≈ 84.93 Hz`), the margin on the
+4096-channel stamp is about 260.38 Hz, or `3.0657σ`. The maximum loss occurs when
+the line centre is at that margin. The near edge cuts off about **0.109%** of
+the Gaussian power, the opposite tail is negligible, and the total loss is under
+**0.11%**. Matched S/N is calibrated using the in-band power.
 
 The partial RFI pattern deliberately includes signals in just one or two ON
 observations with no OFF detections. The search criterion is persistence across
