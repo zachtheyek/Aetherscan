@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 
@@ -9,12 +10,17 @@ import h5py
 import numpy as np
 import pytest
 
-from aetherscan.cli import apply_saved_config
+from aetherscan.cli import apply_args_to_config, apply_saved_config, setup_argument_parser
 from aetherscan.config import get_config
 from aetherscan.db import get_db, init_db
 from aetherscan.manager import init_manager
-from aetherscan.preprocessing import CadenceGroup, DataPreprocessor, PendingCadence
-from aetherscan.run_state import preprocessing_config_fingerprint
+from aetherscan.preprocessing import (
+    CadenceGroup,
+    DataPreprocessor,
+    PendingCadence,
+    log_cadence_geometry,
+)
+from aetherscan.run_state import inference_config_fingerprint, preprocessing_config_fingerprint
 
 _BANDWIDTH_MHZ = 2.9296875
 
@@ -53,10 +59,33 @@ def test_nfpc_has_priority_when_it_divides_nchans():
     assert _resolve(_headers(nfpc=500000)).coarse_channel_width == 1048576
 
 
-@pytest.mark.parametrize("offset", [0, 0.5, 1])
-def test_valid_grid_offsets(offset):
+def test_valid_nfpc_disagreement_warns(caplog):
+    observations = _headers(nfpc=524288)
+    geometry = _resolve(observations)
+    log_cadence_geometry("Test cadence", geometry, [row[0] for row in observations], 16)
+    assert geometry.coarse_channel_width == 524288
+    for path, _, _ in observations:
+        assert any(
+            path in record.message
+            and "nfpc" in record.message
+            and "524288" in record.message
+            and "1048576" in record.message
+            for record in caplog.records
+            if record.levelno == logging.WARNING
+        )
+
+
+@pytest.mark.parametrize(
+    ("offset", "accepted"), [(0, True), (0.5, True), (0.500001, False), (1, False)]
+)
+def test_grid_offset_boundary(offset, accepted):
     observations = _headers()
     observations[1][1]["fch1"] += offset * abs(observations[0][1]["foff"])
+    if not accepted:
+        with pytest.raises(ValueError, match=r"obs0\.h5.*obs1\.h5") as failure:
+            _resolve(observations)
+        assert failure.value.reason == "grid_mismatch"
+        return
     geometry = _resolve(observations)
     assert geometry.fch1 == observations[0][1]["fch1"]
     assert geometry.fch1_offsets_mhz[1] == pytest.approx(offset * abs(geometry.foff), abs=1e-12)
@@ -79,15 +108,18 @@ def test_rejects_unresolvable_channelisation():
     assert failure.value.reason == "unresolved_channelisation"
 
 
-def test_old_snapshot_integer_remains_override(tmp_path):
+def test_saved_integer_width_is_ignored(tmp_path, caplog):
     config = get_config()
     assert config.inference.coarse_channel_width is None
     snapshot = tmp_path / "config.json"
     snapshot.write_text(json.dumps({"inference": {"coarse_channel_width": 1048576}}))
-    apply_saved_config(str(snapshot))
+    with caplog.at_level(logging.INFO, logger="aetherscan.cli"):
+        apply_saved_config(str(snapshot))
+    assert "inference.coarse_channel_width: saved=1048576 ignored" in caplog.text
+    assert config.inference.coarse_channel_width is None
     geometry = _resolve(_headers(1033216), config.inference.coarse_channel_width)
-    assert geometry.coarse_channel_width == 1048576
-    assert len(geometry.width_disagreements) == 6
+    assert geometry.coarse_channel_width == 1033216
+    assert geometry.width_disagreements == ()
 
 
 def test_bandwidth_participates_in_the_stamp_fingerprint():
@@ -95,6 +127,15 @@ def test_bandwidth_participates_in_the_stamp_fingerprint():
     before = preprocessing_config_fingerprint(current)
     current["inference"].pop("coarse_channel_bandwidth_mhz")
     assert preprocessing_config_fingerprint(current) != before
+
+
+def test_half_bin_policy_invalidates_previous_stamps_and_manifest():
+    # These config keys were in both old fingerprints. Before the policy version, the
+    # hash covered only the two serialized sections and missed tolerance changes.
+    config = {"inference": {"coarse_channel_width": None}, "data": {"time_bins": 16}}
+    previous = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
+    assert preprocessing_config_fingerprint(config) != previous
+    assert inference_config_fingerprint(config) != previous
 
 
 @pytest.fixture
@@ -158,12 +199,13 @@ def test_time_rows_and_sidecar(cadence, rows, caplog):
 
 def test_override_warns_once_for_cadence(cadence, caplog):
     unit = cadence()
-    get_config().inference.coarse_channel_width = 256
+    args = setup_argument_parser().parse_args(["inference", "--coarse-channel-width", "256"])
+    apply_args_to_config(args)
     result = DataPreprocessor().process_pending_cadence(unit)
     assert result is not None
     messages = [r.message for r in caplog.records if "--coarse-channel-width" in r.message]
     assert len(messages) == 1
-    assert "128" in messages[0] and "256" in messages[0]
+    assert "override" in messages[0] and "128" in messages[0] and "256" in messages[0]
 
 
 @pytest.mark.parametrize(
@@ -199,6 +241,11 @@ def test_manifest_records_skip_reason(cadence, reason):
     assert get_db().flush()
     records = get_db().query_inference_cadences(npy_path=unit.npy_path)
     assert [row["status"] for row in records] == [f"skipped_{reason}"]
+    assert records[0]["config_fingerprint"] == inference_config_fingerprint(get_config().to_dict())
+    [span] = get_db().query_pipeline_stages(stage="inference.preprocess_cadence_000")
+    span_metadata = json.loads(span["metadata"])
+    assert span_metadata["status"] == "skipped"
+    assert span_metadata["reason"] == reason
 
 
 def test_detection_despikes_centers_at_resolved_width(cadence, monkeypatch):

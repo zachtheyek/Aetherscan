@@ -48,12 +48,15 @@ channels per coarse channel. Otherwise the width is
 `round(inference.coarse_channel_bandwidth_mhz / abs(foff))` with both frequencies in MHz.
 The estimate must divide `nchans` and have less than `1e-4` relative rounding error. The
 default 2.9296875 MHz backend bandwidth resolves both archive widths (1 048 576 and
-1 033 216 fine bins). If the files do not resolve to one width, preprocessing records
-`skipped_unresolved_channelisation`. An explicit `--coarse-channel-width` uses that width
-for every complete coarse channel and logs one warning if any resolved file width differs.
+1 033 216 fine bins). If both calculations yield valid widths and disagree, preprocessing
+warns with the file name and both widths, and uses `nfpc`. If the files do not resolve to
+one width, preprocessing records `skipped_unresolved_channelisation`. Released-weights runs
+use the 2016 files' own width of 1 033 216 by default. Any integer width in the saved model
+config is ignored. An explicit `--coarse-channel-width` applies to every complete coarse
+channel and logs one warning per cadence if any resolved file width differs.
 
 All six observations must have the same `nchans`, signed `foff` to `1e-9` relative
-tolerance, and `fch1` values within one fine bin of one another. A larger difference
+tolerance, and `fch1` values within half a fine bin of one another. A larger difference
 records `skipped_grid_mismatch` and names the files. Accepted offsets are logged at INFO.
 Stamp frequency labels use the first ON observation's axis and the files are read at
 matching indices without re-gridding.
