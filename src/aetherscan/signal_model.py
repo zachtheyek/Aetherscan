@@ -43,6 +43,16 @@ class SignalPlacementError(RuntimeError):
     """Placement attempts were exhausted. The caller redraws the whole sample."""
 
 
+def _check_record_fields(record_type: type, values: Mapping[str, Any], label: str) -> None:
+    expected = {field.name for field in fields(record_type)}
+    missing = expected - values.keys()
+    unknown = values.keys() - expected
+    if missing or unknown:
+        raise ValueError(
+            f"Invalid stored {label} fields (missing {sorted(missing)}, unknown {sorted(unknown, key=str)})"
+        )
+
+
 @dataclass(frozen=True)
 class StampGeometry:
     """The native grid, with observation starts in seconds from the first start."""
@@ -124,9 +134,10 @@ class SignalParams:
 
     @classmethod
     def from_dict(cls, values: Mapping[str, Any]) -> SignalParams:
-        """Restore the panel tuple and the NaN sentinel for unmeasured matched S/N."""
+        """Load a complete signal record, restoring null matched S/N to NaN."""
+        _check_record_fields(cls, values, "signal")
         payload = dict(values)
-        if payload.get("matched_snr") is None:
+        if payload["matched_snr"] is None:
             payload["matched_snr"] = math.nan
         return cls(**payload)
 
@@ -164,14 +175,22 @@ def _lowest_channel_hz(geometry: StampGeometry) -> float:
 
 
 def track_hz(params: SignalParams, geometry: StampGeometry) -> NDArray[np.float64]:
-    """Return the centre frequency at both ends of every row in Hz."""
+    """Return each row's start and end sky offsets in Hz from channel zero.
+
+    Reversing the array moves the reference channel. Positive sky drift
+    increases the offset in either orientation.
+    """
     start = _row_start_s(geometry)
     times = np.stack((start, start + geometry.dt_s), axis=-1)
     return params.f0_hz + params.drift_hz_s * times
 
 
 def track_channels(params: SignalParams, geometry: StampGeometry) -> NDArray[np.float64]:
-    """Return each row's start and end centre frequency in fractional channel units."""
+    """Return each row's start and end centre in fractional array-index units.
+
+    The signed channel step makes positive sky drift increase the index on an
+    ascending stamp and decrease it on a descending stamp.
+    """
     return track_hz(params, geometry) / geometry.df_hz
 
 
@@ -234,7 +253,11 @@ def fraction_in_band(params: SignalParams, geometry: StampGeometry) -> NDArray[n
 def _signal_windows(
     params: SignalParams, geometry: StampGeometry, active: NDArray[np.intp]
 ) -> tuple[NDArray[np.intp], NDArray[np.float64]]:
-    """Return native channel indices and unit-power pixel fractions for active rows."""
+    """Return native channel indices and aligned unit-power fractions for active rows.
+
+    The last axis is always in increasing array-index order, in either sky
+    orientation. Indices can extend beyond the stamp.
+    """
     # NOTE: The generator can reuse these unit-power windows for S/N and injection.
     rows = np.arange(geometry.n_rows)
     start_s = np.asarray(geometry.obs_start_s)[active, None] + geometry.dt_s * rows
@@ -256,6 +279,7 @@ def _signal_windows(
     np.maximum(power, 0, out=power)
     channels = edges[..., :-1]
     if geometry.df_hz < 0:
+        # Reflect and reverse together to keep array indices in ascending order.
         return geometry.n_chan - 1 - channels[..., ::-1], power[..., ::-1]
     return channels, power
 
@@ -284,6 +308,7 @@ def add_signal(
     power *= (amplitude[active] * line_power)[:, None, None]
     obs_index = active[:, None, None]
     row_index = np.arange(geometry.n_rows)[None, :, None]
+    # The ascending last axis puts the minimum and maximum at the endpoints.
     if channels[..., 0].min() >= 0 and channels[..., -1].max() < geometry.n_chan:
         if stamp.flags.c_contiguous:
             indices = (obs_index * geometry.n_rows + row_index) * geometry.n_chan + channels
@@ -327,12 +352,14 @@ def matched_snr_per_obs(
         return snr
 
     channels, power = _signal_windows(params, geometry, active)
+    # The ascending last axis puts the minimum and maximum at the endpoints.
     if channels[..., 0].min() < 0 or channels[..., -1].max() >= geometry.n_chan:
         power[(channels < 0) | (channels >= geometry.n_chan)] = 0.0
     if downsample != 1:
         # Convert native indices to channel-zero-aligned groups, then pack each
         # row's local groups into a distinct part of the histogram.
         groups = channels // downsample
+        # The first group is the smallest because the channel indices ascend.
         groups -= groups[..., :1]
         groups_per_row = (power.shape[-1] + downsample - 2) // downsample + 1
         row_shape = power.shape[:2]
@@ -434,13 +461,7 @@ class InjectionSpec:
     @classmethod
     def from_dict(cls, values: Mapping[str, Any]) -> InjectionSpec:
         """Load a complete stored spec, restoring any sequences from JSON to tuples."""
-        expected = {field.name for field in fields(cls)}
-        missing = expected - values.keys()
-        unknown = values.keys() - expected
-        if missing or unknown:
-            raise ValueError(
-                f"Invalid stored spec fields (missing {sorted(missing)}, unknown {sorted(unknown, key=str)})"
-            )
+        _check_record_fields(cls, values, "spec")
         return cls(**values)
 
     def draw_gaps(self, rng: np.random.Generator, n_obs: int = 6) -> tuple[float, ...]:

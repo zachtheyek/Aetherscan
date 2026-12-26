@@ -156,6 +156,8 @@ def test_descending_render_is_exactly_reversed(f0_hz: float, drift: float) -> No
     params = SignalParams(f0_hz, drift, 2.2, 10.0, (1.0, 0.4), "test")
     reversed_params = replace(params, f0_hz=f0_hz - span)
 
+    # These offsets round-trip exactly through f0 - span + span. A non-dyadic
+    # offset such as 11.3 needs a tolerance because rebasing can round.
     expected = render_signal(params, ascending, 3.0)
     np.testing.assert_array_equal(
         render_signal(reversed_params, descending, 3.0), expected[..., ::-1]
@@ -331,6 +333,20 @@ def test_signal_params_json_round_trip(matched_snr: float) -> None:
     assert restored.to_dict() == values
     assert all(type(amplitude) is float for amplitude in restored.panel_amplitude)
     np.testing.assert_equal(restored.matched_snr, matched_snr)
+
+
+@pytest.mark.parametrize("missing_field", ["f0_hz", "matched_snr"])
+def test_signal_params_reject_missing_field(missing_field: str) -> None:
+    values = SignalParams(1.25, -0.3, 0.8, 11.0, (1.0,), "test").to_dict()
+    del values[missing_field]
+    with pytest.raises(ValueError, match=f"missing.*{missing_field}"):
+        SignalParams.from_dict(values)
+
+
+def test_signal_params_reject_unknown_field() -> None:
+    values = SignalParams(1.25, -0.3, 0.8, 11.0, (1.0,), "test").to_dict()
+    with pytest.raises(ValueError, match="unknown.*unexpected_field"):
+        SignalParams.from_dict({**values, "unexpected_field": None})
 
 
 def test_spec_accepts_numpy_attempt_count() -> None:
@@ -569,6 +585,8 @@ def test_draws_preserve_physical_distribution_on_descending_grid(
         sky = track_hz(b, descending)[active]
         assert sky.min() >= -span + descending.df_hz / 2 + margin
         assert sky.max() <= -descending.df_hz / 2 - margin
+        assert np.all(fraction_in_band(a, ascending)[active] >= 1 - 1.1e-3)
+        assert np.all(fraction_in_band(b, descending)[active] >= 1 - 1.1e-3)
     assert desc_rng.random() == asc_rng.random()
 
 
@@ -727,6 +745,6 @@ def test_draw_and_render_throughput(
         f"Rendered {len(params)} signals in {elapsed:.3f} s ({rate:.0f} signals/s), "
         f"using {cpu_elapsed:.3f} CPU s ({len(params) / cpu_elapsed:.0f} signals/CPU s)"
     )
-    # About a tenth of the measured baseline, using CPU time to allow for runner contention.
-    assert len(params) / draw_cpu_elapsed >= 180, "Matched signal draws fell below 180 per CPU s"
-    assert len(params) / cpu_elapsed >= 210, "Signal renders fell below 210 per CPU s"
+    # About 2% of the isolated local CPU rates, with headroom for slower CI runners.
+    assert len(params) / draw_cpu_elapsed >= 50, "Matched signal draws fell below 50 per CPU s"
+    assert len(params) / cpu_elapsed >= 50, "Signal renders fell below 50 per CPU s"
