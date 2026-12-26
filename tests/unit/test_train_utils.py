@@ -14,16 +14,19 @@ import math
 import os
 import threading
 import types
+from unittest.mock import Mock
 
 import joblib
 import numpy as np
 import pytest
 
+from aetherscan import data_generation
 from aetherscan.config import get_config
 from aetherscan.db import get_machine_name
 from aetherscan.db.db import DatabaseWriteError
 from aetherscan.display_tag import display_tag
-from aetherscan.round_data import RoundDataPaths
+from aetherscan.normalization import normalize
+from aetherscan.round_data import RoundDataPaths, load_round_arrays, validate_done_manifest
 from aetherscan.run_state import (
     STAGE_FINAL_SAVE,
     STAGE_HF_UPLOAD,
@@ -420,6 +423,76 @@ class TestObtainRfDataset:
         assert log[0] == ("shutdown",)
         assert not any(entry[0] == "await" for entry in log)
         assert producer.shutdown_calls == 1
+
+
+@pytest.mark.parametrize("rf_fallback", [False, True])
+def test_in_process_rounds_use_configured_normalization(tmp_path, monkeypatch, rf_fallback):
+    config = get_config()
+    config.data.normalization = "observation_robust_log"
+    config.data.width_bin = 128
+    config.data.downsample_factor = 1
+    config.manager.n_processes = 1
+    config.training.signal_injection_chunk_size = 4
+    config.training.round_array_dtype = "float32"
+    plates = np.random.default_rng(13).uniform(1, 6, (1, 6, 16, 128)).astype(np.float32)
+    monkeypatch.setattr(data_generation, "get_db", Mock())
+    monkeypatch.setattr(data_generation, "get_manager", Mock())
+    monkeypatch.setattr(data_generation, "write_segment_stats", Mock())
+    generator = data_generation.DataGenerator(plates)
+
+    if rf_fallback:
+        paths = RoundDataPaths(str(tmp_path / "rf"), 0)
+        pipeline = TrainingPipeline.__new__(TrainingPipeline)
+        pipeline.config = config
+        pipeline.data_generator = generator
+        pipeline._round_producer = _FakeRfProducer([], error=RuntimeError("producer failed"))
+        pipeline._rf_producer_request = config.training.num_training_rounds + 1
+        pipeline._obtain_rf_dataset(paths, 4, 10, 5)
+    else:
+        paths = RoundDataPaths.for_round(str(tmp_path), 1)
+        generator.generate_round(paths, 4, 10, 5, round_num=1)
+
+    assert validate_done_manifest(paths, expected_normalization=config.data.normalization)
+    # The first main row is the single un-injected sample from this plate.
+    expected, params = normalize(config.data.normalization, plates[0])
+    actual = load_round_arrays(paths)
+    assert actual["labels"][0] == "false_no_signal"
+    np.testing.assert_array_equal(actual["concatenated"][0], expected)
+    np.testing.assert_array_equal(actual["lognorm"][0], params)
+
+
+def test_vae_training_passes_configured_normalization_to_producer(tmp_path, monkeypatch):
+    config = get_config()
+    config.data.normalization = "observation_robust_log"
+    config.training.overlap_data_generation = True
+    config.training.num_training_rounds = 1
+    pipeline = TrainingPipeline.__new__(TrainingPipeline)
+    pipeline.config = config
+    pipeline.db = None
+    pipeline._start_round = 1
+    pipeline._round_data_base_dir = str(tmp_path)
+    pipeline._rf_producer_request = None
+    pipeline._round_producer = None
+    pipeline.vae = Mock()
+    pipeline.vae.optimizer.learning_rate.numpy.return_value = 1e-4
+    pipeline.train_round = Mock()
+    pipeline.data_generator = types.SimpleNamespace(
+        shm=types.SimpleNamespace(name="plates"),
+        _background_shape=(1, 6, 16, 128),
+        _background_dtype=np.dtype("float32"),
+        n_processes=2,
+        width_bin=128,
+        freq_resolution=2.8,
+        time_resolution=18.0,
+    )
+    producer_class = Mock()
+    monkeypatch.setattr("aetherscan.train.RoundDataProducer", producer_class)
+
+    pipeline.train_beta_vae()
+
+    assert producer_class.call_args.kwargs["normalization"] == config.data.normalization
+    producer_class.return_value.start.assert_called_once_with()
+    producer_class.return_value.request_generation.assert_called_once()
 
 
 class _PipelineStub:

@@ -36,7 +36,7 @@ from scipy import interpolate, stats
 from skimage.transform import downscale_local_mean
 
 from aetherscan.benchmark import stage_timer
-from aetherscan.config import LEGACY_NORMALIZATION, get_config
+from aetherscan.config import get_config
 from aetherscan.db import get_db, get_machine_name
 from aetherscan.db.db import DatabaseWriteError
 from aetherscan.display_tag import display_tag
@@ -270,22 +270,20 @@ def _downsample_worker(args):
     return _downsample_cadence(_GLOBAL_CHUNK_DATA[cadence_idx], downsample_factor, final_width)
 
 
-def _lognorm_worker(args):
+def _lognorm_worker(args: tuple[int, str]) -> np.ndarray | None:
     """
     Log-normalize one already-downsampled cadence in parallel.
 
     Counterpart to _downsample_worker for stamps that were downsampled at extraction time
     (see _extract_stamps_worker): the stored .npy is already at final width, so loading only
-    needs normalization. Args carries the cadence index and optionally the normalization mode.
-    The cadence itself is pulled from _GLOBAL_CHUNK_DATA to avoid pickling it across the pool
-    boundary. Returns the
-    log-normalized cadence of shape (6, time_bins, final_width) as float32, or None if the
+    needs normalization. Args carries the cadence index and normalization mode. The cadence
+    itself is pulled from _GLOBAL_CHUNK_DATA to avoid pickling it across the pool boundary.
+    Returns a normalized float32 cadence of shape (6, time_bins, final_width), or None if the
     source cadence contained NaN/Inf, had non-positive max, or carried any negative value
     (treated as invalid, matching _downsample_worker; the negative clause is #400's
     NaN-poisoning guard, load-bearing like _log_norm_chunk_vectorized's).
     """
-    cadence_idx, *mode = args
-    normalization = mode[0] if mode else LEGACY_NORMALIZATION
+    cadence_idx, normalization = args
 
     if _GLOBAL_CHUNK_DATA is None:
         logger.warning("No global chunk data available")
@@ -306,9 +304,14 @@ def _lognorm_worker(args):
 
 
 def _log_norm_chunk_vectorized(
-    chunk: np.ndarray, normalization: str = LEGACY_NORMALIZATION
+    chunk: np.ndarray, normalization: str
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Apply the worker's validity rule and normalize the remaining stamps in one batch."""
+    """Apply the worker's validity rule and normalize the remaining stamps in one batch.
+
+    The negative-value rule (#400) is load-bearing in both paths. A pixel below the
+    log epsilon's negative bound becomes NaN, and observation_robust_log's median
+    propagates that NaN to its entire observation.
+    """
     reduce_axes = (1, 2, 3)
     finite = np.isfinite(chunk).all(axis=reduce_axes)
     maxes = chunk.max(axis=reduce_axes)

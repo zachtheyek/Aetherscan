@@ -20,7 +20,7 @@ import pytest
 from scipy import stats
 from skimage.transform import downscale_local_mean
 
-from aetherscan.config import get_config
+from aetherscan.config import LEGACY_NORMALIZATION, get_config
 from aetherscan.data_generation import log_norm
 from aetherscan.db import get_machine_name
 from aetherscan.display_tag import display_tag
@@ -396,7 +396,7 @@ class TestLogNormChunkVectorized:
         monkeypatch.setattr(preprocessing_module, "_GLOBAL_CHUNK_DATA", chunk)
         rows, valid = [], []
         for i in range(len(chunk)):
-            result = _lognorm_worker((i,))
+            result = _lognorm_worker((i, LEGACY_NORMALIZATION))
             valid.append(result is not None)
             if result is not None:
                 rows.append(result)
@@ -407,7 +407,7 @@ class TestLogNormChunkVectorized:
         chunk = self._chunk(dtype)
         expected_rows, expected_valid = self._worker_reference(chunk, monkeypatch)
 
-        normalized, valid = _log_norm_chunk_vectorized(chunk)
+        normalized, valid = _log_norm_chunk_vectorized(chunk, LEGACY_NORMALIZATION)
 
         np.testing.assert_array_equal(valid, expected_valid)
         np.testing.assert_array_equal(normalized, expected_rows)
@@ -415,9 +415,15 @@ class TestLogNormChunkVectorized:
 
     def test_all_invalid_chunk_returns_empty(self):
         chunk = np.zeros((3, 6, 4, 16), dtype=np.float32)
-        normalized, valid = _log_norm_chunk_vectorized(chunk)
+        normalized, valid = _log_norm_chunk_vectorized(chunk, LEGACY_NORMALIZATION)
         assert len(normalized) == 0
         assert not valid.any()
+
+    def test_mode_is_required_on_both_paths(self):
+        with pytest.raises(TypeError):
+            _log_norm_chunk_vectorized(self._chunk())
+        with pytest.raises(ValueError):
+            _lognorm_worker((0,))
 
 
 class TestChunkCacheKwargs:
