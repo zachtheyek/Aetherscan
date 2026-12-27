@@ -21,7 +21,7 @@ import yaml
 from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
 from packaging.utils import canonicalize_name
-from packaging.version import Version
+from packaging.version import InvalidVersion, Version
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _GROUPS = ("dependencies", "dashboard", "dev")
@@ -87,7 +87,9 @@ def _runtime_requirements() -> list[str]:
     environment may carry others without anything here being wrong.
     """
     groups = _dependency_groups()
-    pytest_pins = [raw for raw in groups["dev"] if Requirement(raw).name == "pytest"]
+    pytest_pins = [
+        raw for raw in groups["dev"] if canonicalize_name(Requirement(raw).name) == "pytest"
+    ]
     assert len(pytest_pins) == 1, f"Expected one pytest requirement in the dev extra: {pytest_pins}"
     return [*groups["dependencies"], *groups["dashboard"], *pytest_pins]
 
@@ -259,10 +261,10 @@ def test_ci_installs_inside_declared_ranges():
         unversioned
     )
 
-    # Containment is checked for the matrix only. The install line's own requirement is
-    # tensorflow-cpu, which pyproject.toml does not declare under that name; a drift between
-    # it (or the separate tf_keras line) and the declared TensorFlow range is caught on every
-    # job by test_installed_versions_satisfy_declared_ranges, through its tensorflow-cpu alias.
+    # Containment is checked for the matrix only. The two requirements of the install line
+    # itself are covered on every job by test_installed_versions_satisfy_declared_ranges:
+    # tensorflow-cpu through that test's alias for the declared TensorFlow range (pyproject.toml
+    # does not declare it under that name), tf_keras directly (it is a declared dependency).
     declared = _specs(map(Requirement, _declared_requirements()))
     offenders = []
     for version, requirements in matrix.items():
@@ -297,7 +299,7 @@ def test_ci_range_job_matches_declared_ranges():
 def test_ci_container_job_matches_the_container():
     try:
         label = Version(metadata.version("tensorflow")).local or ""
-    except metadata.PackageNotFoundError:
+    except (metadata.PackageNotFoundError, InvalidVersion):
         label = ""
     if "nv" not in label:
         # On a CI runner or a laptop this check has nothing to compare with. Inside a
