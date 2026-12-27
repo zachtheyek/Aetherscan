@@ -262,9 +262,9 @@ by a signal, check its persisted output as described in
 
 The watchdog re-delivers shutdown with SIGUSR2. The main thread's handler checks its
 interrupted frame before raising. A native call holding the GIL on any thread can
-delay both signal handling and the watchdog. During plotting, the
-forkserver executors wait for running plot tasks as they unwind, which can reach the
-forced path (#494). The plot worker initializers leave SIGINT at its default.
+delay both signal handling and the watchdog. Forkserver plot pools now stop their workers
+during shutdown ([#494](https://github.com/zachtheyek/Aetherscan/issues/494)). The plot worker
+initializers leave SIGINT at its default.
 
 ### Workaround
 
@@ -1073,8 +1073,8 @@ that an exception handler or a finaliser swallows is delivered again, a second s
 one second forces the exit, and an interrupted cadence or file is not recorded as failed. See
 [Signal handling](docs/RUNTIME_SERVICES.md#signal-handling). The workaround above applies to the
 published v1.2.0. The kill script's process selection is addressed by
-[#473](https://github.com/zachtheyek/Aetherscan/issues/473). Still **open**: a signal during a plot stage,
-which can reach the forced exit ([#494](https://github.com/zachtheyek/Aetherscan/issues/494)), a
+[#473](https://github.com/zachtheyek/Aetherscan/issues/473), and a signal during a plot stage by
+[#494](https://github.com/zachtheyek/Aetherscan/issues/494). Still **open**: a
 training round interrupted during its plots, which is lost
 ([#503](https://github.com/zachtheyek/Aetherscan/issues/503)), and the temporary stamp files of
 [entry 37](#37-interrupted-inference-can-leave-large-temporary-stamp-files).

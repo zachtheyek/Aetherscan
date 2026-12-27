@@ -1004,6 +1004,49 @@ class TestComputeOrLoadShapValuesCacheGuard:
             ),
         )
 
+    @pytest.mark.parametrize("stopping", [True, False], ids=["shutdown", "real-failure"])
+    def test_logloss_failure_is_not_cached_when_the_run_is_stopping(
+        self, monkeypatch, caplog, stopping
+    ):
+        # #494: the manager's cleanup ends the SHAP pool under its thread when the run is told
+        # to stop, and the log-loss pass then raises. Falling back to zeros there would write a
+        # cache with a valid fingerprint that the resumed run takes as a hit.
+        import contextlib as _contextlib  # noqa: PLC0415
+        from concurrent.futures.process import BrokenProcessPool  # noqa: PLC0415
+
+        import aetherscan.train as train_module  # noqa: PLC0415
+
+        pipeline = self._pipeline(n_summary=8, n_interact=4)
+        artifacts = self._artifacts()
+        self._dump_rf_and_fingerprint(pipeline.config, artifacts)
+        self._stub_compute(monkeypatch, [])
+
+        @_contextlib.contextmanager
+        def _stopped_pool(rf_path, n_workers, background=None):
+            def _run_pass(name, features, y=None):
+                if name == "logloss":
+                    raise BrokenProcessPool("the pool was stopped")
+                shape = (len(features), features.shape[1])
+                return np.zeros(shape + shape[1:] if name == "interaction" else shape, np.float32)
+
+            yield _run_pass
+
+        monkeypatch.setattr(train_module, "shap_pool", _stopped_pool)
+        monkeypatch.setattr(train_module, "shutdown_requested", lambda: stopping)
+        shap_path = self._shap_path(pipeline.config)
+
+        if stopping:
+            with pytest.raises(BrokenProcessPool):
+                TrainingPipeline._compute_or_load_shap_values(pipeline, artifacts)
+            assert not os.path.exists(shap_path)
+            assert pipeline._rf_shap_cache == {}
+        else:
+            with caplog.at_level("WARNING", logger="aetherscan.train"):
+                result = TrainingPipeline._compute_or_load_shap_values(pipeline, artifacts)
+            assert "falling back to zeros" in caplog.text
+            assert not result["shap_values_logloss"].any()
+            assert os.path.exists(shap_path)
+
     def test_consistent_cache_returned_without_recompute(self, monkeypatch):
         pipeline = self._pipeline(n_summary=8, n_interact=4)
         artifacts = self._artifacts()

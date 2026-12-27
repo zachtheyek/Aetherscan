@@ -5,11 +5,14 @@ process-pool wrapper, whose output must be byte-identical to the single-threaded
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
 import joblib
 import numpy as np
 import pytest
 from sklearn.ensemble import RandomForestClassifier
 
+from aetherscan import shap_parallel
 from aetherscan.shap_parallel import parallel_shap, select_positive_class_shap, shap_pool
 
 
@@ -103,7 +106,14 @@ def test_shared_pool_all_passes_match_single_process(small_rf):
         "interaction": parallel_shap(rf_path, val_x, "interaction", 1),
         "logloss": parallel_shap(rf_path, val_x, "logloss", 1, background=background, y=val_y),
     }
-    with shap_pool(rf_path, 4, background=background) as run_pass:
+    with (
+        patch.object(
+            shap_parallel,
+            "plot_worker_pool",
+            wraps=shap_parallel.plot_worker_pool,
+        ) as worker_pool,
+        shap_pool(rf_path, 4, background=background) as run_pass,
+    ):
         pooled = {
             "summary": run_pass("summary", val_x),
             "interaction": run_pass("interaction", val_x),
@@ -112,6 +122,7 @@ def test_shared_pool_all_passes_match_single_process(small_rf):
         # A summary pass AFTER the log-loss pass ran: the workers' "raw" cache slot must
         # survive the log-loss explainer being built alongside it.
         summary_again = run_pass("summary", val_x)
+    worker_pool.assert_called_once()
     for kind, expected in serial.items():
         np.testing.assert_array_equal(pooled[kind], expected)
     np.testing.assert_array_equal(summary_again, serial["summary"])

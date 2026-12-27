@@ -20,15 +20,17 @@ import signal
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from multiprocessing import Pool, forkserver, resource_tracker
+from multiprocessing.connection import wait
 from multiprocessing.shared_memory import SharedMemory
 from types import CodeType, FrameType, FunctionType
 
 import psutil
 
-from aetherscan.config import get_config
+from aetherscan.config import ManagerConfig, get_config
 from aetherscan.logger import get_logger
 
 logger = logging.getLogger(__name__)
@@ -61,6 +63,141 @@ def plot_worker_context():
     with block_shutdown_retry_for_children():
         forkserver.ensure_running()
     return ctx
+
+
+@contextlib.contextmanager
+def plot_worker_pool(
+    max_workers: int, *, name: str, initializer: Callable | None = None, initargs: tuple = ()
+):
+    """Run plot jobs in a forkserver executor with bounded shutdown on failure."""
+    manager = get_manager()
+    config = manager.config if manager is not None else get_config()
+    settings = config.manager if config is not None else ManagerConfig()
+    executor = ProcessPoolExecutor(
+        max_workers=max_workers,
+        mp_context=plot_worker_context(),
+        initializer=init_shutdown_neutral_worker,
+        initargs=(initializer, *initargs),
+    )
+    # Stopping a pool needs the executor's own worker handles, which are private before
+    # Python 3.14 (see _ManagedPlotPool.stop). An interpreter without them must say so here,
+    # not leave workers behind at the first interrupted run.
+    private = ("_shutdown_lock", "_shutdown_thread", "_executor_manager_thread", "_call_queue")
+    if not (
+        isinstance(getattr(executor, "_processes", None), Mapping)
+        and all(hasattr(executor, attr) for attr in private)
+    ):
+        executor.shutdown(wait=False, cancel_futures=True)
+        raise RuntimeError(
+            f"Plot worker pools need ProcessPoolExecutor._processes and {', '.join(private)}, "
+            "which this Python does not have"
+        )
+
+    managed = _ManagedPlotPool(executor, name, settings.pool_terminate_timeout)
+    try:
+        if manager is not None:
+            manager._register_plot_pool(managed)
+        logger.info(f"Created plot pool '{name}' with {max_workers} worker(s)")
+        yield executor
+        managed.finish()
+    except BaseException:
+        try:
+            with block_shutdown_retry_for_children():
+                managed.stop()
+        except ShutdownRequested:
+            # A retry delivered on unmasking must not replace the original exception.
+            pass
+        except Exception as error:
+            logger.warning(f"Error stopping plot pool '{name}': {error}")
+        raise
+    finally:
+        # A stop that was cut short (a shutdown request can land in the middle of it) stays
+        # registered, so that the manager's cleanup finishes it.
+        if manager is not None and managed.closed:
+            manager._unregister_plot_pool(managed)
+
+
+class _ManagedPlotPool:
+    def __init__(self, executor: ProcessPoolExecutor, name: str, timeout: float):
+        self.executor = executor
+        self.name = name
+        self.timeout = timeout
+        self._lock = threading.Lock()
+        self._closed = False
+        self._stopping: tuple | None = None
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def finish(self):
+        """Wait for the submitted work. Public executor API only: this is every normal run."""
+        with self._lock:
+            if self._closed:
+                return
+        try:
+            # Not under the lock: a stop from another thread must be able to cut the wait short.
+            self.executor.shutdown(wait=True)
+        except AttributeError:
+            # The executor's shutdown reads its own attributes twice, and a stop from another
+            # thread clears them in between (it is not written to be called from two threads).
+            # That stop has the pool now; without one, the error is somebody else's.
+            with self._lock:
+                if self._stopping is None:
+                    raise
+            return
+        with self._lock:
+            self._closed = True
+
+    def stop(self):
+        """Cancel queued work and end the workers within the configured time.
+
+        Can be called again after an interruption: the worker handles are taken once and kept
+        until every step has run, because the executor forgets them at its own shutdown.
+        """
+        with self._lock:
+            if self._closed:
+                return
+            executor = self.executor
+            if self._stopping is None:
+                with executor._shutdown_lock:
+                    # Private handles, taken before shutdown clears the mapping (None once a
+                    # finish has completed: nothing is left to stop then). The public Python
+                    # 3.14 stop methods clear it too, so they cannot escalate a prior stop.
+                    workers = tuple((executor._processes or {}).values())
+                    thread = executor._executor_manager_thread
+                    executor._shutdown_thread = True  # No new workers after the snapshot.
+                    call_queue = executor._call_queue
+                    if call_queue is not None:
+                        # Older executors can otherwise join a feeder with no remaining readers.
+                        call_queue.cancel_join_thread()
+                self._stopping = (workers, thread)
+                logger.info(f"Terminating plot pool '{self.name}'")
+            workers, thread = self._stopping
+            executor.shutdown(wait=False, cancel_futures=True)
+
+            for worker in workers:
+                # A worker that has exited is skipped: its PID may already belong to
+                # another process.
+                if worker.is_alive():
+                    worker.terminate()
+            deadline = time.monotonic() + self.timeout
+            survivors = [
+                worker
+                for worker in workers
+                if not wait([worker.sentinel], max(0, deadline - time.monotonic()))
+            ]
+            for worker in survivors:
+                worker.kill()
+            deadline = time.monotonic() + 1.0
+            for worker in survivors:
+                worker.join(max(0, deadline - time.monotonic()))
+            if thread is not None:
+                # Best effort. On Python 3.10 to 3.12 this returns at once when an exception
+                # from a signal handler interrupted an earlier join of the same thread (the
+                # thread object is then marked as finished); the workers are gone either way.
+                thread.join(max(0, deadline - time.monotonic()))
+            self._closed = True
 
 
 _CONDITION_WAIT = threading.Condition.wait.__code__
@@ -568,6 +705,7 @@ class ResourceManager:
         # NOTE: should these be strong or weak references? import weakref ...
         # Track resources
         self._pools: list[ManagedPool] = []
+        self._plot_pools: set[_ManagedPlotPool] = set()
         self._processes: list[ManagedProcess] = []
         self._shared_memories: list[ManagedSharedMemory] = []
 
@@ -778,7 +916,7 @@ class ResourceManager:
     def _signal_cleanup_budget(self) -> float:
         if (override := self.config.manager.signal_cleanup_timeout) is not None:
             return override
-        n_managed = len(self._pools) + len(self._processes)
+        n_managed = len(self._pools) + len(self._plot_pools) + len(self._processes)
         return (
             2 * n_managed * self.config.manager.pool_terminate_timeout
             + self.config.db.stop_drain_timeout
@@ -886,6 +1024,15 @@ class ResourceManager:
         for managed in list(self._pools):
             if not managed.closed:
                 self._close_managed_pool(managed)
+        for managed_plot in tuple(self._plot_pools):
+            try:
+                managed_plot.stop()
+                # Its owner may be gone already (a stop of its own that was cut short).
+                self._unregister_plot_pool(managed_plot)
+            except Exception as e:
+                # The rest of the cleanup (shared memory, monitor, database) must still run.
+                with contextlib.suppress(Exception):
+                    logger.error(f"Error stopping plot pool '{managed_plot.name}': {e}")
 
         # Imported here, not at the top: the test of this step's place in the order (after
         # the pools, before shared memory) replaces the function on its module.
@@ -982,6 +1129,20 @@ class ResourceManager:
         if not pss_available:
             return None
         return get_process_tree_stats(process)["ram_gb"]
+
+    def _register_plot_pool(self, managed: _ManagedPlotPool):
+        with self._cleanup_lock:
+            if self._cleanup_executed:
+                raise RuntimeError(f"Cannot open plot pool '{managed.name}' during cleanup")
+            self._plot_pools.add(managed)
+            self.stats.pools_active += 1
+
+    def _unregister_plot_pool(self, managed: _ManagedPlotPool):
+        with self._cleanup_lock:
+            if managed in self._plot_pools:
+                self._plot_pools.remove(managed)
+                self.stats.pools_active -= 1
+                self.stats.pools_closed += 1
 
     def create_pool(
         self,
@@ -1132,6 +1293,12 @@ def pipeline_shutdown():
     finally:
         if (manager := ResourceManager._instance) is not None:
             manager._finish_run(failure)
+
+
+def shutdown_requested() -> bool:
+    """Whether a signal has asked the run to stop (False before initialization)."""
+    manager = ResourceManager._instance
+    return manager is not None and manager._signal_exit_status is not None
 
 
 def raise_if_shutdown_requested(error: BaseException | None = None) -> None:

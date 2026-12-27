@@ -24,15 +24,14 @@ import functools
 import json
 import logging
 import os
-from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
 from matplotlib.figure import Figure
 
 from aetherscan.manager.manager import (
     block_shutdown_retry_for_children,
-    init_shutdown_neutral_worker,
-    plot_worker_context,
+    plot_worker_pool,
+    raise_if_shutdown_requested,
 )
 from aetherscan.normalization import normalize_for_inference
 from aetherscan.owned_tmp import owned_tmp_path
@@ -333,17 +332,18 @@ def render_candidate_figures(
         # forkserver with an EMPTY preload: the fork server is spawned clean and does NOT
         # re-import the parent's __main__ (aetherscan.main -> TF -> CUDA) — a bare fork of
         # the CUDA-initialized 5-GPU parent at finalize time is exactly what this avoids.
-        ctx = plot_worker_context()
-        with ProcessPoolExecutor(
-            max_workers=n_workers,
-            mp_context=ctx,
-            initializer=init_shutdown_neutral_worker,
-            initargs=(_pin_worker_threads,),
+        with plot_worker_pool(
+            n_workers,
+            name="candidate-figures",
+            initializer=_pin_worker_threads,
         ) as pool:
             with block_shutdown_retry_for_children():
                 results = pool.map(_render_task, tasks)
             return list(results)
     except Exception as e:
+        # Not when the run is stopping: a stop that a signal cut short can leave an ordinary
+        # exception to arrive here first.
+        raise_if_shutdown_requested(e)
         logger.error(
             f"Candidate-figure pool failed ({e}); rendering the remaining figures in-process"
         )
