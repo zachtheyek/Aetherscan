@@ -87,8 +87,11 @@ class _StreamState:
     """One thread's unfinished stderr line and its place in the classifier's state machine."""
 
     def __init__(self):
-        # Taken by the owning thread for each write, and by shutdown when it drains the line.
-        self.lock = threading.Lock()
+        # Held only while the line state is read or changed: string processing, with no
+        # I/O and no logging call. Taken by the owning thread, and by shutdown when it
+        # drains the line. Re-entrant because shutdown can run on the owning thread itself,
+        # from a signal handler that interrupted it.
+        self.lock = threading.RLock()
         self.closed = False
         self.fragments: list[bytes] = []
         self.pending_size = 0
@@ -113,8 +116,9 @@ class StreamToLogger:
         # concurrent writers on other threads are unaffected.
         self._local = threading.local()
         # Every thread's line state, so that shutdown can log the unfinished line of each.
-        # Threads share no lock on the write path: a worker process forked while another
-        # thread held one could never write to the stream it inherits.
+        # Each thread writes under a lock of its own and no lock is shared: a worker process
+        # forked while another thread held a shared one could never write to the stream it
+        # inherits.
         self._states: list[_StreamState] = []
         self._closed = False
 
@@ -133,7 +137,7 @@ class StreamToLogger:
                 with state.lock:
                     records = None if state.closed else list(self._write_stderr(state, buf))
                 if records is None:
-                    # Shutdown has drained this stream. The redirect is over.
+                    # Shutdown has drained this thread's line. The redirect is over.
                     if sys.__stderr__ is not None:
                         sys.__stderr__.write(buf)
                     return
@@ -250,24 +254,22 @@ class StreamToLogger:
             return
         self._local.writing = True
         try:
-            state = getattr(self._local, "state", None)
-            if state is not None:
-                if state.closed:
+            if self.classify:
+                state = self._thread_state()
+                with state.lock:
+                    closed = state.closed
+                    record = None
+                    if not closed and state.fragments:
+                        record = self._take_stderr_line(state)
+                if closed:
                     if sys.__stderr__ is not None:
                         sys.__stderr__.flush()
                     return
-                self._flush_stderr_state(state)
+                if record is not None:
+                    self.logger.log(*record)
             self._flush_handlers()
         finally:
             self._local.writing = False
-
-    def _flush_stderr_state(self, state: _StreamState, *, close: bool = False):
-        with state.lock:
-            state.closed = state.closed or close
-            record = self._take_stderr_line(state) if state.fragments else None
-        # Logged outside the lock: a handler may take as long as it likes.
-        if record is not None:
-            self.logger.log(*record)
 
     def _flush_handlers(self):
         for handler in self.logger.handlers:
@@ -276,15 +278,24 @@ class StreamToLogger:
     def _drain_stderr(self):
         """
         Log every thread's unfinished line and end the redirect, before the logging queue is
-        closed. Waits for no other thread: text written through this stream from here on
-        goes to the original stderr.
+        closed. Text written through this stream afterwards goes to the original stderr.
+
+        A write or flush that another thread is in the middle of is not waited for: holding
+        a line state's lock across logging calls, or waiting here for a writer, is how a
+        shutdown ends up waiting on a thread that is waiting on it. The price: the lines
+        such a write is still logging reach the log only if they get there before the
+        listener stops, and its unfinished line may be logged ahead of them.
         """
         writing = getattr(self._local, "writing", False)
         self._local.writing = True
         try:
             self._closed = True
             for state in list(self._states):
-                self._flush_stderr_state(state, close=True)
+                with state.lock:
+                    state.closed = True
+                    record = self._take_stderr_line(state) if state.fragments else None
+                if record is not None:
+                    self.logger.log(*record)
             self._flush_handlers()
         finally:
             self._local.writing = writing

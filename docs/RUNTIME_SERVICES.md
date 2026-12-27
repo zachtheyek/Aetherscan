@@ -56,10 +56,14 @@ Blank lines are skipped and end an incomplete plain traceback. Newlines and carr
 end stderr lines, and pieces of a line emitted at the 8 KiB limit keep the line's level. Split
 writes are buffered per thread. An ordinary flush logs the calling thread's unfinished line.
 Shutdown logs the unfinished line of every thread that wrote, including threads that have
-exited, and waits for none of them. From then on the redirect is over: text written through a
-reference to the old stream goes to the original stderr. Threads share no lock when they
-write, so a worker process forked in the middle of another thread's write can still use the
-stream it inherits.
+exited. From then on the redirect is over: text written through a reference to the old stream
+goes to the original stderr. Shutdown does not wait for a write or flush that another thread
+is in the middle of at that moment: the lines it is still logging can miss the log (as any
+record logged while the listener stops can), and its unfinished line can be logged ahead of
+them. Each thread writes under a lock of its own, held only while the line state changes and
+never across a logging call, and no lock is shared, so a worker process forked in the middle
+of another thread's write can still use the stream it inherits. The lock is re-entrant, so
+cleanup that runs on a thread in the middle of its own write does not wait for itself.
 
 Native writes to file descriptor 2, including TensorFlow startup output written there,
 bypass Python stream redirection. Child processes keep their existing stderr handling,

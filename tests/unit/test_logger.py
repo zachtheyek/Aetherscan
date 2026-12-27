@@ -440,67 +440,35 @@ class TestStreamToLogger:
             thread.join()
         assert [r.getMessage() for r in handler.records] == ["caller tail", "worker tail"]
 
-    def test_stderr_drain_and_concurrent_writer_preserve_text(self, capture_logger, monkeypatch):
+    def test_stderr_drain_logs_every_tail_and_ends_the_redirect(self, capture_logger, monkeypatch):
         log, handler = capture_logger
         stream = StreamToLogger(log, logging.ERROR, classify=True)
         original_stderr = io.StringIO()
         monkeypatch.setattr(sys, "__stderr__", original_stderr)
-        emitting = threading.Event()
-        release = threading.Event()
-        reached_writer = threading.Event()
 
-        class BlockingHandler(logging.Handler):
-            def emit(self, record):
-                if record.getMessage() == "complete notice":
-                    emitting.set()
-                    release.wait(5)
+        stream.write("complete notice\nValueError: this thread's tail")
+        other = threading.Thread(target=stream.write, args=("another thread's tail",))
+        other.start()
+        other.join(10)
+        stream._drain_stderr()
+        stream._drain_stderr()  # nothing is left to log a second time
 
-        blocker = BlockingHandler()
-        log.addHandler(blocker)
-        stream.write("before shutdown\n")  # this thread's state is the first registered
-        writer = threading.Thread(
-            target=stream.write, args=("complete notice\nValueError: pending",), daemon=True
-        )
-        writer.start()
-        assert emitting.wait(3)
-        writer_state = stream._states[1]
-        flush_state = stream._flush_stderr_state
-
-        def observe_drain(state, **kwargs):
-            if state is writer_state:
-                reached_writer.set()
-            return flush_state(state, **kwargs)
-
-        monkeypatch.setattr(stream, "_flush_stderr_state", observe_drain)
-        drain = threading.Thread(target=stream._drain_stderr, daemon=True)
-        first_write = threading.Thread(target=stream.write, args=("a new thread\n",))
-        try:
-            drain.start()
-            # The drain has dealt with this thread's state and is logging the writer's
-            # unfinished line, behind the handler the writer is still inside.
-            assert reached_writer.wait(3)
-            stream.write("this thread, after its state was drained\n")
-            stream.flush()
-            first_write.start()
-            first_write.join(3)
-        finally:
-            release.set()
-            writer.join(3)
-            drain.join(3)
-            log.removeHandler(blocker)
-
-        assert not writer.is_alive() and not drain.is_alive() and not first_write.is_alive()
         assert [(r.levelno, r.getMessage()) for r in handler.records] == [
-            (logging.WARNING, "before shutdown"),
             (logging.WARNING, "complete notice"),
-            (logging.ERROR, "ValueError: pending"),
+            (logging.ERROR, "ValueError: this thread's tail"),
+            (logging.WARNING, "another thread's tail"),
         ]
-        # After the drain the redirect is over: the text goes to the original stderr.
-        assert original_stderr.getvalue() == (
-            "this thread, after its state was drained\na new thread\n"
-        )
+        assert all(state.closed and not state.fragments for state in stream._states)
+        # From here on the text goes to the original stderr: for a thread that wrote
+        # before, and for one whose first write comes now.
+        stream.write("after shutdown\n")
+        first_write = threading.Thread(target=stream.write, args=("a new thread\n",))
+        first_write.start()
+        first_write.join(10)
+        assert original_stderr.getvalue() == "after shutdown\na new thread\n"
+        assert len(handler.records) == 3
 
-    def test_stderr_drain_does_not_wait_for_a_writer_stuck_in_logging(self, capture_logger):
+    def test_stderr_drain_does_not_wait_for_a_write_in_progress(self, capture_logger):
         log, handler = capture_logger
         stream = StreamToLogger(log, logging.ERROR, classify=True)
         stuck = threading.Event()
@@ -509,30 +477,73 @@ class TestStreamToLogger:
         def block_one_record(record):
             if record.getMessage() == "stuck notice":
                 stuck.set()
-                release.wait(10)
+                release.wait(60)
             return True
 
         log.addFilter(block_one_record)
-        other = threading.Thread(target=stream.write, args=("ValueError: another thread's tail",))
-        other.start()
-        other.join(3)
-        writer = threading.Thread(target=stream.write, args=("stuck notice\n",), daemon=True)
+        writer = threading.Thread(
+            target=stream.write, args=("stuck notice\nValueError: its tail",), daemon=True
+        )
         writer.start()
         try:
-            assert stuck.wait(3)
-            started = time.monotonic()
+            assert stuck.wait(10)
             stream._drain_stderr()
-            elapsed = time.monotonic() - started
+            # Returned while the writer is still inside its logging call, with its tail.
             assert writer.is_alive(), "the writer was meant to be stuck while the drain ran"
+            assert [(r.levelno, r.getMessage()) for r in handler.records] == [
+                (logging.ERROR, "ValueError: its tail")
+            ]
         finally:
             release.set()
-            writer.join(3)
+            writer.join(10)
             log.removeFilter(block_one_record)
 
-        assert elapsed < 2
-        assert (logging.ERROR, "ValueError: another thread's tail") in [
-            (record.levelno, record.getMessage()) for record in handler.records
+        assert not writer.is_alive()
+        assert sorted(r.getMessage() for r in handler.records) == [
+            "ValueError: its tail",
+            "stuck notice",
         ]
+
+    def test_stderr_drain_inside_the_threads_own_write_does_not_deadlock(
+        self, capture_logger, monkeypatch
+    ):
+        # A signal handler that runs cleanup interrupts the main thread wherever it is,
+        # including while it holds its own line state's lock.
+        log, handler = capture_logger
+        stream = StreamToLogger(log, logging.ERROR, classify=True)
+        original_stderr = io.StringIO()
+        monkeypatch.setattr(sys, "__stderr__", original_stderr)
+        level_of = stream._stderr_level
+        cleanups = []
+
+        def cleanup_while_classifying(state, line):
+            if line == "interrupted here" and not cleanups:
+                # The interrupted frame holds the lock: this is the case under test.
+                lock = state.lock
+                cleanups.append(lock._is_owned() if hasattr(lock, "_is_owned") else lock.locked())
+                stream._drain_stderr()
+            return level_of(state, line)
+
+        monkeypatch.setattr(stream, "_stderr_level", cleanup_while_classifying)
+
+        def write():
+            stream.write("unfinished")
+            stream.write(" line\ninterrupted here\n")
+            stream.write("after shutdown\n")
+
+        writer = threading.Thread(target=write, daemon=True)
+        writer.start()
+        writer.join(10)
+
+        assert not writer.is_alive(), "the drain waited for a lock its own thread holds"
+        assert cleanups == [True]
+        assert [record.getMessage() for record in handler.records] == [
+            "unfinished line",
+            "interrupted here",
+        ]
+        assert original_stderr.getvalue() == "after shutdown\n"
+        [state] = stream._states
+        assert state.closed and not state.fragments
 
     def test_stderr_write_needs_no_lock_that_another_thread_holds(self, capture_logger):
         # A worker process forked while another thread is inside a write inherits that
@@ -541,21 +552,32 @@ class TestStreamToLogger:
         stream = StreamToLogger(log, logging.ERROR, classify=True)
         other = threading.Thread(target=stream.write, args=("another thread's notice\n",))
         other.start()
-        other.join(3)
+        other.join(10)
         [other_state] = stream._states
+        wrote_once = threading.Event()
+        write_again = threading.Event()
 
+        def write_twice():
+            stream.write("first write of a second thread\n")
+            wrote_once.set()
+            write_again.wait(30)
+            stream.write("its second write\n")
+
+        second = threading.Thread(target=write_twice, daemon=True)
+        third = threading.Thread(target=stream.write, args=("a third thread\n",), daemon=True)
+        second.start()
+        assert wrote_once.wait(10)
         with other_state.lock:
-            stream.write("written by a thread with no state yet\n")
-            stream.write("written by a thread with a state\n")
-            first_write = threading.Thread(target=stream.write, args=("a third thread\n",))
-            first_write.start()
-            first_write.join(3)
-            assert not first_write.is_alive()
+            write_again.set()
+            second.join(10)
+            third.start()
+            third.join(10)
+            assert not second.is_alive() and not third.is_alive()
 
         assert [record.getMessage() for record in handler.records] == [
             "another thread's notice",
-            "written by a thread with no state yet",
-            "written by a thread with a state",
+            "first write of a second thread",
+            "its second write",
             "a third thread",
         ]
         # Nor does the stream own a lock that all threads would share.
@@ -564,6 +586,30 @@ class TestStreamToLogger:
             for name, value in vars(stream).items()
             if hasattr(value, "acquire") and hasattr(value, "release")
         ] == []
+
+    def test_stderr_flush_after_drain_goes_to_the_original_stream(
+        self, capture_logger, monkeypatch
+    ):
+        log, handler = capture_logger
+        stream = StreamToLogger(log, logging.ERROR, classify=True)
+        flushes = []
+        original_stderr = io.StringIO()
+        monkeypatch.setattr(original_stderr, "flush", lambda: flushes.append("original"))
+        monkeypatch.setattr(sys, "__stderr__", original_stderr)
+        monkeypatch.setattr(stream, "_flush_handlers", lambda: flushes.append("handlers"))
+
+        stream.flush()
+        assert flushes == ["handlers"]
+        stream._drain_stderr()
+        assert flushes == ["handlers", "handlers"]
+        # A thread whose first use of the stream is a flush after shutdown follows the
+        # stream's state, like a thread that has used it before.
+        fresh = threading.Thread(target=stream.flush)
+        fresh.start()
+        fresh.join(10)
+        stream.flush()
+        assert flushes == ["handlers", "handlers", "original", "original"]
+        assert handler.records == []
 
     def test_isatty_is_false(self, capture_logger):
         # The exact probe that killed the hf_upload stage: huggingface_hub's tqdm progress
@@ -714,7 +760,7 @@ class TestTeardownRecursionFix:
         def write_notice():
             stream.write("unfinished worker notice")
             ready.set()
-            release.wait(5)
+            release.wait(30)
 
         live = threading.Thread(target=write_notice)
         ended = threading.Thread(
@@ -724,14 +770,14 @@ class TestTeardownRecursionFix:
         live.start()
         ended.start()
         try:
-            assert ready.wait(3)
-            ended.join(3)
+            assert ready.wait(10)
+            ended.join(10)
             assert not ended.is_alive() and live.is_alive()
             shutdown_logger()
         finally:
             release.set()
-            live.join(3)
-            ended.join(3)
+            live.join(10)
+            ended.join(10)
 
         with open(instance.log_path) as log_file:
             contents = log_file.read()
