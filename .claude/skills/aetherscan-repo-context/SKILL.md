@@ -121,6 +121,7 @@ src/aetherscan/
 ├── candidate_triage.py  # Report-time frequency exclusion + OOD review ordering (TF-free; stdlib-only at import)
 ├── normalization.py        # Shared model input transforms and display inversion
 ├── preprocessing.py     # Loading / downsampling / log-normalization + energy detection
+├── backgrounds.py       # Compile raw background shards and split by session
 ├── pfb.py               # PFB static passband equalization (bandpass flattening)
 ├── data_generation.py   # Synthetic signal injection — batched memmap workers + background producer
 ├── signal_model.py      # Physical narrowband model and native-resolution renderer
@@ -142,7 +143,7 @@ src/aetherscan/
 ├── monitor/monitor.py   # Background resource monitoring (CPU, RAM, GPU)
 └── manager/manager.py   # Resource lifecycle management (pools, shared memory)
 utils/                   # benchmark_report.py, candidate_rfi_report.py,
-                         # fetch_run_outputs.sh, find_optimal_configs.py,
+                         # compile_backgrounds.py, fetch_run_outputs.sh, find_optimal_configs.py,
                          # get_system_info.sh, hf_tag_release.py, kill_pipeline.sh,
                          # perband_report.py, print_cli_help.py,
                          # probe_candidate_location.py, run_container.sh,
