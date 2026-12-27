@@ -14,8 +14,9 @@ start time lets a sweep tell whether a PID has been reused.
 
 A writer removes its own temporary when the write raises. Run cleanup removes registered
 temporaries after the pools stop. A sweep reclaims what a hard kill left behind: immediately
-when the owner is known to be gone, and after 24 hours when the owner cannot be judged from
-here (another host or PID namespace, or a name from before this scheme). A local owner whose
+when the owner is known to be gone and the file belongs to this user, and after 24 hours when
+the owner cannot be judged from here (another host or PID namespace, another user's file, or a
+name from before this scheme). A local owner whose
 process exists but cannot be inspected counts as alive: its file is kept whatever its age, and
 a later sweep reclaims it once that process is gone. The sweep matches only the file name
 formats written by this cache code.
