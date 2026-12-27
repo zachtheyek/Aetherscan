@@ -219,7 +219,9 @@ def select_bandpass_flattener(
     are a run's either way. The response is computed in every probe that takes this path,
     cache or not: at GBT scale a large FFT with a transient of tens of GB (once per process
     and geometry; `gen_coarse_channel_response` keeps its last results). Fewer than two
-    complete coarse channels fall back to the spline, as in a run.
+    complete coarse channels fall back to the spline, as in a run. A geometry for which the
+    response cannot be computed (an odd coarse-channel width, fewer than one tap) raises, as
+    in a run; it no longer falls back to the spline.
     """
     import numpy as np  # noqa: PLC0415
 
@@ -241,7 +243,8 @@ def select_bandpass_flattener(
         # Read-only and shared, as the generator returns it.
         expected = gen_coarse_channel_response(width, n_coarse_channels, taps)
         try:
-            usable = np.array_equal(np.load(response_path), expected)
+            cached = np.load(response_path, mmap_mode="r", allow_pickle=False)
+            usable = np.array_equal(cached, expected)
             reason = "" if usable else "it differs from the configured response"
         except Exception as exc:
             usable, reason = False, str(exc)

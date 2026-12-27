@@ -419,12 +419,21 @@ def test_pfb_flattener_gives_what_the_runs_flattener_gives(synthetic_cadence, ca
     )
     if cache == "present":
         ensure_pfb_response(cache_dir, *geometry)
+    untouched = {path: path.read_bytes() for path in cache_dir.glob("*.npy")}
     flatten, method, note = location_probe.select_bandpass_flattener(config, axis)
     assert method == "pfb"
     assert bool(note) == (cache == "missing")
-    assert not cache_dir.exists() or cache == "present"
+    assert cache_dir.exists() == (cache == "present")
+    # Read-only: a usable cache is left exactly as it was found.
+    assert {path: path.read_bytes() for path in cache_dir.glob("*.npy")} == untouched
 
-    run_path, _ = ensure_pfb_response(cache_dir, *geometry)  # what a run does at its start
+    # The file a run reads, in its own directory so the next step cannot disturb it.
+    run_path, _ = ensure_pfb_response(Path(config.data_path) / "cache" / "pfb_run", *geometry)
+    if cache == "present":
+        # Once the cache has been checked the flattener must not depend on the file; a version
+        # that still hands the path to _pfb_flatten_bandpass reads these ones and fails below.
+        for path in untouched:
+            np.save(path, np.ones(axis.coarse_channel_width))
     rng = np.random.default_rng(476)
     for dtype in (np.float32, np.float64):
         channel = rng.normal(1000.0, 30.0, size=(16, axis.coarse_channel_width)).astype(dtype)
