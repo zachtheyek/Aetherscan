@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import select
 import shutil
@@ -19,7 +20,8 @@ if BASH is None:
     pytest.skip("kill_pipeline.sh requires Bash 4 or newer", allow_module_level=True)
 if subprocess.run([BASH, "-c", "((BASH_VERSINFO[0] >= 4))"], check=False).returncode:
     pytest.skip(
-        "kill_pipeline.sh uses mapfile and requires Bash 4 or newer", allow_module_level=True
+        "kill_pipeline.sh uses associative arrays and requires Bash 4 or newer",
+        allow_module_level=True,
     )
 if shutil.which("pgrep") is None:
     pytest.skip("kill_pipeline.sh requires pgrep", allow_module_level=True)
@@ -44,13 +46,22 @@ if (
 FIXTURE_MAIN = """\
 import os
 import signal
+import subprocess
 import sys
+import time
 from pathlib import Path
 
-child = os.fork()
-if child == 0:
-    while True:
-        signal.pause()
+if "--producer-dir" in sys.argv:
+    producer = subprocess.Popen([
+        sys.executable, "-c", "import signal; spawn_main = signal.pause; spawn_main()",
+        "--multiprocessing-fork",
+    ])
+    child = producer.pid
+else:
+    child = os.fork()
+    if child == 0:
+        while True:
+            signal.pause()
 
 pidfile = None
 if "--producer-dir" in sys.argv:
@@ -61,6 +72,13 @@ if "--producer-dir" in sys.argv:
 def stop(signum, frame):
     os.kill(child, signal.SIGTERM)
     os.waitpid(child, 0)
+    if "--late-child" in sys.argv:
+        late = os.fork()
+        if late == 0:
+            while True:
+                signal.pause()
+        Path(sys.argv[sys.argv.index("--late-child") + 1]).write_text(str(late))
+        time.sleep(2.25)
     if pidfile:
         pidfile.unlink()
     sys.exit(143)
@@ -84,13 +102,33 @@ def processes(tmp_path):
     root = tmp_path / "round_data"
     started = []
 
-    def start(command):
-        # Keep a shell parent for the main, which classifies Python-parented
-        # processes as workers. A separate session lets teardown reach both PIDs.
+    # Limit real pgrep to the fixtures' process groups, even for automatic selection
+    # if another run starts under this UID while the tests are executing. (Process groups,
+    # not sessions: both the procps and the BSD pgrep can filter on those.)
+    pgrep = shutil.which("pgrep")
+    fixture_bin = tmp_path / "bin"
+    fixture_bin.mkdir()
+    scoped_pgrep = fixture_bin / "pgrep"
+    scoped_pgrep.write_text('#!/bin/sh\nexec "$FIXTURE_PGREP" -g "$FIXTURE_GROUPS" "$@"\n')
+    scoped_pgrep.chmod(0o755)
+
+    def start(command, *, python_parent=False):
+        env = {**os.environ, "PYTHONPATH": str(tmp_path)}
+        command = [sys.executable, *command]
+        if python_parent:
+            launcher = [
+                sys.executable,
+                "-c",
+                "import json, os, subprocess, sys; "
+                "sys.exit(subprocess.call(json.loads(os.environ['FIXTURE_COMMAND'])))",
+            ]
+            env["FIXTURE_COMMAND"] = json.dumps(command)
+        else:
+            launcher = [BASH, "-c", '"$@" & wait "$!"', "fixture", *command]
         proc = subprocess.Popen(
-            [BASH, "-c", '"$@" & wait "$!"', "fixture", sys.executable, *command],
+            launcher,
             cwd=tmp_path,
-            env={**os.environ, "PYTHONPATH": str(tmp_path)},
+            env=env,
             stdout=subprocess.PIPE,
             text=True,
             start_new_session=True,
@@ -103,7 +141,15 @@ def processes(tmp_path):
         record[1] = pids
         return proc, pids
 
-    def tree(save_tag, *, full_tag=None, load_tag=None, ignore_term=False):
+    def tree(
+        save_tag,
+        *,
+        full_tag=None,
+        load_tag=None,
+        ignore_term=False,
+        python_parent=False,
+        late_child=None,
+    ):
         command = ["-m", "aetherscan.main", "inference", "--save-tag", save_tag]
         if load_tag:
             command.extend(["--load-tag", load_tag])
@@ -111,13 +157,16 @@ def processes(tmp_path):
             command.extend(["--producer-dir", str(root / full_tag)])
         if ignore_term:
             command.append("--ignore-term")
-        return start(command)
+        if late_child:
+            command.extend(["--late-child", str(late_child)])
+        return start(command, python_parent=python_parent)
 
     def orphan(full_tag):
         _, (pid,) = start(
             [
                 "-c",
-                "import os, signal; print(os.getpid(), flush=True); signal.pause()",
+                "import os, signal; spawn_main = signal.pause; print(os.getpid(), flush=True); spawn_main()",
+                "--multiprocessing-fork",
             ]
         )
         pidfile = root / full_tag / "producer.pid"
@@ -125,29 +174,41 @@ def processes(tmp_path):
         pidfile.write_text(str(pid))
         return pid
 
+    def run(*args):
+        return subprocess.run(
+            [BASH, str(SCRIPT), "--round-data-root", str(root), "--timeout", "3", *args],
+            env={
+                **os.environ,
+                "PATH": f"{fixture_bin}{os.pathsep}{os.environ['PATH']}",
+                "FIXTURE_PGREP": pgrep,
+                "FIXTURE_GROUPS": ",".join(str(proc.pid) for proc, _ in started) or "0",
+            },
+            start_new_session=True,
+            capture_output=True,
+            text=True,
+            timeout=12,
+            check=False,
+        )
+
     try:
-        yield root, tree, orphan
+        yield root, tree, orphan, run, start
     finally:
-        # Every process by PID, then the group: a group whose members have all exited
-        # answers with an error on some systems, and one failure must not spare the rest.
         for proc, pids in started:
-            for pid in pids:
-                with contextlib.suppress(ProcessLookupError, PermissionError):
-                    os.kill(pid, signal.SIGKILL)
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(proc.pid, signal.SIGKILL)
+            for pid in pids:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    if os.getsid(pid) == proc.pid:
+                        os.kill(pid, signal.SIGKILL)
             proc.wait(timeout=10)
             proc.stdout.close()
 
 
-def stop(root, *args):
-    return subprocess.run(
-        [BASH, str(SCRIPT), "--round-data-root", str(root), "--timeout", "3", *args],
-        capture_output=True,
-        text=True,
-        timeout=12,
-        check=False,
-    )
+def _exited_pid():
+    """A PID that was valid a moment ago and belongs to nobody now."""
+    child = subprocess.Popen([sys.executable, "-c", "pass"])
+    child.wait(timeout=10)
+    return child.pid
 
 
 def alive(pid):
@@ -164,16 +225,16 @@ def assert_status(result, expected):
 
 @pytest.mark.parametrize("selector", ["--pid", "--tag", "--dry-run"])
 def test_select_one_live_run(processes, selector):
-    root, tree, _ = processes
+    _, tree, _, run, _ = processes
     _, a = tree("test", full_tag=FULL_A)
     _, b = tree("inf")
     if selector == "--dry-run":
-        result = stop(root, "--pid", str(a[0]), "--dry-run")
+        result = run("--pid", str(a[0]), "--dry-run")
         assert_status(result, 0)
         assert "No signals sent" in result.stdout
         assert all(map(alive, a))
     else:
-        result = stop(root, selector, str(a[0]) if selector == "--pid" else FULL_A)
+        result = run(selector, str(a[0]) if selector == "--pid" else FULL_A)
         assert_status(result, 0)
         assert result.stdout.rstrip().endswith("stopped gracefully.")
         assert not any(map(alive, a))
@@ -181,10 +242,10 @@ def test_select_one_live_run(processes, selector):
 
 
 def test_ambiguous_main_processes(processes):
-    root, tree, _ = processes
+    _, tree, _, run, _ = processes
     _, a = tree("test", load_tag=FULL_A)
     _, b = tree("inf")
-    result = stop(root)
+    result = run()
     assert_status(result, 3)
     for pids, tag in ((a, "test"), (b, "inf")):
         assert f"PID {pids[0]} | started" in result.stderr
@@ -203,21 +264,21 @@ def test_ambiguous_main_processes(processes):
     ],
 )
 def test_invalid_main_pid(processes, kind, error):
-    root, tree, _ = processes
+    _, tree, _, run, _ = processes
     shell, a = tree("test")
     _, b = tree("inf")
-    pid = {"stale": 2147483647, "worker": a[1], "shell": shell.pid}[kind]
-    result = stop(root, "--pid", str(pid))
+    pid = {"stale": _exited_pid(), "worker": a[1], "shell": shell.pid}[kind]
+    result = run("--pid", str(pid))
     assert_status(result, 3)
     assert error in result.stderr
     assert all(map(alive, (*a, *b)))
 
 
 def test_escalation(processes):
-    root, tree, _ = processes
+    _, tree, _, run, _ = processes
     _, a = tree("test", full_tag=FULL_A, ignore_term=True)
     _, b = tree("inf")
-    result = stop(root, "--tag", FULL_A, "--timeout", "1")
+    result = run("--tag", FULL_A, "--timeout", "1")
     assert_status(result, 0)
     assert result.stdout.rstrip().endswith("killed after the grace period.")
     assert not any(map(alive, a))
@@ -225,10 +286,10 @@ def test_escalation(processes):
 
 
 def test_tag_selects_orphan(processes):
-    root, tree, orphan = processes
+    root, tree, orphan, run, _ = processes
     pid = orphan(FULL_A)
     _, b = tree("inf", full_tag=FULL_B)
-    result = stop(root, "--tag", FULL_A)
+    result = run("--tag", FULL_A)
     assert_status(result, 0)
     assert result.stdout.rstrip().endswith("Orphaned producer stopped gracefully.")
     assert not alive(pid)
@@ -239,39 +300,32 @@ def test_tag_selects_orphan(processes):
 
 @pytest.mark.parametrize("stale", [False, True])
 def test_tag_without_live_producer(processes, stale):
-    root, tree, _ = processes
+    root, tree, _, run, _ = processes
     _, a = tree("test", full_tag=FULL_A)
     _, b = tree("inf")
     tag = "unknown"
     pidfile = root / tag / "producer.pid"
     if stale:
         pidfile.parent.mkdir()
-        pidfile.write_text("2147483647")
-        assert_status(stop(root, "--tag", tag, "--dry-run"), 3)
+        pidfile.write_text(str(_exited_pid()))
+        assert_status(run("--tag", tag, "--dry-run"), 3)
         assert pidfile.exists()
-    result = stop(root, "--tag", tag)
+    result = run("--tag", tag)
     assert_status(result, 3)
     assert "No live producer is recorded" in result.stderr
     assert "Use --pid" in result.stderr
     assert f"PID {a[0]} | started" in result.stderr
     assert f"PID {b[0]} | started" in result.stderr
-    assert not pidfile.exists()
+    assert pidfile.exists() == stale
+    if stale:
+        assert "left in place" in result.stderr
     assert all(map(alive, (*a, *b)))
 
 
 def test_ambiguous_orphans(processes):
-    # With no selector the script looks for a main process of this user first. A real run
-    # on this machine would be that process, and the preview below would describe it.
-    if subprocess.run(
-        ["pgrep", "-u", str(os.geteuid()), "-f", "--", r"-m[[:space:]]+aetherscan\.main"],
-        capture_output=True,
-        check=False,
-    ).stdout.strip():
-        pytest.skip("an Aetherscan run of this user is live on this machine")
-    root, _, orphan = processes
+    _, _, orphan, run, _ = processes
     a, b = orphan(FULL_A), orphan(FULL_B)
-    # Preview so that a real run starting under the test user's UID is safe.
-    result = stop(root, "--dry-run")
+    result = run("--dry-run")
     assert_status(result, 3)
     assert f"{FULL_A} (PID {a})" in result.stderr
     assert f"{FULL_B} (PID {b})" in result.stderr
@@ -279,9 +333,127 @@ def test_ambiguous_orphans(processes):
 
 
 def test_conflicting_selectors(processes):
-    root, tree, _ = processes
+    _, tree, _, run, _ = processes
     _, a = tree("test", full_tag=FULL_A)
-    result = stop(root, "--pid", str(a[0]), "--tag", FULL_A)
+    result = run("--pid", str(a[0]), "--tag", FULL_A)
     assert_status(result, 2)
     assert "choose one selector" in result.stderr
     assert all(map(alive, a))
+
+
+@pytest.mark.parametrize("selector", ["--tag", "--pid", None])
+def test_main_started_by_python_driver(processes, selector):
+    _, tree, _, run, _ = processes
+    _, (main, child) = tree("test", full_tag=FULL_A, python_parent=True)
+    args = {
+        "--tag": ("--tag", FULL_A),
+        "--pid": ("--pid", str(main)),
+        None: (),
+    }[selector]
+    result = run(*args)
+    assert_status(result, 0)
+    assert f"Main process: {main}" in result.stdout
+    assert "Orphaned producer" not in result.stdout
+    assert not alive(main) and not alive(child)
+
+
+@pytest.mark.parametrize("selector", ["--tag", None])
+def test_newer_process_in_stale_pidfile(processes, selector):
+    root, _, orphan, run, _ = processes
+    pid = orphan(FULL_A)
+    pidfile = root / FULL_A / "producer.pid"
+    older = int(pidfile.stat().st_mtime) - 60
+    os.utime(pidfile, (older, older))
+    result = run("--tag", FULL_A) if selector else run()
+    assert_status(result, 3 if selector else 0)
+    assert "left in place" in result.stderr
+    assert pidfile.read_text() == str(pid)
+    assert alive(pid)
+    if selector is None:
+        assert result.stdout.strip() == "Nothing to stop."
+
+
+@pytest.mark.parametrize("entry", ["garbage", "0", "-12", "9" * 32, "sleep", "python"])
+def test_invalid_producer_pidfiles_are_left_in_place(processes, entry):
+    root, _, _, run, start = processes
+    pid = None
+    if entry == "sleep":
+        _, (pid,) = start(
+            [
+                "-c",
+                "import subprocess; p = subprocess.Popen(['sleep', '30']); print(p.pid, flush=True); p.wait()",
+            ]
+        )
+    elif entry == "python":
+        _, (pid,) = start(
+            ["-c", "import os, signal; print(os.getpid(), flush=True); signal.pause()"]
+        )
+    pidfile = root / FULL_A / "producer.pid"
+    pidfile.parent.mkdir(parents=True)
+    value = str(pid) if pid else entry
+    pidfile.write_text(value)
+
+    result = run("--tag", FULL_A)
+    assert_status(result, 3)
+    assert "left in place" in result.stderr
+    assert pidfile.read_text() == value
+    if pid:
+        assert alive(pid)
+
+
+def test_automatic_sole_main(processes):
+    _, tree, _, run, _ = processes
+    _, pids = tree("inf")
+    result = run()
+    assert_status(result, 0)
+    assert result.stdout.rstrip().endswith("stopped gracefully.")
+    assert not any(map(alive, pids))
+
+
+def test_automatic_sole_orphan_removes_only_its_pidfile(processes):
+    root, _, orphan, run, _ = processes
+    pid = orphan(FULL_A)
+    stale = root / FULL_B / "producer.pid"
+    stale.parent.mkdir(parents=True)
+    stale.write_text("garbage")
+    result = run()
+    assert_status(result, 0)
+    assert result.stdout.rstrip().endswith("Orphaned producer stopped gracefully.")
+    assert not alive(pid)
+    assert not (root / FULL_A / "producer.pid").exists()
+    assert stale.read_text() == "garbage"
+
+
+def test_automatic_no_targets(processes):
+    _, _, _, run, _ = processes
+    result = run()
+    assert_status(result, 0)
+    assert result.stdout.strip() == "Nothing to stop."
+
+
+def test_force(processes):
+    _, tree, _, run, _ = processes
+    _, pids = tree("inf", ignore_term=True)
+    result = run("--pid", str(pids[0]), "--force")
+    assert_status(result, 0)
+    assert result.stdout.rstrip().endswith("killed by SIGKILL.")
+    assert "Sending SIGTERM" not in result.stdout
+    assert "Grace period" not in result.stdout
+    assert not any(map(alive, pids))
+
+
+def test_timeout_overflow_is_a_usage_error(processes):
+    _, _, _, run, _ = processes
+    result = run("--timeout", "9223372036854775808", "--dry-run")
+    assert_status(result, 2)
+    assert "86400" in result.stderr
+
+
+def test_child_started_during_shutdown_is_tracked(processes):
+    root, tree, _, run, _ = processes
+    late_child = root.parent / "late.pid"
+    _, (main, _) = tree("inf", late_child=late_child)
+    result = run("--pid", str(main), "--timeout", "4")
+    assert_status(result, 0)
+    assert result.stdout.rstrip().endswith("killed after the grace period.")
+    assert not alive(int(late_child.read_text()))

@@ -188,11 +188,14 @@ and SIGUSR2 in both commands (#463):
   `utils/kill_pipeline.sh` waits 120 seconds by default before escalating to SIGKILL.
   It targets one run of the invoking user. Use `--pid PID` for a live main or
   `--tag TAG` with a full round-data directory name to select a training run
-  or orphan via its producer pidfile. Without a selector it stops a sole main
+  or orphan via its producer pidfile. A fork worker and its parent both run
+  `-m aetherscan.main` in Python. A main launched by a Python driver remains
+  selectable. Without a selector it stops a sole main
   or, if none exists, a sole orphan. It lists ambiguous targets without
   signalling. The script reports its own exit status: 0 for a stopped tree,
-  a dry-run preview, or no target with automatic selection, 1 for survivors,
-  2 for usage errors, and 3 for an invalid or ambiguous target.
+  a dry-run preview, or no target with automatic selection, 1 for survivors
+  or a failed descendant refresh after signalling, 2 for usage errors, and
+  3 when a target is invalid, ambiguous, or cannot be determined.
 - **Repeated signals and forced exit**. SIGINT and SIGTERM received within one second of the first
   request are treated as the same request. This covers a terminal signal that reaches the pipeline
   directly and is also forwarded by the container runtime. A SIGINT or SIGTERM after that grace

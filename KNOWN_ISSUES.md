@@ -279,6 +279,8 @@ To stop a stalled run, use [`utils/kill_pipeline.sh`](utils/kill_pipeline.sh)
 from a separate shell on the same machine. It selects one of your runs in either
 container or source mode. Use `--pid` for the live main process, including inference,
 or `--tag` with the full training round-data directory name to select via its producer.
+The script recognizes a fork worker when both it and its parent are Python
+processes running `-m aetherscan.main`. A main launched by a Python driver remains selectable.
 Without a selector, the script stops a sole main process. When it finds several, it
 lists them and exits without signalling. It tries SIGTERM first so the `ResourceManager`
 can close pools and shared memory. Use `--timeout` to allow a longer drain.
@@ -300,9 +302,12 @@ can close pools and shared memory. Use `--timeout` to allow a longer drain.
 With no selector and no live main process of yours, the script checks
 `{round_data_root}/*/producer.pid` for orphaned producers you own. It reaps a
 sole orphan or lists multiple orphans so you can choose with `--tag`.
+It leaves stale pidfiles in place and removes only the pidfile of an orphan it
+reaps.
 It exits 0 after a successful stop or preview, or when automatic selection
-finds nothing. It exits 1 and lists any survivors, 2 for usage errors, and 3
-when the target is invalid or ambiguous.
+finds nothing. It exits 1 if any selected processes survive or it cannot
+refresh the process tree after signalling, 2 for usage errors, and 3 when
+the target is invalid, ambiguous, or cannot be determined.
 
 A `ResourceManager` forced exit spares Python's resource tracker so it can unlink
 registered shared memory. An external SIGKILL that also kills the tracker skips that

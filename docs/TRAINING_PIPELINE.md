@@ -201,8 +201,12 @@ prefetch/callback threads used to make round-2+ generation far slower than round
   exit. Use `kill_pipeline.sh --tag TAG` with the full, machine-scoped
   round-data directory name. The script reads that directory's pidfile to
   select the producer's live main process or reap the producer if it is
-  orphaned. Use `--pid` for a live run without a producer. The pidfile also
-  enables post-mortem discovery by `_reap_stale_producer()`.
+  orphaned. A live Python parent running `-m aetherscan.main` under your UID
+  makes the producer part of that run. The script checks that the producer's
+  start time is no later than the pidfile's modification time plus one second
+  and verifies its Python spawn command line. It removes the pidfile of a
+  reaped orphan and leaves other pidfiles in place for the pipeline's
+  `_reap_stale_producer()`. Use `--pid` for a live run without a producer.
 - **Restart-race guard.** `prepare_round_data_dir()` calls
   `_reap_stale_producer()` before any `rmtree`, terminating a live orphan
   recorded in the pidfile (with a PID-reuse guard via `create_time()` vs
