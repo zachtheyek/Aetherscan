@@ -1042,13 +1042,13 @@ v1.2.0. The threshold-count difference is still **open**, tracked in
 
 ### Symptom
 
-Candidate figures or sidecars can show the wrong stamp, and the candidate frequency can be
-missing.
+In the published v1.2.0, candidate figures or sidecars can show the wrong stamp, and the
+candidate frequency can be missing.
 
 ### Cause
 
-Rejections during stamp loading compact the rows without preserving the original `snippet_index`
-mapping.
+In v1.2.0, rejections during stamp loading compact the rows without preserving the original
+`snippet_index` mapping.
 
 ### Impact
 
@@ -1061,7 +1061,14 @@ and frequencies against the original stamps and coordinates before using them.
 
 ### Status
 
-**Open.** Tracked in [#461](https://github.com/zachtheyek/Aetherscan/issues/461).
+**Closed.** Fixed by [#496](https://github.com/zachtheyek/Aetherscan/pull/496) (on master,
+unreleased), closing [#461](https://github.com/zachtheyek/Aetherscan/issues/461). On master the
+loader returns the original row index of every stamp it keeps, and inference uses that index for
+the stamp, its metadata and the candidate record. A load that rejects rows reports the count and
+the first rejected row indices, and a file that cannot be loaded is recorded as a failed input
+with its reason and retried only when the failure can be transient. See
+[Loading paths](docs/PREPROCESSING.md#loading-paths). The workaround above applies to the
+published v1.2.0.
 [Audit section 3](docs/audits/2026-12-pre-roadmap-audit.md#3-data-geometry-and-provenance).
 
 ---
@@ -1128,9 +1135,10 @@ longer writes.
 ### Workaround
 
 At the v1.2.0 tag, run a small training job and then inference by hand in the release
-container using a valid tag and the model from that training run. The environment and inputs
-described in [Running the cluster smokes](docs/TESTING.md#running-the-cluster-smokes) still
-apply. The audit's hand-run training smoke took 17 min 47 s and used 144 GB peak memory.
+container using a valid tag (`test`, `train`, `inf` or `bench`) and the model from that
+training run. The environment and inputs described in
+[Running the cluster smokes](docs/TESTING.md#running-the-cluster-smokes) still apply. The
+audit's hand-run training smoke took 17 min 47 s and used 144 GB peak memory.
 
 ### Status
 
@@ -1147,13 +1155,13 @@ smoke produced. See [Running the cluster smokes](docs/TESTING.md#running-the-clu
 
 ### Symptom
 
-The same inputs can produce different scores under the training and inference preprocessing
-paths.
+With the released weights, the same inputs can produce different scores under the training
+and inference preprocessing paths.
 
 ### Cause
 
-Training log-normalises each observation separately. Inference log-normalises the entire
-cadence together.
+The released models were trained with each observation log-normalised separately. Inference
+log-normalises the entire cadence together.
 
 ### Impact
 
@@ -1169,7 +1177,17 @@ inference-mode results when assessing how the released pipeline behaves.
 
 ### Status
 
-**Open.** Tracked in [#453](https://github.com/zachtheyek/Aetherscan/issues/453).
+**Closed for the mechanism, open for the released weights.**
+[#499](https://github.com/zachtheyek/Aetherscan/pull/499) (on master, unreleased) closed
+[#453](https://github.com/zachtheyek/Aetherscan/issues/453): training and inference take the
+transform from one module, a model's `data.normalization` mode and its version are saved in its
+config, and inference applies the saved mode and refuses a version it does not implement. Three
+shared modes exist (`observation_minmax_log`, `cadence_minmax_log`, `observation_robust_log`).
+The released weights were trained under the split, which stays the default (`legacy_split`) so
+that they reproduce, and the difference measured above applies to them and to any model trained
+with the default. It ends with the first model trained in a shared mode; the native-resolution
+generator planned in [#460](https://github.com/zachtheyek/Aetherscan/issues/460) requires one. See
+[Normalisation](docs/PREPROCESSING.md#normalisation).
 [Audit section 1.5](docs/audits/2026-12-pre-roadmap-audit.md#15-training-and-inference-normalise-differently-f-03--mediumhigh-secondary).
 
 ---

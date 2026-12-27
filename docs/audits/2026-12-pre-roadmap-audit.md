@@ -186,10 +186,10 @@ Injection pilot: 40,572 synthetic signals injected into real cadences in memory 
 locations (16 cadences; C 10, L 12, S 12, X 12) and traced through the deployed cascade. The
 harness reproduced the reviewed probe bit for bit with zero injection and reached a candidate
 verdict at the survey's NGC1172 candidate. Energy detection (k² > 2048) proposed **no injection
-below harness SNR 50, at any width, at any location** (0 of the 10,120 grid injections below
-SNR 50 — five of the nine SNR levels in an 18,216-row ON-only grid arm — 0 of the 1,012
-all-six control injections below SNR 50, and 0 of 11,040 training-range injections at
-SNR <= 20). At SNR 50 it proposed 27% of 2.79 Hz tones,
+below harness SNR 50, at any width, at any location** (0 of the 10,120 grid injections below SNR
+50, five of the nine SNR levels in the 18,216-row ON-only grid arm; 0 of the 1,012 all-six
+control injections below SNR 50, one of the three SNR levels in the 3,036-row arm; and 0 of
+11,040 training-range injections at SNR <= 20). At SNR 50 it proposed 27% of 2.79 Hz tones,
 80–83% at 22–100 Hz and 98% at 250 Hz. Harness SNR is per-pixel at native resolution and its
 relation to training SNR depends on width: training-equivalent SNR is about 6.93 q S, where q is
 the share of the native peak left in the brightest pixel after the x8 averaging. For the broad
@@ -554,8 +554,12 @@ module (#491). The training pipeline still uses the generator described in secti
 (#464). [PR #497](https://github.com/zachtheyek/Aetherscan/pull/497) made database write failures
 visible to callers and cadence commits atomic (#462).
 [PR #498](https://github.com/zachtheyek/Aetherscan/pull/498) reads the channelisation from each file,
-refuses mixed grids and states the time-row policy (#458, #459). All of these are on master and
-unreleased.
+refuses mixed grids and states the time-row policy (#458, #459).
+[PR #499](https://github.com/zachtheyek/Aetherscan/pull/499) put training and inference on one
+normalisation module and saves the mode with the model; the released split stays the default
+(#453). [PR #496](https://github.com/zachtheyek/Aetherscan/pull/496) keeps each stamp's original row
+index through the load-time filter and records inputs that cannot be loaded (#461). All of these
+are on master and unreleased.
 
 ## 8. Method and reproducibility
 
