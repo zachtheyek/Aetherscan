@@ -324,7 +324,7 @@ per-cadence aggregates that summaries need live in the manifest table instead.
 | Column | Type | Notes |
 | --- | --- | --- |
 | `npy_path`, `snippet_index` | TEXT, INTEGER | The stamp file and original zero-based row in that file and its metadata sidecar, before load-time validity filtering |
-| `prediction`, `confidence` | INTEGER, REAL | 1; probability of the predicted class (see [`MODELS.md`](MODELS.md)) |
+| `prediction`, `confidence` | INTEGER, REAL | 1; the decision score the verdict was taken from: the deterministic probability by default, the Monte-Carlo mean under `inference.decision_score = "mc_mean"` (#447; see [`MODELS.md`](MODELS.md)) |
 | `latent_vector` | TEXT | JSON, flattened `(6 · latent_dim,)` |
 | `target`, `session`, `cadence_id`, `band` | TEXT/INTEGER | From the CSV group key |
 | `frequency_mhz` | REAL | The snippet's stamp center frequency |
@@ -332,7 +332,7 @@ per-cadence aggregates that summaries need live in the manifest table instead.
 | `h5_path` | TEXT | First observation of the cadence |
 | `superseded` | INTEGER | Default 0 |
 | `screening_proba` | REAL | Deterministic pass-1 score of the #282 two-pass cascade (v5) |
-| `mc_mean`, `mc_std` | REAL | Seeded MC mean/spread for pass-2 survivors — the mean carries the science threshold; NULL for snippets that never reached pass 2 (v5) |
+| `mc_mean`, `mc_std` | REAL | Seeded MC mean/spread of the stamp's score under posterior sampling, keyed on the stamp's content so it does not depend on catalog position (#449). Reported as an uncertainty by default; the mean is the verdict only under `inference.decision_score = "mc_mean"`. NULL when the stamp did not pass the screen or sampling was disabled (`mc_draws = 0`) (v5) |
 
 Indexes: `(tag, timestamp, confidence, prediction)` plus, since v8, the partial
 `idx_inference_results_supersede` on `(tag, npy_path) WHERE superseded = 0` — matching

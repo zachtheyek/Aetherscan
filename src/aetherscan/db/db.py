@@ -1903,9 +1903,9 @@ class Database:
         target, session, cadence_id, band, frequency_mhz, timestamp_observed, and h5_path carry
         the observational provenance (e.g. target='DDO210', session='AGBT18A_999_103', band='L').
         Timestamp defaults to current wall time (distinct from timestamp_observed, which is the
-        original observation time). screening_proba / mc_mean / mc_std carry the #282 two-pass
-        scores: the deterministic pass-1 probability and the seeded MC mean/spread for
-        pass-2 survivors.
+        original observation time). Candidate confidence is the selected decision probability.
+        screening_proba is the deterministic probability. mc_mean and mc_std report optional
+        uncertainty and are NULL when the stamp was not sampled.
         """
         metadata_json = get_system_metadata()
 
@@ -1968,9 +1968,9 @@ class Database:
         status='failed' when inference fails, and status='skipped_<reason>' when
         preprocessing did not produce stamps. Recoverable failures can be retried.
         cadence_key and confidence_summary are JSON-serialized. On inferred rows,
-        confidence_summary holds confidence aggregates and n_load_rejected. The inference
-        driver records failure_reason on failed rows and n_load_rejected when rows were
-        discarded. Skipped rows may carry the pre-read h5_paths and h5_file_stats.
+        confidence_summary holds the decision rule, confidence aggregates, and n_load_rejected.
+        The inference driver records failure_reason on failed rows and n_load_rejected
+        when rows were discarded. Skipped rows may carry pre-read h5_paths and h5_file_stats.
         duration_s is the stage's wall-clock duration. Timestamp defaults to current wall time.
         """
         cadence_key_json = None

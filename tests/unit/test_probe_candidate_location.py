@@ -79,17 +79,22 @@ def test_probe_reports_all_missing_paths_before_reading(tmp_path):
     assert all(path in str(exc.value) for path in missing)
 
 
-def test_probe_scores_with_the_selected_normalization():
+@pytest.mark.parametrize("stored_downsampled", [True, False])
+def test_probe_scores_with_the_selected_normalization(stored_downsampled):
+    # The probe follows production's path: stamps stored at the model's width are only
+    # normalised; full-width stamps are downsampled first. Both must use the model's mode.
     config = get_config()
     config.data.normalization = "observation_robust_log"
     config.data.width_bin = 128
     config.data.downsample_factor = 2
+    config.inference.store_downsampled_stamps = stored_downsampled
     power = np.random.default_rng(53).uniform(1, 5, (6, 16, 64)).astype(np.float32)
     power *= np.array([1, 20, 3, 70, 5, 100], dtype=np.float32)[:, None, None]
     power[0, :, 7] += 1e5
     expected, _ = normalize(config.data.normalization, power)
 
-    actual = probe._normalize_stamp(np.repeat(power, 2, axis=-1), config)
+    stamp = power if stored_downsampled else np.repeat(power, 2, axis=-1)
+    actual = probe._normalize_stamp(stamp, config)
 
     np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
 
@@ -199,7 +204,11 @@ class TestValidateArgs:
         )
         # action="extend" accumulates repeated flags in argv order.
         assert args.frequency_mhz == [1500.5, 1400.0]
-        assert args.cadence_seed_key == 0
+        assert args.cadence_seed_key is None
+
+    def test_cadence_seed_override_is_deprecated(self, capsys):
+        self._parse(["--h5-files", *(["x.h5"] * 6), "--cadence-seed-key", "8", *self._BASE])
+        assert "deprecated and ignored" in capsys.readouterr().err
 
 
 class TestCatalogKeyMap:
@@ -331,6 +340,7 @@ class TestCsvRowContract:
                     screening_threshold=0.5,
                     classification_threshold=0.99,
                     mc_draws=32,
+                    decision_score="deterministic",
                 ),
                 rf=SimpleNamespace(latent_variant="z_mean"),
             ),
@@ -402,6 +412,7 @@ class TestPrintTable:
                 screening_threshold=0.5,
                 classification_threshold=0.99,
                 mc_draws=32,
+                decision_score="deterministic",
             ),
             rf=SimpleNamespace(latent_variant="z_mean"),
         )
@@ -427,7 +438,9 @@ class TestPrintTable:
         return probe.ProbeResult(**base)
 
     def test_clamp_marker_on_ok_row(self, capsys):
-        result = self._result(stamp_clamped=True, screen_pass=True, mc_mean=0.995, mc_pass=True)
+        result = self._result(
+            stamp_clamped=True, screen_pass=True, mc_mean=0.995, mc_pass=True, is_candidate=True
+        )
         probe._print_table([result], self._config())
         out = capsys.readouterr().out
         assert "(clamped)" in out
@@ -458,3 +471,82 @@ class TestPrintTable:
         out = capsys.readouterr().out
         assert "preprocessing failed" in out
         assert "ERROR" in out
+
+
+@pytest.mark.parametrize("rule", ["deterministic", "mc_mean"])
+def test_probe_matches_pipeline_for_same_stamp(tmp_path, rule):
+    from aetherscan.config import get_config  # noqa: PLC0415
+    from aetherscan.inference import InferencePipeline, ReferenceCloudReservoir  # noqa: PLC0415
+    from aetherscan.seeding import cadence_content_key  # noqa: PLC0415
+
+    config = get_config()
+    config.inference.decision_score = rule
+    config.beta_vae.latent_dim = 1
+    pipeline = InferencePipeline.__new__(InferencePipeline)
+    pipeline.config = config
+    pipeline.num_observations, pipeline.latent_dim = 6, 1
+    pipeline.encoder = object()
+    pipeline.calibrator = None
+    pipeline._reference_reservoir = ReferenceCloudReservoir(0)
+    pipeline._write_inference_results = lambda **kwargs: int(kwargs["predictions"].sum())
+    pipeline._distributed_encode = lambda x: (x.reshape(-1, 1), np.full_like(x.reshape(-1, 1), -2))
+
+    def predict(features):
+        p = np.clip(0.95 + features[:, 0].astype(np.float64) * 0.08, 0, 1)
+        return np.column_stack([1 - p, p])
+
+    pipeline.rf_model = SimpleNamespace(model=SimpleNamespace(predict_proba=predict))
+    x = np.repeat(np.array([[-8.0], [0.6], [0.9]], dtype=np.float32), 6, axis=1)
+    paths = [f"obs{i}.h5" for i in range(6)]
+    results = pipeline.run_inference(
+        x,
+        str(tmp_path / "stamps.npy"),
+        cadence_key=cadence_content_key(paths),
+        stamp_starts=[23, 71, 120],
+    )
+    location = TestPrintTable._result(normalized_stamp=x[1], stamp_start_bin=71, absolute_bin=99)
+    assets = probe.ScoringAssets(pipeline, pipeline.rf_model, None)
+    probe._score_locations([location], assets, config, paths)
+    assert location.decision_probability == results["proba_true"][1]
+    assert location.screening_probability == results["screening_probas"][1]
+    assert location.mc_mean == results["mc_mean"][1]
+    assert location.mc_std == results["mc_std"][1]
+    assert location.is_candidate == bool(results["predictions"][1])
+    below = TestPrintTable._result(normalized_stamp=x[0], stamp_start_bin=23)
+    together = TestPrintTable._result(normalized_stamp=x[1], stamp_start_bin=71, absolute_bin=99)
+    probe._score_locations([below, together], assets, config, paths)
+    for field in (
+        "raw_rf_probability",
+        "screening_probability",
+        "mc_mean",
+        "mc_std",
+        "decision_probability",
+        "is_candidate",
+    ):
+        assert getattr(together, field) == getattr(location, field)
+    assert not below.screen_pass and not below.is_candidate
+    assert np.isnan(results["mc_mean"][0]) and np.isnan(results["mc_std"][0])
+    assert np.isfinite(below.mc_mean) and np.isfinite(below.mc_std)
+    ctx = SimpleNamespace(config=config, bandpass_method="spline")
+    assert probe._csv_row(below, ctx)["mc_scoring_mode"] == "forced below screen"
+    config.inference.screening_threshold = 0.0
+    sampled = pipeline.run_inference(
+        x,
+        str(tmp_path / "stamps.npy"),
+        cadence_key=cadence_content_key(paths),
+        stamp_starts=[23, 71, 120],
+    )
+    assert below.mc_mean == sampled["mc_mean"][0]
+    assert below.mc_std == sampled["mc_std"][0]
+
+
+@pytest.mark.parametrize("power", [0.0, -1.0])
+def test_probe_rejects_invalid_stored_downsampled_power(power):
+    config = get_config()
+    config.inference.store_downsampled_stamps = True
+    stamp = np.zeros((6, 16, 512), dtype=np.float32)
+    if power < 0:
+        stamp.fill(1)
+        stamp[0, 0, 0] = power
+    with pytest.raises(ValueError, match="production log-normalization validation"):
+        probe._normalize_stamp(stamp, config)

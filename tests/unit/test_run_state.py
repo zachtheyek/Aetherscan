@@ -30,6 +30,23 @@ from aetherscan.run_state import (
 )
 
 
+def test_cli_and_run_state_import_without_numpy():
+    # The weekly docs workflow imports cli.py on a bare interpreter. cli.py imports this
+    # module, which reaches the NumPy-importing seeding module only inside a function.
+    import subprocess  # noqa: PLC0415
+    import sys  # noqa: PLC0415
+
+    code = "import sys; sys.modules['numpy'] = None; import aetherscan.cli, aetherscan.run_state"
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        check=False,
+        capture_output=True,
+        text=True,
+        env={"PYTHONPATH": "src"},
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_normalization_fingerprints_match_master_by_default():
     payload = get_config().to_dict()
     bare = copy.deepcopy(payload)
@@ -273,7 +290,7 @@ class TestConfigFingerprint:
 
 class TestInferenceConfigFingerprint:
     """inference_config_fingerprint(): the inference-side config-drift guard. The denylist must
-    keep inert knobs (I/O, batching, retry, viz, and the coarse_channel_log_interval progress-log
+    keep inert knobs (I/O, scheduling, retry, viz, and the coarse_channel_log_interval progress-log
     cadence) out of the hash, while result-affecting inference params and data-geometry changes
     flip it."""
 
@@ -307,6 +324,7 @@ class TestInferenceConfigFingerprint:
         "section,key,value",
         [
             ("inference", "classification_threshold", 0.5),
+            ("inference", "per_replica_batch_size", 128),
             ("inference", "stat_threshold", 1024.0),
             ("data", "downsample_factor", 4),
             ("data", "width_bin", 2048),
@@ -404,6 +422,7 @@ class TestPreprocessingConfigFingerprint:
             ("encoder_path", "/models/b/vae_encoder.keras"),
             ("rf_path", "/models/b/random_forest.joblib"),
             ("classification_threshold", 0.5),
+            ("per_replica_batch_size", 128),
             ("screening_threshold", 0.25),
             ("mc_draws", 64),
             ("reference_cloud_size", 0),
@@ -449,3 +468,24 @@ class TestPreprocessingConfigFingerprint:
         assert preprocessing_config_fingerprint(changed) == preprocessing_config_fingerprint(
             self.BASE
         )
+
+
+def test_unseeded_inference_fingerprint_stays_stable():
+    from aetherscan.config import get_config  # noqa: PLC0415
+
+    config = get_config()
+    config.reproducibility.seed = None
+    first = config.to_dict()
+    second = config.to_dict()
+    assert (
+        first["reproducibility"]["derived_rf_seed"] != second["reproducibility"]["derived_rf_seed"]
+    )
+    second["rf"]["seed"] = 123
+    assert inference_config_fingerprint(first) == inference_config_fingerprint(second)
+    second["reproducibility"]["seed"] = 7
+    assert inference_config_fingerprint(first) != inference_config_fingerprint(second)
+    second["reproducibility"]["seed"] = None
+    second["reproducibility"]["tf_deterministic_ops"] = not second["reproducibility"][
+        "tf_deterministic_ops"
+    ]
+    assert inference_config_fingerprint(first) != inference_config_fingerprint(second)

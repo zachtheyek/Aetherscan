@@ -51,6 +51,7 @@ from aetherscan.run_state import (
     inference_config_fingerprint,
     load_run_state,
 )
+from aetherscan.seeding import legacy_file_content_key
 
 
 @pytest.mark.parametrize(("cli_width", "resolved_width"), [(None, 1033216), (516608, 516608)])
@@ -274,8 +275,8 @@ def test_candidates_keep_stamp_rows_after_validity_filter(tmp_path, initialized_
             predict_proba=lambda features: np.tile([0.005, 0.995], (len(features), 1))
         )
     )
-    pipeline.threshold, pipeline.screening_threshold = 0.99, 0.5
-    pipeline.mc_draws = 2
+    config.beta_vae.latent_dim = 1
+    config.inference.mc_draws = 2
     pipeline.calibrator = None
     pipeline._reference_reservoir = ReferenceCloudReservoir(capacity=0)
 
@@ -579,7 +580,14 @@ class _StubPreprocessor:
         np.save(unit.npy_path, stamps)
         metadata_path = DataPreprocessor.cadence_metadata_path(unit.npy_path)
         with open(metadata_path, "w") as f:
-            json.dump({"h5_paths": unit.group.h5_paths, "key": list(unit.group.key)}, f)
+            json.dump(
+                {
+                    "h5_paths": unit.group.h5_paths,
+                    "key": list(unit.group.key),
+                    "stamp_starts": list(range(self.n_stamps)),
+                },
+                f,
+            )
         return CadenceResult(
             npy_path=unit.npy_path,
             h5_paths=unit.group.h5_paths,
@@ -606,7 +614,8 @@ class _StubPipeline:
     def __init__(self, strategy=None):
         self.strategy = strategy
         self.inferred_paths: list[str] = []
-        self.seed_keys: list[int | None] = []
+        self.cadence_keys: list[int | None] = []
+        self.stamp_starts: list[list[int] | None] = []
         self.finalized_paths: list[list[str]] = []
         self.fail_paths: set[str] = set(type(self)._fail_paths)
         type(self).instances.append(self)
@@ -614,14 +623,15 @@ class _StubPipeline:
     _fail_paths: set = set()
 
     def run_inference(
-        self, data, npy_path, snippet_indices, seed_key=None, *, write_buffer=None, **provenance
+        self, data, npy_path, snippet_indices, cadence_key=None, *, write_buffer=None, **provenance
     ):
         if len(data) == 0:
             pytest.fail("The scorer must only receive usable stamps")
         if npy_path in self.fail_paths:
             raise RuntimeError("simulated mid-cadence death")
         self.inferred_paths.append(npy_path)
-        self.seed_keys.append(seed_key)
+        self.cadence_keys.append(cadence_key)
+        self.stamp_starts.append(provenance.get("stamp_starts"))
         n = data.shape[0]
         proba = np.linspace(0.05, 0.95, n)
         predictions = (proba > 0.9).astype(int)
@@ -793,6 +803,79 @@ class TestStreamingResumeStateMachine:
         assert len(live) == 2  # stale rows superseded, fresh rows live
         fp_after = {r["config_fingerprint"] for r in live}
         assert fp_after.isdisjoint(fp_before)  # fresh rows carry the new config fingerprint
+
+    def test_changed_decision_rule_cannot_resume_on_a_subset(self, stubbed_streaming):
+        db, make_preprocessor = stubbed_streaming
+        first = make_preprocessor(keys=[(target, "1") for target in "ABCDE"])
+        _run_streaming_csv_inference(first, strategy=None)
+        assert db.flush(timeout=10)
+        get_config().inference.decision_score = "mc_mean"
+
+        subset = make_preprocessor(keys=[("A", "1")])
+        with pytest.raises(
+            NonRetryableInferenceError, match="4 cadence.*outside the current catalog"
+        ) as exc:
+            _run_streaming_csv_inference(subset, strategy=None)
+
+        message = str(exc.value)
+        assert all(unit.npy_path in message for unit in first.units[1:4])
+        assert first.units[4].npy_path not in message
+        assert "--save-tag" in message and "original settings" in message
+        assert subset.processed_keys == []
+        assert len(db.query_inference_cadences(tag="test_v1", status="inferred")) == 5
+
+    @pytest.mark.parametrize("sidecar", [None, "{", "[]", "{}", '{"stamp_starts": [1]}'])
+    def test_unreadable_stamp_metadata_fails_one_cadence(
+        self, stubbed_streaming, monkeypatch, caplog, sidecar
+    ):
+        db, make_preprocessor = stubbed_streaming
+        preprocessor = make_preprocessor()
+        bad, good = preprocessor.units
+        process = preprocessor.process_pending_cadence
+
+        def damaged_sidecar(unit):
+            result = process(unit)
+            if unit == bad:
+                path = Path(result.metadata_path)
+                if sidecar is None:
+                    path.unlink()
+                else:
+                    path.write_text(sidecar)
+            return result
+
+        config = get_config()
+        config.data.inference_files = ["catalog.csv"]
+        config.inference.max_retries = 2
+        config.inference.retry_delay = 0
+        reports = []
+        monkeypatch.setattr(preprocessor, "process_pending_cadence", damaged_sidecar)
+        monkeypatch.setattr(main, "setup_gpu_strategy", object)
+        monkeypatch.setattr(main, "DataPreprocessor", lambda: preprocessor)
+        monkeypatch.setattr(main, "_post_benchmark_report", reports.append)
+        monkeypatch.setattr(main, "_post_perband_report", reports.append)
+        with (
+            caplog.at_level(logging.INFO, logger=main.__name__),
+            pytest.raises(SystemExit) as exc,
+        ):
+            main.inference_command()
+
+        assert exc.value.code == 1
+        assert sorted(preprocessor.processed_keys) == sorted([bad.group.key, good.group.key])
+        [pipeline] = _StubPipeline.instances
+        assert pipeline.inferred_paths == [good.npy_path]
+        assert reports == ["test_v1", "test_v1"]
+        assert "Inference completed with failures" in caplog.text
+        assert db.flush(timeout=10)
+        [failed] = db.query_inference_cadences(tag="test_v1", status="failed")
+        reason = json.loads(failed["confidence_summary"])["failure_reason"]
+        assert reason.startswith("PermanentCadenceInferenceError")
+        assert DataPreprocessor.cadence_metadata_path(bad.npy_path) in reason
+        if sidecar == "{}":
+            assert "missing stamp_starts" in reason
+        elif sidecar == '{"stamp_starts": [1]}':
+            assert "stamp_starts has length 1; the stamp file's row count is 4" in reason
+        [inferred] = db.query_inference_cadences(tag="test_v1", status="inferred")
+        assert inferred["npy_path"] == good.npy_path
 
     def test_failed_cadence_recorded_and_retried_alone(self, stubbed_streaming, monkeypatch):
         """Inference-stage containment: cadence B's failure doesn't abort cadence A; the
@@ -1350,10 +1433,18 @@ class TestLegacyTestFilesSupersede:
         db.write_inference_result(unit.npy_path, 0, 1, 0.999, tag="test_v1")
         assert db.flush(timeout=10) is True
 
+        Path(DataPreprocessor.cadence_metadata_path(unit.npy_path)).unlink()
+        if n_files > 1:
+            other_sidecar = Path(DataPreprocessor.cadence_metadata_path(stub.units[1].npy_path))
+            metadata = json.loads(other_sidecar.read_text())
+            metadata["stamp_starts"] = [10, 20, 30, 40]
+            other_sidecar.write_text(json.dumps(metadata))
+
         results = main._run_legacy_test_files_inference(stub, strategy=None)
         assert results["n_candidates"] == n_files
         [pipeline] = _StubPipeline.instances
-        assert pipeline.seed_keys == ([None] if n_files == 1 else [0, 1])
+        assert pipeline.cadence_keys == [legacy_file_content_key(u.npy_path) for u in stub.units]
+        assert pipeline.stamp_starts == [None, [10, 20, 30, 40]][:n_files]
         assert pipeline.finalized_paths == [[test_unit.npy_path for test_unit in stub.units]]
 
         assert db.flush(timeout=10) is True
@@ -1825,14 +1916,108 @@ class TestPrefetchRamPreflight:
         assert any("RAM preflight" in record.message for record in caplog.records)
 
 
-def test_undecodable_legacy_sidecar_warns_and_does_not_raise(tmp_path, caplog):
-    # A sidecar that is not valid UTF-8 raises UnicodeDecodeError, a ValueError that is not a
-    # JSONDecodeError. The sidecar is advisory on the legacy path, so the stamp file it
-    # describes must still be scored.
+def test_undecodable_legacy_sidecar_is_a_permanent_failure(tmp_path):
+    # With content keys the sidecar decides a stamp's random draws, so a sidecar that cannot
+    # be read must fail its file loudly instead of silently changing the keys. Bytes that are
+    # not valid UTF-8 raise UnicodeDecodeError, a ValueError that is not a JSONDecodeError.
     stamps = tmp_path / "stamps.npy"
     stamps.touch()
     sidecar = Path(DataPreprocessor.cadence_metadata_path(str(stamps)))
     sidecar.write_bytes(b"\xff\xfe{not json")
+    with pytest.raises(PermanentCadenceInferenceError, match="Could not read test file stamp"):
+        main._legacy_test_file_stamp_starts(str(stamps), 4)
+
+
+class TestReviewUnseeded:
+    def test_unseeded_full_resume_skips(self, stubbed_streaming):
+        db, make_preprocessor = stubbed_streaming
+        get_config().reproducibility.seed = None
+        _run_streaming_csv_inference(make_preprocessor(), strategy=None)
+        assert db.flush(timeout=10)
+        second = make_preprocessor()
+        totals = _run_streaming_csv_inference(second, strategy=None)
+        assert totals["n_skipped"] == 2, totals
+
+    def test_unseeded_subset_resume_allowed(self, stubbed_streaming):
+        db, make_preprocessor = stubbed_streaming
+        get_config().reproducibility.seed = None
+        _run_streaming_csv_inference(make_preprocessor(), strategy=None)
+        assert db.flush(timeout=10)
+        totals = _run_streaming_csv_inference(make_preprocessor(keys=[("A", "1")]), strategy=None)
+        assert totals["n_skipped"] == 1
+
+
+@pytest.mark.parametrize(
+    ("saved_rule", "cli_rule", "draws"), [("mc_mean", "deterministic", 0), (None, "mc_mean", 32)]
+)
+def test_startup_cli_decision_score_overrides_saved_rule(
+    tmp_path, monkeypatch, caplog, saved_rule, cli_rule, draws
+):
+    encoder, forest, saved = [
+        tmp_path / name for name in ("encoder.keras", "rf.joblib", "cfg.json")
+    ]
+    encoder.touch()
+    forest.touch()
+    stamps = tmp_path / "stamps.npy"
+    np.save(stamps, np.ones((1, 6, 16, 8), dtype=np.float32))
+    settings = {"decision_score": saved_rule} if saved_rule is not None else {}
+    saved.write_text(json.dumps({"inference": settings}))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "aetherscan",
+            "inference",
+            "--test-files",
+            str(stamps),
+            "--encoder-path",
+            str(encoder),
+            "--rf-path",
+            str(forest),
+            "--config-path",
+            str(saved),
+            "--decision-score",
+            cli_rule,
+            "--mc-draws",
+            str(draws),
+        ],
+    )
+    for hook in (
+        "load_dotenv",
+        "init_logger",
+        "init_manager",
+        "register_logger",
+        "init_db",
+        "init_monitor",
+        "launch_dashboard",
+        "enforce_tag_guards",
+        "get_manager",
+    ):
+        monkeypatch.setattr(main, hook, lambda *args, **kwargs: None)
+    started = []
+    monkeypatch.setattr(main, "inference_command", lambda: started.append(get_config().inference))
+
+    with caplog.at_level(logging.INFO):
+        main.main()
+
+    [settings] = started
+    assert settings.decision_score == cli_rule
+    assert settings.mc_draws == draws
+    assert "Saved config loaded" in caplog.text
+    assert "Pass --decision-score mc_mean" not in caplog.text
+
+
+@pytest.mark.parametrize("has_sidecar", [False, True])
+def test_legacy_warns_once_when_stamp_keys_are_row_positions(tmp_path, caplog, has_sidecar):
+    path = str(tmp_path / "legacy.npy")
+    if has_sidecar:
+        Path(DataPreprocessor.cadence_metadata_path(path)).write_text("{}")
     with caplog.at_level(logging.WARNING, logger="aetherscan.main"):
-        main._warn_on_stale_test_file_sidecar(str(stamps), 4)
-    assert "Could not read test file metadata" in caplog.text
+        assert main._legacy_test_file_stamp_starts(path, 4) is None
+    assert (
+        sum(
+            path in r.message and "Stamp keys are row positions" in r.message
+            for r in caplog.records
+        )
+        == 1
+    )

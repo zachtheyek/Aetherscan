@@ -60,6 +60,8 @@ class ProbeResult:
     mc_mean: float = float("nan")
     mc_std: float = float("nan")
     mc_pass: bool = False
+    decision_probability: float = float("nan")
+    is_candidate: bool = False
     plot_path: str = ""
 
 
@@ -132,6 +134,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--csv", help="Optional path for the probe results CSV")
     parser.add_argument(
+        "--per-replica-batch-size",
+        type=int,
+        help="Use the same encoder batch shape as the inference run",
+    )
+    parser.add_argument(
+        "--decision-score",
+        choices=("deterministic", "mc_mean"),
+        help="Override the saved decision rule to match the inference run",
+    )
+    parser.add_argument(
         "--mc-draws",
         type=int,
         help="Override the saved inference Monte Carlo draw count",
@@ -148,13 +160,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--cadence-seed-key",
         type=int,
-        default=0,
-        help=(
-            "Cadence-level MC SeedSequence sub-key. Each location is further sub-keyed by its "
-            "absolute frequency bin, so a location's draws are reproducible regardless of "
-            "batch composition (a non-zero bin also keeps the default off catalog cadence 0's "
-            "stream)"
-        ),
+        help="Deprecated and ignored. MC uses the ordered observation paths as the cadence key.",
     )
     parser.add_argument(
         "--traceback",
@@ -171,12 +177,17 @@ def _validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) ->
         value is not None for value in (args.target, args.band, args.session, args.cadence_id)
     ):
         parser.error("--target/--band/--session/--cadence-id are only valid with --catalog")
-    if args.mc_draws is not None and args.mc_draws < 1:
-        parser.error(f"--mc-draws must be a positive integer, got {args.mc_draws}")
+    if args.per_replica_batch_size is not None and args.per_replica_batch_size < 1:
+        parser.error("--per-replica-batch-size must be positive")
+    if args.mc_draws is not None and args.mc_draws < 0:
+        parser.error(f"--mc-draws must be nonnegative, got {args.mc_draws}")
     if args.seed is not None and args.seed < 0:
         parser.error(f"--seed must be >= 0, got {args.seed}")
-    if args.cadence_seed_key < 0:
-        parser.error(f"--cadence-seed-key must be >= 0, got {args.cadence_seed_key}")
+    if args.cadence_seed_key is not None:
+        print(
+            "--cadence-seed-key is deprecated and ignored. The ordered observation paths supply the cadence key.",
+            file=sys.stderr,
+        )
     non_finite = [value for value in args.frequency_mhz if not math.isfinite(value)]
     if non_finite:
         parser.error(f"--frequency-mhz values must be finite, got {non_finite}")
@@ -194,8 +205,11 @@ def _load_config(args: argparse.Namespace) -> Any:
     from aetherscan.config import init_config  # noqa: PLC0415
 
     config = init_config()
-    # NOTE: reuses cli.py:1147-1214, including the #303 result-field allowlist layering.
-    apply_saved_config(args.config_path)
+    apply_saved_config(args.config_path, decision_score_override=args.decision_score)
+    if args.per_replica_batch_size is not None:
+        config.inference.per_replica_batch_size = args.per_replica_batch_size
+    if args.decision_score is not None:
+        config.inference.decision_score = args.decision_score
     if args.mc_draws is not None:
         config.inference.mc_draws = args.mc_draws
     if args.seed is not None:
@@ -222,7 +236,17 @@ def _load_config(args: argparse.Namespace) -> Any:
             f"Saved config produces {final_width} frequency bins, but the deployed encoder "
             "contract requires 512"
         )
-    if config.inference.screening_threshold > config.inference.classification_threshold:
+    settings = config.inference
+    if settings.decision_score not in ("deterministic", "mc_mean"):
+        raise ValueError(f"Unknown decision score {settings.decision_score!r}")
+    if not isinstance(settings.mc_draws, int) or settings.mc_draws < int(
+        settings.decision_score == "mc_mean"
+    ):
+        raise ValueError(f"Invalid mc_draws={settings.mc_draws} for {settings.decision_score}")
+    if (
+        settings.decision_score == "mc_mean"
+        and settings.screening_threshold > settings.classification_threshold
+    ):
         raise ValueError(
             f"screening_threshold={config.inference.screening_threshold} exceeds "
             f"classification_threshold={config.inference.classification_threshold}"
@@ -501,23 +525,25 @@ def _max_k2_for_proposal(
     return float(np.max(k2[covering]))
 
 
-def _extract_raw_stamp(context: ProbeContext, start: int, end: int) -> Any:
+def _extract_stamp(context: ProbeContext, start: int, end: int) -> Any:
     import h5py  # noqa: PLC0415
     import numpy as np  # noqa: PLC0415
+    from skimage.transform import downscale_local_mean  # noqa: PLC0415
 
     config = context.config
+    factor = config.data.downsample_factor if config.inference.store_downsampled_stamps else 1
     raw = np.empty(
-        (config.data.num_observations, config.data.time_bins, end - start),
+        (config.data.num_observations, config.data.time_bins, (end - start) // factor),
         dtype=np.float32,
     )
-    # NOTE: mirrors preprocessing.py:842-855 for one stamp: first time rows, polarization 0,
-    # all six observations, and a float32 destination. This probe keeps the full-width row
-    # in memory instead of publishing a cache memmap.
+    # Match cache extraction: average in the HDF5 dtype before storing as float32.
     for observation, h5_path in enumerate(context.h5_paths):
         with h5py.File(h5_path, "r") as handle:
             stamp = handle["data"][: config.data.time_bins, 0, start:end]
         if stamp.shape != (config.data.time_bins, end - start):
             raise ValueError(f"{h5_path} yielded a short stamp with shape {stamp.shape}")
+        if factor > 1:
+            stamp = downscale_local_mean(stamp, (1, factor))
         raw[observation] = stamp
     return raw
 
@@ -530,13 +556,13 @@ def _normalize_stamp(raw_stamp: Any, config: Any) -> Any:
         _log_norm_chunk_vectorized,
     )
 
-    final_width = config.data.width_bin // config.data.downsample_factor
-    # Match the full-width inference loader: downsample, then apply the saved model transform.
-    downsampled = _downsample_cadence(raw_stamp, config.data.downsample_factor, final_width)
-    if downsampled is None:
-        raise ValueError(
-            "Stamp failed the production validity filter (NaN/Inf, non-positive max, or negative)"
-        )
+    downsampled = raw_stamp
+    if not config.inference.store_downsampled_stamps:
+        factor = config.data.downsample_factor
+        downsampled = _downsample_cadence(raw_stamp, factor, config.data.width_bin // factor)
+        if downsampled is None:
+            raise ValueError("Stamp failed the production validity filter")
+    # Apply the saved model's transform, as the inference loader does.
     normalized, valid = _log_norm_chunk_vectorized(
         downsampled[np.newaxis, ...], config.data.normalization
     )
@@ -640,7 +666,7 @@ def _prepare_location(
     # computed above — exactly the row shape the where-did-it-drop-out use case needs.
     status, error, normalized_stamp = "ok", "", None
     try:
-        raw_stamp = _extract_raw_stamp(context, stamp_start, stamp_end)
+        raw_stamp = _extract_stamp(context, stamp_start, stamp_end)
         normalized_stamp = _normalize_stamp(raw_stamp, config)
         if not np.isfinite(normalized_stamp).all():
             raise ValueError("Normalized stamp contains non-finite values")
@@ -730,6 +756,9 @@ def _load_scoring_assets(args: argparse.Namespace, config: Any) -> ScoringAssets
     if missing:
         raise FileNotFoundError(f"Artifact file(s) not found: {missing}")
 
+    from aetherscan.seeding import seed_tensorflow  # noqa: PLC0415
+
+    seed_tensorflow(config.reproducibility.seed, config.reproducibility.tf_deterministic_ops, 1)
     strategy = tf.distribute.get_strategy()
     with strategy.scope():
         encoder = tf.keras.models.load_model(args.encoder_path)
@@ -774,105 +803,43 @@ def _load_scoring_assets(args: argparse.Namespace, config: Any) -> ScoringAssets
 
 
 def _score_locations(
-    results: list[ProbeResult], assets: ScoringAssets, config: Any, cadence_seed_key: int
+    results: list[ProbeResult], assets: ScoringAssets, config: Any, h5_paths: list[str]
 ) -> None:
+    """Score a location identically alone or with other locations in the same probe."""
     import numpy as np  # noqa: PLC0415
 
-    from aetherscan.inference import _batched_mc_scores  # noqa: PLC0415
-    from aetherscan.latent_variants import (  # noqa: PLC0415
-        apply_probability_calibrator,
-        build_variant_features,
-    )
+    from aetherscan.inference import _above_threshold, score_stamps  # noqa: PLC0415
     from aetherscan.models import prepare_latent_features  # noqa: PLC0415
-    from aetherscan.seeding import (  # noqa: PLC0415
-        STREAM_INFERENCE_MC,
-        derive_rng,
-    )
+    from aetherscan.seeding import cadence_content_key, seed_tensorflow  # noqa: PLC0415
 
     num_observations = config.data.num_observations
-    latent_dim = config.beta_vae.latent_dim
-    variant = config.rf.latent_variant
-    active_dims = config.rf.active_dims
-    expected_shape = (num_observations, latent_dim)
-
-    # NOTE: each location is encoded ALONE — always one bucket-16 step padded from the
-    # location itself (inference.py:709-839 owns the geometry either way), so encoder
-    # latents, and with them every downstream score, are independent of what else was
-    # probed in the same invocation. A production catalog run batches whole cadences
-    # instead; per-location encoding is this tool's reproducibility contract.
-    mean_rows, logvar_rows = [], []
-    for result in results:
-        z_mean, z_log_var = assets.encoder_runner._distributed_encode(
-            np.stack([result.normalized_stamp])
-        )
-        if z_mean.shape != expected_shape or z_log_var.shape != expected_shape:
-            raise ValueError(
-                f"Encoder returned z_mean={z_mean.shape}, z_log_var={z_log_var.shape}; "
-                f"expected {expected_shape}"
-            )
-        # NOTE: reuses inference.py:545-563 exactly: float32 obs-major flattening into one
-        # feature row per cadence.
-        mean_rows.append(prepare_latent_features(z_mean, num_observations, dtype=np.float32))
-        logvar_rows.append(prepare_latent_features(z_log_var, num_observations, dtype=np.float32))
-    mean_flat = np.concatenate(mean_rows, axis=0)
-    logvar_flat = np.concatenate(logvar_rows, axis=0)
-    deterministic_features = build_variant_features(
-        variant,
-        mean_flat,
-        logvar_flat,
-        num_observations,
-        latent_dim,
-        active_dims,
+    cadence_key = cadence_content_key(h5_paths)
+    seed_tensorflow(config.reproducibility.seed, False, 1, cadence_key)
+    z_mean, z_log_var = assets.encoder_runner._distributed_encode(
+        np.stack([result.normalized_stamp for result in results])
     )
-    # predict_proba scores rows independently (inference.py's MC-helper docstring pins
-    # this), so batching the forest call is composition-safe.
-    raw_probabilities = assets.rf_model.model.predict_proba(deterministic_features)[:, 1]
-    screening_probabilities = apply_probability_calibrator(
+    identities = np.asarray(
+        [(cadence_key, result.stamp_start_bin) for result in results], dtype=np.uint64
+    )
+    scores = score_stamps(
+        config,
+        assets.rf_model,
         assets.calibrator,
-        raw_probabilities,
-    ).astype(np.float32)
-
-    survivors = screening_probabilities > config.inference.screening_threshold
-    mc_means = np.full(len(results), np.nan, dtype=np.float32)
-    mc_stds = np.full(len(results), np.nan, dtype=np.float32)
-
-    # NOTE: deliberate delta from production MC seeding, twice over. (1) There is no
-    # catalog cadence index for an ad-hoc probe, so the cadence-level sub-key comes from
-    # --cadence-seed-key. (2) Production draws one noise block per cadence submatrix, so a
-    # snippet's epsilons depend on its position in the batch; a diagnostic tool must not
-    # change its answer for a location because a second location was probed alongside it,
-    # so each location is scored ALONE with an extra sub-key of its absolute frequency bin
-    # — reproducible under any batch composition. Screen rejects get the same forced
-    # diagnostic pass; production stops before MC for them.
+        prepare_latent_features(z_mean, num_observations, dtype=np.float32),
+        prepare_latent_features(z_log_var, num_observations, dtype=np.float32),
+        identities,
+        force_mc=True,
+    )
+    mc_pass = _above_threshold(scores.mc_mean, config.inference.classification_threshold)
     for index, result in enumerate(results):
-        mc_rng = derive_rng(
-            config.reproducibility.seed,
-            STREAM_INFERENCE_MC,
-            cadence_seed_key,
-            result.absolute_bin,
-        )
-        draw_scores = _batched_mc_scores(
-            assets.rf_model,
-            assets.calibrator,
-            variant,
-            mean_flat[index : index + 1],
-            logvar_flat[index : index + 1],
-            num_observations,
-            latent_dim,
-            active_dims,
-            config.inference.mc_draws,
-            mc_rng,
-        )
-        mc_means[index] = draw_scores.mean(axis=0)[0]
-        mc_stds[index] = draw_scores.std(axis=0)[0]
-
-    for index, result in enumerate(results):
-        result.raw_rf_probability = float(raw_probabilities[index])
-        result.screening_probability = float(screening_probabilities[index])
-        result.screen_pass = bool(survivors[index])
-        result.mc_mean = float(mc_means[index])
-        result.mc_std = float(mc_stds[index])
-        result.mc_pass = bool(mc_means[index] > config.inference.classification_threshold)
+        result.raw_rf_probability = float(scores.raw[index])
+        result.screening_probability = float(scores.screening[index])
+        result.screen_pass = bool(scores.screened[index])
+        result.mc_mean = float(scores.mc_mean[index])
+        result.mc_std = float(scores.mc_std[index])
+        result.mc_pass = bool(mc_pass[index])
+        result.decision_probability = float(scores.decision[index])
+        result.is_candidate = bool(scores.candidates[index])
 
 
 def _write_plot(
@@ -988,7 +955,7 @@ def _print_table(results: list[ProbeResult], config: Any) -> None:
                 "PASS" if result.screen_pass else "FAIL",
                 f"{result.mc_mean:.6f}",
                 f"{result.mc_std:.6f}",
-                "PASS" if result.mc_pass else "FAIL",
+                f"{result.decision_probability:.6f}",
             ]
         )
     headers = [
@@ -1002,7 +969,7 @@ def _print_table(results: list[ProbeResult], config: Any) -> None:
         "Screen gate",
         "MC mean",
         "MC std",
-        "MC gate",
+        "Decision P",
     ]
     widths = [
         max(len(header), *(len(row[column]) for row in rows))
@@ -1037,26 +1004,28 @@ def _print_table(results: list[ProbeResult], config: Any) -> None:
             prefix = "ED would propose this location; scoring says: "
         if result.stamp_clamped:
             prefix = "[stamp clamped off-center at a band edge] " + prefix
-        if not result.screen_pass:
-            cascade = (
-                f"FAIL screen P>{config.inference.screening_threshold:g}; production stops "
-                "before MC"
-            )
-        elif result.mc_pass:
-            cascade = (
-                f"PASS screen P>{config.inference.screening_threshold:g}, PASS MC mean>"
-                f"{config.inference.classification_threshold:g}: candidate"
-            )
-        else:
-            cascade = (
-                f"PASS screen P>{config.inference.screening_threshold:g}, FAIL MC mean>"
-                f"{config.inference.classification_threshold:g}: not a candidate"
-            )
-        print(f"VERDICT {result.requested_frequency_mhz:.9f} MHz: {prefix}{cascade}.")
+        verdict = "candidate" if result.is_candidate else "not a candidate"
+        rule = config.inference.decision_score
+        threshold = config.inference.classification_threshold
+        screened = (
+            " (below or equal to the screen threshold)"
+            if rule == "mc_mean" and not result.screen_pass
+            else ""
+        )
+        print(
+            f"VERDICT {result.requested_frequency_mhz:.9f} MHz: {prefix}"
+            f"{rule} P={result.decision_probability:.6f}, strict threshold {threshold:g}"
+            f"{screened}: {verdict}."
+        )
 
 
 def _csv_row(result: ProbeResult, context: ProbeContext) -> dict[str, Any]:
     config = context.config
+    mc_scoring_mode = ""
+    if result.status == "ok":
+        mc_scoring_mode = "skipped"
+        if config.inference.mc_draws:
+            mc_scoring_mode = "production pass-2" if result.screen_pass else "forced below screen"
     row = {
         "status": result.status,
         "error": result.error,
@@ -1087,12 +1056,11 @@ def _csv_row(result: ProbeResult, context: ProbeContext) -> dict[str, Any]:
         "mc_mean": result.mc_mean,
         "mc_std": result.mc_std,
         "mc_draws": config.inference.mc_draws,
-        "mc_scoring_mode": (
-            ""
-            if result.status != "ok"
-            else ("production pass-2" if result.screen_pass else "forced diagnostic")
-        ),
+        "mc_scoring_mode": mc_scoring_mode,
         "classification_threshold": config.inference.classification_threshold,
+        "decision_score": config.inference.decision_score,
+        "decision_probability": result.decision_probability,
+        "is_candidate": result.is_candidate,
         "mc_pass": result.mc_pass,
         "plot_path": result.plot_path,
     }
@@ -1102,6 +1070,7 @@ def _csv_row(result: ProbeResult, context: ProbeContext) -> dict[str, Any]:
         # bin/ED fields they actually computed (absolute_bin >= 0 marks that shape).
         row["screen_pass"] = ""
         row["mc_pass"] = ""
+        row["is_candidate"] = ""
         if result.absolute_bin < 0:
             row["stamp_clamped"] = ""
             row["ed_would_propose"] = ""
@@ -1167,7 +1136,7 @@ def _run(args: argparse.Namespace) -> None:
     scorable = [result for result in results if result.status == "ok"]
     if scorable:
         assets = _load_scoring_assets(args, config)
-        _score_locations(scorable, assets, config, args.cadence_seed_key)
+        _score_locations(scorable, assets, config, h5_paths)
     if args.plot_dir and scorable:
         for index, result in enumerate(results, start=1):
             if result.status == "ok":
@@ -1198,13 +1167,11 @@ def _run(args: argparse.Namespace) -> None:
         "which is not replayed"
     )
     print(
-        f"Scoring: latent_variant={config.rf.latent_variant}, mc_draws="
-        f"{config.inference.mc_draws}, MC SeedSequence root={config.reproducibility.seed}, "
-        f"stream=STREAM_INFERENCE_MC, cadence_key={args.cadence_seed_key}, plus a per-location "
-        "sub-key of the absolute frequency bin; each location is also ENCODED alone, so the "
-        "whole cascade is batch-composition independent (a documented delta from production's "
-        "per-cadence batching and draw blocks); pass-1 rejects get a forced diagnostic MC pass "
-        "production would never run"
+        f"Scoring: latent_variant={config.rf.latent_variant}, "
+        f"decision_score={config.inference.decision_score}, mc_draws="
+        f"{config.inference.mc_draws}, root_seed={config.reproducibility.seed}. "
+        "To reproduce a stored stamp, probe its center frequency with the same observation "
+        "paths and order, model artifacts, and inference settings."
     )
     print()
     _print_table(results, config)

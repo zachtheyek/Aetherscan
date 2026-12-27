@@ -782,6 +782,7 @@ class TestApplySavedConfigPrecedence:
                 "encoder_path",
                 "rf_path",
                 "config_path",
+                "per_replica_batch_size",
                 "coarse_channel_width",
                 "coarse_channel_bandwidth_mhz",
             }
@@ -1333,3 +1334,22 @@ def test_training_saves_the_current_version_and_older_configs_mean_v1(tmp_path, 
     model.write_text(json.dumps({"data": data}))
     with pytest.raises(ValueError, match="saved version 1, code version 2"):
         apply_saved_config(str(model))
+
+
+def test_deterministic_screen_above_threshold_warns_and_preserves_candidates(caplog):
+    args = setup_argument_parser().parse_args(
+        [
+            "inference",
+            "--decision-score",
+            "deterministic",
+            "--classification-threshold",
+            "0.5",
+            "--screening-threshold",
+            "0.9",
+        ]
+    )
+    with caplog.at_level("WARNING", logger="aetherscan.cli"):
+        errors = collect_validation_errors(args, num_replicas=None)
+    assert not any(error.field == "inference.screening_threshold" for error in errors)
+    assert "are kept" in caplog.text
+    assert "no Monte-Carlo spread" in caplog.text

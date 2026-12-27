@@ -35,8 +35,9 @@ baseline numbers and how to read the annotated resource plot.
   cadence (six ordered `--h5-files`, or `--catalog` plus `--target`/`--band` group resolution)
   through the whole scoring cascade: in-stamp max k² and the energy-detection proposal verdict
   (a *yes* is an upper bound) → production stamp preprocessing → pass-1 screen probability →
-  deterministic RF score → seeded MC mean ± std vs the science threshold, with optional
-  `--csv` output and `--plot-dir` waterfalls. It answers what a catalog run deliberately
+  decision score vs the classification threshold, plus MC mean and spread when sampled,
+  with optional `--csv` output and `--plot-dir` waterfalls. It answers what a catalog run
+  deliberately
   doesn't persist (sub-threshold locations) — benchmark comparisons, and localizing the stage
   at which a non-recovered candidate drops out. Read-only (no DB rows, manifests, or caches
   written) and, unlike the two report tools, **not** auto-rendered/posted at the end of a run:
@@ -246,24 +247,19 @@ bandpass method) while a *yes* is an upper bound w.r.t. dedup absorption alone, 
 replayed (the CSV's `ed_proposal_scan_*` columns report the scan *envelope*; near a band edge the
 effective mask is finer, since out-of-bounds placements are excluded per offset), the
 production-preprocessed stamp, the pass-1 screening probability, the deterministic RF score, and
-the seeded MC mean ± std vs the science threshold, with per-location verdict lines, optional
+the selected decision score against the classification threshold. The probe also reports
+MC mean and spread when sampled, with per-location verdict lines, optional
 `--csv`, and optional `--plot-dir` six-panel waterfalls. Built for benchmark comparisons
 (scoring published turboSETI event locations; localizing the stage at which a non-recovered
 candidate from a prior search drops out) — see [#436](https://github.com/zachtheyek/Aetherscan/issues/436).
 
 Read-only by contract: no DB rows, manifests, or caches are touched (a missing/mismatched PFB
-response falls back to spline with a warning instead of being generated). **Documented deltas
-from a production catalog run** — the reason probe numbers can differ in the low digits from a
-recorded candidate's: each location is encoded *and* MC-scored alone (production batches whole
-cadences and draws one MC noise block per cadence, so scores there depend on batch composition;
-the probe's per-location seeding — root `--seed`, `--cadence-seed-key`, then the location's
-absolute frequency bin — is reproducible under any invocation); screen-rejected locations get a
-forced diagnostic MC pass production would never run; edge stamps clamp instead of being
-skipped; the probe centers the stamp on the *requested frequency* while production centers on
-the merged hit (±overlap offsets) — a shifted stamp is a different encoder input, which is why
-probe RF/MC numbers can differ in the low digits from a recorded candidate's; and
-`apply_saved_config` never layers the saved run's `reproducibility` section, so pass the run's
-`--seed` explicitly to mirror it.
+response falls back to spline with a warning instead of being generated). To reproduce a
+stored candidate, pass its stamp center, the same ordered observation paths, model artifacts,
+and the run's scoring settings. This includes `--seed` and any `--per-replica-batch-size`
+override. Production stamps are centered on merged hits or their overlap offsets. At a band
+edge the probe clamps the stamp while production may skip it. A shifted stamp has different
+input pixels and therefore can have different scores.
 
 ## Standalone benchmarks (`benchmarks/`)
 

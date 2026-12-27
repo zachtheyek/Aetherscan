@@ -906,19 +906,25 @@ def _add_inference_flags_to(parser):
         "--classification-threshold",
         type=float,
         default=None,
-        help="Science threshold for candidate detection, applied to the pass-2 MC mean probability (the two-pass cascade's final score)",
+        help="Strict science threshold applied to the selected decision score (default: 0.99)",
+    )
+    parser.add_argument(
+        "--decision-score",
+        choices=("deterministic", "mc_mean"),
+        default=None,
+        help="Score used for candidate verdicts: deterministic forest probability (default), or the legacy screen followed by Monte-Carlo mean",
     )
     parser.add_argument(
         "--screening-threshold",
         type=float,
         default=None,
-        help="Permissive pass-1 screening threshold of the two-pass cascade (tuned for recall; must not exceed --classification-threshold). Snippets below it are rejected without MC scoring",
+        help="Pass-1 threshold for MC sampling (default: 0.5). With --decision-score mc_mean it also gates candidates and must not exceed --classification-threshold",
     )
     parser.add_argument(
         "--mc-draws",
         type=int,
         default=None,
-        help="Seeded Monte-Carlo latent draws per pass-2 survivor (mean carries the science threshold; std is the reported uncertainty spread)",
+        help="Monte-Carlo draws per stamp above the screen (default: 32). Set to 0 to skip uncertainty sampling with the deterministic decision rule",
     )
     parser.add_argument(
         "--reference-cloud-size",
@@ -1160,7 +1166,7 @@ def _add_inference_flags_to(parser):
 # - inference: exactly the fields inference_config_fingerprint hashes (thresholds,
 #   mc_draws, ED params — training certifies the threshold cascade against this specific
 #   model, so the artifact carrying its own science params is correct provenance) minus
-#   the artifact paths (host-local; CLI/HF-resolved) and the data's coarse-channel geometry.
+#   the artifact paths, the data's coarse-channel geometry, and the runtime encoder batch size.
 # - data: stamp/encoder geometry and the model's normalization.
 _SAVED_CONFIG_SECTION_ALLOWLIST = frozenset({"beta_vae"})
 _SAVED_CONFIG_FIELD_ALLOWLIST: dict[str, frozenset[str]] = {
@@ -1172,6 +1178,7 @@ _SAVED_CONFIG_FIELD_ALLOWLIST: dict[str, frozenset[str]] = {
             "encoder_path",
             "rf_path",
             "config_path",
+            "per_replica_batch_size",
             "coarse_channel_width",
             "coarse_channel_bandwidth_mhz",
         }
@@ -1180,13 +1187,14 @@ _SAVED_CONFIG_FIELD_ALLOWLIST: dict[str, frozenset[str]] = {
 }
 
 
-def apply_saved_config(config_path: str) -> None:
+def apply_saved_config(config_path: str, *, decision_score_override: str | None = None) -> None:
     """Layer a saved JSON config (e.g. from a prior training run) onto the singleton.
 
     Used in inference mode to make `--config-path my_run.json` actually take effect:
     the saved file's values become the new "defaults" that `validate_args` sees via
     `_resolve`, and any CLI flags the user also passes will override them in the
-    subsequent `apply_args_to_config` call.
+    subsequent `apply_args_to_config` call. Pass an explicit `decision_score_override`
+    to suppress the legacy-config hint when the caller already has a rule to apply.
 
     Priority order for ALLOWLISTED fields ends up as:
 
@@ -1236,6 +1244,15 @@ def apply_saved_config(config_path: str) -> None:
     config.data.normalization = normalization
     config.data.normalization_version = code_version
 
+    inference_settings = saved.get("inference")
+    if not isinstance(inference_settings, dict) or "decision_score" not in inference_settings:
+        config.inference.decision_score = InferenceConfig.decision_score
+        if decision_score_override is None:
+            logger.warning(
+                "The model's saved config predates inference.decision_score. The default is now "
+                "deterministic, so verdicts differ from releases through v1.2.0, which used the "
+                "Monte-Carlo mean. Pass --decision-score mc_mean to restore the legacy rule."
+            )
     ignored_diffs: list[str] = []
     for key, value in saved.items():
         target = getattr(config, key, None)
@@ -1542,6 +1559,8 @@ def apply_args_to_config(args: argparse.Namespace) -> None:
         config.inference.config_path = args.config_path
     if hasattr(args, "classification_threshold") and args.classification_threshold is not None:
         config.inference.classification_threshold = args.classification_threshold
+    if getattr(args, "decision_score", None) is not None:
+        config.inference.decision_score = args.decision_score
     if hasattr(args, "screening_threshold") and args.screening_threshold is not None:
         config.inference.screening_threshold = args.screening_threshold
     if hasattr(args, "mc_draws") and args.mc_draws is not None:
@@ -2493,8 +2512,18 @@ def collect_validation_errors(
                 )
             )
 
-        # Two-pass cascade (#282): the screen must be MORE permissive than the science
-        # threshold — pass 1 only exists to reject cheap certain-negatives
+        decision_score = _resolve(args, "decision_score", config.inference.decision_score)
+        if decision_score not in ("deterministic", "mc_mean"):
+            errors.append(
+                ValidationError(
+                    field="inference.decision_score",
+                    current=decision_score,
+                    message=f"--decision-score must be deterministic or mc_mean, got {decision_score!r}",
+                    fix_kind="enum",
+                    allowed=("deterministic", "mc_mean"),
+                )
+            )
+
         st = _resolve(args, "screening_threshold", config.inference.screening_threshold)
         if st is not None and not (0 <= st <= 1):
             errors.append(
@@ -2507,7 +2536,7 @@ def collect_validation_errors(
                     max_val=1.0,
                 )
             )
-        elif st is not None and ct is not None and st > ct:
+        elif decision_score == "mc_mean" and st is not None and ct is not None and st > ct:
             errors.append(
                 ValidationError(
                     field="inference.screening_threshold",
@@ -2521,15 +2550,23 @@ def collect_validation_errors(
                 )
             )
 
+        elif decision_score == "deterministic" and st is not None and ct is not None and st > ct:
+            logger.warning(
+                f"Screening threshold ({st}) exceeds the classification threshold ({ct}). "
+                "Candidates above the classification threshold and at or below the screen "
+                "are kept and carry no Monte-Carlo spread."
+            )
+
         mc_draws = _resolve(args, "mc_draws", config.inference.mc_draws)
-        if mc_draws is not None and mc_draws < 1:
+        min_draws = int(decision_score == "mc_mean")
+        if not isinstance(mc_draws, int) or mc_draws < min_draws:
             errors.append(
                 ValidationError(
                     field="inference.mc_draws",
                     current=mc_draws,
-                    message=f"--mc-draws must be a positive integer, got {mc_draws}",
-                    fix_kind="clamp_low",
-                    min_val=1,
+                    message=f"--mc-draws must be an integer >= {min_draws} for {decision_score}, got {mc_draws}",
+                    fix_kind="clamp_low" if isinstance(mc_draws, int) else "none",
+                    min_val=min_draws,
                 )
             )
 

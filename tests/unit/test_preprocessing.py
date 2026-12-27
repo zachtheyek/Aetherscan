@@ -29,6 +29,7 @@ from aetherscan.normalization import log_norm
 from aetherscan.pfb import edge_mid_power_ratio, equalize_passband, gen_coarse_channel_response
 from aetherscan.preprocessing import (
     ED_STAT_HIST_EDGES,
+    CadenceResult,
     DataPreprocessor,
     InvalidInferenceDataError,
     NoInferenceDataError,
@@ -1543,8 +1544,8 @@ class TestPlanCadencesOutputDir:
 class TestResumeProvenanceGuard:
     """#298 I3 + #412: an existing stamp .npy is only reused when its metadata sidecar's
     h5_paths and recorded ED fingerprint match AND its recorded per-file (size, mtime) still
-    match the h5 files on disk; missing/legacy metadata (or a legacy sidecar without a given
-    field) degrades to warn-and-reuse / skip-that-check."""
+    match the h5 files on disk. Missing or unreadable sidecars trigger re-extraction.
+    Readable legacy sidecars can omit fields."""
 
     def _group_and_paths(self, tmp_path, h5_paths=None):
         from aetherscan.preprocessing import CadenceGroup  # noqa: PLC0415
@@ -1562,7 +1563,7 @@ class TestResumeProvenanceGuard:
 
     def _write_metadata(self, metadata_path, **fields):
         with open(metadata_path, "w") as f:
-            json.dump(fields, f)
+            json.dump({"stamp_starts": [0], **fields}, f)
 
     def test_matching_metadata_reuses(self, tmp_path, initialized_runtime):
         preprocessor = DataPreprocessor()
@@ -1572,13 +1573,13 @@ class TestResumeProvenanceGuard:
             h5_paths=group.h5_paths,
             ed_config_fingerprint=preprocessing_config_fingerprint(get_config().to_dict()),
         )
-        assert preprocessor._resume_provenance_ok(group, npy_path, metadata_path)
+        assert preprocessor._resume_provenance_ok(group, npy_path, metadata_path, 1)
 
     def test_h5_path_mismatch_reprocesses(self, tmp_path, initialized_runtime):
         preprocessor = DataPreprocessor()
         group, npy_path, metadata_path = self._group_and_paths(tmp_path)
         self._write_metadata(metadata_path, h5_paths=[f"/other/obs_{i}.h5" for i in range(6)])
-        assert not preprocessor._resume_provenance_ok(group, npy_path, metadata_path)
+        assert not preprocessor._resume_provenance_ok(group, npy_path, metadata_path, 1)
 
     def test_fingerprint_mismatch_reprocesses(self, tmp_path, initialized_runtime):
         preprocessor = DataPreprocessor()
@@ -1586,20 +1587,43 @@ class TestResumeProvenanceGuard:
         self._write_metadata(
             metadata_path, h5_paths=group.h5_paths, ed_config_fingerprint="deadbeef"
         )
-        assert not preprocessor._resume_provenance_ok(group, npy_path, metadata_path)
+        assert not preprocessor._resume_provenance_ok(group, npy_path, metadata_path, 1)
 
-    def test_missing_metadata_reuses_with_warning(self, tmp_path, initialized_runtime, caplog):
+    @pytest.mark.parametrize("sidecar", [None, "{", "[]", "{}", '{"stamp_starts": [0, 2]}'])
+    def test_unreadable_metadata_reprocesses_with_warning(
+        self, tmp_path, initialized_runtime, caplog, monkeypatch, sidecar
+    ):
         preprocessor = DataPreprocessor()
-        group, npy_path, metadata_path = self._group_and_paths(tmp_path)
+        group, npy_path, metadata_path = self._group_with_real_files(tmp_path)
+        np.save(npy_path, np.ones((1, 6, 16, 8), dtype=np.float32))
+        if sidecar is not None:
+            with open(metadata_path, "w") as f:
+                f.write(sidecar)
+        extractions = []
+
+        def extract(requested_group, path, *, h5_file_stats):
+            extractions.append(path)
+            self._write_metadata(
+                metadata_path, h5_paths=requested_group.h5_paths, h5_file_stats=h5_file_stats
+            )
+            return CadenceResult(
+                path, requested_group.h5_paths, requested_group.key, 1, metadata_path
+            )
+
+        monkeypatch.setattr(preprocessor, "_process_cadence", extract)
         with caplog.at_level("WARNING", logger="aetherscan.preprocessing"):
-            assert preprocessor._resume_provenance_ok(group, npy_path, metadata_path)
-        assert any("unguarded" in r.message for r in caplog.records)
+            unit = PendingCadence(group, npy_path)
+            assert preprocessor.process_pending_cadence(unit) is not None
+            assert preprocessor.process_pending_cadence(unit) is not None
+        assert extractions == [npy_path]
+        assert metadata_path in caplog.text
+        assert "reprocessing instead of reusing" in caplog.text
 
     def test_legacy_metadata_without_fingerprint_reuses(self, tmp_path, initialized_runtime):
         preprocessor = DataPreprocessor()
         group, npy_path, metadata_path = self._group_and_paths(tmp_path)
         self._write_metadata(metadata_path, h5_paths=group.h5_paths)
-        assert preprocessor._resume_provenance_ok(group, npy_path, metadata_path)
+        assert preprocessor._resume_provenance_ok(group, npy_path, metadata_path, 1)
 
     def _group_with_real_files(self, tmp_path):
         """Like _group_and_paths but with real (stat-able) h5 stand-ins, for the #412
@@ -1624,7 +1648,7 @@ class TestResumeProvenanceGuard:
             ed_config_fingerprint=preprocessing_config_fingerprint(get_config().to_dict()),
             h5_file_stats=self._stats_for(group.h5_paths),
         )
-        assert preprocessor._resume_provenance_ok(group, npy_path, metadata_path)
+        assert preprocessor._resume_provenance_ok(group, npy_path, metadata_path, 1)
 
     def test_size_change_reprocesses_with_warning(self, tmp_path, initialized_runtime, caplog):
         preprocessor = DataPreprocessor()
@@ -1639,7 +1663,7 @@ class TestResumeProvenanceGuard:
             f.write(b"extra")
         os.utime(group.h5_paths[2], (original.st_atime, original.st_mtime))
         with caplog.at_level("WARNING", logger="aetherscan.preprocessing"):
-            assert not preprocessor._resume_provenance_ok(group, npy_path, metadata_path)
+            assert not preprocessor._resume_provenance_ok(group, npy_path, metadata_path, 1)
         assert any("changed on disk" in r.message for r in caplog.records)
 
     def test_mtime_change_reprocesses(self, tmp_path, initialized_runtime):
@@ -1652,7 +1676,7 @@ class TestResumeProvenanceGuard:
         # cannot cheaply prove content identity, so it errs toward re-extraction)
         stat = os.stat(group.h5_paths[4])
         os.utime(group.h5_paths[4], (stat.st_atime, stat.st_mtime + 60.0))
-        assert not preprocessor._resume_provenance_ok(group, npy_path, metadata_path)
+        assert not preprocessor._resume_provenance_ok(group, npy_path, metadata_path, 1)
 
     def test_unreachable_h5_reuses_with_warning(self, tmp_path, initialized_runtime, caplog):
         # Cannot-verify is not verified-stale: with the raws unreachable (archived, or a
@@ -1666,7 +1690,7 @@ class TestResumeProvenanceGuard:
         os.remove(group.h5_paths[0])
         os.remove(group.h5_paths[1])
         with caplog.at_level("WARNING", logger="aetherscan.preprocessing"):
-            assert preprocessor._resume_provenance_ok(group, npy_path, metadata_path)
+            assert preprocessor._resume_provenance_ok(group, npy_path, metadata_path, 1)
         # ONE aggregated warning per cadence (not one per file): unreachable raws are the
         # steady state of a no-raw-bind re-score, and WARNING-level records reach Slack.
         stat_warnings = [r for r in caplog.records if "could not be stat'd" in r.message]
@@ -1683,7 +1707,7 @@ class TestResumeProvenanceGuard:
         os.remove(group.h5_paths[0])
         stat = os.stat(group.h5_paths[3])
         os.utime(group.h5_paths[3], (stat.st_atime, stat.st_mtime + 60.0))
-        assert not preprocessor._resume_provenance_ok(group, npy_path, metadata_path)
+        assert not preprocessor._resume_provenance_ok(group, npy_path, metadata_path, 1)
 
     def test_malformed_stats_length_reprocesses(self, tmp_path, initialized_runtime, caplog):
         preprocessor = DataPreprocessor()
@@ -1694,7 +1718,7 @@ class TestResumeProvenanceGuard:
             h5_file_stats=self._stats_for(group.h5_paths)[:3],  # truncated: 3 entries, 6 files
         )
         with caplog.at_level("WARNING", logger="aetherscan.preprocessing"):
-            assert not preprocessor._resume_provenance_ok(group, npy_path, metadata_path)
+            assert not preprocessor._resume_provenance_ok(group, npy_path, metadata_path, 1)
         assert any("malformed" in r.message for r in caplog.records)
 
     @pytest.mark.parametrize("bad_stats", [5, [[100, 1.5]] * 6, ["x"] * 6])
@@ -1708,7 +1732,7 @@ class TestResumeProvenanceGuard:
         group, npy_path, metadata_path = self._group_with_real_files(tmp_path)
         self._write_metadata(metadata_path, h5_paths=group.h5_paths, h5_file_stats=bad_stats)
         with caplog.at_level("WARNING", logger="aetherscan.preprocessing"):
-            assert not preprocessor._resume_provenance_ok(group, npy_path, metadata_path)
+            assert not preprocessor._resume_provenance_ok(group, npy_path, metadata_path, 1)
         assert any("malformed" in r.message for r in caplog.records)
 
     def test_legacy_sidecar_without_file_stats_reuses(self, tmp_path, initialized_runtime):
@@ -1721,7 +1745,7 @@ class TestResumeProvenanceGuard:
             h5_paths=group.h5_paths,
             ed_config_fingerprint=preprocessing_config_fingerprint(get_config().to_dict()),
         )
-        assert preprocessor._resume_provenance_ok(group, npy_path, metadata_path)
+        assert preprocessor._resume_provenance_ok(group, npy_path, metadata_path, 1)
 
 
 class TestLoadInferenceDataPaths:
