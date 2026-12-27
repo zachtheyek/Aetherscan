@@ -194,6 +194,42 @@ class TestRenderCandidateFigures:
             assert path == os.path.join(str(tmp_path), f"candidate_{index}_test_v1.png")
             assert os.path.getsize(path) > 0
 
+    @pytest.mark.parametrize("stopping", [False, True], ids=["pool-failure", "shutdown"])
+    def test_pool_failure_falls_back_in_process_unless_the_run_is_stopping(
+        self, tmp_path, candidate_rows, monkeypatch, stopping
+    ):
+        from aetherscan.manager import init_manager  # noqa: PLC0415
+        from aetherscan.manager.manager import ShutdownRequested  # noqa: PLC0415
+
+        def broken_pool(*args, **kwargs):
+            raise RuntimeError("no pool today")
+
+        manager = init_manager()
+        monkeypatch.setattr(candidate_figures, "plot_worker_pool", broken_pool)
+        rows = [candidate_rows(i) for i in range(5)]  # above the pool floor
+        if stopping:
+            # A stop that a signal cut short can leave an ordinary exception to arrive first:
+            # the remaining figures must not be rendered while the run is being stopped.
+            manager._signal_exit_status = 143
+            try:
+                with pytest.raises(ShutdownRequested):
+                    render_candidate_figures(
+                        rows,
+                        "test_v1",
+                        str(tmp_path),
+                        n_workers=2,
+                        normalization=LEGACY_NORMALIZATION,
+                    )
+            finally:
+                manager._signal_exit_status = None
+            assert not list(tmp_path.glob("candidate_*.png"))
+        else:
+            results = render_candidate_figures(
+                rows, "test_v1", str(tmp_path), n_workers=2, normalization=LEGACY_NORMALIZATION
+            )
+            assert [index for index, _ in results] == [0, 1, 2, 3, 4]
+            assert all(path and os.path.exists(path) for _, path in results)
+
     def test_empty_rows(self, tmp_path):
         assert (
             render_candidate_figures(

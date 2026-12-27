@@ -31,6 +31,7 @@ from matplotlib.figure import Figure
 from aetherscan.manager.manager import (
     block_shutdown_retry_for_children,
     plot_worker_pool,
+    raise_if_shutdown_requested,
 )
 from aetherscan.normalization import normalize_for_inference
 from aetherscan.owned_tmp import owned_tmp_path
@@ -340,6 +341,9 @@ def render_candidate_figures(
                 results = pool.map(_render_task, tasks)
             return list(results)
     except Exception as e:
+        # Not when the run is stopping: a stop that a signal cut short can leave an ordinary
+        # exception to arrive here first.
+        raise_if_shutdown_requested(e)
         logger.error(
             f"Candidate-figure pool failed ({e}); rendering the remaining figures in-process"
         )

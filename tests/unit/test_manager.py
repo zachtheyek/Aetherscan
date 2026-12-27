@@ -187,6 +187,20 @@ class TestSingletonSemantics:
             ResourceManager._reset()
 
 
+def test_shutdown_requested_follows_the_signal_status(manager):
+    assert manager_module.shutdown_requested() is False
+    manager._signal_exit_status = 143
+    try:
+        assert manager_module.shutdown_requested() is True
+    finally:
+        manager._signal_exit_status = None
+
+
+def test_shutdown_requested_is_false_before_initialization():
+    assert ResourceManager._instance is None
+    assert manager_module.shutdown_requested() is False
+
+
 @pytest.mark.parametrize("forced", [False, True])
 def test_child_sweep_survives_snapshot_failure(manager, monkeypatch, forced):
     def fail(*args):
