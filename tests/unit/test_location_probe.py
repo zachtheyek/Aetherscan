@@ -99,6 +99,16 @@ def test_energy_k2_returns_read_only_cache(synthetic_cadence):
     np.testing.assert_array_equal(cached, original)
 
 
+def test_energy_k2_refuses_a_path_outside_the_cadence(synthetic_cadence):
+    config, paths, axis, data_dtypes, reader = synthetic_cadence
+    flatten, method, _ = location_probe.select_bandpass_flattener(config, axis)
+    context = location_probe.ProbeContext(
+        paths, axis, config, flatten, method, data_dtypes, reader=reader
+    )
+    with pytest.raises(ValueError, match="elsewhere.h5 is not one of this context's observations"):
+        location_probe.energy_k2(context, "/data/elsewhere.h5", 1)
+
+
 def test_score_locations_rejects_missing_stamps_before_stacking(synthetic_cadence, monkeypatch):
     config, paths, axis, data_dtypes, reader = synthetic_cadence
     flatten, method, _ = location_probe.select_bandpass_flattener(config, axis)

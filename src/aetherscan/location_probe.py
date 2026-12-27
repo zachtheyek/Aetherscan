@@ -298,6 +298,8 @@ def energy_k2(context: ProbeContext, h5_path: str, coarse_channel: int) -> NDArr
         _sliding_normality_k2,
     )
 
+    if h5_path not in context.data_dtypes:
+        raise ValueError(f"{h5_path} is not one of this context's observations")
     cache_key = (h5_path, coarse_channel)
     if cache_key in context.energy_cache:
         return context.energy_cache[cache_key]
@@ -463,9 +465,10 @@ def prepare_location(
 ) -> ProbeResult:
     """Run the cascade for one frequency, up to the normalized stamp that scoring needs.
 
-    Raises ValueError for a frequency outside the band or in an incomplete trailing coarse
-    channel. If only the stamp stage fails, returns a result with status="error" and the bin
-    and energy-detection fields intact.
+    A failure before the stamp stage propagates: a frequency outside the band or in an
+    incomplete trailing coarse channel, a band narrower than one stamp, a reader that returns
+    the wrong shape or dtype, or whatever the reader itself raises. If only the stamp stage
+    fails, returns a result with status="error" and the bin and energy-detection fields intact.
     """
     import numpy as np  # noqa: PLC0415
 
