@@ -115,17 +115,14 @@ def test_final_plot_timeout_abandons_output(start_monitor, monkeypatch, tmp_path
             pause()
         return True
 
-    def save(destination, **kwargs):
-        if stall == "render":
-            pause()
-        if hasattr(destination, "write"):
-            destination.write(b"plot")
-        else:
-            with open(destination, "wb") as file:
-                file.write(b"plot")
+    def subplots(self, *args, **kwargs):
+        # Stall where rendering starts: how long a figure takes to build (a cold font cache,
+        # a loaded machine) must not decide whether the worker got this far within the budget.
+        pause()
+        raise RuntimeError("released after the plot was abandoned")
 
-    monkeypatch.setattr(Figure, "savefig", lambda self, destination, **kw: save(destination, **kw))
-    monkeypatch.setattr(plt, "savefig", save)
+    if stall == "render":
+        monkeypatch.setattr(Figure, "subplots", subplots)
     monitor = start_monitor(plot_timeout=0.8, flush=flush)
     stage_query = threading.Event()
 
