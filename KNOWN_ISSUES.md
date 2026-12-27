@@ -320,13 +320,17 @@ still generating, with its eight workers, ten seconds after the main was
 killed ([#524](https://github.com/zachtheyek/Aetherscan/issues/524)). It is
 the orphan that the sweep, or `--tag`, reaps.
 A training start with the same tag stops such an orphan itself, first of all,
-before it touches anything of the tag. It refuses to start while the recorded
-producer runs under a live Python process (a run with that tag is still
-alive), when it cannot establish whether the producer is gone, or when the
-orphan's tree does not stop; the error names the PIDs and what to do. A
-refused start has changed nothing of the tag. The pidfile identifies the
-producer by PID and a one-minute window and a live run by its parent's name,
-not exactly, and nothing holds a tag in the stages without a producer
+before it touches anything of the tag. It knows the producer by the record
+that the producer's start leaves next to the pidfile (`producer.json`: the PID
+with its start time, and the same for the main that started it), so it never
+signals a process that merely holds the PID. It refuses to start while the
+producer still runs under that main (a run with the tag is alive), when a file
+or a process cannot be inspected, or when part of the orphan's tree is still
+running after the kill; the error says which, and what to do. A pidfile
+without a record (from a version before the record) is never acted on with a
+signal: if its process could be the producer, the start is refused and the
+message gives the kill-script command for it. Nothing holds a tag in the
+stages without a producer, and the kill script still goes by the pidfile alone
 ([#528](https://github.com/zachtheyek/Aetherscan/issues/528)).
 It exits 0 after a successful stop or preview, or when automatic selection
 finds nothing. It exits 1 if any selected processes survive or it cannot

@@ -24,7 +24,7 @@ _HEX = "0123456789abcdef0123456789abcdef"
 @pytest.mark.parametrize("npy_suffix", [True, False])
 def test_name_round_trip(tmp_path, monkeypatch, npy_suffix):
     monkeypatch.setattr(owned_tmp.socket, "gethostname", lambda: "bl.pc_3")
-    scope = owned_tmp._owner_scope()
+    scope = owned_tmp.owner_scope()
     assert re.fullmatch(r"bl-pc-3(?:-ns[0-9]+)?(?:-b[0-9a-f]{8})?", scope)
     target = tmp_path / ("cadence.npy" if npy_suffix else "cadence.candidates.npz")
     path = Path(owned_tmp.build_tmp_path(str(target), npy_suffix=npy_suffix))
@@ -76,7 +76,7 @@ def test_scope_includes_namespace_and_boot_id(monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(owned_tmp.os, "stat", stat)
         patch.setattr(Path, "read_text", boot_id)
-        assert owned_tmp._owner_scope() == "bl-pc-3-ns4026531836-babcd1234"
+        assert owned_tmp.owner_scope() == "bl-pc-3-ns4026531836-babcd1234"
 
 
 def test_proc_stat_parses_parentheses_and_matches_ticks_exactly(tmp_path, monkeypatch):
@@ -110,7 +110,7 @@ def test_linux_owner_survives_changed_psutil_boot_time(tmp_path, monkeypatch):
     pid = os.getpid()
     live = Path(owned_tmp.build_tmp_path(str(tmp_path / "cadence.npy"), npy_suffix=True))
     ticks = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()[19]
-    assert owned_tmp.parse_tmp_owner(str(live)) == (owned_tmp._owner_scope(), pid, int(ticks))
+    assert owned_tmp.parse_tmp_owner(str(live)) == (owned_tmp.owner_scope(), pid, int(ticks))
     live.touch()
     os.utime(live, (time.time() - 2 * 86400,) * 2)
     monkeypatch.setattr(psutil.Process, "create_time", lambda proc: real_create_time(proc) + 300)
@@ -236,7 +236,7 @@ def test_exited_owner_is_removed_while_young(tmp_path, caplog):
         [sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE
     ) as child:
         start = owned_tmp._process_start(child.pid)
-        path = tmp_path / f"cadence.{owned_tmp._owner_scope()}.{child.pid}.{start}.{_HEX}.tmp.npy"
+        path = tmp_path / f"cadence.{owned_tmp.owner_scope()}.{child.pid}.{start}.{_HEX}.tmp.npy"
         path.write_bytes(b"1234")
         child.communicate(timeout=5)
 
@@ -287,7 +287,7 @@ def test_uninspectable_owner_is_kept(tmp_path, live_tmp, monkeypatch, caplog):
 @pytest.mark.parametrize("old", [False, True])
 def test_owners_that_cannot_be_judged_use_mtime(tmp_path, monkeypatch, caplog, owner, old):
     # PID 12345 does not have to exist here: none of these owners is looked up.
-    monkeypatch.setattr(owned_tmp, "_owner_scope", lambda: "local-host-ns2-babcd1234")
+    monkeypatch.setattr(owned_tmp, "owner_scope", lambda: "local-host-ns2-babcd1234")
     monkeypatch.setattr(
         owned_tmp, "_process_start", lambda pid: pytest.fail("looked up a foreign owner")
     )
@@ -308,7 +308,7 @@ def test_another_users_file_is_not_judged_by_a_missing_process(tmp_path, monkeyp
     # Where other users' processes are hidden, "no such process" says nothing about them.
     with subprocess.Popen([sys.executable, "-c", "pass"]) as child:
         assert child.wait(timeout=10) == 0
-    scope = owned_tmp._owner_scope()
+    scope = owned_tmp.owner_scope()
     young = tmp_path / f"young.{scope}.{child.pid}.1.{_HEX}.tmp.npy"
     old = tmp_path / f"old.{scope}.{child.pid}.1.{_HEX}.tmp.npy"
     for path in (young, old):
@@ -400,3 +400,24 @@ def test_candidate_sidecar_cleans_tmp_on_failure(tmp_path, monkeypatch, stage):
         write_candidate_snippet_sidecar(str(npy_path), [0])
 
     assert list(cache.iterdir()) == [npy_path]
+
+
+def test_process_identity_names_one_process_until_it_exits():
+    # The pair that round_data records for a producer: a PID with its start time, and the
+    # scope in which the PID means anything.
+    pid = os.getpid()
+    scope, start = owned_tmp.process_identity(pid)
+    assert scope == owned_tmp.owner_scope()
+    assert start == owned_tmp._process_start(pid)
+    assert owned_tmp.process_is_live(pid, start)
+    # The same PID with another start time is another process (PID reuse).
+    assert not owned_tmp.process_is_live(pid, start + 100_000)
+
+
+def test_process_identity_of_a_dead_pid():
+    child = subprocess.Popen([sys.executable, "-c", "pass"])
+    start = owned_tmp._process_start(child.pid)
+    child.wait()
+    assert owned_tmp.process_identity(child.pid) is None
+    if start is not None:
+        assert not owned_tmp.process_is_live(child.pid, start)

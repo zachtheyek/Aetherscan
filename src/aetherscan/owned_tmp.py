@@ -67,7 +67,7 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_reset_after_fork)
 
 
-def _owner_scope() -> str:
+def owner_scope() -> str:
     """Identify the host, PID namespace and boot where a PID can be checked."""
     scope = re.sub(r"[^A-Za-z0-9-]", "-", socket.gethostname())
     # Two containers on one host can share the host name and still number their processes
@@ -93,6 +93,26 @@ def _process_start(pid: int) -> int | None:
         return None
 
 
+def process_identity(pid: int) -> tuple[str, int] | None:
+    """
+    (scope, start) of a live process: together with its PID they name that one process for as
+    long as it exists, whatever takes the PID afterwards. None for a dead PID. A process table
+    that cannot be read raises (OSError, psutil.Error, ValueError or IndexError).
+    """
+    start = _process_start(pid)
+    return None if start is None else (owner_scope(), start)
+
+
+def process_is_live(pid: int, start: int) -> bool:
+    """
+    Whether the PID is still held by the process that process_identity() reported `start` for
+    in this scope. Raises like process_identity() when the process cannot be read.
+    """
+    live_start = _process_start(pid)
+    tolerance = 0 if _USE_PROC_STAT else 200
+    return live_start is not None and abs(live_start - start) <= tolerance
+
+
 def build_tmp_path(target: str, *, npy_suffix: bool = False) -> str:
     """Build a unique sibling path tagged with the creating process's identity."""
     stem = os.path.splitext(target)[0] if npy_suffix else target
@@ -107,7 +127,7 @@ def build_tmp_path(target: str, *, npy_suffix: bool = False) -> str:
         # to another PID namespace, say). A write must not fail for that: use the name
         # without an owner, which a sweep judges by age alone.
         return f"{stem}.{pid}.{uuid.uuid4().hex}{suffix}"
-    return f"{stem}.{_owner_scope()}.{pid}.{start}.{uuid.uuid4().hex}{suffix}"
+    return f"{stem}.{owner_scope()}.{pid}.{start}.{uuid.uuid4().hex}{suffix}"
 
 
 def parse_tmp_owner(path: str) -> tuple[str, int, int] | None:
@@ -164,11 +184,9 @@ def _abandonment_reason(path: str, info: os.stat_result, cutoff: float, scope: s
     if owner is not None and owner[0] == scope:
         _, pid, start = owner
         try:
-            live_start = _process_start(pid)
+            if process_is_live(pid, start):
+                return None
         except (OSError, psutil.AccessDenied, ValueError, IndexError):
-            return None
-        tolerance = 0 if _USE_PROC_STAT else 200
-        if live_start is not None and abs(live_start - start) <= tolerance:
             return None
         # A process of our own would be visible to us. Another user's may only be hidden.
         if info.st_uid == os.getuid():
@@ -186,7 +204,7 @@ def sweep_abandoned_tmps(directory: str, *, stem: str | None = None, context: st
     pattern = "*" if stem is None else f"{glob.escape(stem)}.*"
     prefix = os.path.join(glob.escape(directory or "."), pattern)
     cutoff = time.time() - _STALE_TMP_MAX_AGE_S
-    scope = _owner_scope()  # the same for every file of this sweep
+    scope = owner_scope()  # the same for every file of this sweep
     for path in glob.glob(f"{prefix}.tmp.npy") + glob.glob(f"{prefix}.tmp"):
         name = os.path.basename(path)
         if _OWNER_TOKEN.search(name) is None and _LEGACY_NAME.search(name) is None:

@@ -196,9 +196,14 @@ prefetch/callback threads used to make round-2+ generation far slower than round
   the producer terminates its pool and exits — no `shutdown_ack` is sent. On
   Linux, `prctl(PR_SET_PDEATHSIG, SIGTERM)` provides immediate coverage for
   mid-generation parent death via the existing SIGTERM handler.
-- **Pidfile (`producer.pid`).** `start()` writes
-  `{round_data_root}/{tag}/producer.pid`; `shutdown()` removes it on graceful
-  exit. Use `kill_pipeline.sh --tag TAG` with the full, machine-scoped
+- **Pidfile (`producer.pid`) and producer record (`producer.json`).** `start()`
+  writes both into `{round_data_root}/{tag}/`; `shutdown()` removes them on
+  graceful exit. The pidfile holds the producer's PID and is what the kill
+  script reads. The record holds that PID with the producer's kernel start
+  time, the same pair for the main that started it, and the scope (host, PID
+  namespace, boot) in which those PIDs mean anything: a PID with its start time
+  names one process, whatever takes the PID later, and it is what the
+  pipeline's own guard reads (below). Use `kill_pipeline.sh --tag TAG` with the full, machine-scoped
   round-data directory name. The script reads that directory's pidfile to
   select the producer's live main process or reap the producer if it is
   orphaned. An orphan's parent is not a Python process: init or a subreaper took it
@@ -213,49 +218,52 @@ prefetch/callback threads used to make round-2+ generation far slower than round
   and verifies its Python spawn command line. It removes the pidfile of a
   reaped orphan and leaves other pidfiles in place for the pipeline's
   `reap_stale_producer()`. Use `--pid` for a live run without a producer.
-- **Restart-race guard.** `reap_stale_producer()` runs twice at the start of a
-  training attempt: first of all, before the run manifest is loaded, rows are
-  superseded or checkpoints are archived, and again in
-  `prepare_round_data_dir()` before any `rmtree`. A new run therefore cannot
-  race an orphan's live writes, and a start that is refused has touched
-  nothing of the tag. The process that holds the recorded PID counts as the
-  producer under the kill script's conditions: it is this user's and not a
-  zombie, it started no later than a minute after the pidfile's modification
-  time (two clocks; whole seconds, as the script compares them), and it is a
-  multiprocessing spawn child. What follows depends on its parent, by the kill
-  script's test (a live Python process, by name):
-  - no such parent: it is an orphan. Its tree is stopped (SIGTERM; after the
-    grace period SIGKILL for the producer and every worker found before and
-    after it) and, once none of them is running any more, the pidfile is
-    removed. A producer left behind by an earlier attempt of the same process
-    is stopped the same way.
-  - a live Python parent that is another process: a run with this tag is still
-    alive. Nothing is signalled and the start is refused with a `RuntimeError`
-    that names both PIDs and the kill-script command.
+- **Restart-race guard.** `reap_stale_producer()` runs first of all in a
+  training attempt, before the run manifest is loaded, rows are superseded or
+  checkpoints are archived, and again in `prepare_round_data_dir()` before any
+  `rmtree`. A new run therefore cannot race an orphan's live writes.
 
-  A process that fails the conditions is not the producer: the pidfile is
-  stale, it is removed, and the start goes on. The same holds for a pidfile
-  that holds no positive 32-bit PID (the script's rule; an empty file left by
-  a write that failed is the usual case).
+  With a producer record the decision is exact:
+  - The recorded producer is gone, or another process holds its PID now:
+    nothing is signalled, both files are removed, the start goes on.
+  - It is running and its parent is still the main that started it: a run with
+    this tag is alive. Nothing is signalled and the start is refused with a
+    `RuntimeError` that names both PIDs and the kill-script command. If that
+    main is this very process, the producer is left from an earlier attempt
+    and is stopped like an orphan.
+  - It is running without that main: an orphan. It gets SIGTERM and a grace
+    period, then SIGKILL goes to the producer and to every worker found before
+    and after the grace period (the producer first, so that its pool cannot
+    replace a worker that is killed). The files are removed once none of them
+    is running; a zombie counts as stopped.
+  - The record is from another host, PID namespace or boot: its PIDs name
+    nothing that can be looked at from here, and it is dropped.
 
-  The start is also refused whenever the answer could not be established: the
-  pidfile could not be read, the process or its parent could not be inspected
-  (a `psutil` error, a failed `stat` of the pidfile), or part of the tree was
-  still running after the kill. An error is never read as an answer. Every
-  refusal leaves the pidfile, the round directories and the rest of the tag as
-  they are; the training retry loop repeats the check on each attempt.
+  A pidfile without a record (written by a version before the record, or when
+  the record could not be written) names a PID and nothing else, and no
+  process is signalled on that. If the process holding the PID could be the
+  producer by the kill script's conditions (this user's, not a zombie, started
+  no later than a minute after the pidfile's modification time in whole
+  seconds, a multiprocessing spawn child), the start is refused and the
+  message gives the kill-script command, which stops an orphaned producer by
+  its own rules. Otherwise the pidfile is stale and is removed, as is one that
+  holds no positive 32-bit PID.
 
-  What the two readers do with a pidfile they reject differs: the script
-  leaves it in place, the pipeline removes it. Both match by PID and a time
-  window and tell a live run from an orphan by the parent's name, not by
-  identity. Known consequences
-  ([#528](https://github.com/zachtheyek/Aetherscan/issues/528)): an orphaned
-  spawn child of this user that took the PID within that minute would be
-  stopped in the producer's place; a main that is not a process named
-  `python*` (the pipeline is started as `python -m aetherscan.main`) is not
-  recognised as a live run; an orphan adopted by a Python process is refused
-  until that process or the orphan is gone; and in the stages without a
-  producer nothing refuses a second run of the same tag.
+  The start is also refused whenever the answer could not be established: a
+  file that cannot be read, a process that cannot be inspected, or part of an
+  orphan's tree still running after the kill. The identities of such
+  survivors are kept in the record, so the next attempt checks them again
+  even when the producer itself has gone by then. An error is never read as
+  an answer. A start refused by the first check has touched nothing of the
+  tag, and the training retry loop repeats the check on each attempt.
+
+  Limits ([#528](https://github.com/zachtheyek/Aetherscan/issues/528)): the
+  kill script still goes by the pidfile and a time window; nothing holds a tag
+  while its run is alive, so a second run of the same tag is not refused in
+  the stages without a producer, and two starts racing each other can still
+  interleave (the second check is there for a record that appears between the
+  two); a worker that a producer starts after the second look is not found;
+  and an orphan in another container's PID namespace cannot be seen from here.
 
 `--no-overlap-data-generation` falls back to sequential in-process generation (the debugging
 path, also used automatically when `manager.n_processes == 1`).
