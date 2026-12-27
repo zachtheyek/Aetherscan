@@ -61,6 +61,13 @@ def main() -> None:
     parser.add_argument("--background-dir", help="Benchmark v2 using these native compiled shards")
     parser.add_argument("--n-plates", type=int, default=4096, help="Synthetic background plates")
     parser.add_argument("--chunk-size", type=int, default=4096, help="Samples per chunk (%%4==0)")
+    parser.add_argument(
+        "--partition-period",
+        type=int,
+        default=16,
+        help="v2 only: partition period (default: 16, aligned with the default chunk size "
+        "and power-of-two chunk sweeps; training defaults to 20)",
+    )
     parser.add_argument("--task-size", type=int, default=64, help="Cadences per pool task")
     parser.add_argument(
         "--workers", type=int, default=os.cpu_count(), help="Pool size (1 = in-process)"
@@ -218,6 +225,7 @@ def _benchmark_v2(args) -> None:
     config.training.num_samples_beta_vae = args.n_samples
     config.training.num_samples_rf = args.n_samples
     config.training.signal_injection_chunk_size = args.chunk_size
+    config.training.partition_period = args.partition_period
     config.training.data_gen_task_size = args.task_size
     config.training.v2_snr_min_initial = args.snr_base
     config.training.injection_spec = InjectionSpec(

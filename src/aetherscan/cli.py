@@ -1861,6 +1861,22 @@ def collect_validation_errors(
         # loading actual data files; validated at runtime by the data loader.
         data_path = _resolve(args, "data_path", config.data_path)
         is_v2 = _resolve(args, "generator", config.training.generator) == "v2"
+        if not is_v2:
+            for name, field in (
+                ("background_dir", "data.background_dir"),
+                ("injection_spec", "training.injection_spec"),
+            ):
+                value = getattr(args, name, None)
+                if value is not None:
+                    flag = name.replace("_", "-")
+                    errors.append(
+                        ValidationError(
+                            field=field,
+                            current=value,
+                            message=f"--{flag} requires --generator v2",
+                            fix_kind="format",
+                        )
+                    )
         train_files = (
             [] if is_v2 else (_resolve(args, "train_files", config.data.train_files) or [])
         )

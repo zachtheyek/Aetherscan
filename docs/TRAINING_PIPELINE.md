@@ -43,6 +43,15 @@ python -m aetherscan.main train --generator v2 --background-dir /path/to/shards 
     --normalization observation_robust_log --save-tag train
 ```
 
+When resuming a v2 run with `--load-tag`, pass `--generator v2`, `--background-dir` and
+`--normalization` again. Training does not restore these options from the saved config.
+With v2 selected, omitting the background directory or shared normalisation stops startup.
+Without `--generator v2`, either `--background-dir` or `--injection-spec` also stops
+startup. If you omit the generator and both v2-only options, startup uses the legacy
+generator. If legacy startup succeeds, the changed fingerprint resets the run's recorded
+progress. The load tag still selects the checkpoint, and a resume in place then requires
+the run's final weights.
+
 The [background compiler and loader](TRAINING_DATA.md) retain raw power. v2 checks the
 catalog once at start-up and assigns each observing session to train, validation or test.
 Workers open read-only shard maps on demand and keep up to eight open per worker. Each of
@@ -55,10 +64,10 @@ modulo `training.partition_period` determines its partition. VAE rounds place th
 `round(train_val_split * period)` positions in train and the remainder in validation.
 RF rounds use cumulative pool fractions of 70%, 85% and 100%. Python rounds cuts to the
 nearest integer and ties to even, so period 20 yields 14/3/3 RF positions. v2 refuses a
-period or sample count that leaves a required partition empty. Each configured injection
-chunk's quarter must be a multiple of the period so full chunks cover the same partition
-positions in every subtype. The batch preparation function keeps its existing index-array
-contract. It permutes indices with the dataset
+period or sample count that leaves a required partition empty. Each injection chunk's
+quarter, including any trailing partial chunk in a VAE or RF round, must be a multiple of
+the period so every subtype covers the same partition positions. The batch preparation
+function keeps its existing index-array contract. It permutes indices with the dataset
 seed when trimming is necessary, drops the trailing excess, and sorts the retained indices
 for gathering. The RF evaluation pass gathers both held-out partitions. It splits only
 the validation positions into selection and calibration in the configured ratio, with

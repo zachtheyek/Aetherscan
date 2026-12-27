@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import logging
 import math
@@ -15,7 +16,7 @@ import time
 from collections import Counter, defaultdict
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, replace
-from functools import lru_cache
+from functools import cached_property
 from pathlib import Path
 
 import numpy as np
@@ -120,6 +121,12 @@ class BackgroundPool:
     rejected: dict[str, list[str]]
     identity: dict
 
+    @cached_property
+    def rejected_plates_sha256(self) -> str:
+        rejected = {reason: sorted(ids) for reason, ids in self.rejected.items()}
+        canonical = json.dumps(rejected, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(canonical.encode("ascii")).hexdigest()
+
 
 def _numbers(value) -> np.ndarray:
     try:
@@ -201,6 +208,12 @@ def open_background_pool(
             band = info.band.encode("utf-8")
             if len(band) > 16:
                 raise ValueError(f"Metadata band exceeds 16 UTF-8 bytes for plate {info.plate_id}")
+            plate_id = info.plate_id
+            id_width = INJECTION_DTYPE["plate_id"].itemsize
+            if not isinstance(plate_id, str) or not plate_id.isascii() or len(plate_id) > id_width:
+                raise ValueError(
+                    f"Metadata plate_id {plate_id!r} must fit in {id_width} ASCII bytes"
+                )
             partition = PARTITIONS.index(assignments[info.partition_group])
             first_partition = sessions.setdefault(info.session.strip(), partition)
             if first_partition != partition:
@@ -344,14 +357,26 @@ class GenerationV2:
             raise ValueError("v2 round_array_dtype must be float16 or float32")
         if train.data_gen_task_size < 1 or train.signal_injection_chunk_size < 4:
             raise ValueError("v2 task and chunk sizes must be positive")
-        for size, rf in ((train.num_samples_beta_vae, False), (train.num_samples_rf, True)):
-            partition_rows(size, train.partition_period, train.train_val_split, rf)
-        if train.signal_injection_chunk_size % (4 * train.partition_period):
+        period = train.partition_period
+        chunk_size = train.signal_injection_chunk_size
+        if period <= 0:
+            raise ValueError(f"partition_period {period} must be positive")
+        alignment = 4 * period
+        if chunk_size % alignment:
             raise ValueError(
-                f"signal_injection_chunk_size {train.signal_injection_chunk_size} must have a "
-                f"quarter divisible by partition_period {train.partition_period}. "
-                f"Use a multiple of {4 * train.partition_period}, such as {4 * train.partition_period}."
+                f"signal_injection_chunk_size {chunk_size} must have a quarter divisible by "
+                f"partition_period {period}. Use a multiple of {alignment}, such as {alignment}."
             )
+        for name, rf in (("num_samples_beta_vae", False), ("num_samples_rf", True)):
+            size = getattr(train, name)
+            remainder = size % chunk_size
+            if remainder % alignment:
+                nearby = max(alignment, (size + alignment // 2) // alignment * alignment)
+                raise ValueError(
+                    f"{name} {size} leaves a trailing chunk of {remainder}; its quarter must be "
+                    f"divisible by partition_period {period}. Try {name} {nearby}."
+                )
+            partition_rows(size, period, train.train_val_split, rf)
         background = open_background_pool(
             data.background_dir, data.downsample_factor, data.width_bin
         )
@@ -378,8 +403,8 @@ class GenerationV2:
             "injection_spec": self.spec.to_dict(),
             "clustering_override": None if rf else _CLUSTERING_RFI,
             "background": self.background.identity,
-            "rejected_plates": self.background.rejected,
             "rejection_counts": {key: len(ids) for key, ids in self.background.rejected.items()},
+            "rejected_plates_sha256": self.background.rejected_plates_sha256,
             "partition_period": self.period,
             "partition_fractions": DEFAULT_FRACTIONS
             if rf
@@ -412,11 +437,17 @@ class GenerationV2:
 class _PlateReader:
     def __init__(self, background: BackgroundPool):
         self.indices = background.indices
-        self.open_shard = lru_cache(maxsize=8)(self._open_shard)
         self.paths = background.paths
+        self._shards: dict[int, np.memmap] = {}
 
-    def _open_shard(self, index: int) -> np.memmap:
-        return np.load(self.paths[index], mmap_mode="r", allow_pickle=False)
+    def open_shard(self, index: int) -> np.memmap:
+        shard = self._shards.pop(index, None)
+        if shard is None:
+            shard = np.load(self.paths[index], mmap_mode="r", allow_pickle=False)
+            if len(self._shards) == 8:
+                del self._shards[next(iter(self._shards))]
+        self._shards[index] = shard
+        return shard
 
 
 _reader = None
@@ -687,6 +718,7 @@ def generate_round_v2(
         request,
         generator="v2",
         round_seed=root_seed,
+        rejected_plates=settings.background.rejected,
         generation_counts=dict(counts),
         sidecar_hashes=v2_sidecar_hashes(paths),
     )

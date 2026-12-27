@@ -7,10 +7,12 @@ import csv
 import json
 import multiprocessing
 import pickle
+import runpy
 import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
+from weakref import ref
 
 import numpy as np
 import pytest
@@ -20,7 +22,9 @@ from aetherscan.backgrounds import TOOL_VERSION, assign_partitions, load_backgro
 from aetherscan.config import get_config
 from aetherscan.data_generation_v2 import (
     PARTITIONS,
+    BackgroundPool,
     GenerationV2,
+    _PlateReader,
     generate_round_v2,
     init_v2_worker,
     open_background_pool,
@@ -370,8 +374,8 @@ _REQUEST_KEYS = (
     "injection_spec",
     "clustering_override",
     "background",
-    "rejected_plates",
     "rejection_counts",
+    "rejected_plates_sha256",
     "partition_period",
     "partition_fractions",
     "hit_fraction",
@@ -415,8 +419,15 @@ def test_manifest_refuses_each_changed_request_field(manifest_case, field):
 def test_manifest_covers_generator_normalisation_and_sidecars(prepared, tmp_path):
     _, settings = prepared
     paths = RoundDataPaths(str(tmp_path / "round"), 1)
-    generate_round_v2(settings, paths, 80, 30, 270, 1)
+    manifest = generate_round_v2(settings, paths, 80, 30, 270, 1)
+    assert manifest["rejected_plates"] == settings.background.rejected
+    assert manifest["rejected_plates"]
+    assert "rejected_plates" not in settings.request(paths, 30, 270, 1)
     assert settings.validate(paths, 80, 30, 270, 1)
+    rejected = {**settings.background.rejected, "invalid_foff": ["f" * 64]}
+    changed = replace(settings, background=replace(settings.background, rejected=rejected))
+    assert changed.request(paths, 30, 270, 1)["rejection_counts"] == manifest["rejection_counts"]
+    assert changed.validate(paths, 80, 30, 270, 1) is None
     assert (
         replace(settings, normalization="observation_minmax_log").validate(paths, 80, 30, 270, 1)
         is None
@@ -424,6 +435,12 @@ def test_manifest_covers_generator_normalisation_and_sidecars(prepared, tmp_path
     assert validate_done_manifest(paths, expected_normalization=settings.normalization) is None
     np.save(paths.partition_path, np.zeros(80, dtype=np.uint8))
     assert settings.validate(paths, 80, 30, 270, 1) is None
+
+
+def test_rejected_plate_digest_is_independent_of_order():
+    pool = BackgroundPool((), {}, {"first": ["a", "b"], "second": ["c"]}, {})
+    reordered = replace(pool, rejected={"second": ["c"], "first": ["b", "a"]})
+    assert reordered.rejected_plates_sha256 == pool.rejected_plates_sha256
 
 
 @pytest.mark.parametrize("fraction", [0.0, 0.25, 1.0])
@@ -782,6 +799,18 @@ def test_band_limit_is_in_utf8_bytes(prepared):
         open_background_pool(str(directory), 8, 4096)
 
 
+@pytest.mark.parametrize("plate_id", ["a" * 65, "é"])
+def test_plate_id_must_fit_in_record(prepared, plate_id):
+    config, _ = prepared
+    directory = Path(config.data.background_dir)
+    _rewrite_shard_table(
+        directory / "session_4.csv", lambda rows: rows[0].update(plate_id=plate_id)
+    )
+    with pytest.raises(ValueError, match="plate_id .* must fit in 64 ASCII bytes") as error:
+        open_background_pool(str(directory), 8, 4096)
+    assert repr(plate_id) in str(error.value)
+
+
 def test_compiler_pixel_checks_skip_only_the_pixel_scan(prepared, caplog):
     config, settings = prepared
     directory = Path(config.data.background_dir)
@@ -802,6 +831,40 @@ def test_compiler_pixel_checks_skip_only_the_pixel_scan(prepared, caplog):
     }
 
 
+@pytest.mark.parametrize(
+    ("width", "dtype", "reported"),
+    [(32, np.float32, r"\(2, 6, 16, 32\) float32"), (4096, np.float64, r"4096\) float64")],
+)
+def test_trusted_compiler_shards_still_require_shape_and_dtype(prepared, width, dtype, reported):
+    config, _ = prepared
+    directory = Path(config.data.background_dir)
+    manifest_path = directory / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["plate_checks"] = {"version": 1}
+    manifest_path.write_text(json.dumps(manifest))
+    np.save(directory / "session_0.npy", np.zeros((2, 6, 16, width), dtype=dtype))
+    with pytest.raises(ValueError, match=f"Expected a float32 .* shard, got .*{reported}$"):
+        open_background_pool(str(directory), 8, 4096)
+
+
+def test_plate_reader_releases_least_recently_used_map_and_has_no_cycle(tmp_path):
+    path = str(tmp_path / "shard.npy")
+    np.save(path, np.zeros(1, dtype=np.float32))
+    reader = _PlateReader(BackgroundPool((path,) * 9, {}, {}, {}))
+    first = ref(reader.open_shard(0))
+    second = ref(reader.open_shard(1))
+    for index in range(2, 8):
+        reader.open_shard(index)
+    assert reader.open_shard(0) is first()
+    reader.open_shard(8)
+    assert first() is not None
+    assert second() is None
+    reader_ref = ref(reader)
+    del reader
+    assert reader_ref() is None
+    assert first() is None
+
+
 @pytest.mark.parametrize("initial,final", [(20, 30), (30, 0), (300, 20), (30, float("nan"))])
 def test_startup_recognises_invalid_snr_curricula(prepared, initial, final):
     config, _ = prepared
@@ -816,6 +879,54 @@ def test_startup_rejects_unbalanced_chunk_period(prepared):
     config.training.signal_injection_chunk_size = 40
     with pytest.raises(ValueError, match="chunk_size 40.*partition_period 20.*such as 80"):
         GenerationV2.from_config(config)
+
+
+@pytest.mark.parametrize("field", ["num_samples_beta_vae", "num_samples_rf"])
+def test_startup_rejects_unbalanced_partial_chunk(prepared, field):
+    config, _ = prepared
+    config.training.signal_injection_chunk_size = 160
+    setattr(config.training, field, 244)
+    with pytest.raises(ValueError, match=f"{field} 244.*trailing chunk of 84.*{field} 240"):
+        GenerationV2.from_config(config)
+
+
+@pytest.mark.parametrize("round_idx", [0, 1])
+def test_aligned_partial_chunk_covers_the_same_partitions_in_each_quarter(
+    prepared, tmp_path, round_idx
+):
+    config, _ = prepared
+    config.training.signal_injection_chunk_size = 160
+    config.training.num_samples_beta_vae = config.training.num_samples_rf = 240
+    settings = GenerationV2.from_config(config)
+    paths = RoundDataPaths.for_round(str(tmp_path), round_idx)
+    generate_round_v2(settings, paths, 240, 30, 270, 1)
+    quarters = np.load(paths.partition_path)[160:].reshape(4, 20)
+    expected = partition_rows(20, 20, settings.train_fraction, rf=round_idx == 0)
+    np.testing.assert_array_equal(quarters, np.tile(expected, (4, 1)))
+    labels = np.load(paths.labels_path)[160:].reshape(4, 20)
+    subtypes = ["false_no_signal", "false_with_rfi", "true_only_eti", "true_eti_rfi"]
+    np.testing.assert_array_equal(labels, np.tile(subtypes, (20, 1)).T)
+
+
+@pytest.mark.parametrize(("flags", "period"), [([], 16), (["--partition-period", "8"], 8)])
+def test_v2_benchmark_args_pass_generation_preflight(prepared, monkeypatch, flags, period):
+    config, _ = prepared
+    benchmark = Path(__file__).resolve().parents[2] / "benchmarks" / "bench_datagen.py"
+    monkeypatch.syspath_prepend(str(benchmark.parent))
+    monkeypatch.setattr(
+        sys, "argv", [str(benchmark), "--background-dir", config.data.background_dir, *flags]
+    )
+    from_config = GenerationV2.from_config
+
+    def stop_after_preflight(benchmark_config):
+        settings = from_config(benchmark_config)
+        assert settings.chunk_size == 4096
+        assert settings.period == period
+        raise RuntimeError("v2 benchmark preflight passed")
+
+    monkeypatch.setattr(GenerationV2, "from_config", staticmethod(stop_after_preflight))
+    with pytest.raises(RuntimeError, match="^v2 benchmark preflight passed$"):
+        runpy.run_path(str(benchmark), run_name="__main__")
 
 
 def test_training_fingerprint_allows_moving_background_dir(prepared):

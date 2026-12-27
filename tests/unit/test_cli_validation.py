@@ -209,6 +209,22 @@ class TestRfTrainSplitFloor:
 
 
 class TestSemanticChecks:
+    @pytest.mark.parametrize("generator", [None, "legacy", "v2"])
+    @pytest.mark.parametrize(
+        ("flag", "field"),
+        [
+            ("--background-dir", "data.background_dir"),
+            ("--injection-spec", "training.injection_spec"),
+        ],
+    )
+    def test_v2_only_training_flags_require_v2(self, generator, flag, field):
+        argv = ["train", flag, "path"]
+        if generator is not None:
+            argv.extend(["--generator", generator])
+        errors = collect_validation_errors(_parse(argv), None)
+        messages = [error.message for error in errors if error.field == field]
+        assert messages == ([] if generator == "v2" else [f"{flag} requires --generator v2"])
+
     def test_save_tag_format_error(self):
         errors = collect_validation_errors(_parse(["train", "--save-tag", "bogus"]), None)
         assert any(e.field == "checkpoint.save_tag" and e.fix_kind == "format" for e in errors)
