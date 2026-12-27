@@ -82,15 +82,15 @@ def plot_worker_pool(
     # Stopping a pool needs the executor's own worker handles, which are private before
     # Python 3.14 (see _ManagedPlotPool.stop). An interpreter without them must say so here,
     # not leave workers behind at the first interrupted run.
+    private = ("_shutdown_lock", "_shutdown_thread", "_executor_manager_thread", "_call_queue")
     if not (
         isinstance(getattr(executor, "_processes", None), Mapping)
-        and hasattr(executor, "_shutdown_lock")
-        and hasattr(executor, "_shutdown_thread")
+        and all(hasattr(executor, name) for name in private)
     ):
         executor.shutdown(wait=False, cancel_futures=True)
         raise RuntimeError(
-            "Plot worker pools need ProcessPoolExecutor._processes, _shutdown_lock and "
-            "_shutdown_thread, which this Python does not have"
+            f"Plot worker pools need ProcessPoolExecutor._processes and {', '.join(private)}, "
+            "which this Python does not have"
         )
 
     managed = _ManagedPlotPool(executor, name, settings.pool_terminate_timeout)
@@ -111,7 +111,9 @@ def plot_worker_pool(
             logger.warning(f"Error stopping plot pool '{name}': {error}")
         raise
     finally:
-        if manager is not None:
+        # A stop that was cut short (a shutdown request can land in the middle of it) stays
+        # registered, so that the manager's cleanup finishes it.
+        if manager is not None and managed.closed:
             manager._unregister_plot_pool(managed)
 
 
@@ -122,6 +124,11 @@ class _ManagedPlotPool:
         self.timeout = timeout
         self._lock = threading.Lock()
         self._closed = False
+        self._stopping: tuple | None = None
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
 
     def finish(self):
         """Wait for the submitted work. Public executor API only: this is every normal run."""
@@ -134,27 +141,32 @@ class _ManagedPlotPool:
             self._closed = True
 
     def stop(self):
-        """Cancel queued work and end the workers within the configured time."""
+        """Cancel queued work and end the workers within the configured time.
+
+        Can be called again after an interruption: the worker handles are taken once and kept
+        until every step has run, because the executor forgets them at its own shutdown.
+        """
         with self._lock:
             if self._closed:
                 return
-            # Whatever happens below, a second stop finds nothing to do: after the shutdown
-            # call the executor no longer has the handles.
-            self._closed = True
             executor = self.executor
-            with executor._shutdown_lock:
-                # Private handles, taken before shutdown clears the mapping (None once a
-                # finish has completed: nothing is left to stop then). The public Python 3.14
-                # stop methods clear it too, so they cannot escalate a prior stop.
-                workers = tuple((executor._processes or {}).values())
-                thread = executor._executor_manager_thread
-                executor._shutdown_thread = True  # No new workers after the snapshot.
-                if executor._call_queue is not None:
-                    # Older executors can otherwise join a feeder with no remaining readers.
-                    executor._call_queue.cancel_join_thread()
+            if self._stopping is None:
+                with executor._shutdown_lock:
+                    # Private handles, taken before shutdown clears the mapping (None once a
+                    # finish has completed: nothing is left to stop then). The public Python
+                    # 3.14 stop methods clear it too, so they cannot escalate a prior stop.
+                    workers = tuple((executor._processes or {}).values())
+                    thread = executor._executor_manager_thread
+                    executor._shutdown_thread = True  # No new workers after the snapshot.
+                    call_queue = executor._call_queue
+                    if call_queue is not None:
+                        # Older executors can otherwise join a feeder with no remaining readers.
+                        call_queue.cancel_join_thread()
+                self._stopping = (workers, thread)
+                logger.info(f"Terminating plot pool '{self.name}'")
+            workers, thread = self._stopping
             executor.shutdown(wait=False, cancel_futures=True)
 
-            logger.info(f"Terminating plot pool '{self.name}'")
             for worker in workers:
                 # A worker that has exited is skipped: its PID may already belong to
                 # another process.
@@ -176,6 +188,7 @@ class _ManagedPlotPool:
                 # from a signal handler interrupted an earlier join of the same thread (the
                 # thread object is then marked as finished); the workers are gone either way.
                 thread.join(max(0, deadline - time.monotonic()))
+            self._closed = True
 
 
 _CONDITION_WAIT = threading.Condition.wait.__code__
@@ -1005,6 +1018,8 @@ class ResourceManager:
         for managed_plot in tuple(self._plot_pools):
             try:
                 managed_plot.stop()
+                # Its owner may be gone already (a stop of its own that was cut short).
+                self._unregister_plot_pool(managed_plot)
             except Exception as e:
                 # The rest of the cleanup (shared memory, monitor, database) must still run.
                 with contextlib.suppress(Exception):
@@ -1269,6 +1284,12 @@ def pipeline_shutdown():
     finally:
         if (manager := ResourceManager._instance) is not None:
             manager._finish_run(failure)
+
+
+def shutdown_requested() -> bool:
+    """Whether a signal has asked the run to stop (False before initialization)."""
+    manager = ResourceManager._instance
+    return manager is not None and manager._signal_exit_status is not None
 
 
 def raise_if_shutdown_requested(error: BaseException | None = None) -> None:

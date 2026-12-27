@@ -68,7 +68,7 @@ from aetherscan.latent_variants import (
     variant_feature_names,
 )
 from aetherscan.logger import get_logger
-from aetherscan.manager.manager import raise_if_shutdown_requested
+from aetherscan.manager.manager import raise_if_shutdown_requested, shutdown_requested
 from aetherscan.models import (
     RandomForestModel,
     create_beta_vae_model,
@@ -3903,6 +3903,12 @@ class TrainingPipeline:
                     y=val_binary_labels[summary_indices],
                 )
             except Exception as e:
+                # When the run is told to stop, the manager's cleanup ends this pool under
+                # the thread that owns it. That is not a failed decomposition: zeros saved
+                # below would carry a valid fingerprint and be served to the resumed run as
+                # a cache hit (#494). Let it end the stage instead.
+                if shutdown_requested():
+                    raise
                 logger.warning(
                     f"SHAP log-loss decomposition failed ({e}); falling back to zeros — "
                     f"loss-monitoring plot will be empty"

@@ -215,7 +215,11 @@ def test_manager_cleanup_cuts_short_a_drain_in_another_thread(manager, tmp_path)
     try:
         _wait_for_start(*markers)
         time.sleep(0.2)  # the owner is in its wait by now
+        started = time.monotonic()
         manager.cleanup_all()
+        # The tasks sleep for a minute: a cleanup that waited for the owner's drain (the pool's
+        # lock held across it) would take that long.
+        assert time.monotonic() - started < 10
         thread.join(timeout=5)
         assert not thread.is_alive()
         assert errors == []
@@ -224,6 +228,42 @@ def test_manager_cleanup_cuts_short_a_drain_in_another_thread(manager, tmp_path)
     finally:
         _kill_leftovers(workers)
         thread.join(timeout=2)
+
+
+def test_cleanup_finishes_a_stop_that_a_shutdown_request_cut_short(manager, tmp_path):
+    # An ordinary exception is unwinding the block when the signal arrives in the middle of
+    # the pool's stop. The original exception goes on, and the workers that the unfinished
+    # stop left (they ignore SIGTERM here) must still be ended, by the manager's cleanup.
+    markers = [tmp_path / f"cut-short-{i}" for i in range(2)]
+    workers = []
+    real_wait = manager_module.wait
+    interrupted = []
+
+    def wait_once_interrupted(*args, **kwargs):
+        if not interrupted:
+            interrupted.append(True)
+            raise ShutdownRequested(143)
+        return real_wait(*args, **kwargs)
+
+    try:
+        with patch.object(manager_module, "wait", wait_once_interrupted):
+            with (
+                pytest.raises(ValueError, match="plot task failed"),
+                manager_module.plot_worker_pool(2, name="cut-short") as pool,
+            ):
+                for marker in markers:
+                    pool.submit(_sleep, marker, True)
+                workers.extend(pool._processes.values())
+                _wait_for_start(*markers)
+                raise ValueError("plot task failed")
+            assert interrupted == [True]
+            assert len(manager._plot_pools) == 1
+            assert all(worker.is_alive() for worker in workers)
+            manager.cleanup_all()
+        _assert_workers_gone(workers)
+        assert not manager._plot_pools
+    finally:
+        _kill_leftovers(workers)
 
 
 def test_cleanup_goes_on_when_stopping_a_plot_pool_fails(manager, tmp_path):
@@ -243,10 +283,12 @@ def test_cleanup_goes_on_when_stopping_a_plot_pool_fails(manager, tmp_path):
                 real_stop()
                 raise RuntimeError("stop failed")
 
+            manager.create_shared_memory(size=1024, name="after-the-plot-pools")
             with patch.object(managed, "stop", stop):
                 manager.cleanup_all()
             assert stopped == [True]
-            assert manager._cleanup_executed
+            # Shared memory is released after the pools: the cleanup did not end at the failure.
+            assert manager.stats.shared_memories_cleaned == 1
         assert len(workers) == 1 and not workers[0].is_alive()
     finally:
         _kill_leftovers(workers)
