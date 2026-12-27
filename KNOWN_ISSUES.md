@@ -1155,12 +1155,12 @@ smoke produced. See [Running the cluster smokes](docs/TESTING.md#running-the-clu
 
 ### Symptom
 
-With the released weights, the same inputs can produce different scores under the training
-and inference preprocessing paths.
+With `legacy_split` (the default, and the mode the released weights were trained under), the
+same inputs can produce different scores under the training and inference preprocessing paths.
 
 ### Cause
 
-The released models were trained with each observation log-normalised separately. Inference
+Under `legacy_split`, training log-normalises each observation separately. Inference
 log-normalises the entire cadence together.
 
 ### Impact
@@ -1177,16 +1177,17 @@ inference-mode results when assessing how the released pipeline behaves.
 
 ### Status
 
-**Closed for the mechanism, open for the released weights.**
-[#499](https://github.com/zachtheyek/Aetherscan/pull/499) (on master, unreleased) closed
-[#453](https://github.com/zachtheyek/Aetherscan/issues/453): training and inference take the
-transform from one module, a model's `data.normalization` mode and its version are saved in its
-config, and inference applies the saved mode and refuses a version it does not implement. Three
-shared modes exist (`observation_minmax_log`, `cadence_minmax_log`, `observation_robust_log`).
-The released weights were trained under the split, which stays the default (`legacy_split`) so
-that they reproduce, and the difference measured above applies to them and to any model trained
-with the default. It ends with the first model trained in a shared mode; the native-resolution
-generator planned in [#460](https://github.com/zachtheyek/Aetherscan/issues/460) requires one. See
+**Closed** for the mechanism: fixed by
+[#499](https://github.com/zachtheyek/Aetherscan/pull/499) (on master, unreleased), closing
+[#453](https://github.com/zachtheyek/Aetherscan/issues/453). On master training and inference
+take the transform from one module, a model's `data.normalization` mode and its version are saved
+in its config, and inference applies the saved mode and refuses a version it does not implement.
+Three shared modes exist (`observation_minmax_log`, `cadence_minmax_log`,
+`observation_robust_log`). The difference itself is still **open** for the released weights and
+for any model trained with the default: the released weights were trained under the split, which
+stays the default (`legacy_split`) so that they reproduce. The difference ends with the first
+model trained in a shared mode; the native-resolution generator planned in
+[#460](https://github.com/zachtheyek/Aetherscan/issues/460) requires one. See
 [Normalisation](docs/PREPROCESSING.md#normalisation).
 [Audit section 1.5](docs/audits/2026-12-pre-roadmap-audit.md#15-training-and-inference-normalise-differently-f-03--mediumhigh-secondary).
 

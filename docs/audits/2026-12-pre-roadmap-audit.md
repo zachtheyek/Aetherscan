@@ -186,18 +186,18 @@ Injection pilot: 40,572 synthetic signals injected into real cadences in memory 
 locations (16 cadences; C 10, L 12, S 12, X 12) and traced through the deployed cascade. The
 harness reproduced the reviewed probe bit for bit with zero injection and reached a candidate
 verdict at the survey's NGC1172 candidate. Energy detection (k² > 2048) proposed **no injection
-below harness SNR 50, at any width, at any location** (0 of the 10,120 grid injections below SNR
-50, five of the nine SNR levels in the 18,216-row ON-only grid arm; 0 of the 1,012 all-six
+below harness SNR 50, at any width, at any location** (0 of the 10,120 grid injections below
+SNR 50, five of the nine SNR levels in the 18,216-row ON-only grid arm; 0 of the 1,012 all-six
 control injections below SNR 50, one of the three SNR levels in the 3,036-row arm; and 0 of
-11,040 training-range injections at SNR <= 20). At SNR 50 it proposed 27% of 2.79 Hz tones,
-80–83% at 22–100 Hz and 98% at 250 Hz. Harness SNR is per-pixel at native resolution and its
-relation to training SNR depends on width: training-equivalent SNR is about 6.93 q S, where q is
-the share of the native peak left in the brightest pixel after the x8 averaging. For the broad
-signals the model was mostly trained on (median rendered width 236 Hz) q is near 1, so harness
-50 is about 346 in training units, 3.5 times the top of the training range; for a one-bin tone q
-is about 0.13, so harness 50 is about 46, inside the range, and energy detection proposes only
-27% of those. Either way the front end passes little that lies inside the classifier's training
-distribution.
+11,040 training-range injections at SNR <= 20, four of the seven SNR levels in the 19,320-row
+arm). At SNR 50 it proposed 27% of 2.79 Hz tones, 80–83% at 22–100 Hz and 98% at 250 Hz. Harness
+SNR is per-pixel at native resolution and its relation to training SNR depends on width:
+training-equivalent SNR is about 6.93 q S, where q is the share of the native peak left in the
+brightest pixel after the x8 averaging. For the broad signals the model was mostly trained on
+(median rendered width 236 Hz) q is near 1, so harness 50 is about 346 in training units, 3.5
+times the top of the training range; for a one-bin tone q is about 0.13, so harness 50 is about
+46, inside the range, and energy detection proposes only 27% of those. Either way the front end
+passes little that lies inside the classifier's training distribution.
 
 **F-50 (HIGH).** The lower-threshold analysis counted injections with at least one covering
 window above the threshold. The statistic recorded in the pilot matched the proposal decision
