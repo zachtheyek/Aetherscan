@@ -873,7 +873,7 @@ class TestStreamingResumeStateMachine:
         if sidecar == "{}":
             assert "missing stamp_starts" in reason
         elif sidecar == '{"stamp_starts": [1]}':
-            assert "stamp_starts has 1 entries for 4 stamp rows" in reason
+            assert "stamp_starts has length 1; the stamp file's row count is 4" in reason
         [inferred] = db.query_inference_cadences(tag="test_v1", status="inferred")
         assert inferred["npy_path"] == good.npy_path
 

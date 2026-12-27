@@ -1146,7 +1146,9 @@ def catalog_stamp_starts(metadata: dict, n_file_rows: int) -> list[int]:
     if not isinstance(starts, list):
         raise ValueError("stamp_starts must be a list of fine-channel indices")
     if len(starts) != n_file_rows:
-        raise ValueError(f"stamp_starts has {len(starts)} entries for {n_file_rows} stamp rows")
+        raise ValueError(
+            f"stamp_starts has length {len(starts)}; the stamp file's row count is {n_file_rows}"
+        )
     return starts
 
 
@@ -2077,9 +2079,9 @@ class DataPreprocessor:
         what the key encodes; they are also what protects an EXPLICIT
         --preprocess-output-dir against reusing another catalog's stamps. A missing or
         unreadable sidecar or a mismatched stamp_starts list triggers re-extraction.
-        A readable sidecar missing an optional provenance field or an un-stat-able h5 (for example an archived
-        raw file) skips that check. Paths, fingerprint, and file-stat mismatches also
-        trigger re-extraction.
+        A readable sidecar missing an optional provenance field or an un-stat-able h5 (for
+        example an archived raw file) skips that check. Paths, fingerprint, and file-stat
+        mismatches also trigger re-extraction.
         """
         try:
             with open(metadata_path) as f:

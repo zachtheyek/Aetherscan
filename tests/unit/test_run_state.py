@@ -30,6 +30,23 @@ from aetherscan.run_state import (
 )
 
 
+def test_cli_and_run_state_import_without_numpy():
+    # The weekly docs workflow imports cli.py on a bare interpreter. cli.py imports this
+    # module, which reaches the NumPy-importing seeding module only inside a function.
+    import subprocess  # noqa: PLC0415
+    import sys  # noqa: PLC0415
+
+    code = "import sys; sys.modules['numpy'] = None; import aetherscan.cli, aetherscan.run_state"
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        check=False,
+        capture_output=True,
+        text=True,
+        env={"PYTHONPATH": "src"},
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_normalization_fingerprints_match_master_by_default():
     payload = get_config().to_dict()
     bare = copy.deepcopy(payload)

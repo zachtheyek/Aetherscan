@@ -738,8 +738,8 @@ def _infer_cadence(
         stamp_starts = catalog_stamp_starts(metadata, cadence_data.n_file_rows)
     except (OSError, ValueError) as e:
         raise PermanentCadenceInferenceError(
-            f"Cadence {cadence_result.key}: could not read stamp sidecar "
-            f"{cadence_result.metadata_path} ({e}). A fresh run can re-extract "
+            f"Cadence {cadence_result.key}: stamp sidecar "
+            f"{cadence_result.metadata_path} is unusable ({e}). A fresh run can re-extract "
             f"the stamps from this cadence's observations."
         ) from e
     provenance = derive_cadence_provenance(

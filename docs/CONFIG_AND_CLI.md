@@ -172,9 +172,9 @@ from the MC verdicts used through v1.2.0 when the command omits `--decision-scor
 The flag overrides the saved value. With `deterministic`, the
 `--screening-threshold` selects stamps for uncertainty sampling and `--mc-draws 0`
 disables that sampling. When the screen exceeds the classification threshold, validation
-warns that candidates at or below the screen are kept without MC spread. With `mc_mean`, the screen also gates candidates and at least
-one draw is required. Both rules compare their final score strictly against
-`--classification-threshold` in float32.
+warns that candidates at or below the screen are kept without MC spread. With `mc_mean`,
+the screen also gates candidates and at least one draw is required. Both rules compare
+their final score strictly against `--classification-threshold` in float32.
 
 ## The CLI surface
 

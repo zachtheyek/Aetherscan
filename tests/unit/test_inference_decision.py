@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-from contextlib import suppress
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -312,58 +311,32 @@ def test_invalid_stamp_starts_are_permanent(stamp_starts):
         pipeline.run_inference(data, "stamps.npy", cadence_key=461, stamp_starts=stamp_starts)
 
 
-@pytest.mark.parametrize("replicas", [1, 2])
+@pytest.mark.parametrize("replicas", [1, 2, 5])
 @pytest.mark.parametrize("n_samples", [1, 3, 7, 11])
 def test_replica_tail_matches_previous_padding(monkeypatch, replicas, n_samples):
+    # The index arithmetic of the per-replica gather, against the retired global copy, with a
+    # stand-in strategy that calls the value function once per replica. A real distribution
+    # strategy is not built here (logical devices cannot be configured once TensorFlow is
+    # initialised); the real path is covered by the five-GPU regression, where every stored
+    # latent vector matched the global-copy code.
     pipeline = _stub_pipeline()
     per_replica = 4
     pipeline.num_replicas, pipeline.per_replica_inf_batch_size = replicas, per_replica
     data = np.arange(n_samples * 6, dtype=np.float32).reshape(n_samples, 6)
     delivered = []
-    tf = inference.tf
-    cpu_strategy = None
-    if hasattr(tf.config, "list_physical_devices"):
-        physical = tf.config.list_physical_devices("CPU")
-        if physical and not tf.config.get_logical_device_configuration(physical[0]):
-            # Other tests may have initialized TensorFlow already.
-            with suppress(RuntimeError):
-                tf.config.set_logical_device_configuration(
-                    physical[0], [tf.config.LogicalDeviceConfiguration() for _ in range(2)]
-                )
-        logical = tf.config.list_logical_devices("CPU")
-        if len(logical) >= replicas:
-            cpu_strategy = tf.distribute.MirroredStrategy(
-                devices=[device.name for device in logical[:replicas]]
-            )
-    if cpu_strategy is None:
-        monkeypatch.setattr(tf, "convert_to_tensor", np.asarray)
+    monkeypatch.setattr(inference.tf, "convert_to_tensor", np.asarray)
 
     def distribute(fn):
-        if cpu_strategy is not None:
-            batch = cpu_strategy.experimental_distribute_values_from_function(fn)
-            delivered.extend(
-                value.numpy() for value in cpu_strategy.experimental_local_results(batch)
-            )
-            return batch
         batch = tuple(fn(SimpleNamespace(replica_id_in_sync_group=i)) for i in range(replicas))
         delivered.extend(batch)
         return batch
 
     pipeline.strategy = SimpleNamespace(
         experimental_distribute_values_from_function=distribute,
-        experimental_local_results=(
-            cpu_strategy.experimental_local_results if cpu_strategy is not None else tuple
-        ),
+        experimental_local_results=tuple,
     )
 
     def encode(batch):
-        if cpu_strategy is not None:
-
-            def posterior(rows):
-                values = tf.reshape(rows, (-1, 1))
-                return values * 2, values + 1
-
-            return cpu_strategy.run(posterior, args=(batch,))
         means = tuple(
             SimpleNamespace(numpy=lambda rows=rows: rows.reshape(-1, 1) * 2) for rows in batch
         )
