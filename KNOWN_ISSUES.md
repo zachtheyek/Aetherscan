@@ -1314,7 +1314,10 @@ does not read its contents.
 
 ### Status
 
-**Open.** Tracked in [#475](https://github.com/zachtheyek/Aetherscan/issues/475).
+**Closed.** Fixed by [#511](https://github.com/zachtheyek/Aetherscan/pull/511) (on master,
+unreleased), closing
+[#475](https://github.com/zachtheyek/Aetherscan/issues/475). Startup validation checks only
+the files for the active inference mode. The workaround above applies to the published v1.2.0.
 [Audit section 4](docs/audits/2026-12-pre-roadmap-audit.md#4-operations-and-robustness).
 
 ---

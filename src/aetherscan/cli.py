@@ -2473,30 +2473,48 @@ def collect_validation_errors(
 
         # -------------------------------------------------------------------- Data
         data_path = _resolve(args, "data_path", config.data_path)
-        test_files = _resolve(args, "test_files", config.data.test_files) or []
-        for f in test_files:
-            full = config.get_test_file_path(f, data_path)
-            if not os.path.exists(full):
-                errors.append(
-                    ValidationError(
-                        field="data.test_files",
-                        current=f,
-                        message=f"--test-files: file does not exist on disk: {full}",
-                        fix_kind="file_exists",
-                    )
-                )
         inf_files = _resolve(args, "inference_files", config.data.inference_files)
-        for f in inf_files or []:
-            full = config.get_inference_file_path(f, data_path)
-            if not os.path.exists(full):
+        # NOTE: Keep this input precedence in sync with inference_command and
+        # _post_perband_report in main.py.
+        if inf_files is not None:
+            if getattr(args, "test_files", None) is not None:
+                logger.warning("--test-files is ignored: --inference-files takes precedence")
+            # The command line requires at least one file and a saved config does not carry
+            # this field, so only code that sets the list itself can make it empty. Same
+            # verdict as the run-level error for an empty catalog, at start-up.
+            if not inf_files:
                 errors.append(
                     ValidationError(
                         field="data.inference_files",
-                        current=f,
-                        message=f"--inference-files: file does not exist on disk: {full}",
-                        fix_kind="file_exists",
+                        current=inf_files,
+                        message="--inference-files must specify at least one catalog file",
+                        fix_kind="format",
                     )
                 )
+            for f in inf_files:
+                full = config.get_inference_file_path(f, data_path)
+                if not os.path.exists(full):
+                    errors.append(
+                        ValidationError(
+                            field="data.inference_files",
+                            current=f,
+                            message=f"--inference-files: file does not exist on disk: {full}",
+                            fix_kind="file_exists",
+                        )
+                    )
+        else:
+            test_files = _resolve(args, "test_files", config.data.test_files) or []
+            for f in test_files:
+                full = config.get_test_file_path(f, data_path)
+                if not os.path.exists(full):
+                    errors.append(
+                        ValidationError(
+                            field="data.test_files",
+                            current=f,
+                            message=f"--test-files: file does not exist on disk: {full}",
+                            fix_kind="file_exists",
+                        )
+                    )
 
         # --------------------------------------------------------------- Inference
         ct = _resolve(args, "classification_threshold", config.inference.classification_threshold)

@@ -38,6 +38,11 @@ arrays) plus the one being inferred — **independent of catalog size**. Two inp
 - `--test-files <file.npy> [<file.npy> ...]` — legacy path for already-preprocessed
   arrays. One pipeline scores each file separately and builds one reference cloud.
 
+A configured catalog list (`--inference-files`) takes precedence over `--test-files`; when
+both flags are given, start-up validation logs at WARNING that `--test-files` is ignored.
+Startup validation checks file existence only for the active mode and rejects an empty
+catalog list.
+
 ## Input: CSV catalogs and cadence grouping
 
 Each entry in `config.data.inference_files` is a CSV (resolved via
@@ -717,7 +722,8 @@ python utils/candidate_rfi_report.py --save-tag <tag> \
 
 ## Legacy `--test-files` path
 
-When `--inference-files` is not set, `inference_command` loads each configured test file
+With no catalog list configured, startup validation checks the legacy test files.
+`inference_command` then loads each configured test file
 (a preprocessed `.npy` under `{data_path}/testing/`) and scores it with the same
 `InferencePipeline`. Candidates retain their original row within that file. With several
 files, each file's position in `--test-files` selects its seed stream and labels its

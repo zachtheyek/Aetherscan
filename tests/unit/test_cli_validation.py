@@ -506,6 +506,88 @@ class TestSemanticChecks:
         assert any(e.field == "inference.pfb_taps_per_channel" for e in errors)
 
 
+_IGNORED_TEST_FILES_NOTICE = "--test-files is ignored: --inference-files takes precedence"
+
+
+class TestInferenceInputValidation:
+    def test_configured_catalog_works_without_default_test_array(self, make_inference_csv):
+        csv_path = make_inference_csv()
+        get_config().data.inference_files = [csv_path.name]
+
+        assert collect_validation_errors(_parse(["inference"]), None) == []
+
+    def test_missing_catalog_reports_only_catalog_error(self, tmp_path):
+        args = _parse(["inference", "--inference-files", "missing.csv"])
+        missing_path = tmp_path / "data" / "inference" / "missing.csv"
+
+        assert collect_validation_errors(args, None) == [
+            cli.ValidationError(
+                field="data.inference_files",
+                current="missing.csv",
+                message=f"--inference-files: file does not exist on disk: {missing_path}",
+                fix_kind="file_exists",
+            )
+        ]
+
+    def test_legacy_mode_reports_missing_test_array(self, tmp_path):
+        args = _parse(["inference", "--test-files", "missing.npy"])
+        missing_path = tmp_path / "data" / "testing" / "missing.npy"
+
+        assert collect_validation_errors(args, None) == [
+            cli.ValidationError(
+                field="data.test_files",
+                current="missing.npy",
+                message=f"--test-files: file does not exist on disk: {missing_path}",
+                fix_kind="file_exists",
+            )
+        ]
+
+    def test_catalog_flag_takes_precedence_over_test_files_flag(self, make_inference_csv, caplog):
+        csv_path = make_inference_csv()
+        args = _parse(
+            ["inference", "--test-files", "missing.npy", "--inference-files", csv_path.name]
+        )
+
+        with caplog.at_level(logging.WARNING, logger="aetherscan.cli"):
+            assert collect_validation_errors(args, None) == []
+        # The operator is told that one of the two inputs they named is not used.
+        assert _IGNORED_TEST_FILES_NOTICE in [record.getMessage() for record in caplog.records]
+
+    def test_catalog_alone_logs_no_notice_about_test_files(self, make_inference_csv, caplog):
+        args = _parse(["inference", "--inference-files", make_inference_csv().name])
+
+        with caplog.at_level(logging.WARNING, logger="aetherscan.cli"):
+            assert collect_validation_errors(args, None) == []
+        assert _IGNORED_TEST_FILES_NOTICE not in [record.getMessage() for record in caplog.records]
+
+    def test_both_inputs_missing_reports_only_the_catalog(self, tmp_path):
+        args = _parse(
+            ["inference", "--inference-files", "missing.csv", "--test-files", "missing.npy"]
+        )
+        missing_path = tmp_path / "data" / "inference" / "missing.csv"
+
+        assert collect_validation_errors(args, None) == [
+            cli.ValidationError(
+                field="data.inference_files",
+                current="missing.csv",
+                message=f"--inference-files: file does not exist on disk: {missing_path}",
+                fix_kind="file_exists",
+            )
+        ]
+
+    def test_empty_catalog_list_reports_catalog_error(self):
+        get_config().data.inference_files = []
+
+        assert collect_validation_errors(_parse(["inference"]), None) == [
+            cli.ValidationError(
+                field="data.inference_files",
+                current=[],
+                message="--inference-files must specify at least one catalog file",
+                fix_kind="format",
+            )
+        ]
+
+
 class TestCrossParamSolver:
     # A config valid for 4 and 6 replicas but not 5 — the shape of the pre-Option-B defaults.
     _BASE_4_6 = {
