@@ -127,7 +127,7 @@ def _park_main_thread(mode, manager, tmp_path):
                 continue
     elif mode == "park-round":
         producer = SimpleNamespace(
-            _condition=threading.Condition(), _results={}, _drainer_done=False
+            _condition=threading.Condition(), _results={}, _drainer_done=False, _process=None
         )
         RoundDataProducer.await_round(producer, 0)
     elif mode == "park-event":
