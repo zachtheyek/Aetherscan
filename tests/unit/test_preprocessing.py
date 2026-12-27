@@ -2476,3 +2476,53 @@ def test_init_worker_leaves_sigterm_to_the_kernel():
         # No later test may index a view over the unlinked block.
         preprocessing._GLOBAL_CHUNK_DATA = None
         preprocessing._GLOBAL_SHM = None
+
+
+@pytest.mark.parametrize("k2", [np.array([]), np.array([3, 4, np.nan, 4, 0], dtype=np.float32)])
+def test_hits_from_k2_matches_old_inline_rule(k2):
+    start, step_size, stat_threshold = 100, 16, 3
+    hit_windows = np.nonzero(k2 > stat_threshold)[0]
+    expected = []
+    if hit_windows.size:
+        pvalues = stats.chi2.sf(k2[hit_windows], 2)
+        expected = [
+            (start + int(j) * step_size, float(k2[j]), float(p))
+            for j, p in zip(hit_windows, pvalues, strict=True)
+        ]
+    actual = preprocessing.hits_from_k2(k2, start, step_size, stat_threshold)
+    assert actual == expected
+    assert [tuple(map(type, hit)) for hit in actual] == [(int, float, float)] * len(expected)
+
+
+@pytest.mark.parametrize("overlap_search,overlap_fraction", [(False, 0.5), (True, 0.5), (True, 0)])
+@pytest.mark.parametrize("stamp_width", [8, 9])
+@pytest.mark.parametrize(
+    "merged_hits",
+    [[], [(0, 5.0, 0.1), (4, 5.0, 0.2), (16, 6.0, 0.3), (28, 5.0, 0.4), (31, 9.0, 0.5)]],
+)
+def test_stamp_starts_from_hits_matches_old_inline_placement(
+    merged_hits, stamp_width, overlap_search, overlap_fraction
+):
+    n_chans = 32
+    stamp_centers = []
+    offsets = [0]
+    if overlap_search:
+        offset_mag = int(overlap_fraction * stamp_width)
+        offsets = [-offset_mag, 0, offset_mag]
+    half = stamp_width // 2
+    for hit in merged_hits:
+        abs_idx, stat, pval = hit
+        for offset in offsets:
+            center = abs_idx + offset
+            start = center - half
+            end = center + half
+            if start < 0 or end > n_chans:
+                continue
+            stamp_centers.append((start, stat, pval))
+    stamp_centers.sort(key=lambda s: s[0])
+
+    actual = preprocessing.stamp_starts_from_hits(
+        merged_hits, stamp_width, overlap_search, overlap_fraction, n_chans
+    )
+    assert actual == stamp_centers
+    assert [tuple(map(type, row)) for row in actual] == [(int, float, float)] * len(stamp_centers)

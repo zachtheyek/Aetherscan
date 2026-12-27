@@ -76,6 +76,7 @@ tests/
 │   ├── test_display_tag.py          # display_tag derivation: {command}_{machine}_{datetime} from the DB tag, pure/TF-free
 │   ├── test_perband_report.py       # per-band plot: umbrella-vs-child span isolation, catalog
 │   │                                #   join + count-guard skip, per-band stats, non-empty PNG
+│   ├── test_injection_recovery.py   # overlays, recovery replay, S/N, cutoff, resume and intervals
 │   ├── test_location_probe.py       # reader parity, dtype validation, lazy imports, CLI diagnostics
 │   ├── test_probe_candidate_location.py # cascade location probe: frequency->bin under both foff
 │   │                                #   signs, stamp clamping, ED window predicate, CSV row contract
@@ -91,6 +92,7 @@ tests/
 └── integration/                 # marked integration+gpu+cluster: needs real GPUs + cluster data
     ├── conftest.py                  # repo-root launcher + cluster path resolution
     ├── test_train_smoke.py          # known-good training smoke config, end to end
+    ├── test_injection_recovery_smoke.py # synthetic HDF5 overlay vs. ordinary GPU inference
     ├── test_inference_smoke.py      # subset CSV inference against cluster-resident .h5 data
     ├── test_model_behavior.py       # SNR→confidence monotonicity gate vs the persisted VAE+RF
     └── test_seeding_determinism.py  # end-to-end determinism smoke: seed + op-determinism → byte-identical weights
@@ -342,6 +344,17 @@ consumer runs. The `AETHERSCAN_*` path variables override the wrapper's cluster 
 
 Be a good citizen: check `nvidia-smi`/`htop` for other users' jobs first, and clean up
 `/dev/shm` and scratch artifacts afterwards.
+
+The recovery smoke builds a synthetic six-file cadence in temporary storage and needs a
+GPU plus a complete local smoke model bundle, including its calibrator when active.
+It uses the existing `AETHERSCAN_SMOKE_MODEL_TAG` fixture and compares the physical
+HDF5 copies against joint replay under both decision rules. It can run without a
+survey-data bind.
+
+```bash
+./utils/run_container.sh python -m pytest \
+    tests/integration/test_injection_recovery_smoke.py -m 'gpu and cluster' -q
+```
 
 ## Adding tests — checklist
 

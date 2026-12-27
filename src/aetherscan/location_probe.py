@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
 
     from aetherscan.config import Config
-    from aetherscan.inference import InferencePipeline
+    from aetherscan.inference import InferencePipeline, StampScores
     from aetherscan.models import RandomForestModel
     from aetherscan.preprocessing import CadenceGeometry
 
@@ -466,8 +466,17 @@ def normalize_stamp(raw_stamp: NDArray[Any], config: Config) -> NDArray[Any]:
     return normalized[0]
 
 
+def prepare_stamp(context: ProbeContext, start: int, end: int) -> NDArray[Any]:
+    """Read and normalize an exact stamp interval, independent of its proposal."""
+    return normalize_stamp(extract_stamp(context, start, end), context.config)
+
+
 def prepare_location(
-    context: ProbeContext, frequency_mhz: float, *, capture_traceback: bool = False
+    context: ProbeContext,
+    frequency_mhz: float,
+    *,
+    capture_traceback: bool = False,
+    proposal_only: bool = False,
 ) -> ProbeResult:
     """Run the cascade for one frequency, up to the normalized stamp that scoring needs.
 
@@ -475,6 +484,7 @@ def prepare_location(
     incomplete trailing coarse channel, a band narrower than one stamp, a reader that returns
     the wrong shape or dtype, or whatever the reader itself raises. If only the stamp stage
     fails, returns a result with status="error" and the bin and energy-detection fields intact.
+    With proposal_only, stop before extracting the displayed, location-centered stamp.
     """
     import numpy as np  # noqa: PLC0415
 
@@ -568,10 +578,10 @@ def prepare_location(
     # computed above — exactly the row shape the where-did-it-drop-out use case needs.
     status, error, error_traceback, normalized_stamp = "ok", "", "", None
     try:
-        raw_stamp = extract_stamp(context, stamp_start, stamp_end)
-        normalized_stamp = normalize_stamp(raw_stamp, config)
-        if not np.isfinite(normalized_stamp).all():
-            raise ValueError("Normalized stamp contains non-finite values")
+        if not proposal_only:
+            normalized_stamp = prepare_stamp(context, stamp_start, stamp_end)
+            if not np.isfinite(normalized_stamp).all():
+                raise ValueError("Normalized stamp contains non-finite values")
     except Exception as exc:
         if capture_traceback:
             import traceback  # noqa: PLC0415
@@ -641,7 +651,7 @@ def _validate_rf_layout(rf_model: RandomForestModel, config: Config) -> None:
 
 
 def load_scoring_assets(
-    encoder_path: str, rf_path: str, config_path: str, config: Config
+    encoder_path: str, rf_path: str, config_path: str, config: Config, *, strategy: Any = None
 ) -> ScoringAssets:
     """Load the encoder, the forest and its calibrator when active, for the production encode path.
 
@@ -664,7 +674,8 @@ def load_scoring_assets(
     from aetherscan.seeding import seed_tensorflow  # noqa: PLC0415
 
     seed_tensorflow(config.reproducibility.seed, config.reproducibility.tf_deterministic_ops, 1)
-    strategy = tf.distribute.get_strategy()
+    if strategy is None:
+        strategy = tf.distribute.get_strategy()
     with strategy.scope():
         encoder = tf.keras.models.load_model(encoder_path)
         encode_model = _derive_encode_model(encoder)
@@ -707,16 +718,16 @@ def load_scoring_assets(
     )
 
 
-def score_locations(
-    results: list[ProbeResult], assets: ScoringAssets, config: Config, h5_paths: list[str]
-) -> None:
-    """Score a location identically alone or with other locations in the same probe."""
-    unscorable = [index for index, result in enumerate(results) if result.normalized_stamp is None]
-    if unscorable:
-        raise ValueError(
-            f"score_locations requires a normalized stamp; results {unscorable} have none"
-        )
-
+def score_prepared_stamps(
+    stamps: NDArray[Any],
+    starts: list[int],
+    assets: ScoringAssets,
+    config: Config,
+    h5_paths: list[str],
+    *,
+    force_mc: bool = False,
+) -> tuple[StampScores, NDArray[Any]]:
+    """Score normalized stamps under the production cadence/start identities."""
     import numpy as np  # noqa: PLC0415
 
     from aetherscan.inference import _above_threshold, score_stamps  # noqa: PLC0415
@@ -726,12 +737,8 @@ def score_locations(
     num_observations = config.data.num_observations
     cadence_key = cadence_content_key(h5_paths)
     seed_tensorflow(config.reproducibility.seed, False, 1, cadence_key)
-    z_mean, z_log_var = assets.encoder_runner._distributed_encode(
-        np.stack([result.normalized_stamp for result in results])
-    )
-    identities = np.asarray(
-        [(cadence_key, result.stamp_start_bin) for result in results], dtype=np.uint64
-    )
+    z_mean, z_log_var = assets.encoder_runner._distributed_encode(stamps)
+    identities = np.asarray([(cadence_key, start) for start in starts], dtype=np.uint64)
     scores = score_stamps(
         config,
         assets.rf_model,
@@ -739,9 +746,31 @@ def score_locations(
         prepare_latent_features(z_mean, num_observations, dtype=np.float32),
         prepare_latent_features(z_log_var, num_observations, dtype=np.float32),
         identities,
-        force_mc=True,
+        force_mc=force_mc,
     )
     mc_pass = _above_threshold(scores.mc_mean, config.inference.classification_threshold)
+    return scores, mc_pass
+
+
+def score_locations(
+    results: list[ProbeResult], assets: ScoringAssets, config: Config, h5_paths: list[str]
+) -> None:
+    """Score a location identically alone or with other locations in the same probe."""
+    import numpy as np  # noqa: PLC0415
+
+    unscorable = [index for index, result in enumerate(results) if result.normalized_stamp is None]
+    if unscorable:
+        raise ValueError(
+            f"score_locations requires a normalized stamp; results {unscorable} have none"
+        )
+    scores, mc_pass = score_prepared_stamps(
+        np.stack([result.normalized_stamp for result in results]),
+        [result.stamp_start_bin for result in results],
+        assets,
+        config,
+        h5_paths,
+        force_mc=True,
+    )
     for index, result in enumerate(results):
         result.raw_rf_probability = float(scores.raw[index])
         result.screening_probability = float(scores.screening[index])

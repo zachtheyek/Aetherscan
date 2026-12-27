@@ -735,17 +735,53 @@ def _energy_detect_channel_worker(args: tuple) -> tuple[list[tuple], np.ndarray,
         np.clip(finite, ED_STAT_HIST_EDGES[0], ED_STAT_HIST_EDGES[-1]), bins=ED_STAT_HIST_EDGES
     )
 
+    return hits_from_k2(k2, start, step_size, stat_threshold), stat_hist, integrated
+
+
+def hits_from_k2(k2, start, step_size, stat_threshold) -> list[tuple]:
+    """Convert above-threshold energy windows to production hit tuples."""
     hit_windows = np.nonzero(k2 > stat_threshold)[0]
     if hit_windows.size == 0:
-        return [], stat_hist, integrated
+        return []
 
     # p-values are only stored in metadata, so chi2.sf runs on the (small) hit subset only
     pvalues = stats.chi2.sf(k2[hit_windows], 2)
-    hits = [
+    return [
         (start + int(j) * step_size, float(k2[j]), float(p))
         for j, p in zip(hit_windows, pvalues, strict=True)
     ]
-    return hits, stat_hist, integrated
+
+
+def stamp_starts_from_hits(
+    merged_hits, stamp_width, overlap_search, overlap_fraction, n_chans
+) -> list[tuple[int, float, float]]:
+    """Place in-bounds production stamps in extraction order."""
+    # Build the stamp centers (optionally including overlap offsets)
+    stamp_centers: list[tuple[int, float, float]] = []
+    offsets = [0]
+    if overlap_search:
+        offset_mag = int(overlap_fraction * stamp_width)
+        offsets = [-offset_mag, 0, offset_mag]
+
+    half = stamp_width // 2
+    for hit in merged_hits:
+        abs_idx, stat, pval = hit
+        for offset in offsets:
+            center = abs_idx + offset
+            start = center - half
+            end = center + half
+            if start < 0 or end > n_chans:
+                continue
+            stamp_centers.append((start, stat, pval))
+
+    # Sort stamps by start index before extraction. With overlap_search the raw
+    # order is hit-interleaved (hit1-off, hit1, hit1+off, hit2-off, ...), so
+    # neighboring hits can produce out-of-order starts. Reads against
+    # bitshuffle-compressed .h5 files are dominated by chunk decompression cost;
+    # sequential start order gives the OS / hdf5 chunk cache a chance to reuse a
+    # decompressed chunk across adjacent stamps instead of redecompressing it.
+    stamp_centers.sort(key=lambda s: s[0])
+    return stamp_centers
 
 
 def _coalesce_stamp_groups(stamp_starts, stamp_width: int) -> list[list[int]]:
@@ -2423,34 +2459,11 @@ class DataPreprocessor:
         if not merged_hits:
             raise CadenceSkipError("no_hits", "no hits survived")
 
-        # Build the stamp centers (optionally including overlap offsets)
-        stamp_centers: list[tuple[int, float, float]] = []
-        offsets = [0]
-        if overlap_search:
-            offset_mag = int(overlap_fraction * stamp_width)
-            offsets = [-offset_mag, 0, offset_mag]
-
-        half = stamp_width // 2
-        for hit in merged_hits:
-            abs_idx, stat, pval = hit
-            for offset in offsets:
-                center = abs_idx + offset
-                start = center - half
-                end = center + half
-                if start < 0 or end > n_chans:
-                    continue
-                stamp_centers.append((start, stat, pval))
-
+        stamp_centers = stamp_starts_from_hits(
+            merged_hits, stamp_width, overlap_search, overlap_fraction, n_chans
+        )
         if not stamp_centers:
             raise CadenceSkipError("no_in_bounds_stamps", "no valid in-bounds stamps")
-
-        # Sort stamps by start index before extraction. With overlap_search the raw
-        # order is hit-interleaved (hit1-off, hit1, hit1+off, hit2-off, ...), so
-        # neighboring hits can produce out-of-order starts. Reads against
-        # bitshuffle-compressed .h5 files are dominated by chunk decompression cost;
-        # sequential start order gives the OS / hdf5 chunk cache a chance to reuse a
-        # decompressed chunk across adjacent stamps instead of redecompressing it.
-        stamp_centers.sort(key=lambda s: s[0])
 
         # Extract stamps into a memmap-backed .npy so worker processes can fill disjoint
         # (obs_file, stamp-range) slices in parallel. The previous sequential per-file loop
@@ -2532,6 +2545,7 @@ class DataPreprocessor:
 
         metadata_path = self.cadence_metadata_path(npy_path)
         # Per-stamp frequency = center bin's frequency, computed from header's fch1/foff
+        half = stamp_width // 2
         stamp_freqs_mhz = [float(fch1 + foff * (start + half)) for start, _, _ in stamp_centers]
         stamp_stats = [float(s) for _, s, _ in stamp_centers]
         stamp_pvals = [float(p) for _, _, p in stamp_centers]
