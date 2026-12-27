@@ -1324,6 +1324,8 @@ class TrainingPipeline:
         # checkpoints, round directories): stop a producer that an earlier run of the tag
         # left behind, and refuse to go on while the tag's recorded producer belongs to a run
         # that is still alive. prepare_round_data_dir() repeats the check before it deletes.
+        # The save tag is fixed before a pipeline is constructed (main.py), so this is the
+        # directory for the life of the attempt; _setup_directories() uses it as it is.
         self._round_data_base_dir = self._resolve_round_data_base_dir()
         reap_stale_producer(self._round_data_base_dir)
 
@@ -1693,7 +1695,6 @@ class TrainingPipeline:
         # Disk-backed round-data directory for this tag: delete round dirs >= start_round,
         # keep earlier ones only if their .done manifest validates (round-data mirror of the
         # checkpoint archiving above, minus the archiving — a round is ~295 GB)
-        self._round_data_base_dir = self._resolve_round_data_base_dir()
         prepare_round_data_dir(
             self._round_data_base_dir,
             start_round,

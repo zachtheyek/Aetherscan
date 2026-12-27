@@ -441,7 +441,9 @@ def _identities(processes: list[psutil.Process]) -> dict[int, int]:
     found = {}
     for process in processes:
         identity = process_identity(process.pid)
-        # Read between two looks at the handle, so the start time is this process's.
+        # Read between two looks at the handle (psutil pinned it to one process when it
+        # was constructed; is_running() checks that again), so the start time is this
+        # process's. The order matters: read first, then look.
         if identity is not None and process.is_running():
             found[process.pid] = identity[1]
     return found
@@ -526,6 +528,7 @@ def _settle_recorded_producer(record: dict, base_dir: str, term_timeout: float) 
                 except OSError as e:
                     # Known in full, though not written down: killed all the same. Left
                     # alone, they would outlive a producer that has been told to stop.
+                    logger.warning(f"Could not record the workers found for {path}: {e!r}")
                     errors.append(e)
         except psutil.NoSuchProcess:
             pass  # it went while it was being handled; what was found of its tree is below
@@ -541,6 +544,7 @@ def _settle_recorded_producer(record: dict, base_dir: str, term_timeout: float) 
         except psutil.NoSuchProcess:
             pass
         except Exception as e:
+            logger.warning(f"Could not stop PID {target_pid} recorded in {path}: {e!r}")
             errors.append(e)
     # A signal sent is not a process gone: wait until none of them runs.
     running = dict(targets)
@@ -549,6 +553,7 @@ def _settle_recorded_producer(record: dict, base_dir: str, term_timeout: float) 
         try:
             running = {p: s for p, s in targets.items() if _exact_process(p, s) is not None}
         except Exception as e:
+            logger.warning(f"Could not look at the processes recorded in {path}: {e!r}")
             errors.append(e)
             break
         if not running or time.monotonic() >= deadline:
@@ -571,20 +576,19 @@ def _settle_recorded_producer(record: dict, base_dir: str, term_timeout: float) 
     return None
 
 
-def _may_be_producer(proc: psutil.Process, pidfile: str) -> bool:
+def _may_be_producer(proc: psutil.Process, written: float) -> bool:
     """
     For a pidfile without a record: whether the process that holds the recorded PID could be
     the producer, by the conditions utils/kill_pipeline.sh puts on the process itself. It is
-    this user's and not a zombie; it was already running when the pidfile was written (a
-    process created later than that, beyond the allowance for two clocks, cannot be it; whole
-    seconds, as the script compares them); and its command line is a multiprocessing spawn
-    child's, which the producer's is (so is that of the workers forked from a producer). A
-    command line that cannot be seen rules nothing out.
+    this user's and not a zombie; it was already running when the pidfile was written, at
+    `written` (a process created later than that, beyond the allowance for two clocks, cannot
+    be it; whole seconds, as the script compares them); and its command line is a
+    multiprocessing spawn child's, which the producer's is (so is that of the workers forked
+    from a producer). A command line that cannot be seen rules nothing out.
     """
     if proc.uids().real != os.getuid() or proc.status() == psutil.STATUS_ZOMBIE:
         return False
-    started, written = math.floor(proc.create_time()), math.floor(os.path.getmtime(pidfile))
-    if started > written + _PIDFILE_CLOCK_SLACK_S:
+    if math.floor(proc.create_time()) > math.floor(written) + _PIDFILE_CLOCK_SLACK_S:
         return False
     cmdline = proc.cmdline()
     if not cmdline:
@@ -592,7 +596,7 @@ def _may_be_producer(proc: psutil.Process, pidfile: str) -> bool:
     return "--multiprocessing-fork" in cmdline and any("spawn_main(" in arg for arg in cmdline)
 
 
-def _settle_bare_pidfile(recorded: str, base_dir: str) -> str | None:
+def _settle_bare_pidfile(recorded: str, written: float, base_dir: str) -> str | None:
     """
     Decide by a pidfile that has no record of its process next to it. It names a PID and
     nothing else, and no process is signalled on that: if the process that holds the PID
@@ -604,7 +608,7 @@ def _settle_bare_pidfile(recorded: str, base_dir: str) -> str | None:
         return None
     pid = int(recorded)
     try:
-        if not _may_be_producer(psutil.Process(pid), pidfile):
+        if not _may_be_producer(psutil.Process(pid), written):
             return None
     except psutil.NoSuchProcess:
         return None  # already gone — the common case (producer exited via its own ppid watch)
@@ -638,10 +642,12 @@ def reap_stale_producer(base_dir: str, term_timeout: float = 5.0) -> None:
     try:
         record = _read_producer_record(base_dir)
         try:
+            # Content and time from one open: one view of the file, whatever removes it later.
             with open(pidfile, "rb") as f:
                 recorded = f.read().decode("ascii", "replace").strip()
+                written = os.fstat(f.fileno()).st_mtime
         except FileNotFoundError:
-            recorded = None
+            recorded = written = None
     except OSError as e:
         raise RuntimeError(
             f"Could not read the producer's files in {base_dir}: {e!r}. Not clearing the "
@@ -659,7 +665,7 @@ def reap_stale_producer(base_dir: str, term_timeout: float = 5.0) -> None:
             and recorded is not None
             and (record is None or recorded != str(record["pid"]))
         ):
-            refusal = _settle_bare_pidfile(recorded, base_dir)
+            refusal = _settle_bare_pidfile(recorded, written, base_dir)
     except Exception as e:
         # Neither confirmed gone nor ruled out.
         raise RuntimeError(

@@ -1385,7 +1385,9 @@ class TestReapRecordedProducer:
         reap_stale_producer(str(tmp_path), term_timeout=0.1)
         assert seen == [([[_PRODUCER, 7000], [1001, 7100]], [])]
 
-    def test_a_process_that_cannot_be_killed_does_not_spare_the_others(self, tmp_path, monkeypatch):
+    def test_a_process_that_cannot_be_killed_does_not_spare_the_others(
+        self, tmp_path, monkeypatch, caplog
+    ):
         # One worker cannot be signalled this time. The others are still killed, the attempt
         # is not read as a success, and the next attempt still knows of the one left although
         # the producer is gone by then.
@@ -1393,10 +1395,14 @@ class TestReapRecordedProducer:
         _write_record(tmp_path)
         stubborn = table.add(1001, 7100, kill=psutil.AccessDenied(1001))
         table.add(_PRODUCER, 7000, children=[stubborn, table.add(1002, 7101)])
-        with pytest.raises(RuntimeError, match="Could not establish whether the producer"):
+        with (
+            caplog.at_level("WARNING", logger="aetherscan.round_data"),
+            pytest.raises(RuntimeError, match="Could not establish whether the producer"),
+        ):
             reap_stale_producer(str(tmp_path), term_timeout=0.1)
         assert table.kills == [_PRODUCER, 1002]
         assert list(table.live) == [1001]
+        assert "Could not stop PID 1001" in caplog.text  # each failure is in the log
 
         stubborn._kill = None
         reap_stale_producer(str(tmp_path), term_timeout=0.1)
@@ -1989,14 +1995,31 @@ class TestReapBarePidfile:
         self._write_pidfile(tmp_path)
         table.add(_PRODUCER, 0)
 
-        def _stale(_path):
+        def _stale(_fd):
             raise OSError(116, "Stale file handle")
 
-        monkeypatch.setattr("aetherscan.round_data.os.path.getmtime", _stale)
-        with pytest.raises(RuntimeError, match="Could not establish whether the producer"):
+        monkeypatch.setattr("aetherscan.round_data.os.fstat", _stale)
+        with pytest.raises(RuntimeError, match="Could not read the producer's files"):
             reap_stale_producer(str(tmp_path))
-        assert table.kills == []
+        assert table.lookups == [] and table.kills == []
         assert _producer_files(tmp_path) == ["producer.pid"]
+
+    def test_the_pidfile_is_read_once(self, tmp_path, monkeypatch):
+        # Its content and its time come from one open. The kill script, which the refusal
+        # points to, removes the pidfile of an orphan it stops: a second look at the file
+        # would then refuse a start over a file that is no longer there.
+        table = _FakeProcessTable(monkeypatch)
+        path = self._write_pidfile(tmp_path, mtime=1000.0)
+        table.add(_PRODUCER, 0, create_time=999.0)
+        real_uids = table.live[_PRODUCER].uids
+
+        def _uids():
+            os.remove(path)  # gone while the process is being looked at
+            return real_uids()
+
+        table.live[_PRODUCER].uids = _uids
+        with pytest.raises(RuntimeError, match="may be a producer of this tag"):
+            reap_stale_producer(str(tmp_path))
 
 
 class TestGuardBeforeClearing:

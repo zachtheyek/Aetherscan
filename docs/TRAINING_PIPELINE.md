@@ -196,14 +196,15 @@ prefetch/callback threads used to make round-2+ generation far slower than round
   the producer terminates its pool and exits — no `shutdown_ack` is sent. On
   Linux, `prctl(PR_SET_PDEATHSIG, SIGTERM)` provides immediate coverage for
   mid-generation parent death via the existing SIGTERM handler.
-- **Pidfile (`producer.pid`) and producer record (`producer.json`).** `start()`
-  writes both into `{round_data_root}/{tag}/`; `shutdown()` removes them on
-  graceful exit, and leaves them if the producer did not stop. The pidfile holds the producer's PID and is what the kill
-  script reads. The record holds that PID with the producer's kernel start
-  time, the same pair for the main that started it, and the scope (host, PID
-  namespace, boot) in which those PIDs mean anything: a PID with its start time
-  names one process, whatever takes the PID later, and it is what the
-  pipeline's own guard reads (below). Use `kill_pipeline.sh --tag TAG` with the full, machine-scoped
+- **Pidfile (`producer.pid`) and producer record (`producer.json`).**
+  `start()` writes both into `{round_data_root}/{tag}/`; `shutdown()` removes
+  them on graceful exit, and leaves them if the producer did not stop. The
+  pidfile holds the producer's PID and is what the kill script reads. The
+  record holds that PID with the producer's kernel start time, the same pair
+  for the main that started it, and the scope (host, PID namespace, boot) in
+  which those PIDs mean anything: a PID with its start time names one process,
+  whatever takes the PID later, and it is what the pipeline's own guard reads
+  (below). Use `kill_pipeline.sh --tag TAG` with the full, machine-scoped
   round-data directory name. The script reads that directory's pidfile to
   select the producer's live main process or reap the producer if it is
   orphaned. An orphan's parent is not a Python process: init or a subreaper took it
@@ -288,10 +289,10 @@ prefetch/callback threads used to make round-2+ generation far slower than round
   those of a producer that has already gone (before the guard runs, between
   its looks, or when the manager had to kill it during shutdown) are not
   stopped: a pool worker without its parent finishes the task in hand and
-  exits when it cannot report it; a PID that changes hands within one of `psutil`'s own scans of
-  the process table, or between its identity check and the signal, is beyond
-  what a signal by PID can rule out; and an orphan in another container's PID
-  namespace cannot be seen from here.
+  exits when it cannot report it; a PID that changes hands within one of
+  `psutil`'s own scans of the process table, or between its identity check
+  and the signal, is beyond what a signal by PID can rule out; and an orphan
+  in another container's PID namespace cannot be seen from here.
 
 `--no-overlap-data-generation` falls back to sequential in-process generation (the debugging
 path, also used automatically when `manager.n_processes == 1`).
