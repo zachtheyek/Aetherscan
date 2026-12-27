@@ -1609,6 +1609,42 @@ class TestLegacyTestFilesSupersede:
             for record in caplog.records
         )
 
+    @pytest.mark.parametrize("stage", ["load", "score"])
+    @pytest.mark.parametrize("error_type", [RuntimeError, PermanentCadenceInferenceError])
+    def test_replaced_shutdown_does_not_record_a_failed_file(
+        self, stubbed_streaming, monkeypatch, stage, error_type
+    ):
+        # A signal's exception can be replaced by another on its way out of a file's load or
+        # scoring. That file was interrupted, not failed: it is not recorded under either
+        # failure class, and the loop does not go on to the next file.
+        _, make_preprocessor = stubbed_streaming
+        manager = init_manager()
+        stub = make_preprocessor(keys=[("A", "1"), ("B", "2")])
+        for unit in stub.units:
+            stub.process_pending_cadence(unit)
+        get_config().data.test_files = [unit.npy_path for unit in stub.units]
+        error = error_type("unwind failed")
+        attempts = []
+
+        def interrupted(*args, **kwargs):
+            attempts.append(args)
+            manager._signal_exit_status = 143
+            raise error
+
+        if stage == "load":
+            monkeypatch.setattr(stub, "load_inference_data", interrupted)
+        else:
+            monkeypatch.setattr(_StubPipeline, "run_inference", interrupted)
+        permanent_failures: dict[str, str] = {}
+        with pytest.raises(main.ShutdownRequested) as caught:
+            main._run_legacy_test_files_inference(
+                stub, strategy=None, permanent_failures=permanent_failures
+            )
+        assert caught.value.args == (143,)
+        assert caught.value.__cause__ is error
+        assert len(attempts) == 1
+        assert permanent_failures == {}
+
     @pytest.mark.parametrize("n_files", [1, 2])
     def test_stale_rows_superseded_before_rerun(self, stubbed_streaming, n_files):
         """The legacy --test-files path must retire a dead attempt's partial positives

@@ -1331,12 +1331,14 @@ def _run_legacy_test_files_inference(
             except DatabaseWriteError:
                 raise
             except (PermanentCadenceInferenceError, InvalidInferenceDataError) as e:
+                raise_if_shutdown_requested(e)
                 reason = _inference_failure_reason(e)
                 permanent_failures[npy_path] = reason
                 logger.error(f"Test file {filepath}: permanent load failure ({reason})")
                 cadence_data = None
                 continue
             except Exception as e:
+                raise_if_shutdown_requested(e)
                 reason = _inference_failure_reason(e)
                 transient_failures[npy_path] = reason
                 logger.error(f"Test file {filepath}: transient load failure ({reason})")
@@ -1364,11 +1366,13 @@ def _run_legacy_test_files_inference(
             except DatabaseWriteError:
                 raise
             except PermanentCadenceInferenceError as e:
+                raise_if_shutdown_requested(e)
                 reason = _inference_failure_reason(e)
                 permanent_failures[npy_path] = reason
                 logger.error(f"Test file {filepath}: permanent scoring failure ({reason})")
                 continue
             except Exception as e:
+                raise_if_shutdown_requested(e)
                 reason = _inference_failure_reason(e)
                 transient_failures[npy_path] = reason
                 logger.error(f"Test file {filepath}: transient scoring failure ({reason})")
