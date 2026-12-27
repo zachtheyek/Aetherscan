@@ -226,7 +226,7 @@ Three factory fixtures produce inputs shaped like the real thing but sized for s
 | Fixture | Produces |
 | --- | --- |
 | `make_background_npy(filename, n_cadences=8, width_bin=512)` | Positive chi-squared-ish float32 plates `(n, 6, 16, width_bin)` under the tmp `data/training/` dir. |
-| `make_h5_observation(filename, n_chans=2048, time_bins=16)` | A filterbank-style `.h5` with a `data` dset `(time_bins, 1, n_chans)` + `fch1`/`foff`/`nchans` attrs (plain h5py — no bitshuffle needed for tests). |
+| `make_h5_observation(filename, n_chans=2048, time_bins=16)` | A filterbank-style `.h5` with a `data` dset `(time_bins, 1, n_chans)` + `fch1`/`foff`/`nchans` attrs. Pass `compression` to exercise a codec. |
 | `make_inference_csv(filename, groups)` | A cadence-grouping CSV whose column names come from the live `InferenceConfig` (`cadence_group_by_cols` / `cadence_h5_path_col`). |
 
 Prefer these over hand-rolling arrays — they stay in sync with config defaults, and they're
@@ -248,11 +248,17 @@ either way. The wall-clock bounds are deliberately loose to allow shared-runner 
 while still detecting hung cleanup, forced escalation, and excessive retry delivery.
 
 [`.github/workflows/tests.yml`](../.github/workflows/tests.yml) runs on every PR and on
-pushes to master, on Python **3.10, 3.11, and 3.12** (the full `requires-python` range —
-3.10 and 3.12 are the conda and NGC-container runtimes; `fail-fast: false` so all report):
+pushes to master, on Python **3.10, 3.11, and 3.12**. All jobs report independently
+(`fail-fast: false`). The workflow substitutes the job's `runtime-pins` arguments below.
+
+| Job | Runtime exercised | `runtime-pins` install arguments |
+| --- | --- | --- |
+| 3.10 | Conda pins, including its narrower pytest range | `"h5py==3.11.*" "pandas>=2.3,<2.4" "psutil==6.0.*" "pytest>=9.0.3,<9.1"` |
+| 3.11 | Declared ranges | `"h5py>=3.10,<3.12" "pandas>=2.2,<2.4" "psutil>=6.0,<6.2"` |
+| 3.12 | NGC base minor versions | `"h5py==3.10.*" "pandas==2.2.*" "psutil==6.1.*"` |
 
 ```
-pip install "tensorflow-cpu==2.17.*" -r requirements-container.txt h5py hdf5plugin pandas psutil pytest
+pip install "tensorflow-cpu==2.17.*" -r requirements-container.txt ${{ matrix.runtime-pins }}
 pip install --no-deps "tf_keras==2.17.*"   # legacy-Keras backend; --no-deps avoids the GPU TF wheel
 pytest -m "not gpu and not cluster and not integration" -q
 ```
@@ -263,10 +269,14 @@ fixture) that would otherwise leak into CI without a `gpu` or `cluster`
 co-marker. Today every `integration` test is also `gpu`+`cluster`, so the
 `and not integration` clause is a no-op on the current suite.
 
-`tensorflow-cpu` stands in for the container's GPU TF 2.17 build; `h5py`/`hdf5plugin`/`pandas`/
-`psutil` are installed explicitly because the NGC base image ships them (so
-`requirements-container.txt` intentionally omits them). `tf_keras` is installed separately with
-`--no-deps`: it backs legacy-Keras mode (`conftest.py` sets `TF_USE_LEGACY_KERAS=1`, #323, so the
+`tensorflow-cpu` stands in for the container's GPU TF 2.17 build. All three jobs use the image-build
+pins in `requirements-container.txt`, including `hdf5plugin` and `pytest`. The declared ranges must
+cover the versions the NGC base ships and the pins in `environment.yml` and
+`requirements-container.txt`. `tests/unit/test_dependency_ranges.py` checks those pins, the CI matrix,
+and installed versions, and reads back a Bitshuffle-compressed HDF5 dataset.
+
+`tf_keras` is installed separately with `--no-deps`. It backs legacy-Keras mode
+(`conftest.py` sets `TF_USE_LEGACY_KERAS=1`, #323, so the
 suite exercises the same backend the pipeline runs on), and a plain install would drag the 601 MB
 GPU `tensorflow` wheel in on top of `tensorflow-cpu` (its `tensorflow>=2.17` edge isn't satisfied
 by the `-cpu` distribution name). A few tests assert Linux-only

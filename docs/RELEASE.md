@@ -107,17 +107,19 @@ compatibility promises; from `1.0.0` onward, these rules hold.
 - **Dependencies**: `[project].dependencies` mirrors
   [`requirements-container.txt`](../requirements-container.txt)'s ranges **plus** the
   packages the NGC base image provides implicitly (`tensorflow[and-cuda]==2.17.*`, `tf_keras`,
-  `h5py`, `hdf5plugin`, `psutil`) — a pip install has no base image to lean on.
+  `h5py`, `psutil`) — a pip install has no base image to lean on.
   Optional extras:
-  `dev = ["ruff>=0.15.22,<0.16", "pre-commit>=4.5,<5", "pytest>=9.0.3,<9.1"]`
+  `dev = ["ruff>=0.15.22,<0.16", "pre-commit>=4.5,<5", "pytest>=9.0.3,<9.2"]`
   (the `pytest` floor is a
   security floor — GHSA-6w46-j5rx-g56g, tmpdir handling; dev/test-only) and
-  `dashboard = ["streamlit>=1.59.2,<1.60", "plotly>=6.7,<6.8", "pandas>=2.3,<2.4"]` —
+  `dashboard = ["streamlit>=1.59.2,<1.60", "plotly>=6.7,<6.8", "pandas>=2.2,<2.4"]` —
   `pip install aetherscan[dashboard]` pulls the stack for the packaged live dashboard
   ([`src/aetherscan/dashboard.py`](../src/aetherscan/dashboard.py)). Dependency *versions* follow
   [`SECURITY.md`](../SECURITY.md)'s selection policy, and the documented ceilings
   (`numpy<2.0`, `setuptools<81`, the NGC TF 2.17 ABI) apply to the package exactly as to the
-  container.
+  container. The declared ranges must cover what the NGC base ships and what `environment.yml`
+  pins. `tests/unit/test_dependency_ranges.py` checks installed versions in every runtime where the
+  unit suite runs and verifies that the CI install ranges match `pyproject.toml`.
 - **Version single-sourcing**: the static `version` in `pyproject.toml` is the only place
   the version is written. `src/aetherscan/__init__.py` exposes `__version__` via
   `importlib.metadata.version("aetherscan")`, falling back to `"0.0.0.dev0"` on

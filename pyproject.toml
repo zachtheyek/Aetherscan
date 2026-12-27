@@ -51,16 +51,17 @@ dependencies = [
     # Floor >=78.1.1 per GHSA-5rjg-fvgr-3xxf (CVE-2025-47273; fixed in 78.1.1).
     "setuptools>=78.1.1,<81",
     "setigen>=2.7,<2.8",
-    # The NGC base image provides these implicitly (so requirements-container.txt omits
-    # them); a pip install has no base image to lean on and must declare them. Ranges
-    # mirror environment.yml's pins.
+    # The NGC 25.02 base provides TensorFlow, tf_keras, h5py 3.10.0 (HDF5 1.14.2),
+    # psutil 6.1.1, and pandas 2.2.3. Their ranges cover the base versions and the
+    # environment.yml pins. requirements-container.txt pins hdf5plugin and pytest
+    # for the image build. tests/unit/test_dependency_ranges.py checks both paths (#483).
     "tensorflow[and-cuda]==2.17.*",
     # tf_keras backs legacy-Keras mode (TF_USE_LEGACY_KERAS, set in aetherscan/__init__.py):
     # the v1.0.0 .keras weights are Keras-2 format, so a bare pip install must pull it (#323).
     "tf_keras==2.17.*",
-    "h5py>=3.11,<3.12",
+    "h5py>=3.10,<3.12",
     "hdf5plugin>=7.0,<7.1",
-    "psutil>=6.0,<6.1",
+    "psutil>=6.0,<6.2",
 ]
 license = "BSD-3-Clause"
 license-files = ["LICENSE"]
@@ -108,14 +109,14 @@ aetherscan-dashboard = "aetherscan.dashboard_cli:main"
 [project.optional-dependencies]
 # ruff is coupled to .pre-commit-config.yaml's hook rev so local `ruff check/format`
 # agrees with the CI gate — bump both together (see the 0.16 upgrade note there).
-dev = ["ruff>=0.15.22,<0.16", "pre-commit>=4.5,<5", "pytest>=9.0.3,<9.1"]
+dev = ["ruff>=0.15.22,<0.16", "pre-commit>=4.5,<5", "pytest>=9.0.3,<9.2"]
 # Live monitoring dashboard (aetherscan/dashboard.py, auto-launched by main.py). Opt-in extra so a
 # bare `pip install aetherscan` stays lean; `pip install aetherscan[dashboard]` pulls the stack.
 # Ranges mirror requirements-container.txt / environment.yml (kept in lockstep); streamlit 1.59
 # still accepts protobuf>=3.20,<8 and numpy>=1.23, so it coexists with TF 2.17's protobuf 4.x
 # and the numpy<2 ceiling; plotly is pure-Python; pandas backs the data layer (the NGC base
-# ships pandas, so requirements-container.txt omits it there).
-dashboard = ["streamlit>=1.59.2,<1.60", "plotly>=6.7,<6.8", "pandas>=2.3,<2.4"]
+# ships pandas 2.2.3, so requirements-container.txt omits it there and the range starts at 2.2).
+dashboard = ["streamlit>=1.59.2,<1.60", "plotly>=6.7,<6.8", "pandas>=2.2,<2.4"]
 
 [tool.pytest.ini_options]
 # Make `import aetherscan` work without a PYTHONPATH=src prefix
