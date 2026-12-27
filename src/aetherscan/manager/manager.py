@@ -784,6 +784,7 @@ class ResourceManager:
             + self.config.db.stop_drain_timeout
             + self.config.db.stop_writer_timeout
             + self.config.monitor.stop_monitor_timeout
+            + self.config.monitor.final_plot_timeout
             + 30.0
         )
 

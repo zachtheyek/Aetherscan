@@ -7,11 +7,16 @@
 
 from __future__ import annotations
 
+import builtins
 import contextlib
 import io
 import logging
 import os
 import sys
+import threading
+import time
+import traceback
+import warnings
 from unittest.mock import patch
 
 import pytest
@@ -46,16 +51,565 @@ def capture_logger():
 
 
 class TestStreamToLogger:
-    def test_write_routes_lines_to_logger(self, capture_logger):
+    @pytest.mark.parametrize("level", [logging.INFO, logging.ERROR])
+    def test_unclassified_write_routes_lines_immediately(self, capture_logger, level):
         log, handler = capture_logger
-        stream = StreamToLogger(log, logging.INFO)
-        stream.write("line one\nline two\n")
+        stream = StreamToLogger(log, level)
+        stream.write("line one\nline two")
         assert [r.getMessage() for r in handler.records] == ["line one", "line two"]
-        assert all(r.levelno == logging.INFO for r in handler.records)
+        assert all(r.levelno == level for r in handler.records)
+
+    @pytest.mark.parametrize("level", [logging.INFO, logging.WARNING, logging.ERROR])
+    def test_classification_is_independent_of_level(self, capture_logger, level):
+        log, handler = capture_logger
+        stream = StreamToLogger(log, level, classify=True)
+        stream.write("notice\nValueError: failure")
+        assert [(r.levelno, r.getMessage()) for r in handler.records] == [
+            (logging.WARNING, "notice")
+        ]
+        stream.flush()
+        assert (handler.records[-1].levelno, handler.records[-1].getMessage()) == (
+            logging.ERROR,
+            "ValueError: failure",
+        )
 
     def test_flush_is_safe(self, capture_logger):
         log, _handler = capture_logger
         StreamToLogger(log, logging.INFO).flush()  # must not raise
+
+    def test_stderr_levels_for_multiline_write(self, capture_logger):
+        log, handler = capture_logger
+        stream = StreamToLogger(log, logging.ERROR, classify=True)
+        stream.write(
+            "Notice: requests are unauthenticated\n"
+            "Traceback (most recent call last):\n"
+            '  File "example.py", line 1, in <module>\n'
+            "    fail()\n"
+            "CustomFailure: failed\n"
+        )
+        stream.write("Another notice\n")
+        stream.write("SyntaxError: invalid syntax\n")
+        assert [r.levelno for r in handler.records] == [
+            logging.WARNING,
+            logging.ERROR,
+            logging.ERROR,
+            logging.ERROR,
+            logging.ERROR,
+            logging.WARNING,
+            logging.ERROR,
+        ]
+
+    def test_stderr_buffers_split_writes_per_thread_through_flush(self, capture_logger):
+        log, handler = capture_logger
+        stream = StreamToLogger(log, logging.ERROR, classify=True)
+        stream.write("Traceback (most re")
+        assert handler.records == []
+        thread = threading.Thread(target=stream.write, args=("Independent notice\n",))
+        thread.start()
+        thread.join()
+        stream.write("cent call last):\n  frame\nValueErr")
+        stream.write("or: broken")
+        stream.flush()
+        stream.write("\nAfterwards\n")
+        assert [(r.getMessage(), r.levelno) for r in handler.records] == [
+            ("Independent notice", logging.WARNING),
+            ("Traceback (most recent call last):", logging.ERROR),
+            ("  frame", logging.ERROR),
+            ("ValueError: broken", logging.ERROR),
+            ("Afterwards", logging.WARNING),
+        ]
+
+    def test_stderr_traceback_and_python_warning(self, capture_logger, monkeypatch):
+        log, handler = capture_logger
+        stream = StreamToLogger(log, logging.ERROR, classify=True)
+        monkeypatch.setattr(sys, "stderr", stream)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            warnings.warn("ordinary warning", stacklevel=1)
+        [warning] = caught
+        stream.write(
+            warnings.formatwarning(
+                warning.message, warning.category, warning.filename, warning.lineno
+            )
+        )
+        try:
+            raise RuntimeError("broken")
+        except RuntimeError:
+            traceback.print_exc()
+
+        records = handler.records
+        assert "UserWarning: ordinary warning" in records[0].getMessage()
+        traceback_start = next(
+            i for i, record in enumerate(records) if record.msg.startswith("Traceback")
+        )
+        assert all(r.levelno == logging.WARNING for r in records[:traceback_start])
+        assert all(r.levelno == logging.ERROR for r in records[traceback_start:])
+        assert records[-1].getMessage() == "RuntimeError: broken"
+
+    @pytest.mark.parametrize("kind", ["plain", "explicit-chain", "implicit-chain", "multiline"])
+    def test_stderr_real_traceback_ends_before_next_write(self, capture_logger, kind):
+        log, handler = capture_logger
+        stream = StreamToLogger(log, logging.ERROR, classify=True)
+        try:
+            if kind == "plain":
+                raise ValueError("boom")
+            if kind == "multiline":
+                raise ValueError("first\nsecond")
+            try:
+                raise KeyError("inner")
+            except KeyError as error:
+                if kind == "explicit-chain":
+                    raise ValueError("outer") from error
+                raise ValueError("outer")  # noqa: B904 - exercise implicit chaining
+        except ValueError:
+            expected = traceback.format_exc().splitlines()
+            traceback.print_exc(file=stream)
+
+        stream.write("Notice: requests are unauthenticated\n")
+
+        assert [(record.levelno, record.getMessage()) for record in handler.records] == [
+            *((logging.ERROR, line.rstrip()) for line in expected if line.strip()),
+            (logging.WARNING, "Notice: requests are unauthenticated"),
+        ]
+
+    def test_stderr_continuation_within_same_write(self, capture_logger):
+        log, handler = capture_logger
+        stream = StreamToLogger(log, logging.ERROR, classify=True)
+        try:
+            raise ValueError("boom")
+        except ValueError:
+            stream.write(traceback.format_exc() + "tail of the same write\n")
+
+        stream.write("Separate notice\n")
+
+        assert len(handler.records) > 2
+        assert all(r.levelno == logging.ERROR and r.getMessage() for r in handler.records[:-1])
+        assert handler.records[-2].getMessage() == "tail of the same write"
+        assert (handler.records[-1].levelno, handler.records[-1].getMessage()) == (
+            logging.WARNING,
+            "Separate notice",
+        )
+
+    def test_stderr_multiline_message_from_the_default_excepthook(self, capture_logger):
+        log, handler = capture_logger
+        stream = StreamToLogger(log, logging.ERROR, classify=True)
+        # The interpreter's excepthook writes an uncaught exception in these pieces: the type,
+        # the separator, the whole message, and the final newline on its own.
+        for piece in (
+            "Traceback (most recent call last):\n",
+            '  File "run.py", line 1, in <module>\n',
+            "ValueError",
+            ": ",
+            "first line\nsecond line\nthird line",
+            "\n",
+            "Notice after\n",
+        ):
+            stream.write(piece)
+
+        assert [(record.levelno, record.getMessage()) for record in handler.records] == [
+            (logging.ERROR, "Traceback (most recent call last):"),
+            (logging.ERROR, '  File "run.py", line 1, in <module>'),
+            (logging.ERROR, "ValueError: first line"),
+            (logging.ERROR, "second line"),
+            (logging.ERROR, "third line"),
+            (logging.WARNING, "Notice after"),
+        ]
+
+    @pytest.mark.skipif(sys.version_info < (3, 11), reason="ExceptionGroup needs Python 3.11")
+    def test_stderr_real_exception_group_ends_before_next_write(self, capture_logger):
+        log, handler = capture_logger
+        stream = StreamToLogger(log, logging.ERROR, classify=True)
+        try:
+            raise builtins.ExceptionGroup("group", [ValueError("first"), KeyError("second")])
+        except builtins.ExceptionGroup as error:
+            expected = "".join(traceback.format_exception(error)).splitlines()
+            traceback.print_exception(error, file=stream)
+
+        stream.write("Notice after group\n")
+
+        assert [(record.levelno, record.getMessage()) for record in handler.records] == [
+            *((logging.ERROR, line.rstrip()) for line in expected if line.strip()),
+            (logging.WARNING, "Notice after group"),
+        ]
+
+    def test_stderr_logging_handler_error(self, capture_logger, monkeypatch):
+        log, handler = capture_logger
+        stream = StreamToLogger(log, logging.ERROR, classify=True)
+        monkeypatch.setattr(sys, "stderr", stream)
+        monkeypatch.setattr(logging, "raiseExceptions", True)
+
+        class BrokenHandler(logging.Handler):
+            def emit(self, record):
+                try:
+                    raise OSError("emit failed")
+                except OSError:
+                    self.handleError(record)
+
+        record = logging.LogRecord("broken", logging.INFO, __file__, 1, "message", (), None)
+        BrokenHandler().handle(record)
+
+        lines = [(record.levelno, record.getMessage()) for record in handler.records]
+        summary = lines.index((logging.ERROR, "OSError: emit failed"))
+        assert lines[:2] == [
+            (logging.ERROR, "--- Logging error ---"),
+            (logging.ERROR, "Traceback (most recent call last):"),
+        ]
+        assert all(level == logging.ERROR for level, _ in lines[:summary])
+        assert (logging.WARNING, "Call stack:") in lines[summary + 1 :]
+        assert (logging.WARNING, "Message: 'message'") in lines[summary + 1 :]
+        assert (logging.WARNING, "Arguments: ()") in lines[summary + 1 :]
+        assert all(message for _, message in lines)
+
+    @pytest.mark.parametrize(
+        ("fixture", "separate_warning"),
+        [
+            pytest.param(
+                "ValueError: first line\nsecond line\n", "second line", id="multiline-message"
+            ),
+            pytest.param("ValueError: with note\nnote line\n", "note line", id="exception-note"),
+            pytest.param("keyerr_custom.<locals>.Boom\n", None, id="custom-exception"),
+            pytest.param(
+                "ZeroDivisionError: division by zero\n\n"
+                "During handling of the above exception, another exception occurred:\n\n"
+                "Traceback (most recent call last):\n  frame\nValueError: inner\n",
+                None,
+                id="implicit-chain",
+            ),
+            pytest.param(
+                "ZeroDivisionError: division by zero\n\n"
+                "The above exception was the direct cause of the following exception:\n\n"
+                "Traceback (most recent call last):\n  frame\nRuntimeError: outer\n",
+                None,
+                id="explicit-cause",
+            ),
+        ],
+    )
+    def test_stderr_review_traceback_fixtures(self, capture_logger, fixture, separate_warning):
+        log, handler = capture_logger
+        stream = StreamToLogger(log, logging.ERROR, classify=True)
+        lines = f"Traceback (most recent call last):\n  frame\n{fixture}".splitlines()
+        for line in lines:
+            stream.write(f"{line}\n")
+        stream.write("Next notice\n")
+        assert [(r.levelno, r.getMessage()) for r in handler.records] == [
+            *(
+                (logging.WARNING if line == separate_warning else logging.ERROR, line)
+                for line in lines
+                if line
+            ),
+            (logging.WARNING, "Next notice"),
+        ]
+
+    @pytest.mark.parametrize(
+        ("fixture", "level"),
+        [
+            pytest.param(
+                "  + Exception Group Traceback (most recent call last):\n"
+                '  |   File "example.py", line 19, in group\n'
+                "  |     raise ExceptionGroup(...)\n"
+                "  | ExceptionGroup: grp (2 sub-exceptions)\n"
+                "  +-+---------------- 1 ----------------\n"
+                "    | ValueError: a\n"
+                "    +---------------- 2 ----------------\n"
+                "    | TypeError: b\n"
+                "    +------------------------------------\n",
+                logging.ERROR,
+                id="exception-group",
+            ),
+            pytest.param(
+                "Exception in thread worker:\nTraceback (most recent call last):\n"
+                '  File "threading.py", line 1075, in _bootstrap_inner\n'
+                "    self.run()\nZeroDivisionError: division by zero\n",
+                logging.ERROR,
+                id="thread-exception",
+            ),
+            pytest.param(
+                "example.py:33: DeprecationWarning: deprecated thing\n"
+                '  warnings.warn("deprecated thing", DeprecationWarning)\n',
+                logging.WARNING,
+                id="deprecation-warning",
+            ),
+        ],
+    )
+    def test_stderr_review_group_thread_and_warning(self, capture_logger, fixture, level):
+        log, handler = capture_logger
+        stream = StreamToLogger(log, logging.ERROR, classify=True)
+        stream.write(fixture)
+        stream.write("Next notice\n")
+        assert [(record.levelno, record.getMessage()) for record in handler.records] == [
+            *((level, line) for line in fixture.splitlines()),
+            (logging.WARNING, "Next notice"),
+        ]
+
+    def test_stderr_blank_ends_truncated_traceback(self, capture_logger):
+        log, handler = capture_logger
+        stream = StreamToLogger(log, logging.ERROR, classify=True)
+        stream.write('Traceback (most recent call last):\n  File "x", line 1\r')
+        stream.write("\n  missing()\n\n  a later indented notice\n")
+        stream.write("  Traceback (most recent call last):\nValueError: boom\n")
+        stream.write("Another notice\n")
+        assert [(r.levelno, r.getMessage()) for r in handler.records] == [
+            (logging.ERROR, "Traceback (most recent call last):"),
+            (logging.ERROR, '  File "x", line 1'),
+            (logging.ERROR, "  missing()"),
+            (logging.WARNING, "  a later indented notice"),
+            (logging.ERROR, "  Traceback (most recent call last):"),
+            (logging.ERROR, "ValueError: boom"),
+            (logging.WARNING, "Another notice"),
+        ]
+
+    def test_stderr_capped_pieces_keep_their_line_level(self, capture_logger):
+        log, handler = capture_logger
+        stream = StreamToLogger(log, logging.ERROR, classify=True)
+        stack_start = "  " + "x" * 8190
+        notice_start = "n" * 8192
+        stream.write(f"Traceback (most recent call last):\n{stack_start}stack tail")
+        stream.write("\nCustomFailure: boom\n")
+        stream.write(f"{notice_start}ValueError: part of notice\n")
+
+        assert [(record.levelno, record.getMessage()) for record in handler.records] == [
+            (logging.ERROR, "Traceback (most recent call last):"),
+            (logging.ERROR, stack_start),
+            (logging.ERROR, "stack tail"),
+            (logging.ERROR, "CustomFailure: boom"),
+            (logging.WARNING, notice_start),
+            (logging.WARNING, "ValueError: part of notice"),
+        ]
+
+    def test_stderr_caps_fragments_and_runs_in_linear_time(self, capture_logger):
+        log, handler = capture_logger
+        stream = StreamToLogger(log, logging.ERROR, classify=True)
+        started = time.perf_counter()
+        for _ in range(20_000):
+            stream.write("x" * 100)
+        elapsed = time.perf_counter() - started
+        assert elapsed < 5, f"20,000 writes took {elapsed:.3f}s"
+        assert len(handler.records) == 2_000_000 // 8192
+        stream.flush()
+        assert sum(len(r.getMessage()) for r in handler.records) == 2_000_000
+        assert all(len(r.getMessage()) <= 8192 for r in handler.records)
+        assert all(r.levelno == logging.WARNING for r in handler.records)
+
+    def test_stderr_caps_utf8_without_splitting_characters(self, capture_logger):
+        log, handler = capture_logger
+        stream = StreamToLogger(log, logging.ERROR, classify=True)
+        line = "x" + "🌈" * 5000
+        stream.write(line + "\n")
+        assert "".join(r.getMessage() for r in handler.records) == line
+        assert all(len(r.getMessage().encode()) <= 8192 for r in handler.records)
+
+    def test_stderr_carriage_return_emits_progress(self, capture_logger):
+        log, handler = capture_logger
+        stream = StreamToLogger(log, logging.ERROR, classify=True)
+        for update in ("\r 10%|#", "\r 20%|##", "\r100%|###"):
+            stream.write(update)
+        assert [(r.levelno, r.getMessage()) for r in handler.records] == [
+            (logging.WARNING, " 10%|#"),
+            (logging.WARNING, " 20%|##"),
+        ]
+        stream.flush()
+        assert handler.records[-1].getMessage() == "100%|###"
+
+    @pytest.mark.parametrize("level", [logging.INFO, logging.ERROR])
+    def test_stream_decodes_bytes_with_replacement(self, capture_logger, level):
+        log, handler = capture_logger
+        StreamToLogger(log, level).write(b"bytes line \xff\n")
+        assert [r.getMessage() for r in handler.records] == ["bytes line \ufffd"]
+
+    def test_stderr_flush_only_emits_callers_unfinished_line(self, capture_logger):
+        log, handler = capture_logger
+        stream = StreamToLogger(log, logging.ERROR, classify=True)
+        waiting = threading.Event()
+        release = threading.Event()
+
+        def worker():
+            stream.write("worker tail")
+            waiting.set()
+            release.wait(5)
+            stream.flush()
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        try:
+            assert waiting.wait(2)
+            stream.write("caller tail")
+            stream.flush()
+            assert [r.getMessage() for r in handler.records] == ["caller tail"]
+        finally:
+            release.set()
+            thread.join()
+        assert [r.getMessage() for r in handler.records] == ["caller tail", "worker tail"]
+
+    def test_stderr_drain_logs_every_tail_and_ends_the_redirect(self, capture_logger, monkeypatch):
+        log, handler = capture_logger
+        stream = StreamToLogger(log, logging.ERROR, classify=True)
+        original_stderr = io.StringIO()
+        monkeypatch.setattr(sys, "__stderr__", original_stderr)
+
+        stream.write("complete notice\nValueError: this thread's tail")
+        other = threading.Thread(target=stream.write, args=("another thread's tail",))
+        other.start()
+        other.join(10)
+        stream._drain_stderr()
+        stream._drain_stderr()  # nothing is left to log a second time
+
+        assert [(r.levelno, r.getMessage()) for r in handler.records] == [
+            (logging.WARNING, "complete notice"),
+            (logging.ERROR, "ValueError: this thread's tail"),
+            (logging.WARNING, "another thread's tail"),
+        ]
+        assert all(state.closed and not state.fragments for state in stream._states)
+        # From here on the text goes to the original stderr: for a thread that wrote
+        # before, and for one whose first write comes now.
+        stream.write("after shutdown\n")
+        first_write = threading.Thread(target=stream.write, args=("a new thread\n",))
+        first_write.start()
+        first_write.join(10)
+        assert original_stderr.getvalue() == "after shutdown\na new thread\n"
+        assert len(handler.records) == 3
+
+    def test_stderr_drain_does_not_wait_for_a_write_in_progress(self, capture_logger):
+        log, handler = capture_logger
+        stream = StreamToLogger(log, logging.ERROR, classify=True)
+        stuck = threading.Event()
+        release = threading.Event()
+
+        def block_one_record(record):
+            if record.getMessage() == "stuck notice":
+                stuck.set()
+                release.wait(60)
+            return True
+
+        log.addFilter(block_one_record)
+        writer = threading.Thread(
+            target=stream.write, args=("stuck notice\nValueError: its tail",), daemon=True
+        )
+        writer.start()
+        try:
+            assert stuck.wait(10)
+            stream._drain_stderr()
+            # Returned while the writer is still inside its logging call, with its tail.
+            assert writer.is_alive(), "the writer was meant to be stuck while the drain ran"
+            assert [(r.levelno, r.getMessage()) for r in handler.records] == [
+                (logging.ERROR, "ValueError: its tail")
+            ]
+        finally:
+            release.set()
+            writer.join(10)
+            log.removeFilter(block_one_record)
+
+        assert not writer.is_alive()
+        assert sorted(r.getMessage() for r in handler.records) == [
+            "ValueError: its tail",
+            "stuck notice",
+        ]
+
+    def test_stderr_drain_inside_the_threads_own_write_does_not_deadlock(
+        self, capture_logger, monkeypatch
+    ):
+        # A signal handler that runs cleanup interrupts the main thread wherever it is,
+        # including while it holds its own line state's lock.
+        log, handler = capture_logger
+        stream = StreamToLogger(log, logging.ERROR, classify=True)
+        original_stderr = io.StringIO()
+        monkeypatch.setattr(sys, "__stderr__", original_stderr)
+        level_of = stream._stderr_level
+        cleanups = []
+
+        def cleanup_while_classifying(state, line):
+            if line == "interrupted here" and not cleanups:
+                # The interrupted frame holds the lock: this is the case under test.
+                lock = state.lock
+                cleanups.append(lock._is_owned() if hasattr(lock, "_is_owned") else lock.locked())
+                stream._drain_stderr()
+            return level_of(state, line)
+
+        monkeypatch.setattr(stream, "_stderr_level", cleanup_while_classifying)
+
+        def write():
+            stream.write("unfinished")
+            stream.write(" line\ninterrupted here\n")
+            stream.write("after shutdown\n")
+
+        writer = threading.Thread(target=write, daemon=True)
+        writer.start()
+        writer.join(10)
+
+        assert not writer.is_alive(), "the drain waited for a lock its own thread holds"
+        assert cleanups == [True]
+        assert [record.getMessage() for record in handler.records] == [
+            "unfinished line",
+            "interrupted here",
+        ]
+        assert original_stderr.getvalue() == "after shutdown\n"
+        [state] = stream._states
+        assert state.closed and not state.fragments
+
+    def test_stderr_write_needs_no_lock_that_another_thread_holds(self, capture_logger):
+        # A worker process forked while another thread is inside a write inherits that
+        # thread's lock in its held state, for good. Its own writes must not need it.
+        log, handler = capture_logger
+        stream = StreamToLogger(log, logging.ERROR, classify=True)
+        other = threading.Thread(target=stream.write, args=("another thread's notice\n",))
+        other.start()
+        other.join(10)
+        [other_state] = stream._states
+        wrote_once = threading.Event()
+        write_again = threading.Event()
+
+        def write_twice():
+            stream.write("first write of a second thread\n")
+            wrote_once.set()
+            write_again.wait(30)
+            stream.write("its second write\n")
+
+        second = threading.Thread(target=write_twice, daemon=True)
+        third = threading.Thread(target=stream.write, args=("a third thread\n",), daemon=True)
+        second.start()
+        assert wrote_once.wait(10)
+        with other_state.lock:
+            write_again.set()
+            second.join(10)
+            third.start()
+            third.join(10)
+            assert not second.is_alive() and not third.is_alive()
+
+        assert [record.getMessage() for record in handler.records] == [
+            "another thread's notice",
+            "first write of a second thread",
+            "its second write",
+            "a third thread",
+        ]
+        # Nor does the stream own a lock that all threads would share.
+        assert [
+            name
+            for name, value in vars(stream).items()
+            if hasattr(value, "acquire") and hasattr(value, "release")
+        ] == []
+
+    def test_stderr_flush_after_drain_goes_to_the_original_stream(
+        self, capture_logger, monkeypatch
+    ):
+        log, handler = capture_logger
+        stream = StreamToLogger(log, logging.ERROR, classify=True)
+        flushes = []
+        original_stderr = io.StringIO()
+        monkeypatch.setattr(original_stderr, "flush", lambda: flushes.append("original"))
+        monkeypatch.setattr(sys, "__stderr__", original_stderr)
+        monkeypatch.setattr(stream, "_flush_handlers", lambda: flushes.append("handlers"))
+
+        stream.flush()
+        assert flushes == ["handlers"]
+        stream._drain_stderr()
+        assert flushes == ["handlers", "handlers"]
+        # A thread whose first use of the stream is a flush after shutdown follows the
+        # stream's state, like a thread that has used it before.
+        fresh = threading.Thread(target=stream.flush)
+        fresh.start()
+        fresh.join(10)
+        stream.flush()
+        assert flushes == ["handlers", "handlers", "original", "original"]
+        assert handler.records == []
 
     def test_isatty_is_false(self, capture_logger):
         # The exact probe that killed the hf_upload stage: huggingface_hub's tqdm progress
@@ -190,6 +744,47 @@ class TestTeardownRecursionFix:
         finally:
             Logger._reset()
 
+    def test_shutdown_logger_flushes_caller_stderr_to_run_log(self):
+        instance = self._build_logger()
+        sys.stderr.write("unfinished stderr notice")
+        shutdown_logger()
+        with open(instance.log_path) as log_file:
+            assert "| STDERR | WARNING | unfinished stderr notice\n" in log_file.read()
+
+    def test_shutdown_logger_drains_live_and_exited_threads(self):
+        instance = self._build_logger()
+        stream = sys.stderr
+        ready = threading.Event()
+        release = threading.Event()
+
+        def write_notice():
+            stream.write("unfinished worker notice")
+            ready.set()
+            release.wait(30)
+
+        live = threading.Thread(target=write_notice)
+        ended = threading.Thread(
+            target=stream.write,
+            args=("Traceback (most recent call last):\n  frame\nCustomFailure: exited worker",),
+        )
+        live.start()
+        ended.start()
+        try:
+            assert ready.wait(10)
+            ended.join(10)
+            assert not ended.is_alive() and live.is_alive()
+            shutdown_logger()
+        finally:
+            release.set()
+            live.join(10)
+            ended.join(10)
+
+        with open(instance.log_path) as log_file:
+            contents = log_file.read()
+        assert contents.count("| STDERR | WARNING | unfinished worker notice\n") == 1
+        assert contents.count("| STDERR | ERROR | CustomFailure: exited worker\n") == 1
+        assert stream._states and all(state.closed for state in stream._states)
+
     def test_stop_leaves_foreign_redirect_alone(self):
         instance = self._build_logger()
         foreign = io.StringIO()
@@ -246,3 +841,24 @@ class TestTeardownRecursionFix:
             log.removeHandler(recurser)
         # Only the outer write landed; the re-entrant one was dropped instead of recursing
         assert [r.getMessage() for r in handler.records] == ["outer"]
+
+    def test_flush_reentered_from_classified_write_is_a_noop(self, capture_logger):
+        log, handler = capture_logger
+        stream = StreamToLogger(log, logging.ERROR, classify=True)
+
+        class FlushOnEmit(logging.Handler):
+            def emit(self, record):
+                stream.flush()
+
+        flusher = FlushOnEmit()
+        log.addHandler(flusher)
+        try:
+            with patch.object(flusher, "flush") as flush:
+                stream.write("outer line\nunfinished line")
+                assert [r.getMessage() for r in handler.records] == ["outer line"]
+                flush.assert_not_called()
+                stream.flush()
+                flush.assert_called_once()
+        finally:
+            log.removeHandler(flusher)
+        assert [r.getMessage() for r in handler.records] == ["outer line", "unfinished line"]

@@ -9,21 +9,416 @@ fake Process objects; no monitor instance, GPU, or cluster data involved.
 
 from __future__ import annotations
 
+import logging
+import re
+import subprocess
+import sys
+import threading
+import time
 from types import SimpleNamespace
 
 import matplotlib.colors as mcolors
 import matplotlib.pyplot as plt
+import numpy as np
 import psutil
 import pytest
+from matplotlib.figure import Figure
 from matplotlib.lines import Line2D
 from matplotlib.patches import ConnectionPatch
 
+import aetherscan.monitor.monitor as monitor_module
+from aetherscan.config import get_config
 from aetherscan.monitor import get_process_tree_stats
 from aetherscan.monitor.monitor import (
+    ResourceMonitor,
     _draw_stage_boundaries,
     _grouped_legend_entries,
     _sanitize_gpu_display_name,
 )
+
+
+class PlotDatabase(SimpleNamespace):
+    pass
+
+
+@pytest.fixture
+def start_monitor(monkeypatch):
+    def start(*, plot_timeout=30.0, sample=None, flush=None, gpu=False, process_stats=None):
+        config = get_config()
+        config.checkpoint.save_tag = "monitor-test"
+        monkeypatch.setattr(config.monitor, "final_plot_timeout", plot_timeout, raising=False)
+        db = PlotDatabase(
+            write_system_resource=sample or (lambda **kwargs: None),
+            flush=flush or (lambda *args, **kwargs: True),
+            flush_timeout=config.db.flush_timeout,
+            query_pipeline_stages=lambda **kwargs: [],
+            query_system_resource_decimated=lambda **kwargs: [
+                {
+                    "resource_type": "cpu",
+                    "resource_name": "system_total",
+                    "timestamp": ts,
+                    "value": value,
+                }
+                for ts, value in ((kwargs["start_time"], 20), (kwargs["end_time"], 70))
+            ],
+        )
+        monkeypatch.setattr("aetherscan.db.get_db", lambda: db)
+        monkeypatch.setattr("aetherscan.db.get_machine_name", lambda: "test-host")
+        monkeypatch.setattr(monitor_module, "get_logger", lambda: None)
+        monkeypatch.setattr(
+            ResourceMonitor,
+            "_get_process_tree_stats",
+            lambda self: process_stats() if process_stats else (0, 0),
+        )
+
+        def detect_gpu(monitor):
+            monitor.gpu_names = ["GPU:0"] if gpu else []
+            monitor.num_gpus = len(monitor.gpu_names)
+
+        monkeypatch.setattr(ResourceMonitor, "_detect_gpus", detect_gpu)
+        monitor = ResourceMonitor()
+        monitor.start()
+        return monitor
+
+    return start
+
+
+def test_sampling_stops_before_slow_final_plot(start_monitor, monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger=monitor_module.__name__)
+    sampled = threading.Event()
+    monitor = start_monitor(sample=lambda **kwargs: sampled.set())
+    assert sampled.wait(2)
+    sampling_stopped = []
+
+    def slow_plot(*args):
+        sampling_stopped.append("Resource sampling stopped" in caplog.messages)
+        time.sleep(0.2)
+        return monitor_module._ResourcePlot("monitor-test", b"plot")
+
+    monkeypatch.setattr(monitor, "_save_plot", slow_plot)
+    started = time.monotonic()
+    monitor.stop()
+    assert time.monotonic() - started < 2
+    assert sampling_stopped == [True]
+    assert any("Resource utilization plot saved" in message for message in caplog.messages)
+    assert "did not stop cleanly" not in caplog.text
+
+
+@pytest.mark.parametrize("stall", ["flush", "stage_query"])
+def test_final_plot_timeout_abandons_output(start_monitor, monkeypatch, tmp_path, caplog, stall):
+    entered = threading.Event()
+    release = threading.Event()
+    workers = []
+
+    def pause():
+        workers.append(threading.current_thread())
+        entered.set()
+        release.wait(5)
+
+    def flush(*args, **kwargs):
+        if stall == "flush":
+            pause()
+        return True
+
+    monitor = start_monitor(plot_timeout=0.8, flush=flush)
+    stage_query = threading.Event()
+
+    def query_stages(**kwargs):
+        stage_query.set()
+        if stall == "stage_query":
+            # Stall in the read that follows the flush. Anything later would make the test
+            # depend on the process: two full garbage collections precede the first drawing
+            # call, and in a full-suite run they take longer than this test's budget.
+            pause()
+        return []
+
+    monitor.db.query_pipeline_stages = query_stages
+    started = time.monotonic()
+    try:
+        monitor.stop()
+        assert time.monotonic() - started < 2
+        assert entered.is_set()
+        assert workers[0].daemon
+    finally:
+        release.set()
+        for worker in workers:
+            worker.join(timeout=5)
+    [warning] = [r.message for r in caplog.records if r.levelno >= logging.WARNING]
+    assert "abandoned" in warning and "sampling stopped normally" in warning
+    assert stage_query.is_set() is (stall == "stage_query")
+    assert not list(tmp_path.rglob("resource_utilization_*.png"))
+
+
+def test_upload_uses_remaining_plot_budget(start_monitor, monkeypatch, tmp_path, caplog):
+    monitor = start_monitor(plot_timeout=0.8)
+    uploads = []
+    release = threading.Event()
+
+    def slow_render(*args):
+        time.sleep(0.5)
+        return monitor_module._ResourcePlot("monitor-test", b"plot")
+
+    def upload(path, **kwargs):
+        assert list(tmp_path.rglob("resource_utilization_*.png"))
+        uploads.append((threading.current_thread(), path))
+        release.wait(3)
+        raise RuntimeError("late Slack failure")
+
+    monkeypatch.setattr(monitor, "_save_plot", slow_render)
+    monkeypatch.setattr(
+        monitor_module,
+        "get_logger",
+        lambda: SimpleNamespace(slack_handler=object(), upload_image_to_slack=upload),
+    )
+    caplog.set_level(logging.DEBUG)
+    started = time.monotonic()
+    try:
+        monitor.stop()
+        elapsed = time.monotonic() - started
+        assert 0.75 <= elapsed < 2.5
+        [(worker, _)] = uploads
+        assert worker.daemon and worker.is_alive()
+        records_at_stop = list(caplog.records)
+    finally:
+        release.set()
+        for worker, _ in uploads:
+            if worker is not threading.current_thread():
+                worker.join(3)
+    assert not worker.is_alive()
+    assert caplog.records == records_at_stop
+    [warning] = [r.message for r in caplog.records if r.levelno >= logging.WARNING]
+    assert "upload" in warning and "not waited for" in warning
+
+
+def test_upload_failure_within_budget_warns_from_caller(start_monitor, monkeypatch, caplog):
+    monitor = start_monitor()
+    monkeypatch.setattr(
+        monitor, "_save_plot", lambda *args: monitor_module._ResourcePlot("monitor-test", b"plot")
+    )
+    uploads = []
+
+    def upload(*args, **kwargs):
+        uploads.append(threading.current_thread())
+        raise RuntimeError("Slack request failed")
+
+    monkeypatch.setattr(
+        monitor_module,
+        "get_logger",
+        lambda: SimpleNamespace(slack_handler=object(), upload_image_to_slack=upload),
+    )
+
+    monitor.stop()
+
+    [worker] = uploads
+    assert worker is not threading.current_thread() and worker.daemon
+    assert not worker.is_alive()
+    [warning] = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert warning.levelno == logging.WARNING
+    assert warning.thread == threading.get_ident()
+    assert warning.exc_info is None
+    assert warning.getMessage() == "Resource plot upload failed: RuntimeError: Slack request failed"
+
+
+def test_stalled_daemon_sampler_cannot_write_after_stop(
+    start_monitor, monkeypatch, tmp_path, caplog
+):
+    writes = []
+    entered = threading.Event()
+    release = threading.Event()
+
+    def process_stats():
+        entered.set()
+        release.wait()
+        return 12, 34
+
+    monkeypatch.setattr(
+        Figure, "savefig", lambda self, destination, **kw: destination.write(b"plot")
+    )
+    monitor = start_monitor(sample=lambda **row: writes.append(row), process_stats=process_stats)
+    monitor.stop_monitor_timeout = 0.1
+    sampler = monitor.monitor_thread
+    try:
+        assert entered.wait(2)
+        monitor.stop()
+        assert sampler.daemon and sampler.is_alive()
+        assert [row["resource_name"] for row in writes] == ["system_total", "system_total"]
+        [plot] = tmp_path.rglob("resource_utilization_*.png")
+        assert plot.read_bytes() == b"plot"
+        assert "Continuing to plot" in caplog.text
+    finally:
+        release.set()
+        sampler.join(3)
+    assert not sampler.is_alive()
+    assert [row["resource_name"] for row in writes] == ["system_total", "system_total"]
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        "none",
+        "spans",
+        "flush-false",
+        "flush-error",
+        "query-error",
+        "draw-error",
+        "flush-false-query-error",
+        "flush-false-draw-error",
+    ],
+)
+def test_final_plot_reports_annotations_from_caller(
+    start_monitor, monkeypatch, caplog, tmp_path, annotation
+):
+    def flush(**kwargs):
+        if annotation == "flush-error":
+            logging.getLogger(type(monitor.db).__module__).warning("worker flush failure")
+            raise ValueError("flush failed")
+        return not annotation.startswith("flush-false")
+
+    monitor = start_monitor(flush=flush)
+
+    def query(**kwargs):
+        if annotation.endswith("query-error"):
+            raise ValueError("query failed")
+        if annotation in {"spans", "flush-false"} or annotation.endswith("draw-error"):
+            return [
+                {
+                    "stage": "train",
+                    "start_time": kwargs["start_time"],
+                    "end_time": kwargs["end_time"],
+                }
+            ]
+        return []
+
+    def save(figure, destination, **kwargs):
+        assert len(figure.artists) == (annotation in {"spans", "flush-false"})
+        destination.write(b"plot")
+
+    monitor.db.query_pipeline_stages = query
+    monkeypatch.setattr(Figure, "savefig", save)
+    if annotation.endswith("draw-error"):
+        draw = monitor_module._draw_stage_boundaries
+
+        def fail_to_draw(*args):
+            draw(*args)
+            raise ValueError("draw failed")
+
+        monkeypatch.setattr(monitor_module, "_draw_stage_boundaries", fail_to_draw)
+    caplog.set_level(logging.INFO, logger=monitor_module.__name__)
+    monitor.stop()
+    assert list(tmp_path.rglob("resource_utilization_*.png"))
+    message = {
+        "none": "No top-level pipeline stage spans",
+        "spans": "Annotated 1 pipeline stage boundary line(s) across 3 panel(s)",
+        "flush-false": "Annotated 1 pipeline stage boundary line(s) across 3 panel(s)",
+    }.get(annotation, "Failed to annotate")
+    [record] = [r for r in caplog.records if message in r.getMessage()]
+    assert record.thread == threading.get_ident()
+    if annotation in {"none", "spans", "flush-false"}:
+        assert record.levelno == logging.INFO
+    else:
+        assert [r for r in caplog.records if r.levelno >= logging.WARNING] == [record]
+    if annotation == "flush-false":
+        assert "database flush did not complete" in record.getMessage()
+        assert "newest spans may be missing" in record.getMessage()
+    elif annotation.startswith("flush-false"):
+        assert "query failed" in record.getMessage() or "draw failed" in record.getMessage()
+        assert "database flush did not complete" in record.getMessage()
+    assert record.exc_info is None
+    assert "worker flush failure" not in caplog.text
+
+
+def test_failed_final_plot_logs_one_line(start_monitor, monkeypatch, caplog):
+    monitor = start_monitor()
+
+    def fail(*args, **kwargs):
+        raise ValueError("image size\nrender rejected")
+
+    monkeypatch.setattr(Figure, "savefig", fail)
+    monkeypatch.setattr(plt, "savefig", fail)
+    monitor.stop()
+    [warning] = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert warning.levelno == logging.WARNING
+    assert "ValueError: image size render rejected" in warning.message
+    assert "\n" not in warning.message
+    assert warning.exc_info is None
+
+
+def test_final_plot_leaves_another_threads_current_figure_alone(
+    start_monitor, monkeypatch, tmp_path
+):
+    monitor = start_monitor()
+    other = plt.figure(figsize=(1, 1))
+    original_subplots = plt.subplots
+
+    def switch_current(*args, **kwargs):
+        result = original_subplots(*args, **kwargs)
+        plt.figure(other.number)
+        return result
+
+    try:
+        monkeypatch.setattr(plt, "subplots", switch_current)
+        monitor.stop()
+        [path] = list(tmp_path.rglob("resource_utilization_*.png"))
+        pixels = plt.imread(path)
+        assert min(pixels.shape[:2]) > 1000
+        assert np.any(pixels[:, :, 0] != pixels[:, :, 1])
+        assert plt.gcf() is other
+    finally:
+        plt.close(other)
+
+
+def test_final_plot_never_uses_pyplot(start_monitor, monkeypatch, tmp_path):
+    class ForbiddenPyplot(type(plt)):
+        def __getattribute__(self, name):
+            raise AssertionError(f"Unexpected pyplot attribute: {name}")
+
+    monitor = start_monitor()
+    with monkeypatch.context() as guard:
+        guard.setattr(plt, "__class__", ForbiddenPyplot)
+        monitor.stop()
+    assert len(list(tmp_path.rglob("resource_utilization_*.png"))) == 1
+
+
+def test_sampling_stop_interrupts_gpu_poll(start_monitor, monkeypatch):
+    started_query = threading.Event()
+    queries = []
+    popen = subprocess.Popen
+
+    def slow_query(args, **kwargs):
+        assert args[0] == "nvidia-smi"
+        query = popen([sys.executable, "-c", "import time; time.sleep(5)"], **kwargs)
+        queries.append(query)
+        started_query.set()
+        return query
+
+    monkeypatch.setattr(subprocess, "Popen", slow_query)
+    monitor = start_monitor(gpu=True)
+    monkeypatch.setattr(monitor, "_save_plot", lambda *args: None)
+    assert started_query.wait(2)
+    started = time.monotonic()
+    monitor.stop()
+    assert time.monotonic() - started < 2
+    assert queries[0].returncode is not None
+
+
+@pytest.mark.parametrize(
+    ("name", "kind"),
+    [
+        ("stop_monitor_timeout", "timeout"),
+        ("final_plot_timeout", "timeout"),
+        ("get_gpu_timeout", "timeout"),
+        ("monitor_interval", "interval"),
+        ("monitor_retry_delay", "interval"),
+    ],
+)
+@pytest.mark.parametrize(
+    "value", [0, -1, float("inf"), float("nan"), "60", True, threading.TIMEOUT_MAX * 2]
+)
+def test_monitor_timeouts_and_intervals_reject_invalid_values(monkeypatch, name, kind, value):
+    monkeypatch.setattr(get_config().monitor, name, value)
+    message = rf"monitor\.{name} must be a positive finite {kind}, got {re.escape(repr(value))}"
+    with pytest.raises(ValueError, match=message):
+        ResourceMonitor()
 
 
 class FakeProcess:

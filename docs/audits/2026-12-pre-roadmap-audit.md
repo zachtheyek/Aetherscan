@@ -565,6 +565,9 @@ forest's own probability the default and keys every random draw on stamp content
 status 130 or 143 after a bounded cleanup (#463).
 [PR #511](https://github.com/zachtheyek/Aetherscan/pull/511) makes start-up validation check
 only the files of the active inference input mode (#475).
+[PR #510](https://github.com/zachtheyek/Aetherscan/pull/510) stops the resource monitor's
+sampling at once, draws its final plot without pyplot within its own budget, and logs
+standard-error notices at WARNING (#506, part of #482).
 All of these are on master and unreleased.
 
 ## 8. Method and reproducibility

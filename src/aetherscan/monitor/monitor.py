@@ -10,27 +10,37 @@ from __future__ import annotations
 
 import contextlib
 import gc
+import io
 import logging
 import math
 import os
 import subprocess
 import threading
 import time
+from dataclasses import dataclass
+from numbers import Real
 
-import matplotlib
-import matplotlib.pyplot as plt
 import numpy as np
 import psutil
 import tensorflow as tf
+from matplotlib import colormaps
+from matplotlib.backends.backend_agg import FigureCanvasAgg
+from matplotlib.figure import Figure
 from matplotlib.lines import Line2D
 from matplotlib.patches import ConnectionPatch
-
-matplotlib.use("Agg")  # Non-interactive backend for headless environments
 
 from aetherscan.config import get_config
 from aetherscan.logger import get_logger
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class _ResourcePlot:
+    tag: str
+    png: bytes
+    annotation_message: tuple[int, str] | None = None
+
 
 # Only pipeline_stages spans this shallow (dot-separated components) are overlaid on the
 # resource plot — deep spans (per-ON-file energy detection, encode/rf sub-stages, ...) stay
@@ -347,20 +357,39 @@ class ResourceMonitor:
         if self._initialized:
             return
 
-        self._initialized = True
-
         self.config = get_config()
         if self.config is None:
             raise ValueError("get_config() returned None")
 
         self.tag = self.config.checkpoint.save_tag
+        # A bad value here would not fail later, it would misbehave for the whole run: a NaN
+        # interval makes the sampling loop log an error every second, a zero one makes it spin,
+        # and a zero GPU timeout kills every nvidia-smi query before it answers. The upper
+        # bound is the largest wait the threading module accepts: Event.wait and Thread.join
+        # raise OverflowError above it.
+        for kind, names in (
+            ("timeout", ("stop_monitor_timeout", "final_plot_timeout", "get_gpu_timeout")),
+            ("interval", ("monitor_interval", "monitor_retry_delay")),
+        ):
+            for name in names:
+                value = getattr(self.config.monitor, name)
+                if (
+                    isinstance(value, bool)
+                    or not isinstance(value, Real)
+                    or not 0 < value <= threading.TIMEOUT_MAX
+                ):
+                    raise ValueError(
+                        f"monitor.{name} must be a positive finite {kind}, got {value!r}"
+                    )
         self.get_gpu_timeout = self.config.monitor.get_gpu_timeout
         self.stop_monitor_timeout = self.config.monitor.stop_monitor_timeout
+        self.final_plot_timeout = self.config.monitor.final_plot_timeout
         self.monitor_interval = self.config.monitor.monitor_interval
         self.monitor_retry_delay = self.config.monitor.monitor_retry_delay
 
         self.monitor_thread = None
         self.stop_event = threading.Event()  # Thread-safe flag for stopping
+        self._sampling_lock = threading.Lock()
 
         # Get main process ID
         self.process = psutil.Process(os.getpid())
@@ -382,6 +411,7 @@ class ResourceMonitor:
                 "Database not initialized - resource monitoring data won't be persisted"
             )
 
+        self._initialized = True
         logger.info("Resource monitor initialized")
         logger.info(f"Main process PID: {self.process.pid}")
         logger.info(f"CPU cores: {psutil.cpu_count() or 0}")
@@ -454,23 +484,38 @@ class ResourceMonitor:
         gpu_utils = []
         gpu_mems = []
 
-        if self.num_gpus > 0:
+        if self.num_gpus > 0 and not self.stop_event.is_set():
             try:
                 # Get GPU utilization
-                result = subprocess.run(
+                with subprocess.Popen(
                     [
                         "nvidia-smi",
                         "--query-gpu=utilization.gpu,memory.used,memory.total",
                         "--format=csv,noheader,nounits",
                     ],
-                    check=False,
-                    capture_output=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
                     text=True,
-                    timeout=self.get_gpu_timeout,
-                )
+                ) as query:
+                    deadline = time.monotonic() + self.get_gpu_timeout
+                    try:
+                        while not self.stop_event.is_set():
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                return [0.0] * self.num_gpus, [0.0] * self.num_gpus
+                            try:
+                                stdout, _ = query.communicate(timeout=min(remaining, 0.1))
+                                break
+                            except subprocess.TimeoutExpired:
+                                continue
+                        else:
+                            return [], []
+                    finally:
+                        if query.poll() is None:
+                            query.kill()
 
-                if result.returncode == 0:
-                    for line in result.stdout.strip().split("\n"):
+                if query.returncode == 0:
+                    for line in stdout.strip().split("\n"):
                         parts = line.split(",")
                         util = float(parts[0].strip())
                         mem_used = float(parts[1].strip())
@@ -494,30 +539,121 @@ class ResourceMonitor:
             return
 
         self.stop_event.clear()
-        # NOTE: should monitor be daemon or non-daemon thread?
-        self.monitor_thread = threading.Thread(target=self._monitor_loop, daemon=False)
+        self.start_time = time.time()
+        self.monitor_thread = threading.Thread(target=self._monitor_loop, daemon=True)
         self.monitor_thread.start()
         logger.info("Resource monitoring thread started")
 
     def stop(self):
-        """Stop monitoring"""
-        if self.monitor_thread is None:
+        """Stop sampling, then use one budget for the final plot and its upload."""
+        sampler = self.monitor_thread
+        if sampler is None or self.stop_event.is_set():
             return
 
-        logger.info("Stopping resource monitoring thread...")
-        self.stop_event.set()  # Signal thread to stop
-
-        # Wait for monitoring thread to finish
-        self.monitor_thread.join(timeout=self.stop_monitor_timeout)
-
-        if self.monitor_thread.is_alive():
-            logger.warning("Resource monitoring thread did not stop cleanly")
+        # Sampling and the final plot have separate budgets. At 300,000 rows the final plot
+        # spent 1.4 s querying and 2.0 s rendering, and a busy writer made flush wait 9 s.
+        with self._sampling_lock:
+            self.stop_event.set()
+        sampler.join(timeout=self.stop_monitor_timeout)
+        sampling_stopped = not sampler.is_alive()
+        if sampling_stopped:
+            logger.info("Resource sampling stopped")
         else:
-            logger.info("Resource monitoring thread stopped")
+            logger.warning("Resource sampling did not stop before its timeout. Continuing to plot")
+
+        abandoned = threading.Event()
+        result = None
+        failure = None
+
+        def render():
+            nonlocal result, failure
+            db_logger = logging.getLogger(type(self.db).__module__)
+            render_thread_id = threading.get_ident()
+
+            def allow_other_threads(record):
+                return record.thread != render_thread_id
+
+            # The caller reports the result. Suppress query and flush diagnostics from
+            # this worker while leaving the writer thread's own diagnostics enabled.
+            db_logger.addFilter(allow_other_threads)
+            try:
+                result = self._save_plot(abandoned)
+            except Exception as error:
+                failure = error
+            finally:
+                db_logger.removeFilter(allow_other_threads)
+
+        # The DB writer owns all flushing. The worker only reads and renders to memory, so a
+        # timed-out worker cannot publish a plot, enqueue samples, or keep Python alive.
+        plot = threading.Thread(target=render, daemon=True)
+        deadline = time.monotonic() + min(self.final_plot_timeout, threading.TIMEOUT_MAX)
+
+        def remaining_timeout():
+            return max(0, min(deadline - time.monotonic(), threading.TIMEOUT_MAX))
+
+        plot.start()
+        plot.join(timeout=remaining_timeout())
+        if plot.is_alive():
+            abandoned.set()
+            sampling_status = (
+                "sampling stopped normally" if sampling_stopped else "sample writes are disabled"
+            )
+            logger.warning(f"Final resource plot abandoned after timeout; {sampling_status}")
+            return
+
+        try:
+            if failure is not None:
+                raise failure
+            if result is None:
+                logger.warning("No resource monitoring data to plot")
+                return
+            output_path = os.path.join(
+                self.config.output_path, "plots", f"resource_utilization_{result.tag}.png"
+            )
+            os.makedirs(os.path.dirname(output_path), exist_ok=True)
+            with open(output_path, "wb") as output:
+                output.write(result.png)
+            if result.annotation_message:
+                logger.log(*result.annotation_message)
+            logger.info(f"Resource utilization plot saved to: {output_path}")
+        except Exception as error:
+            message = " ".join(str(error).splitlines())
+            logger.warning(f"Final resource plot failed: {type(error).__name__}: {message}")
+            return
+
+        logger_instance = get_logger()
+        if logger_instance is None or logger_instance.slack_handler is None:
+            return
+
+        upload_failure = None
+        title = f"Resource Utilization - {result.tag}"
+
+        def upload():
+            nonlocal upload_failure
+            try:
+                logger_instance.upload_image_to_slack(output_path, title=title)
+            except Exception as error:
+                upload_failure = error
+
+        uploader = threading.Thread(target=upload, daemon=True)
+        uploader.start()
+        uploader.join(timeout=remaining_timeout())
+        if uploader.is_alive():
+            logger.warning("Slack upload was not waited for after timeout; cleanup continues")
+            return
+        if upload_failure is not None:
+            message = " ".join(str(upload_failure).splitlines())
+            logger.warning(
+                f"Resource plot upload failed: {type(upload_failure).__name__}: {message}"
+            )
+
+    def _write_sample(self, **sample):
+        with self._sampling_lock:
+            if not self.stop_event.is_set():
+                self.db.write_system_resource(**sample)
 
     def _monitor_loop(self):
         """Background monitoring loop with database writes"""
-        self.start_time = time.time()
 
         # Keep looping until told to stop
         while not self.stop_event.is_set():
@@ -528,7 +664,7 @@ class ResourceMonitor:
                     raise RuntimeError("No database instance detected - cannot run monitoring loop")
 
                 # Get system resources & queue db writes (non-blocking)
-                self.db.write_system_resource(
+                self._write_sample(
                     resource_type="cpu",
                     resource_name="system_total",
                     value=psutil.cpu_percent(interval=0.1),
@@ -536,7 +672,7 @@ class ResourceMonitor:
                     tag=self.tag,
                     timestamp=current_time,
                 )
-                self.db.write_system_resource(
+                self._write_sample(
                     resource_type="ram",
                     resource_name="system_total",
                     value=psutil.virtual_memory().percent,
@@ -546,7 +682,7 @@ class ResourceMonitor:
                 )
 
                 cpu_process, ram_process = self._get_process_tree_stats()
-                self.db.write_system_resource(
+                self._write_sample(
                     resource_type="cpu",
                     resource_name="process_tree",
                     value=cpu_process,
@@ -554,7 +690,7 @@ class ResourceMonitor:
                     tag=self.tag,
                     timestamp=current_time,
                 )
-                self.db.write_system_resource(
+                self._write_sample(
                     resource_type="ram",
                     resource_name="process_tree",
                     value=ram_process,
@@ -572,7 +708,7 @@ class ResourceMonitor:
                         if gpu_idx < len(self.gpu_names)
                         else f"GPU:{gpu_idx}"
                     )
-                    self.db.write_system_resource(
+                    self._write_sample(
                         resource_type="gpu",
                         resource_name=f"{gpu_name}_utilization",
                         value=gpu_util,
@@ -580,7 +716,7 @@ class ResourceMonitor:
                         tag=self.tag,
                         timestamp=current_time,
                     )
-                    self.db.write_system_resource(
+                    self._write_sample(
                         resource_type="gpu",
                         resource_name=f"{gpu_name}_memory",
                         value=gpu_mem,
@@ -597,39 +733,10 @@ class ResourceMonitor:
                 # Sleep until next interval (interruptible for faster shutdown)
                 self.stop_event.wait(self.monitor_retry_delay)
 
-        # Save plot on shutdown
-        self._save_plot()
-
-    def _annotate_stage_spans(self, axes: list, current_time: float) -> None:
-        """
-        Overlay this run's top-level pipeline_stages spans (depth <= 2 dot-names) as `dimgray`
-        vertical boundary lines at each span's right edge on every panel in `axes`, labelled
-        once (left of the line, angled 30 deg) on `axes[0]` (the CPU panel). X units match the
-        panels: minutes since monitor start. Flushes and queries the DB exactly once even
-        though the lines span all three panels, so spans recorded moments before shutdown
-        (final_save, viz) make it onto the plot.
-        """
-        # The writer thread outlives the monitor (manager cleanup order: monitor before
-        # db), so a flush here is safe; a timeout just means the newest spans are missing
-        self.db.flush()
-
-        rows = self.db.query_pipeline_stages(
-            tag=self.tag,
-            start_time=self.start_time,
-            end_time=current_time,
-        )
-        spans = select_annotation_spans(rows)
-        if not spans:
-            logger.info("No top-level pipeline stage spans to annotate")
-            return
-
-        _draw_stage_boundaries(axes, spans, self.start_time, current_time)
-        logger.info(
-            f"Annotated {len(spans)} pipeline stage boundary line(s) across {len(axes)} panel(s)"
-        )
-
-    def _save_plot(self):
-        """Generate and save resource utilization plot from database"""
+    def _save_plot(self, abandoned: threading.Event) -> _ResourcePlot | None:
+        """Render the resource plot to memory for the cleanup caller to publish."""
+        if abandoned.is_set():
+            return None
         current_time = time.time()
 
         # Query resource metrics from database
@@ -646,9 +753,42 @@ class ResourceMonitor:
             max_points_per_series=4096,
         )
 
-        if not all_resources:
-            logger.warning("No resource monitoring data to plot")
-            return
+        if abandoned.is_set() or not all_resources:
+            return None
+
+        spans = []
+        annotation_message = None
+        flush_note = ""
+        if self.config.monitor.annotate_stages:
+            try:
+                # This timeout bounds only the queue wait. The caller's join bounds the plot
+                # wait. An abandoned worker can remain in a started flush until the writer
+                # finishes, the database stops, or the database's hard timeout expires.
+                flushed = self.db.flush(timeout=min(self.db.flush_timeout, self.final_plot_timeout))
+                if abandoned.is_set():
+                    return None
+                if not flushed:
+                    flush_note = (
+                        ". The database flush did not complete, so the newest spans may be missing"
+                    )
+                spans = select_annotation_spans(
+                    self.db.query_pipeline_stages(
+                        tag=self.tag, start_time=self.start_time, end_time=current_time
+                    )
+                )
+                if not spans:
+                    annotation_message = (
+                        logging.INFO,
+                        f"No top-level pipeline stage spans to annotate{flush_note}",
+                    )
+            except Exception as error:
+                message = " ".join(str(error).splitlines())
+                annotation_message = (
+                    logging.WARNING,
+                    f"Failed to annotate pipeline stages on resource plot: {message}{flush_note}",
+                )
+        if abandoned.is_set():
+            return None
 
         # TODO: potential memory optimization here with array pre-allocation? or instead of extracting dict -> ndarray|dict, just use dict directly? is the potential improvement worth the effort?
         # Organize resources by type and name
@@ -702,7 +842,9 @@ class ResourceMonitor:
 
         # Create figure with 3 subplots. Extra height over the classic 3-panel figure buys the
         # headroom band above each panel that now holds the external legend (issue #214).
-        fig, axes = plt.subplots(3, 1, figsize=(14, 15), sharex=True)
+        fig = Figure(figsize=(14, 15))
+        FigureCanvasAgg(fig)
+        axes = fig.subplots(3, 1, sharex=True)
 
         # Late import to avoid circular dependency (db imports from manager)
         from aetherscan.db import get_machine_name  # noqa: PLC0415
@@ -792,7 +934,7 @@ class ResourceMonitor:
             # Create second y-axis
             ax_gpu_mem = ax_gpu.twinx()
 
-            colors = plt.cm.tab10(np.linspace(0, 1, len(gpu_data)))
+            colors = colormaps["tab10"](np.linspace(0, 1, len(gpu_data)))
 
             for gpu_idx, (gpu_name, metrics) in enumerate(gpu_data.items()):
                 color = colors[gpu_idx]
@@ -864,11 +1006,26 @@ class ResourceMonitor:
         # glance ("this plateau = round 3 data gen"). Done after all panels exist so the lines
         # land on every shared-x axis. Fully exception-guarded: a broken overlay must never
         # cost the resource plot.
-        if self.config.monitor.annotate_stages:
+        if spans:
+            artist_count = len(fig.artists)
+            label_count = len(ax_cpu.texts)
             try:
-                self._annotate_stage_spans([ax_cpu, ax_ram, ax_gpu], current_time)
-            except Exception as e:
-                logger.error(f"Failed to annotate pipeline stages on resource plot: {e}")
+                _draw_stage_boundaries(
+                    [ax_cpu, ax_ram, ax_gpu], spans, self.start_time, current_time
+                )
+                annotation_message = (
+                    logging.INFO,
+                    f"Annotated {len(spans)} pipeline stage boundary line(s) across "
+                    f"{len(axes)} panel(s){flush_note}",
+                )
+            except Exception as error:
+                for artist in [*fig.artists[artist_count:], *ax_cpu.texts[label_count:]]:
+                    artist.remove()
+                message = " ".join(str(error).splitlines())
+                annotation_message = (
+                    logging.WARNING,
+                    f"Failed to annotate pipeline stages on resource plot: {message}{flush_note}",
+                )
 
         # Reserve the headroom band above each panel for the external legends and lifted titles
         # (per-axes bbox_to_anchor handles the right-alignment). `top` leaves room above the CPU
@@ -878,25 +1035,11 @@ class ResourceMonitor:
         # savefig(bbox_inches="tight") still trims the final canvas.
         fig.subplots_adjust(left=0.07, right=0.91, top=0.91, bottom=0.05, hspace=0.5)
 
-        # Save plot
-        output_path = os.path.join(
-            self.config.output_path, "plots", f"resource_utilization_{display_tag_value}.png"
-        )
-        os.makedirs(os.path.dirname(output_path), exist_ok=True)  # Create dir if it doesn't exist
-
-        plt.savefig(output_path, dpi=150, bbox_inches="tight")
-
-        plt.close(fig)
-
-        logger.info(f"Resource utilization plot saved to: {output_path}")
-
-        # Upload to Slack
-        logger_instance = get_logger()
-        if logger_instance:
-            logger_instance.upload_image_to_slack(
-                output_path,
-                title=f"Resource Utilization - {display_tag_value}",
-            )
+        if abandoned.is_set():
+            return None
+        with io.BytesIO() as output:
+            fig.savefig(output, format="png", dpi=150, bbox_inches="tight")
+            return _ResourcePlot(display_tag_value, output.getvalue(), annotation_message)
 
 
 def init_monitor() -> ResourceMonitor:
