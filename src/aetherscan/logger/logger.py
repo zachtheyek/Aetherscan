@@ -619,8 +619,8 @@ class Logger:
             # too (before its sentinel), but it may not have got that far.
             if self.log_queue is not None:
                 with contextlib.suppress(Exception):
-                    self.log_queue.close()
                     self.log_queue.cancel_join_thread()
+                    self.log_queue.close()
 
     # NOTE:
     # currently only title is broadcasted to main channel,

@@ -1443,6 +1443,8 @@ class RoundDataProducer:
         with contextlib.suppress(Exception):
             self._request_queue.put(("shutdown",))
         self._process.join(timeout)
+        # Whether it ended by itself: if not, the signal that ends it below is this method's.
+        reacted = not self._process.is_alive()
 
         manager = get_manager()
         if manager is not None:
@@ -1486,9 +1488,11 @@ class RoundDataProducer:
         for path in (self._pidfile, os.path.join(self._params["base_dir"], _PRODUCER_RECORD)):
             with contextlib.suppress(OSError):
                 os.remove(path)
-        if exitcode not in (0, None):
+        if exitcode not in (0, None) and (reacted or exitcode > 0):
             # The producer cannot say so itself: nothing on its way out may touch the log
-            # queue. 1 is what its own teardown deadline leaves behind (#524).
+            # queue. 1 is what its own teardown deadline leaves behind (#524). A signal
+            # that this method sent itself, in an escalation, is no news; one that it did
+            # not send is.
             logger.warning(
                 f"RoundDataProducer ended with exit status {exitcode} (1: it failed or "
                 f"abandoned its own pool teardown; negative: ended by that signal)"

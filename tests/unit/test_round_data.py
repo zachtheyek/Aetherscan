@@ -944,13 +944,24 @@ class TestProducerPidfile:
         assert not pidfile.exists()
         assert not (tmp_path / "producer.json").exists()
 
-    @pytest.mark.parametrize(("exitcode", "reported"), [(0, False), (1, True), (-15, True)])
+    @pytest.mark.parametrize(
+        ("escalated", "exitcode", "reported"),
+        [
+            (False, 0, False),
+            (False, 1, True),  # it abandoned its own teardown, or failed
+            (False, -15, True),  # a signal that shutdown() did not send
+            (True, -15, False),  # shutdown()'s own SIGTERM: routine, no news
+            (True, -9, False),  # and its own SIGKILL
+            (True, 1, True),  # its deadline came first, in the middle of the escalation
+        ],
+    )
     def test_shutdown_reports_a_producer_that_did_not_end_cleanly(
-        self, tmp_path, monkeypatch, caplog, exitcode, reported
+        self, tmp_path, monkeypatch, caplog, escalated, exitcode, reported
     ):
         """A producer that abandons its own pool teardown leaves with status 1 and can say
         nothing on the way (#524): its exit status is the only trace, and the main process
-        logs it."""
+        logs it. A signal that shutdown() sent itself is not reported: escalation is a
+        routine way to end a producer that is in the middle of a generation."""
         producer = RoundDataProducer(
             base_dir=str(tmp_path),
             n_samples=8,
@@ -971,7 +982,10 @@ class TestProducerPidfile:
         )
 
         class _Ended(_FakeSpawnedProcess):
-            pass
+            alive = escalated  # still there after the first wait: shutdown() ends it
+
+            def terminate(self):
+                self.alive = False
 
         _Ended.exitcode = exitcode
         monkeypatch.setattr("aetherscan.round_data._MP_CONTEXT", SimpleNamespace(Process=_Ended))
