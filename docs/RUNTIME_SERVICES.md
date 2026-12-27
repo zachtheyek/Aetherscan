@@ -137,11 +137,19 @@ resources — they go through the manager so cleanup is centralized and ordered.
 | `ManagedSharedMemory` | `create_shared_memory(size, name)` | `close()` + `unlink()` in the creator, then a verification probe (`_check_unlinked`) that re-attaches by name to confirm the segment is really gone — leaked `/dev/shm` blocks survive process death and eat node RAM. |
 
 The **creator-unlinks rule** ([`CLAUDE.md`](../CLAUDE.md)): workers attaching to a shared
-block only ever `close()` their own mapping (their SIGTERM handlers do exactly that — and
-**never log**, because the queue handler's feeder thread needs the GIL and a blocked handler
-deadlocks termination; see the canonical worker handler in
-[`data_generation.py`](../src/aetherscan/data_generation.py)`:_init_worker`). Only the main
-process, via the manager, unlinks.
+block never unlink it; their mapping goes when the worker ends. Only the main process, via
+the manager, unlinks.
+
+**Pool workers take SIGTERM with the default action**, set explicitly in every initializer
+because a forked worker inherits its parent's handler. A handler written in Python runs only
+when the main thread returns to the interpreter, and a worker that is about to sleep on the
+task queue's lock looks at signals only if that sleep is interrupted: a SIGTERM that lands just
+before it is recorded and never acted on, and `Pool.terminate()` then waits for that worker
+without a timeout ([#524](https://github.com/zachtheyek/Aetherscan/issues/524): 2 of 1,500
+producer shutdowns on blpc3, each leaving a worker behind). With the default action the kernel
+ends the worker whatever it is doing. The handlers that remain, the main process's and the
+round-data producer's, **never log** (the queue handler's feeder thread needs the GIL, and a
+blocked handler deadlocks termination) and never take a lock or wait.
 
 ### Signal handling
 
@@ -225,9 +233,9 @@ and SIGUSR2 in both commands (#463):
   its context from `plot_worker_context()`, which starts the server with SIGUSR2 blocked.
   The mask on the SHAP compute thread protects child bootstrap. The watchdog still targets
   the main thread. Worker initializers ignore SIGUSR2. Managed preprocessing and
-  data-generation worker initializers ignore SIGINT. Plain energy-detection and stamp-extraction
-  workers restore default SIGTERM. Workers attached to shared memory install a SIGTERM handler
-  to close their mapping. The forkserver plot-pool initializers leave SIGINT at its default.
+  data-generation worker initializers ignore SIGINT. Every worker initializer restores the
+  default action for SIGTERM (see the paragraph on pool workers above). The forkserver
+  plot-pool initializers leave SIGINT at its default.
 - **Group signals and plotting**. A process-group SIGTERM, such as a scheduler cancellation,
   can kill idle pool workers holding the input queue lock. Pool termination and join can
   then each wait for the full configured timeout (20 seconds total observed with the

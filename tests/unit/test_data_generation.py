@@ -641,6 +641,33 @@ class TestStageAStatsMemo:
             data_generation._GLOBAL_BACKGROUNDS = None
             data_generation._GLOBAL_SHM = None
 
+    def test_init_worker_leaves_sigterm_to_the_kernel(self):
+        """A worker takes SIGTERM with the default action, also when it was forked from a
+        process with a Python-level handler. A handler written in Python can be lost by a
+        thread that is about to sleep on the task queue's lock, and the pool then waits for
+        that worker for good (#524)."""
+        import contextlib  # noqa: PLC0415
+        import signal  # noqa: PLC0415
+        from multiprocessing.shared_memory import SharedMemory  # noqa: PLC0415
+
+        plate = np.zeros((2, 6, 4, 4), dtype=np.float32)
+        shm = SharedMemory(create=True, size=plate.nbytes)
+        before = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
+        signal.signal(signal.SIGTERM, lambda signum, frame: None)  # what a fork inherits
+        try:
+            data_generation._init_worker(shm.name, plate.shape, plate.dtype)
+            assert signal.getsignal(signal.SIGTERM) is signal.SIG_DFL
+            assert signal.getsignal(signal.SIGINT) is signal.SIG_IGN
+        finally:
+            for sig, handler in before.items():
+                signal.signal(sig, handler)
+            with contextlib.suppress(Exception):
+                data_generation._GLOBAL_SHM.close()
+            shm.close()
+            shm.unlink()
+            data_generation._GLOBAL_BACKGROUNDS = None
+            data_generation._GLOBAL_SHM = None
+
 
 class _RecordingDB:
     """Minimal stand-in for the DB singleton: records injection-stat rows. Since #277

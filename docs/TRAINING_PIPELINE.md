@@ -273,13 +273,24 @@ prefetch/callback threads used to make round-2+ generation far slower than round
   handlers by a `QueueListener`; `CUDA_VISIBLE_DEVICES` is blanked during the spawn so the
   child's TF import can never initialize CUDA.
 - Registered with the ResourceManager (`ManagedProcess`), so cleanup escalates
-  terminate → join → kill.
+  terminate → join → kill. `shutdown()` escalates the same way when there is no manager.
 - **Parent-death watch.** The request loop's `get(timeout=5)` doubles as a
   heartbeat: each timeout re-checks `os.getppid()`, and if the parent PID has
   changed (reparented to init/systemd after an ungraceful main-process death),
   the producer terminates its pool and exits — no `shutdown_ack` is sent. On
   Linux, `prctl(PR_SET_PDEATHSIG, SIGTERM)` provides immediate coverage for
   mid-generation parent death via the existing SIGTERM handler.
+- **The producer and its workers stop together**
+  ([#524](https://github.com/zachtheyek/Aetherscan/issues/524)). The producer's SIGTERM
+  handler removes the v2 spool, sends SIGKILL straight to its pool workers and dies; it
+  never calls `Pool.terminate()`, which takes the task queue's lock, signals the workers and
+  joins each one without a timeout. The workers take SIGTERM with the default action, so the
+  pool's own teardown on a graceful exit cannot be held by a worker that lost its signal
+  (see [RUNTIME_SERVICES.md](RUNTIME_SERVICES.md)). On Linux each worker also asks the kernel
+  for SIGKILL when the producer dies (`PR_SET_PDEATHSIG`), whatever killed it: a worker
+  waiting for a lock that a dead producer held would otherwise wait for good. On other
+  platforms an orphaned worker ends when the task pipe closes, unless it is waiting for
+  that lock.
 - **Pidfile (`producer.pid`) and producer record (`producer.json`).**
   `start()` writes both into `{round_data_root}/{tag}/`; `shutdown()` removes
   them on graceful exit, and leaves them if the producer did not stop. The
@@ -369,11 +380,12 @@ prefetch/callback threads used to make round-2+ generation far slower than round
   while its run is alive, so a second run of the same tag is not refused in
   the stages without a producer, and two starts racing each other can still
   interleave (the second check is there for a record that appears between the
-  two); workers are only found through a producer that is still there, so
-  those of a producer that has already gone (before the guard runs, between
-  its looks, or when the manager had to kill it during shutdown) are not
-  stopped: a pool worker without its parent finishes the task in hand and
-  exits when it cannot report it; a PID that changes hands within one of
+  two); workers are only found through a producer that is still there. On
+  Linux that leaves none behind since #524: the kernel kills each worker when
+  its producer dies. Elsewhere, those of a producer that has already gone
+  (before the guard runs, between its looks, or when it had to be killed
+  during shutdown) are not stopped: a pool worker without its parent finishes
+  the task in hand and exits when it cannot report it; a PID that changes hands within one of
   `psutil`'s own scans of the process table, or between its identity check
   and the signal, is beyond what a signal by PID can rule out; and an orphan
   in another container's PID namespace cannot be seen from here.

@@ -2477,6 +2477,110 @@ class TestRoundDataProducerSpawnEndToEnd:
             shm.unlink()
 
 
+def _gone(procs, timeout):
+    """True once none of the psutil handles is a live (non-zombie) process."""
+    deadline = time.time() + timeout
+    while True:
+        if not any(_running(proc) for proc in procs):
+            return True
+        if time.time() >= deadline:
+            return False
+        time.sleep(0.1)
+
+
+class TestProducerAndWorkersStopTogether:
+    """#524: a real producer with real pool workers, one of which does not react.
+
+    What happened on the cluster (2 of 1,500 shutdowns, with stacks): a worker's SIGTERM
+    was recorded and never acted on (its Python-level handler could not run while the
+    main thread slept on the task queue's lock), Pool.terminate() joined that worker
+    without a timeout, shutdown()'s SIGTERM then killed the producer, and the worker
+    stayed for good. The race cannot be forced in a test. A worker that is STOPPED stands
+    in for it: it does not act on SIGTERM either, and only SIGKILL ends it.
+    """
+
+    @contextlib.contextmanager
+    def _producer(self, tmp_path):
+        rng = np.random.default_rng(11)
+        plate = rng.chisquare(df=4, size=(4, 6, 16, _WIDTH_BIN)).astype(np.float32)
+        shm = SharedMemory(create=True, size=plate.nbytes)
+        producer = None
+        tree = []
+        try:
+            np.ndarray(plate.shape, dtype=plate.dtype, buffer=shm.buf)[:] = plate
+            producer = RoundDataProducer(
+                base_dir=str(tmp_path),
+                n_samples=8,
+                shm_name=shm.name,
+                background_shape=plate.shape,
+                background_dtype=str(plate.dtype),
+                n_processes=2,
+                width_bin=_WIDTH_BIN,
+                num_observations=6,
+                time_bins=16,
+                chunk_size=4,
+                task_size=3,
+                freq_resolution=_FREQ_RES,
+                time_resolution=_TIME_RES,
+                db=_FakeDB(),
+                tag="test_v1",
+                normalization=LEGACY_NORMALIZATION,
+            )
+            producer.start()
+            # A finished round proves that the pool is up and both workers are initialised.
+            producer.request_generation(1, 10, 5)
+            producer.await_round(1)
+            process = psutil.Process(producer._process.pid)
+            workers = process.children()
+            assert len(workers) == 2
+            tree.extend([process, *workers])
+            yield producer, process, workers
+        finally:
+            # Whatever the test left: by handle, and SIGKILL because a stopped process acts
+            # on nothing else.
+            for proc in tree:
+                with contextlib.suppress(psutil.Error):
+                    proc.kill()
+            if producer is not None:
+                producer.shutdown(timeout=2)
+            shm.close()
+            shm.unlink()
+
+    def test_sigterm_ends_the_producer_and_a_worker_that_does_not_react(self, tmp_path):
+        with self._producer(tmp_path) as (_, process, workers):
+            workers[0].suspend()
+            process.terminate()
+            assert _gone([process], 10), "the producer waited for a worker that does not react"
+            assert _gone(workers, 10)
+
+    def test_shutdown_leaves_no_worker_when_one_does_not_react(self, tmp_path):
+        """The case found on the cluster: the producer is in its own pool teardown, waiting
+        for the worker, when shutdown() escalates to SIGTERM."""
+        with self._producer(tmp_path) as (producer, process, workers):
+            workers[0].suspend()
+            producer.shutdown(timeout=2)
+            assert _gone([process], 10)
+            assert _gone(workers, 10), "a worker outlived its producer"
+
+    @pytest.mark.skipif(sys.platform != "linux", reason="PR_SET_PDEATHSIG is Linux-only")
+    def test_workers_die_when_the_producer_is_killed(self, tmp_path):
+        """No handler of the producer runs on SIGKILL: the kernel ends the workers."""
+        with self._producer(tmp_path) as (_, process, workers):
+            workers[0].suspend()
+            process.kill()
+            assert _gone([process], 10)
+            assert _gone(workers, 10), "a worker outlived a killed producer"
+
+    def test_shutdown_kills_a_producer_that_does_not_react(self, tmp_path):
+        """Without a ResourceManager, shutdown() used to stop at SIGTERM."""
+        with self._producer(tmp_path) as (producer, process, workers):
+            process.suspend()
+            producer.shutdown(timeout=1)
+            assert _gone([process], 10)
+            if sys.platform == "linux":
+                assert _gone(workers, 10)
+
+
 def test_normalization_manifest_gates_reuse(tmp_path):
     paths = RoundDataPaths.for_round(str(tmp_path), 1)
     manifest = _write_small_round(paths)

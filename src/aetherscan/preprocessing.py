@@ -149,10 +149,10 @@ def _init_worker(shm_name, shape, dtype):
     Worker pool initializer: attach to the named shared-memory block and set up logging.
 
     Passing the shm_name/shape/dtype through the pool initializer (rather than per-task args)
-    avoids re-serializing the whole array on every map() call. The worker installs a SIGTERM
-    handler that closes its shared-memory file descriptor before letting the signal kill the
-    process; the main process is responsible for unlinking the shared memory afterwards (handled
-    by ResourceManager).
+    avoids re-serializing the whole array on every map() call. The worker takes SIGTERM with
+    the default action (see below); its mapping of the shared memory goes with the process, and
+    the main process is responsible for unlinking the shared memory afterwards (handled by
+    ResourceManager).
     """
     global _GLOBAL_SHM, _GLOBAL_CHUNK_DATA, _GLOBAL_SHAPE, _GLOBAL_DTYPE
 
@@ -165,34 +165,16 @@ def _init_worker(shm_name, shape, dtype):
     # Ignore SIGINT (Ctrl+C) in workers - let manager from parent handle cleanup coordination
     signal.signal(signal.SIGINT, signal.SIG_IGN)
 
-    # Setup custom SIGTERM handler for additional cleanup before termination
-    # Note, manager will escalate SIGTERM to SIGKILL after pool_terminate_timeout seconds (see config.py)
-    # This may interrupt the worker's cleanup process
-    # Consider increasing pool_terminate_timeout if you're experiencing such issues
-    def cleanup_on_sigterm(signum, frame):
-        """SIGTERM handler that closes the worker's shared-memory fd before re-raising the signal."""
-        # Note, a race condition may occur if a worker receives more than 1 SIGTERM delivery
-        # at a time, triggering re-entry of the same cleanup handler
-        # It suffices to guard against this by simply suppressing exceptions, since subsequent
-        # close() calls will just raise an error; no state corruption or kernel-level hazards exist
-        # Also, there are no cross-worker race conditions, since each worker's close() operates on
-        # per-process resources, even though they all refer to the same underlying POSIX shm object
-        with contextlib.suppress(Exception):
-            if _GLOBAL_SHM is not None:
-                # WARN: DO NOT LOG ANYTHING ON CLEANUP!
-                # Any calls to logger will attempt to put a message onto QueueHandler, whose feeder
-                # thread needs the GIL to transfer data to the underlying pipe. However, the main
-                # process may be holding the GIL (e.g. TF's prefetch threads during training)
-                # This causes deadlocks, preventing workers from completing their SIGTERM handlers
-                # logger.info(f"Closing shared memory file descriptor in worker PID {os.getpid()}")
-                _GLOBAL_SHM.close()
-
-        # Restore default handler and re-raise SIGTERM to resume termination
-        signal.signal(signal.SIGTERM, signal.SIG_DFL)
-        os.kill(os.getpid(), signal.SIGTERM)
-
-    # Register SIGTERM handler for graceful cleanup on pool.terminate()
-    signal.signal(signal.SIGTERM, cleanup_on_sigterm)
+    # SIGTERM keeps its default action, set explicitly because a forked worker inherits its
+    # parent's Python-level handler. A handler written in Python only runs when the main
+    # thread returns to the interpreter, and a worker waiting for the task queue's lock
+    # (SemLock.acquire, asleep in sem_wait) looks at signals only if that call is
+    # interrupted: a SIGTERM that lands just before the thread goes to sleep is recorded and
+    # never acted on, and Pool.terminate() then joins that worker for good (#524, measured:
+    # 2 of 1,500 shutdowns). With the default action the kernel ends the worker whatever it
+    # is doing. Nothing is lost: the mapping and the descriptor of the shared memory go with
+    # the process, and only its creator unlinks it.
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
 
     # Create numpy array view of shared memory (no copy!)
     _GLOBAL_CHUNK_DATA = np.ndarray(shape, dtype=dtype, buffer=_GLOBAL_SHM.buf)
