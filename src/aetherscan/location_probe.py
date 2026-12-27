@@ -213,9 +213,11 @@ def select_bandpass_flattener(
     """Return the flattener, the method used, and a note when something needs saying.
 
     With the PFB method the probe divides by the same passband response as a run. When the
-    response's cache file is missing or does not hold that response, the probe computes it in
-    memory instead of writing it: the numbers are a run's either way. Fewer than two complete
-    coarse channels fall back to the spline, as in a run.
+    response's cache file is missing or does not hold that response, the probe uses the one it
+    computed to check the file, instead of writing it: the numbers are a run's either way.
+    The response is therefore computed on every call, with or without a cache; at GBT scale
+    that is a large FFT with a transient of tens of GB. Fewer than two complete coarse
+    channels fall back to the spline, as in a run.
     """
     import numpy as np  # noqa: PLC0415
 
@@ -240,7 +242,7 @@ def select_bandpass_flattener(
         expected = gen_coarse_channel_response(width, n_coarse_channels, taps)
         try:
             usable = np.array_equal(np.load(response_path), expected)
-            reason = "it differs from the configured response"
+            reason = "" if usable else "it differs from the configured response"
         except Exception as exc:
             usable, reason = False, str(exc)
         if usable:
@@ -251,7 +253,7 @@ def select_bandpass_flattener(
             )
         # A run would write the response it computes and read it back. The file holds
         # exactly this array, so dividing by it from memory gives the run's numbers (#476).
-        expected.setflags(write=False)
+        # (gen_coarse_channel_response already returns it read-only and shared.)
         return (
             functools.partial(equalize_passband, response=expected),
             "pfb",

@@ -401,6 +401,28 @@ def test_cli_csv_reader_parity(synthetic_cadence, probe_cli, capsys):
         )
 
 
+def test_pfb_with_one_coarse_channel_falls_back_to_the_spline_as_a_run_does(synthetic_cadence):
+    config, _, axis, _, _ = synthetic_cadence
+    config.inference.bandpass_method = "pfb"
+    one_channel = replace(axis, n_coarse_channels=1)
+
+    flatten, method, warning = location_probe.select_bandpass_flattener(config, one_channel)
+
+    assert method == "spline"
+    assert warning == (
+        "PFB flattening needs at least two complete coarse channels; falling back to spline"
+    )
+    assert flatten.func.__name__ == "_spline_flatten_bandpass"
+    assert flatten.keywords == {"spl_order": config.inference.spline_order}
+
+
+def test_unknown_bandpass_method_is_refused(synthetic_cadence):
+    config, _, axis, _, _ = synthetic_cadence
+    config.inference.bandpass_method = "median"
+    with pytest.raises(ValueError, match="Unknown bandpass_method 'median'"):
+        location_probe.select_bandpass_flattener(config, axis)
+
+
 def test_scoring_seeds_tensorflow_for_the_cadence_before_it_encodes(
     synthetic_cadence, probe_cli, monkeypatch
 ):
