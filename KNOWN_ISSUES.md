@@ -276,33 +276,33 @@ The pipeline uses a timeout-based escalation strategy:
 4. Log warning and continue if join times out
 
 To stop a stalled run, use [`utils/kill_pipeline.sh`](utils/kill_pipeline.sh)
-from a separate shell on the same machine. It finds the main process and all its
-workers on its own (no PID needed), works for both the container and source run
-modes, and tries a graceful SIGTERM first (letting the `ResourceManager` close
-pools / shared memory) before escalating to SIGKILL. Use `--timeout` to allow a longer
-database drain, since the script's 30-second default can expire before the pipeline's
-internal deadline. The script selects by command line across the node. Use it only when no
-other Aetherscan run shares the node. On shared nodes, target the affected run by PID as
-described in [entry 29](#29-sigint-and-sigterm-can-leave-runs-alive):
+from a separate shell on the same machine. It selects one of your runs in either
+container or source mode. Use `--pid` for the live main process, including inference,
+or `--tag` with the full training round-data directory name to select via its producer.
+Without a selector, the script stops a sole main process. When it finds several, it
+lists them and exits without signalling. It tries SIGTERM first so the `ResourceManager`
+can close pools and shared memory. Use `--timeout` to allow a longer drain.
 
 ```bash
-# Graceful stop, escalating to SIGKILL after a timeout (default 30s)
-./utils/kill_pipeline.sh
+# Graceful stop, escalating to SIGKILL after a timeout (default 120s)
+./utils/kill_pipeline.sh --pid 12345
 
 # Skip straight to SIGKILL if the process tree is wedged
-./utils/kill_pipeline.sh --force
+./utils/kill_pipeline.sh --pid 12345 --force
 
 # Preview the process tree without sending any signals
-./utils/kill_pipeline.sh --dry-run
+./utils/kill_pipeline.sh --pid 12345 --dry-run
 
-# Override the round-data root used for orphan-producer pidfile discovery
-./utils/kill_pipeline.sh --round-data-root /path/to/round_data
+# Select a training run or its orphan by its round-data directory and root
+./utils/kill_pipeline.sh --tag train_node01_20261227_010000 --round-data-root /path/to/round_data
 ```
 
-When no main process is found, `kill_pipeline.sh` sweeps
-`{round_data_root}/*/producer.pid` for orphaned `RoundDataProducer` process
-trees left behind by an ungraceful main-process death, and reaps any that are
-still alive.
+With no selector and no live main process of yours, the script checks
+`{round_data_root}/*/producer.pid` for orphaned producers you own. It reaps a
+sole orphan or lists multiple orphans so you can choose with `--tag`.
+It exits 0 after a successful stop or preview, or when automatic selection
+finds nothing. It exits 1 and lists any survivors, 2 for usage errors, and 3
+when the target is invalid or ambiguous.
 
 A `ResourceManager` forced exit spares Python's resource tracker so it can unlink
 registered shared memory. An external SIGKILL that also kills the tracker skips that
@@ -1038,11 +1038,10 @@ a round complete after closing the database and logger, without saving that roun
 
 ### Workaround
 
-Check the run's processes after signalling. If forced termination is needed on a shared
-node, target the affected processes by PID. The `utils/kill_pipeline.sh` script described
-under [Pool Cleanup Hangs](#7-pool-cleanup-hangs) selects processes by command line across
-the node. Use it only when no other run shares the node. Check manifests, statistics and
-checkpoints before reusing interrupted output.
+On a shared node, use `utils/kill_pipeline.sh --pid PID` with the affected run's
+main PID. See [Pool Cleanup Hangs](#7-pool-cleanup-hangs) for the script's options
+and exit behavior. Check manifests, statistics and checkpoints before reusing
+interrupted output.
 
 ### Status
 
@@ -1053,8 +1052,8 @@ either command with status 130 or 143 after one cleanup that is bounded by deadl
 that an exception handler or a finaliser swallows is delivered again, a second signal later than
 one second forces the exit, and an interrupted cadence or file is not recorded as failed. See
 [Signal handling](docs/RUNTIME_SERVICES.md#signal-handling). The workaround above applies to the
-published v1.2.0. Still **open**: process selection in the kill script
-([#473](https://github.com/zachtheyek/Aetherscan/issues/473)), a signal during a plot stage,
+published v1.2.0. The kill script's process selection is addressed by
+[#473](https://github.com/zachtheyek/Aetherscan/issues/473). Still **open**: a signal during a plot stage,
 which can reach the forced exit ([#494](https://github.com/zachtheyek/Aetherscan/issues/494)), a
 training round interrupted during its plots, which is lost
 ([#503](https://github.com/zachtheyek/Aetherscan/issues/503)), and the temporary stamp files of

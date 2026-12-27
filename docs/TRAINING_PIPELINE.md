@@ -198,8 +198,11 @@ prefetch/callback threads used to make round-2+ generation far slower than round
   mid-generation parent death via the existing SIGTERM handler.
 - **Pidfile (`producer.pid`).** `start()` writes
   `{round_data_root}/{tag}/producer.pid`; `shutdown()` removes it on graceful
-  exit. The pidfile enables post-mortem discovery by `kill_pipeline.sh` and
-  `_reap_stale_producer()`.
+  exit. Use `kill_pipeline.sh --tag TAG` with the full, machine-scoped
+  round-data directory name. The script reads that directory's pidfile to
+  select the producer's live main process or reap the producer if it is
+  orphaned. Use `--pid` for a live run without a producer. The pidfile also
+  enables post-mortem discovery by `_reap_stale_producer()`.
 - **Restart-race guard.** `prepare_round_data_dir()` calls
   `_reap_stale_producer()` before any `rmtree`, terminating a live orphan
   recorded in the pidfile (with a PID-reuse guard via `create_time()` vs

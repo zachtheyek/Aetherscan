@@ -186,6 +186,13 @@ and SIGUSR2 in both commands (#463):
   cannot hold up the watchdog; if no thread can be started, the line is written without
   blocking. Both messages explain how to force exit.
   `utils/kill_pipeline.sh` waits 120 seconds by default before escalating to SIGKILL.
+  It targets one run of the invoking user. Use `--pid PID` for a live main or
+  `--tag TAG` with a full round-data directory name to select a training run
+  or orphan via its producer pidfile. Without a selector it stops a sole main
+  or, if none exists, a sole orphan. It lists ambiguous targets without
+  signalling. The script reports its own exit status: 0 for a stopped tree,
+  a dry-run preview, or no target with automatic selection, 1 for survivors,
+  2 for usage errors, and 3 for an invalid or ambiguous target.
 - **Repeated signals and forced exit**. SIGINT and SIGTERM received within one second of the first
   request are treated as the same request. This covers a terminal signal that reaches the pipeline
   directly and is also forwarded by the container runtime. A SIGINT or SIGTERM after that grace

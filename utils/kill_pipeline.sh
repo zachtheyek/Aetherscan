@@ -1,56 +1,13 @@
 #!/usr/bin/env bash
-# Kill a running Aetherscan pipeline (the main process + every worker it spawned).
+# Stop one Aetherscan run owned by the invoking user, from a separate shell on
+# the same machine. Use --pid for a live main, or --tag with the full round-data
+# directory name to find a live run or orphan through its producer.pid. With no
+# selector, stop a sole main or, when no main exists, a sole orphan producer.
+# Source and container launches both expose the Python main and its workers.
 #
-# Run this from a *separate* shell on the *same* machine where the pipeline is
-# running. It finds the pipeline on its own — no PID argument needed.
-#
-# Usage:
-#     ./utils/kill_pipeline.sh              # graceful: SIGTERM, then SIGKILL after a timeout
-#     ./utils/kill_pipeline.sh --dry-run    # show what would be killed, send nothing
-#     ./utils/kill_pipeline.sh --force      # skip graceful shutdown, SIGKILL immediately
-#     ./utils/kill_pipeline.sh --timeout 60 # wait 60s for graceful shutdown (default 120)
-#
-# Assumptions (kept deliberately narrow — read before relying on this):
-#
-#   1. SINGLE INSTANCE. At most one Aetherscan main process runs on the machine at
-#      a time. If two are found the script refuses to guess and exits non-zero
-#      rather than kill the wrong tree.
-#
-#   2. BOTH RUN MODES land the same way. Whether launched directly
-#      (`PYTHONPATH=src python -m aetherscan.main ...`) or via the container
-#      (`./utils/run_container.sh python -m aetherscan.main ...`), the actual
-#      worker-spawning process is a Python interpreter whose argv contains
-#      `-m aetherscan.main`. Apptainer/Singularity `exec` shares the host PID
-#      namespace (no `--pid`), so that Python process and its pool workers are
-#      directly visible and signalable from the host — exactly as they appear in
-#      htop. The container runtime is merely the *parent* of that Python process;
-#      once the Python process exits, the runtime wrapper exits on its own, so we
-#      target the Python "main" process, not the wrapper.
-#
-#   3. FORK START METHOD. Pool workers are forks of the main process, so they
-#      share its argv (`python -m aetherscan.main ...`) — this is what lets us
-#      tell the main process apart from its workers by process tree. We still walk
-#      the live child tree for the actual kill, so spawn/forkserver workers (which
-#      would have a different argv) are caught too.
-#
-# Graceful path (default): send SIGTERM to the main process only. Its
-# ResourceManager handler unwinds to main-thread cleanup, which closes pools,
-# unlinks shared memory, drains the DB and logger, and exits with status 143.
-# We poll until the tree is gone or the script's timeout elapses, then escalate
-# to SIGKILL. The 120s default leaves cleanup time after the 30s acknowledgement
-# deadline. Use --timeout for a longer drain.
-#
-# A forced SIGKILL (either --force or timeout escalation) bypasses that cleanup,
-# so orphaned /dev/shm segments may be left behind (the OS reclaims GPU memory and
-# RAM on process exit, but POSIX shared memory persists). See the cleanup hint
-# printed at the end and KNOWN_ISSUES.md ("Pool Cleanup Hangs").
-#
-# Post-mortem sweep: if no main process matches (it already died — e.g. kill -9,
-# OOM), a RoundDataProducer may have survived as an orphan (reparented to PID 1,
-# argv `... spawn_main ...` — invisible to $PATTERN). The producer records its PID
-# in {round_data_root}/{tag}/producer.pid (removed on graceful shutdown), so the
-# script reads any leftover pidfiles under the round-data root and reaps those
-# trees. Pass --round-data-root if the run used a non-default --round-data-dir.
+# By default, send SIGTERM to the main (or orphan producer) for cleanup and
+# wait up to 120 seconds before SIGKILL. --force skips the wait; --dry-run
+# previews the target. SIGKILL can leave shared memory behind (KNOWN_ISSUES.md).
 
 set -euo pipefail
 
@@ -58,7 +15,7 @@ set -euo pipefail
 # fork workers (same argv), and the container wrapper (whose argv is
 # "... python -m aetherscan.main ..."). The `-m ` anchor keeps it from matching
 # unrelated processes that merely have "aetherscan" in a path.
-PATTERN='-m[[:space:]]+aetherscan\.main'
+PATTERN='(^|[[:space:]])-m[[:space:]]+aetherscan\.main([[:space:]]|$)'
 
 # Where RoundDataProducer.start() drops its per-tag producer.pid (config default:
 # {data_path}/training/round_data — see config.py get_training_file_path).
@@ -67,20 +24,24 @@ ROUND_DATA_ROOT="${AETHERSCAN_DATA_PATH:-/datax/scratch/zachy/data/aetherscan}/t
 TIMEOUT=120
 FORCE=0
 DRYRUN=0
+SELECT_PID=
+TAG=
 
 usage() {
     cat <<'EOF'
-Kill a running Aetherscan pipeline (main process + every worker it spawned).
-Run from a separate shell on the same machine. Finds the pipeline itself.
+Stop one Aetherscan run owned by the invoking user from a separate shell on
+the same machine. With no selector, stop a sole main or, if none, a sole
+orphan producer.
 
-Usage: ./utils/kill_pipeline.sh [options]
+Usage: ./utils/kill_pipeline.sh [--pid PID | --tag TAG] [options]
+      --pid PID     select a live Aetherscan main (including inference)
+      --tag TAG     select via the producer.pid in the full tag directory
   (default)         graceful: SIGTERM, then SIGKILL after the timeout
   -n, --dry-run     show what would be killed, send nothing
   -f, --force       skip graceful shutdown, SIGKILL immediately
   -t, --timeout N   seconds to wait for graceful shutdown (default 120)
   -r, --round-data-root DIR
-                    where to look for orphaned-producer pidfiles when the main
-                    process is already dead (default: AETHERSCAN_DATA_PATH-based)
+                    where to look for producer pidfiles (default: AETHERSCAN_DATA_PATH-based)
   -h, --help        show this help
 EOF
     exit "${1:-0}"
@@ -90,6 +51,26 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
     --force | -f) FORCE=1 ;;
     --dry-run | -n) DRYRUN=1 ;;
+    --pid | --tag)
+        if [[ -n "$SELECT_PID" || -n "$TAG" ]]; then
+            echo "Error: choose one selector, --pid or --tag." >&2
+            exit 2
+        fi
+        if [[ "$1" == --pid ]]; then
+            SELECT_PID="${2:-}"
+            if [[ ! "$SELECT_PID" =~ ^[1-9][0-9]*$ ]]; then
+                echo "Error: --pid needs a positive integer PID." >&2
+                exit 2
+            fi
+        else
+            TAG="${2:-}"
+            if [[ -z "$TAG" || "$TAG" == */* || "$TAG" == . || "$TAG" == .. || "$TAG" == -* ]]; then
+                echo "Error: --tag needs a full tag directory name." >&2
+                exit 2
+            fi
+        fi
+        shift
+        ;;
     --timeout | -t)
         TIMEOUT="${2:-}"
         [[ "$TIMEOUT" =~ ^[0-9]+$ ]] || {
@@ -115,168 +96,286 @@ while [[ $# -gt 0 ]]; do
     shift
 done
 
-# Echo every PID descended from $1, recursively (children, grandchildren, ...).
-descendants() {
-    local child
-    for child in $(pgrep -P "$1" 2>/dev/null || true); do
-        echo "$child"
-        descendants "$child"
-    done
-}
+USER_ID=$(id -u)
 
-# Return 0 if any of the given PIDs is still alive.
-any_alive() {
-    local pid
-    for pid in "$@"; do
-        kill -0 "$pid" 2>/dev/null && return 0
-    done
-    return 1
-}
-
-# Find the single Python "main" process: a `python*` process running
-# `-m aetherscan.main` whose parent is NOT itself a python process. That filter
-# drops the pool workers (their parent IS the main python process) and the
-# container runtime wrapper (its comm is apptainer/singularity/starter, not
-# python). Per the single-instance assumption there is exactly one such process.
-find_main_pid() {
-    local pids pid comm ppid pcomm main=""
-    mapfile -t pids < <(pgrep -f -- "$PATTERN" 2>/dev/null || true)
-    ((${#pids[@]})) || return 0
-
-    for pid in "${pids[@]}"; do
-        [[ "$pid" == "$$" ]] && continue
-        comm=$(ps -o comm= -p "$pid" 2>/dev/null) || continue
-        [[ "$comm" == python* ]] || continue
-        ppid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ') || continue
-        pcomm=$(ps -o comm= -p "$ppid" 2>/dev/null || true)
-        [[ "$pcomm" == python* ]] && continue
-        if [[ -n "$main" && "$main" != "$pid" ]]; then
-            echo "Error: found multiple Aetherscan main processes ($main and $pid)." >&2
-            echo "This utility assumes a single running instance; resolve manually." >&2
-            exit 3
-        fi
-        main="$pid"
-    done
-    [[ -n "$main" ]] && echo "$main"
-}
-
-# Post-mortem sweep for producers orphaned by an ungraceful main-process death:
-# read each leftover {round_data_root}/{tag}/producer.pid, and if that PID is
-# still a live python process, kill its whole tree (SIGTERM first so the
-# producer's own handler reaps its pool, unless --force) and remove the pidfile.
-reap_orphan_producers() {
-    local pidfile pid args found=0 waited p
-    for pidfile in "$ROUND_DATA_ROOT"/*/producer.pid; do
-        [[ -e "$pidfile" ]] || continue
-        pid=$(tr -cd '0-9' <"$pidfile")
-        if [[ -z "$pid" ]] || ! kill -0 "$pid" 2>/dev/null; then
-            echo "Removing stale producer pidfile: $pidfile"
-            [[ "$DRYRUN" == 1 ]] || rm -f "$pidfile"
-            continue
-        fi
-        # PID-reuse guard: the recorded producer is a python process (spawn_main
-        # argv); anything else holding the PID now is not it.
-        args=$(ps -o args= -p "$pid" 2>/dev/null || true)
-        if ! grep -qE 'python|spawn_main' <<<"$args"; then
-            echo "Removing stale producer pidfile (PID $pid reused by: ${args:0:60}): $pidfile"
-            [[ "$DRYRUN" == 1 ]] || rm -f "$pidfile"
-            continue
-        fi
-        found=1
-        echo "Orphaned producer : $pid  (${args:0:72}...)  [$pidfile]"
-        mapfile -t TREE < <(descendants "$pid")
-        TREE=("$pid" ${TREE[@]+"${TREE[@]}"})
-        echo "Producer tree     : ${TREE[*]}"
-        if [[ "$DRYRUN" == 1 ]]; then
-            echo "[dry-run] would terminate ${#TREE[@]} process(es); no signals sent."
-            continue
-        fi
-        if [[ "$FORCE" == 0 ]]; then
-            # SIGTERM: the producer's handler terminates its own pool before dying.
-            kill -TERM "$pid" 2>/dev/null || true
-            waited=0
-            while ((waited < TIMEOUT)); do
-                any_alive "${TREE[@]}" || break
-                sleep 1
-                waited=$((waited + 1))
-            done
-        fi
-        for p in "${TREE[@]}"; do
-            kill -KILL "$p" 2>/dev/null || true
-        done
-        rm -f "$pidfile"
-        echo "Orphaned producer tree reaped."
-    done
-    if ((!found)); then
-        echo "No orphaned producers found under $ROUND_DATA_ROOT."
+# Bash's kill -0 also succeeds for zombies. Treat them as exited: the parent
+# still has to reap their status, but signals cannot affect them anymore.
+validate_main() {
+    local pid=$1 info uid stat ppid comm args parent_comm
+    info=$(ps -o uid= -o stat= -o ppid= -o comm= -p "$pid" 2>/dev/null) || {
+        echo "PID $pid does not exist."
+        return 1
+    }
+    read -r uid stat ppid comm <<<"$info"
+    if [[ "$stat" == Z* ]]; then
+        echo "PID $pid has already exited."
+        return 1
+    fi
+    if [[ "$uid" != "$USER_ID" ]]; then
+        echo "PID $pid belongs to another user."
+        return 1
+    fi
+    args=$(ps -ww -o args= -p "$pid" 2>/dev/null) || args=
+    if [[ "${comm##*/}" != python* || ! "$args" =~ $PATTERN ]]; then
+        echo "PID $pid is not a Python Aetherscan main (-m aetherscan.main)."
+        return 1
+    fi
+    parent_comm=$(ps -o comm= -p "$ppid" 2>/dev/null) || parent_comm=
+    if [[ "${parent_comm##*/}" == python* ]]; then
+        echo "PID $pid has a Python parent and is a worker, not the main."
+        return 1
     fi
 }
 
-MAIN_PID=$(find_main_pid)
-if [[ -z "${MAIN_PID:-}" ]]; then
-    echo "No running Aetherscan pipeline found."
-    reap_orphan_producers
-    exit 0
-fi
+find_main_pids() {
+    local pids pid status=0
+    pids=$(pgrep -u "$USER_ID" -f -- "$PATTERN") || status=$?
+    if ((status > 1)); then
+        echo "Could not list Aetherscan processes for UID $USER_ID." >&2
+        return 1
+    fi
+    MAIN_PIDS=()
+    for pid in $pids; do
+        if validate_main "$pid" >/dev/null; then
+            MAIN_PIDS+=("$pid")
+        fi
+    done
+}
 
-# Snapshot the whole tree now: once the main process dies its children reparent to
-# init (PID 1) and a `pgrep -P $MAIN_PID` would no longer find them, so we record
-# them up front to verify (and, if needed, force-kill) the complete set later.
-mapfile -t WORKERS < <(descendants "$MAIN_PID")
-ALL=("$MAIN_PID" ${WORKERS[@]+"${WORKERS[@]}"})
+list_main_pids() {
+    local pid started args save_tag load_tag
+    local save_pattern='(^|[[:space:]])--save-tag[[:space:]]+([^[:space:]]+)'
+    local load_pattern='(^|[[:space:]])--load-tag[[:space:]]+([^[:space:]]+)'
+    for pid in "$@"; do
+        started=$(ps -o lstart= -p "$pid" 2>/dev/null) || started='(exited)'
+        args=$(ps -ww -o args= -p "$pid" 2>/dev/null) || args=
+        save_tag=
+        load_tag=
+        if [[ "$args" =~ $save_pattern ]]; then save_tag=" --save-tag=${BASH_REMATCH[2]}"; fi
+        if [[ "$args" =~ $load_pattern ]]; then load_tag=" --load-tag=${BASH_REMATCH[2]}"; fi
+        printf '  PID %s | started %s%s%s | %.100s\n' "$pid" "$started" "$save_tag" "$load_tag" "$args"
+    done
+}
 
-echo "Main process : $MAIN_PID  ($(ps -o args= -p "$MAIN_PID" 2>/dev/null | cut -c1-72)...)"
-echo "Worker PIDs  : ${WORKERS[*]:-(none spawned yet)}"
+remove_stale_pidfile() {
+    if ((DRYRUN)); then
+        echo "[dry-run] would remove stale producer pidfile: $1" >&2
+    else
+        echo "Removing stale producer pidfile: $1" >&2
+        rm -f -- "$1"
+    fi
+}
 
-if [[ "$DRYRUN" == 1 ]]; then
-    echo "[dry-run] would terminate ${#ALL[@]} process(es); no signals sent."
-    exit 0
-fi
+# Read and verify the existing producer identity marker before using its parent.
+read_producer() {
+    local pidfile=$1 info uid stat args
+    [[ -f "$pidfile" ]] || return 1
+    PRODUCER_PID=$(<"$pidfile") || return 1
+    if [[ ! "$PRODUCER_PID" =~ ^[1-9][0-9]*$ ]] ||
+        ! info=$(ps -o uid= -o stat= -o ppid= -p "$PRODUCER_PID" 2>/dev/null); then
+        remove_stale_pidfile "$pidfile"
+        return 1
+    fi
+    read -r uid stat PRODUCER_PARENT <<<"$info"
+    [[ "$uid" == "$USER_ID" ]] || return 1
+    if [[ "$stat" == Z* ]]; then
+        remove_stale_pidfile "$pidfile"
+        return 1
+    fi
+    args=$(ps -ww -o args= -p "$PRODUCER_PID" 2>/dev/null) || args=
+    if [[ ! "$args" =~ python|spawn_main ]]; then
+        remove_stale_pidfile "$pidfile"
+        return 1
+    fi
+}
 
-if [[ "$FORCE" == 0 ]]; then
-    echo "Sending SIGTERM to main process $MAIN_PID (graceful ResourceManager cleanup)..."
-    kill -TERM "$MAIN_PID" 2>/dev/null || true
-
-    waited=0
-    while ((waited < TIMEOUT)); do
-        if ! any_alive "${ALL[@]}"; then
-            echo "Pipeline shut down gracefully."
+TARGET_PID=
+ORPHAN_PIDFILE=
+TARGET_NAME=Pipeline
+if [[ -n "$SELECT_PID" ]]; then
+    if ! error=$(validate_main "$SELECT_PID"); then
+        echo "Error: $error" >&2
+        exit 3
+    fi
+    TARGET_PID=$SELECT_PID
+elif [[ -n "$TAG" ]]; then
+    pidfile="$ROUND_DATA_ROOT/$TAG/producer.pid"
+    if ! read_producer "$pidfile"; then
+        echo "No live producer is recorded for tag '$TAG'. Use --pid for a run without a producer, such as inference." >&2
+        find_main_pids
+        echo "Live Aetherscan main processes for UID $USER_ID:" >&2
+        list_main_pids ${MAIN_PIDS[@]+"${MAIN_PIDS[@]}"} >&2
+        exit 3
+    fi
+    if validate_main "$PRODUCER_PARENT" >/dev/null; then
+        TARGET_PID=$PRODUCER_PARENT
+    else
+        TARGET_PID=$PRODUCER_PID
+        ORPHAN_PIDFILE=$pidfile
+    fi
+else
+    find_main_pids
+    if [[ -n "${MAIN_PIDS[1]:-}" ]]; then
+        echo "Multiple Aetherscan main processes found. Choose with --pid or --tag." >&2
+        list_main_pids "${MAIN_PIDS[@]}" >&2
+        exit 3
+    fi
+    TARGET_PID=${MAIN_PIDS[0]:-}
+    if [[ -z "$TARGET_PID" ]]; then
+        orphans=()
+        for pidfile in "$ROUND_DATA_ROOT"/*/producer.pid; do
+            if read_producer "$pidfile" && ! validate_main "$PRODUCER_PARENT" >/dev/null; then
+                orphans+=("  ${pidfile%/producer.pid} (PID $PRODUCER_PID)")
+                TARGET_PID=$PRODUCER_PID
+                ORPHAN_PIDFILE=$pidfile
+            fi
+        done
+        if [[ -n "${orphans[1]:-}" ]]; then
+            echo "Multiple orphaned producers found. Choose with --tag." >&2
+            printf '%s\n' "${orphans[@]}" >&2
+            exit 3
+        fi
+        if [[ -z "$TARGET_PID" ]]; then
+            echo "Nothing to stop."
             exit 0
         fi
-        sleep 1
-        waited=$((waited + 1))
-    done
-    echo "Grace period (${TIMEOUT}s) elapsed; escalating to SIGKILL."
+    fi
 fi
 
-# Force path. Kill workers before the main process so nothing reparents away
-# mid-sweep, and recompute the live child tree (union with the snapshot) in case
-# workers were respawned.
-REMAINING=()
-if ((${#WORKERS[@]})); then
-    REMAINING+=("${WORKERS[@]}")
-fi
-mapfile -t LIVE < <(descendants "$MAIN_PID")
-if ((${#LIVE[@]})); then
-    REMAINING+=("${LIVE[@]}")
-fi
-if ((${#REMAINING[@]})); then
-    mapfile -t REMAINING < <(printf '%s\n' "${REMAINING[@]}" | sort -un)
-    for pid in "${REMAINING[@]}"; do
-        kill -KILL "$pid" 2>/dev/null || true
+# Descend only through processes owned by the invoking user.
+descendants() {
+    local children child status=0
+    children=$(pgrep -u "$USER_ID" -P "$1" -- '.') || status=$?
+    ((status <= 1)) || return 1
+    for child in $children; do
+        echo "$child"
+        descendants "$child" || return 1
     done
+}
+
+# Save the start time with each PID so a reused PID does not join the target
+# tree during the grace period. Check ownership again before sending signals.
+process_start() {
+    local info uid stat started
+    info=$(ps -o uid= -o stat= -o lstart= -p "$1" 2>/dev/null) || return 1
+    read -r uid stat started <<<"$info"
+    [[ "$uid" == "$USER_ID" && "$stat" != Z* && -n "$started" ]] || return 1
+    printf '%s\n' "$started"
+}
+
+still_running() {
+    local started
+    started=$(process_start "$1") && [[ "$started" == "${STARTED[$1]}" ]]
+}
+
+check_survivors() {
+    local pid
+    SURVIVORS=()
+    for pid in "${!STARTED[@]}"; do
+        if still_running "$pid"; then
+            SURVIVORS+=("$pid")
+        fi
+    done
+}
+
+finish() {
+    if [[ -n "$ORPHAN_PIDFILE" && -f "$ORPHAN_PIDFILE" && $(<"$ORPHAN_PIDFILE") == "$TARGET_PID" ]]; then
+        rm -f -- "$ORPHAN_PIDFILE" || printf 'Could not remove %s.\n' "$ORPHAN_PIDFILE" >&2
+    fi
+    echo "$TARGET_NAME $1."
+    exit 0
+}
+
+declare -A STARTED
+if ! STARTED[$TARGET_PID]=$(process_start "$TARGET_PID"); then
+    echo "Error: selected PID $TARGET_PID has exited or no longer belongs to this user." >&2
+    exit 3
 fi
-kill -KILL "$MAIN_PID" 2>/dev/null || true
+if [[ -n "$ORPHAN_PIDFILE" ]]; then
+    TARGET_NAME="Orphaned producer"
+    echo "Orphaned producer: $TARGET_PID [$ORPHAN_PIDFILE]"
+else
+    echo "Main process: $TARGET_PID"
+fi
+
+# Snapshot before SIGTERM since children can be reparented when the root exits.
+if ! children=$(descendants "$TARGET_PID"); then
+    echo "Could not list descendants of PID $TARGET_PID. No signals sent." >&2
+    exit 1
+fi
+WORKERS=()
+for pid in $children; do
+    if started=$(process_start "$pid"); then
+        STARTED[$pid]=$started
+        WORKERS+=("$pid")
+    fi
+done
+echo "Worker PIDs: ${WORKERS[*]:-(none spawned yet)}"
+
+if ((DRYRUN)); then
+    echo "[dry-run] would terminate ${#STARTED[@]} process(es). No signals sent."
+    exit 0
+fi
+
+if ((!FORCE)); then
+    if still_running "$TARGET_PID"; then
+        echo "Sending SIGTERM to PID $TARGET_PID for graceful cleanup."
+        kill -TERM "$TARGET_PID" 2>/dev/null || true
+    fi
+    for ((waited = 0; waited < 10#$TIMEOUT; waited++)); do
+        check_survivors
+        [[ -n "${SURVIVORS[0]:-}" ]] || finish "stopped gracefully"
+        sleep 1
+    done
+    check_survivors
+    [[ -n "${SURVIVORS[0]:-}" ]] || finish "stopped gracefully"
+    echo "Grace period (${TIMEOUT}s) elapsed. Escalating to SIGKILL."
+fi
+
+if [[ -z "$ORPHAN_PIDFILE" ]] && still_running "$TARGET_PID"; then
+    # Main processes can respawn workers during the wait. Include those in the
+    # force sweep and in the final check.
+    if children=$(descendants "$TARGET_PID"); then
+        for pid in $children; do
+            if started=$(process_start "$pid") && [[ "${STARTED[$pid]:-}" != "$started" ]]; then
+                STARTED[$pid]=$started
+                WORKERS+=("$pid")
+            fi
+        done
+    else
+        echo "Could not refresh descendants of PID $TARGET_PID." >&2
+        exit 1
+    fi
+fi
+
+# Preserve signal order: workers first for a main, producer first for an orphan.
+if [[ -n "$ORPHAN_PIDFILE" ]]; then
+    ordered=("$TARGET_PID" ${WORKERS[@]+"${WORKERS[@]}"})
+else
+    ordered=(${WORKERS[@]+"${WORKERS[@]}"} "$TARGET_PID")
+fi
+killed=0
+for pid in "${ordered[@]}"; do
+    if still_running "$pid" && kill -KILL "$pid" 2>/dev/null; then
+        killed=1
+    fi
+done
 
 sleep 1
-if any_alive "${ALL[@]}"; then
-    echo "Warning: some processes survived SIGKILL (likely uninterruptible D-state):" >&2
-    for pid in "${ALL[@]}"; do
-        kill -0 "$pid" 2>/dev/null && ps -o pid=,stat=,comm= -p "$pid" >&2 || true
-    done
+check_survivors
+if [[ -n "${SURVIVORS[0]:-}" ]]; then
+    printf '  Surviving PID %s\n' "${SURVIVORS[@]}" >&2
+    echo "${#SURVIVORS[@]} process(es) survived." >&2
     exit 1
 fi
 
-echo "Pipeline killed."
-echo "Note: a forced kill skips ResourceManager cleanup. Check for orphaned shared"
-echo "memory with 'ls /dev/shm' and remove stale 'psm_*' segments if present."
+if ((!killed)); then
+    finish "stopped"
+fi
+if [[ -z "$ORPHAN_PIDFILE" ]]; then
+    echo "SIGKILL skips ResourceManager cleanup. Check /dev/shm for stale psm_* segments."
+fi
+if ((FORCE)); then
+    finish "killed by SIGKILL"
+fi
+finish "killed after the grace period"
