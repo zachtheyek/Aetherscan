@@ -68,6 +68,8 @@ tests/
 │   ├── test_hf_hub.py               # revision resolution, artifact download, upload staging, card
 │   ├── test_db.py                   # writer thread, flush/supersede sentinels, migrations, queries
 │   ├── test_manager.py              # pool/SHM tracking and cleanup idempotence
+│   ├── test_kill_pipeline.py        # utils/kill_pipeline.sh against small real process trees:
+│   │                                #   selection, orphans, escalation (scoped; see Isolation)
 │   ├── test_monitor.py              # get_process_tree_stats cache: reuse/eviction/PSS, RAM-only path, outer guard
 │   ├── test_benchmark.py            # stage_timer nesting/failures, report tree math + suggestions
 │   ├── test_bench_common.py         # benchmarks/_common.py default_bench_data_dir: env-var + fallback parity with config.data_path
@@ -215,6 +217,17 @@ Consequences worth knowing:
   the ones that import aetherscan first). If collection fails with `ImportError: Keras cannot be
   imported`, the env has TensorFlow but not `tf_keras` — `pip install "tf_keras==2.17.*"` (the
   conda/pip manifests already pull it; this only bites hand-rolled environments).
+- `test_kill_pipeline.py` starts small real process trees and runs the real
+  `utils/kill_pipeline.sh` on them, so it must never see another process of the same user.
+  Two independent things keep it away from them. A `pgrep` wrapper on the test `PATH` lists
+  only the fixtures' process groups. And before any automatic selection may signal, a dry run
+  must name a process the test started, or the test fails with nothing signalled. The module
+  **skips itself when the wrappers cannot be executed**: on a temporary directory mounted
+  `noexec` (the cluster's `/tmp`), Bash passes over them and silently runs the real `pgrep`,
+  which sees every run of the user. To run the module there, pass `--basetemp` on a
+  filesystem that allows execution; on a shared machine also give it a private PID namespace
+  (with SingularityCE: `SINGULARITY_PID=1 ./utils/run_container.sh python -m pytest
+  tests/unit/test_kill_pipeline.py --basetemp=<dir>`).
 - Singleton imports inside the fixture are deferred so **integration runs never import
   TensorFlow into the pytest parent process** — the integration tests exercise the pipeline
   as a subprocess and inherit the real environment instead.

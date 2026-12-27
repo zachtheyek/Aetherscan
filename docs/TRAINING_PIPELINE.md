@@ -198,12 +198,28 @@ prefetch/callback threads used to make round-2+ generation far slower than round
   mid-generation parent death via the existing SIGTERM handler.
 - **Pidfile (`producer.pid`).** `start()` writes
   `{round_data_root}/{tag}/producer.pid`; `shutdown()` removes it on graceful
-  exit. The pidfile enables post-mortem discovery by `kill_pipeline.sh` and
-  `_reap_stale_producer()`.
+  exit. Use `kill_pipeline.sh --tag TAG` with the full, machine-scoped
+  round-data directory name. The script reads that directory's pidfile to
+  select the producer's live main process or reap the producer if it is
+  orphaned. An orphan's parent is not a Python process: init or a subreaper took it
+  over when its main died. A Python
+  parent must pass live main-process validation under your UID for the script
+  to select the run. Start the pipeline as `python -m aetherscan.main ...` with
+  a space-free interpreter path. Flags such as `-uB` can precede `-m`. Flags
+  with separate arguments, such as `-X faulthandler`, are unsupported.
+  The script checks that the producer's
+  start time is no later than the pidfile's modification time plus one minute
+  (the two can come from different clocks when the directory is on a file server)
+  and verifies its Python spawn command line. It removes the pidfile of a
+  reaped orphan and leaves other pidfiles in place for the pipeline's
+  `_reap_stale_producer()`. Use `--pid` for a live run without a producer.
 - **Restart-race guard.** `prepare_round_data_dir()` calls
   `_reap_stale_producer()` before any `rmtree`, terminating a live orphan
   recorded in the pidfile (with a PID-reuse guard via `create_time()` vs
-  pidfile mtime) so a new run cannot race an orphan's live writes.
+  pidfile mtime) so a new run cannot race an orphan's live writes. This guard
+  still allows one second between the two clocks, where the kill script allows
+  a minute; bringing them together is
+  [#523](https://github.com/zachtheyek/Aetherscan/issues/523).
 
 `--no-overlap-data-generation` falls back to sequential in-process generation (the debugging
 path, also used automatically when `manager.n_processes == 1`).
