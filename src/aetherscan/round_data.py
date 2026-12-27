@@ -44,17 +44,12 @@ import psutil
 from aetherscan.benchmark import record_stage, round_stage_name
 from aetherscan.config import LEGACY_NORMALIZATION
 from aetherscan.logger import init_worker_logging
+from aetherscan.manager import get_manager
+from aetherscan.manager.manager import block_shutdown_retry_for_children
 from aetherscan.normalization import TRANSFORM_VERSIONS
 from aetherscan.owned_tmp import owner_scope, process_identity, process_is_live
 
 logger = logging.getLogger(__name__)
-
-
-def get_manager():
-    from aetherscan.manager import get_manager as read_manager  # noqa: PLC0415
-
-    return read_manager()
-
 
 # The producer process is started with the SPAWN method, not fork: the training parent holds
 # deep TF / NCCL / gRPC / CUDA thread state whose locks a forked child can inherit in a locked
@@ -920,13 +915,15 @@ def _producer_main(
         # needs the GIL, which may be held elsewhere, and a blocked handler deadlocks
         # termination (see data_generation.py's canonical worker handler).
         def _cleanup_on_sigterm(signum, frame):
+            # The spool first: its workers have loaded it, and a terminate() that does not
+            # return (#524) must not leave the file behind.
+            with contextlib.suppress(Exception):
+                pool_files.close()
             with contextlib.suppress(Exception):
                 if _PRODUCER_POOL is not None:
                     # Forward termination to the pool's children so they don't outlive us
                     # (SIGKILL on this process would otherwise orphan them).
                     _PRODUCER_POOL.terminate()
-            with contextlib.suppress(Exception):
-                pool_files.close()
             signal.signal(signal.SIGTERM, signal.SIG_DFL)
             os.kill(os.getpid(), signal.SIGTERM)
 
@@ -1139,8 +1136,6 @@ class RoundDataProducer:
         # (mixing contexts raises "A SemLock created in a fork context is being shared with a
         # process in a spawn context" — which also rules out handing the child the Logger
         # singleton's fork-context queue directly; see the relay in start())
-        from aetherscan.manager.manager import block_shutdown_retry_for_children  # noqa: PLC0415
-
         with block_shutdown_retry_for_children():
             self._request_queue: multiprocessing.Queue = _MP_CONTEXT.Queue()
             self._result_queue: multiprocessing.Queue = _MP_CONTEXT.Queue()
@@ -1193,8 +1188,6 @@ class RoundDataProducer:
         # blanked value — intentionally acceptable ONLY because the parent's TF read the var
         # once at its own GPU init (long before this point) and nothing else in the pipeline
         # spawns GPU-visible subprocesses concurrently with training startup.
-        from aetherscan.manager.manager import block_shutdown_retry_for_children  # noqa: PLC0415
-
         original_cuda_visible = os.environ.get("CUDA_VISIBLE_DEVICES")
         os.environ["CUDA_VISIBLE_DEVICES"] = ""
         try:

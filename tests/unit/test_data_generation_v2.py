@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import json
 import multiprocessing
@@ -572,6 +573,85 @@ def test_spawned_producer_generates_encoder_and_forest(prepared, tmp_path, monke
         if row["stat_name"] == "eti_snr" and row["sample_index"] == 0
     )
     assert matched["value"] == records["signals"][40, 0]["matched_snr"]
+
+
+@pytest.mark.parametrize("phase", ["idle", "generating"])
+def test_sigterm_to_the_producer_removes_the_spool_and_its_workers(
+    prepared, tmp_path, monkeypatch, phase
+):
+    # The v2 workers reach the backgrounds through a spool file that the producer owns. A
+    # producer that is told to stop (the manager's close, or the parent's death) must take
+    # the file and its workers with it. Written by the independent reviewer of the restack;
+    # it fails when the handler does not close the spool.
+    import time  # noqa: PLC0415
+    from unittest.mock import Mock  # noqa: PLC0415
+
+    import psutil  # noqa: PLC0415
+
+    from aetherscan.round_data import RoundDataProducer  # noqa: PLC0415
+
+    _, settings = prepared
+    settings = replace(settings, workers=2)
+    spool_dir = tmp_path / "spool"
+    spool_dir.mkdir()
+    monkeypatch.setenv("TMPDIR", str(spool_dir))  # the spawned producer's mkstemp follows it
+    monkeypatch.setattr("aetherscan.round_data.record_stage", Mock())
+    base_dir = tmp_path / "overlap"
+    base_dir.mkdir()
+    producer = RoundDataProducer(
+        base_dir=str(base_dir),
+        n_samples=800,
+        shm_name=None,
+        background_shape=(),
+        background_dtype="float32",
+        n_processes=2,
+        width_bin=512,
+        num_observations=6,
+        time_bins=16,
+        chunk_size=80,
+        task_size=7,
+        freq_resolution=2.79,
+        time_resolution=18,
+        db=Mock(),
+        tag="test-v2",
+        array_dtype="float16",
+        normalization=settings.normalization,
+        v2=settings,
+    )
+    producer.start()
+    workers = []
+    try:
+        process = psutil.Process(producer._process.pid)
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            spools = list(spool_dir.glob("aetherscan_background_pool_*"))
+            workers = [
+                child
+                for child in process.children(recursive=True)
+                if "resource_tracker" not in " ".join(child.cmdline())
+            ]
+            if spools and len(workers) >= 2:
+                break
+            time.sleep(0.2)
+        assert spools and len(workers) >= 2, "the producer's pool never came up"
+        if phase == "generating":
+            producer.request_generation(1, 30, 270)
+            time.sleep(1.0)
+        producer._process.terminate()
+        producer._process.join(30)
+        assert producer._process.exitcode is not None, "the producer ignored SIGTERM"
+        time.sleep(1.0)
+        assert list(spool_dir.glob("aetherscan_background_pool_*")) == []
+        assert [
+            worker.pid
+            for worker in workers
+            if worker.is_running() and worker.status() != psutil.STATUS_ZOMBIE
+        ] == []
+    finally:
+        for worker in workers:
+            with contextlib.suppress(psutil.Error):
+                worker.kill()
+        producer.shutdown(timeout=5)
 
 
 def test_v2_cli_overrides_and_training_only_config(prepared, tmp_path):

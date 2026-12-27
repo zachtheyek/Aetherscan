@@ -29,26 +29,15 @@ from astropy import units as u
 from scipy import stats as scipy_stats
 
 from aetherscan.config import NORMALIZATION_CHOICES, get_config
+from aetherscan.db import get_db
 from aetherscan.logger import init_worker_logging
+from aetherscan.manager import get_manager
 from aetherscan.normalization import log_norm as log_norm  # noqa: PLC0414
 from aetherscan.normalization import normalize_for_training
 from aetherscan.round_data import RoundDataPaths, build_manifest, write_done_manifest
 from aetherscan.seeding import STREAM_DATA_GEN, derive_rng
 
 logger = logging.getLogger(__name__)
-
-
-def get_db():
-    from aetherscan.db import get_db as read_db  # noqa: PLC0415
-
-    return read_db()
-
-
-def get_manager():
-    from aetherscan.manager import get_manager as read_manager  # noqa: PLC0415
-
-    return read_manager()
-
 
 # NOTE: find a way to avoid using global refs (store under manager.py maybe?)
 # Global variables to store background data for multiprocessing workers
