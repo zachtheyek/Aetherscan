@@ -164,8 +164,12 @@ queue afterwards, and `QueueListener.stop()`, which sends a sentinel through it 
 without a timeout, would wait for good. Both places that stop a listener go through
 `stop_listener_within()`: the main logger (30 s, generous for a healthy backlog; a line on
 the real stderr if it did not stop) and the round-data producer's relay (`shutdown()`'s
-timeout). It also cancels this process's own feeder join for that queue, which the
-interpreter would otherwise wait on at exit
+timeout). It is the listener's own stop with a timeout on the join. It starts no thread,
+because it also runs while the interpreter shuts down, when none can be started; a sentinel
+that cannot be handed to the queue then counts as "did not stop". The timeout bounds the
+wait for the listener: handing over the sentinel does not wait for the pipe, only for the
+queue's lock inside this process. It also cancels this process's own feeder join for that
+queue, which the interpreter would otherwise wait on at exit
 ([#538](https://github.com/zachtheyek/Aetherscan/issues/538)).
 
 ### Signal handling

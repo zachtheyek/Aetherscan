@@ -323,10 +323,11 @@ prefetch/callback threads used to make round-2+ generation far slower than round
       ([#528](https://github.com/zachtheyek/Aetherscan/issues/528)).
   - A producer's PID with its start time is only trusted where `/proc` numbers processes as
     the pipeline does (the kernel's `NStgid` line for this process has one entry, its own
-    PID). In a container that shows an outer namespace's `/proc`, no identity is read: no
-    record is written, the restart-race guard refuses a start whenever a producer file is
-    there (a record or a bare pidfile), and `shutdown()` does not kill a producer that does
-    not react.
+    PID). In a container that shows an outer namespace's `/proc`, and on a kernel older
+    than 4.1 (which has no such line; the supported systems are far newer), no identity is
+    read: no record is written, the restart-race guard refuses a start whenever a producer
+    file is there (a record or a bare pidfile), and `shutdown()` does not kill a producer
+    that does not react.
 - **Pidfile (`producer.pid`) and producer record (`producer.json`).**
   `start()` writes both into `{round_data_root}/{tag}/`; `shutdown()` removes
   them on graceful exit, and leaves them if the producer did not stop. The

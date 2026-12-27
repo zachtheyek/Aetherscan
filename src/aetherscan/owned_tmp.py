@@ -120,7 +120,10 @@ def process_table_is_ours() -> bool:
 
 def _require_our_process_table() -> None:
     if not process_table_is_ours():
-        raise OSError("/proc belongs to another PID namespace; a PID cannot be identified here")
+        raise OSError(
+            "/proc cannot be matched to this process's PIDs (it belongs to another PID "
+            "namespace, or the kernel is older than 4.1); a PID cannot be identified here"
+        )
 
 
 def process_identity(pid: int) -> tuple[str, int] | None:

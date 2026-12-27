@@ -713,7 +713,10 @@ def reap_stale_producer(base_dir: str, term_timeout: float = 5.0) -> None:
             # Either file would be judged by PIDs looked up among another namespace's
             # processes: a PID that is missing there, or a stranger that "cannot be the
             # producer", would clear the way under a producer that is alive.
-            raise OSError("/proc belongs to another PID namespace; no PID can be judged")
+            raise OSError(
+                "/proc cannot be matched to this process's PIDs (it belongs to another PID "
+                "namespace, or the kernel is older than 4.1); no PID can be judged"
+            )
         if record is not None:
             refusal = _settle_recorded_producer(record, base_dir, term_timeout)
         # A pidfile that names another PID than the record is evidence of its own: a version
