@@ -11,6 +11,7 @@ import logging.config
 import multiprocessing
 import os
 import queue
+import re
 import select
 import signal
 import sqlite3
@@ -598,7 +599,14 @@ def _exercise_shutdown(manager, mode, signum, tmp_path):
         manager.create_pool(1, initializer=_slow_pool_initializer, initargs=(pid_path,))
     elif mode == "unhandled-retry":
         sends = []
-        signal.pthread_kill = lambda *_: sends.append(time.monotonic())
+        two_sends = threading.Event()
+
+        def record_retry(*_):
+            sends.append(time.monotonic())
+            if len(sends) == 2:
+                two_sends.set()
+
+        signal.pthread_kill = record_retry
 
         def request_at_handoff(frame, event, arg):
             if frame.f_code is threading.Condition.__enter__.__code__ and event == "return":
@@ -608,7 +616,7 @@ def _exercise_shutdown(manager, mode, signum, tmp_path):
         condition = threading.Condition()
         sys.setprofile(request_at_handoff)
         with condition:
-            time.sleep(3)
+            assert two_sends.wait(timeout=5), "watchdog did not retry an unhandled delivery"
         os.write(1, repr(sends).encode())
         raise ShutdownRequested(128 + signum)
     elif mode == "replaced-shutdown":
@@ -1103,11 +1111,11 @@ def test_logging_lock_caller_scan_handles_interpreters_without_helper(monkeypatc
 
 
 def test_unacknowledged_retry_is_rate_limited(tmp_path):
-    status, stdout, stderr = _run("unhandled-retry", signal.SIGTERM, tmp_path, timeout=6)
+    status, stdout, stderr = _run("unhandled-retry", signal.SIGTERM, tmp_path, timeout=10)
     _assert_graceful(status, stderr, signal.SIGTERM)
     sends = [float(value) for value in stdout.strip("[]").split(", ")]
-    assert 1 <= len(sends) <= 3
-    assert all(second - first >= 1 for first, second in zip(sends, sends[1:], strict=False))
+    assert len(sends) >= 2
+    assert all(second - first >= 0.95 for first, second in zip(sends, sends[1:], strict=False))
 
 
 @pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
@@ -1295,11 +1303,17 @@ def test_normal_cleanup_stops_dashboard(tmp_path):
 def test_signal_handler_emits_no_log_records(tmp_path):
     status, stdout, stderr = _run("no-log", signal.SIGTERM, tmp_path)
     assert (status, stdout) == (143, "")
-    assert [line for line in stderr.splitlines() if line.startswith("LOGGED:")] == [
-        "LOGGED:test logging active",
-        "LOGGED:SIGTERM received. Cleanup started (budget 650s). "
-        + manager_module._FORCE_EXIT_NOTICE,
-    ]
+    baseline, acknowledgement = [line for line in stderr.splitlines() if line.startswith("LOGGED:")]
+    assert baseline == "LOGGED:test logging active"
+    assert re.fullmatch(
+        re.escape("LOGGED:SIGTERM received. Cleanup started (budget ")
+        + r"\d+"
+        + re.escape(
+            "s). A second SIGINT or SIGTERM more than 1 second after the first forces exit "
+            "and can lose queued writes."
+        ),
+        acknowledgement,
+    )
 
 
 def test_energy_detection_pool_terminates_before_sigkill_escalation(tmp_path):

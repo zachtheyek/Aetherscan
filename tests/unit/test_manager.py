@@ -13,6 +13,7 @@ import atexit
 import multiprocessing
 import signal
 import sys
+import threading
 import time
 from multiprocessing.shared_memory import SharedMemory
 from types import SimpleNamespace
@@ -43,6 +44,60 @@ def test_cleanup_budget_includes_all_managed_resources_and_service_timeouts(mana
 
     monkeypatch.setattr(config.manager, "signal_cleanup_timeout", 12)
     assert manager._signal_cleanup_budget() == 12
+
+
+def test_blocked_heartbeat_leaves_stderr_flags_and_watchdog_deadline_alone(manager, monkeypatch):
+    now = 100.0
+    monkeypatch.setattr(manager, "_cleanup_window", (now, 15.0))
+    started = threading.Event()
+    release = threading.Event()
+    forced = threading.Event()
+    writers = []
+    flag_changes = []
+    exits = []
+
+    def write(fd, message):
+        writers.append((threading.current_thread(), fd, message))
+        started.set()
+        release.wait()
+
+    def sleep(delay):
+        nonlocal now
+        if now >= 110:
+            # Let the writer enter its blocking call before advancing to the deadline.
+            started.wait(timeout=3)
+        now += delay
+
+    def force(status, reason):
+        exits.append((status, reason, now))
+        forced.set()
+
+    monkeypatch.setattr(manager_module, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep))
+    monkeypatch.setattr(
+        manager_module,
+        "os",
+        SimpleNamespace(
+            write=write,
+            get_blocking=lambda fd: True,
+            set_blocking=lambda *args: flag_changes.append(args),
+        ),
+    )
+    monkeypatch.setattr(manager, "_force_signal_exit", force)
+    watchdog = threading.Thread(target=manager._watch_signal_cleanup, args=(143, now), daemon=True)
+    watchdog.start()
+    try:
+        assert started.wait(timeout=3)
+        assert forced.wait(timeout=3), "blocked stderr prevented forced exit"
+        assert exits == [(143, b"cleanup deadline", 115.0)]
+        [(writer, fd, message)] = writers
+        assert writer is not watchdog and writer.daemon and writer.is_alive()
+        assert fd == 2 and b"cleanup running for 10.0s (budget 15s)" in message
+        assert flag_changes == []
+    finally:
+        release.set()
+        watchdog.join(timeout=3)
+        for writer, _, _ in writers:
+            writer.join(timeout=3)
 
 
 @pytest.mark.parametrize("tracker", [SimpleNamespace(_pid=1001), SimpleNamespace(_pid=None), None])

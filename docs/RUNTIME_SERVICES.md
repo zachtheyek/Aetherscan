@@ -167,7 +167,8 @@ and SIGUSR2 in both commands (#463):
   or process. A first signal during normal cleanup starts the cleanup deadline.
   At acknowledgement, the main thread logs the signal and cleanup budget. The watchdog
   writes elapsed time and the budget to stderr after 10 seconds and every 30 seconds
-  thereafter. Both messages explain how to force exit.
+  thereafter. Each heartbeat is written by a daemon thread so a stalled stderr consumer
+  cannot hold up the watchdog. Both messages explain how to force exit.
   `utils/kill_pipeline.sh` waits 120 seconds by default before escalating to SIGKILL.
 - **Repeated signals and forced exit**. SIGINT and SIGTERM received within one second of the first
   request are treated as the same request. This covers a terminal signal that reaches the pipeline
@@ -224,6 +225,21 @@ harmless at process exit.
 | `logging._releaseLock` | Innermost until return | Interrupting the release can leave the module lock held. | `logging-release` |
 | `Thread.start` | Anywhere on the stack for up to one second | Startup can be interrupted after adding a thread to `_limbo` or before it finishes registering itself. | `thread-start`, `park-start` |
 | `block_shutdown_retry_for_children` | Anywhere on the stack for up to one second | The mask can change before the restoration `finally` is installed, leaving retries blocked in the parent. | `child-mask` |
+
+An "until return" frame stays protected for as long as it is innermost. If the main
+thread stays blocked there before acknowledgement, retries keep deferring and the
+watchdog forces exit at `manager.signal_ack_timeout`. This scope is wider than the
+lock hazard in `Condition.__enter__`, `Handler.acquire`, `StreamHandler.flush`, and
+`FileHandler.close`: unwinding while still waiting to acquire the lock is safe, and
+the stream flush and close calls already have lock-release cleanup. The gap after
+acquisition and before cleanup is armed remains unsafe. The whole
+`Condition._acquire_restore` frame needs protection because unwinding before it
+reacquires a plain lock can make the caller release another thread's lock.
+The four broader guards have no `Condition.wait`-style bytecode windows. During ordinary
+pipeline logging, the main thread uses a queue handler that does not wait for queue space,
+the listener handles stream I/O, and condition locks are normally held briefly. Enqueue
+can still contend for a lock, and the main thread flushes and closes file handlers after
+acknowledgement, when the cleanup deadline already applies.
 
 ### Cleanup order
 

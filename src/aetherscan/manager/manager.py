@@ -105,7 +105,9 @@ _REDELIVERY_PROTECTED_MAX = 1.0
 _CLEANUP_HEARTBEAT_DELAY = 10.0
 _CLEANUP_HEARTBEAT_INTERVAL = 30.0
 _FORCE_EXIT_NOTICE = (
-    "Another SIGINT or SIGTERM after the grace period forces exit and can lose queued writes."
+    f"A second SIGINT or SIGTERM more than {_SECOND_SIGNAL_GRACE:g} "
+    f"{'second' if _SECOND_SIGNAL_GRACE == 1 else 'seconds'} after the first forces exit "
+    "and can lose queued writes."
 )
 
 
@@ -701,17 +703,28 @@ class ResourceManager:
         heartbeat = started_at + _CLEANUP_HEARTBEAT_DELAY
         while (now := time.monotonic()) < deadline:
             if now >= heartbeat:
-                self._write_shutdown_stderr(
+                message = (
                     f"Aetherscan: cleanup running for {now - started_at:.1f}s "
-                    f"(budget {budget:g}s). {_FORCE_EXIT_NOTICE}\n".encode()
-                )
+                    f"(budget {budget:g}s). {_FORCE_EXIT_NOTICE}\n"
+                ).encode()
+                # A stalled stderr consumer must not delay the cleanup deadline.
+                with contextlib.suppress(RuntimeError):
+                    threading.Thread(
+                        target=self._write_cleanup_heartbeat, args=(message,), daemon=True
+                    ).start()
                 heartbeat = now + _CLEANUP_HEARTBEAT_INTERVAL
             time.sleep(max(0.0, min(heartbeat, deadline) - time.monotonic()))
         self._force_signal_exit(status, b"cleanup deadline")
 
     @staticmethod
+    def _write_cleanup_heartbeat(message: bytes):
+        with contextlib.suppress(OSError):
+            os.write(2, message)
+
+    @staticmethod
     def _write_shutdown_stderr(message: bytes):
-        # A full stderr pipe must not delay the watchdog or a forced exit.
+        # Only used immediately before forced exit. The toggle affects every
+        # descriptor sharing stderr's file description, including stdout under 2>&1.
         with contextlib.suppress(OSError):
             blocking = os.get_blocking(2)
             try:
