@@ -962,11 +962,16 @@ class TestProducerPidfile:
             normalization=LEGACY_NORMALIZATION,
         )
 
+        signals = []
+
         class _Unkillable(_FakeSpawnedProcess):
             alive = True
 
             def terminate(self):
-                pass
+                signals.append("terminate")
+
+            def kill(self):
+                signals.append("kill")
 
         monkeypatch.setattr(
             "aetherscan.round_data._MP_CONTEXT", SimpleNamespace(Process=_Unkillable)
@@ -977,6 +982,8 @@ class TestProducerPidfile:
         producer.start()
         with caplog.at_level("ERROR", logger="aetherscan.round_data"):
             producer.shutdown(timeout=0.1)
+        # Without a manager the escalation is shutdown()'s own, and it ends with a kill.
+        assert signals == ["terminate", "kill"]
         # The next start still has to know of it.
         assert _producer_files(tmp_path) == ["producer.json", "producer.pid"]
         assert "did not stop" in caplog.text
