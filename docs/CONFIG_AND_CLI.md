@@ -533,3 +533,19 @@ flags registered lexically inside the two `_add_*_flags_to` bodies — `--seed` 
 must be counted by hand. As of this writing the command yields 15 flags; with the three
 helper-registered ones the shared surface is 18 — 14 Pattern B + 3 Pattern C + `--save-tag`
 (the special case above).
+
+### Training generator selection
+
+Training defaults to `--generator legacy`. For `--generator v2`, pass
+`--background-dir` and explicitly select `observation_minmax_log`,
+`cadence_minmax_log`, or `observation_robust_log` with `--normalization`.
+`--injection-spec <json file>` accepts an object containing any fields to override in
+the versioned spec. The saved config includes the resolved spec and the generator's
+background directory, hit fraction, partition period and curriculum endpoints.
+The generator settings affect the training fingerprint for v2 and have no inference
+configuration role.
+
+```bash
+python -m aetherscan.main train --generator v2 --background-dir /path/to/shards \
+    --normalization observation_robust_log --save-tag train
+```

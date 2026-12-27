@@ -52,6 +52,7 @@ Physical constants ride along in `DataConfig`: `freq_resolution` ≈ 2.79 Hz/bin
 | [`round_data.py`](../src/aetherscan/round_data.py)                                                                         | Disk-backed (memmap) per-round datasets: `RoundDataPaths`, the atomic `.done` manifest protocol, and the `RoundDataProducer` background-generation process.                                                                          |
 | [`run_state.py`](../src/aetherscan/run_state.py)                                                                           | Persisted `TrainingRunState` manifest (`run_state_{tag}.json`) that drives stage-aware training resume.                                                                                                                              |
 | [`data_generation.py`](../src/aetherscan/data_generation.py)                                                               | setigen signal injection: `create_false` / `create_true_single` / `create_true_double`, batched memmap generation (`generate_round_to_memmap`), injection statistics. See [`PREPROCESSING.md`](PREPROCESSING.md).                    |
+| [`data_generation_v2.py`](../src/aetherscan/data_generation_v2.py) | Session-partitioned native background pools, physical signal rendering, shared normalisation and per-row injection records. |
 | [`signal_model.py`](../src/aetherscan/signal_model.py) | TensorFlow-free narrowband model, versioned injection distributions, and closed-form rendering on the native grid with real observation times. See [`PREPROCESSING.md`](PREPROCESSING.md#signal-model-v2). |
 | [`seeding.py`](../src/aetherscan/seeding.py)                                                                               | Root-seed stream derivation (`derive_rng`/`derive_seed`/`seed_tensorflow` + per-consumer stream ids) making **both** pipelines reproducible from `config.reproducibility.seed` (default 11). See [`TRAINING_PIPELINE.md`](TRAINING_PIPELINE.md).               |
 | [`normalization.py`](../src/aetherscan/normalization.py) | Versioned training and inference transforms with display inversion. See [Normalisation](PREPROCESSING.md#normalisation). |
@@ -241,7 +242,7 @@ Three roots, set by `AETHERSCAN_{DATA,MODEL,OUTPUT}_PATH` (defaults under
 
 ```
 {data_path}/
-├── training/                          # background plate .npy files (config.data.train_files)
+├── training/                          # legacy background .npy files (data.train_files)
 ├── testing/                           # preprocessed test .npy files (config.data.test_files)
 ├── inference/                         # CSV catalogs (config.data.inference_files)
 └── cache/                             # unified preprocessing-cache root (#412)

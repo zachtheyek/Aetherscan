@@ -21,6 +21,7 @@ This module owns:
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import logging
 import math
@@ -43,12 +44,17 @@ import psutil
 from aetherscan.benchmark import record_stage, round_stage_name
 from aetherscan.config import LEGACY_NORMALIZATION
 from aetherscan.logger import init_worker_logging
-from aetherscan.manager import get_manager
-from aetherscan.manager.manager import block_shutdown_retry_for_children
 from aetherscan.normalization import TRANSFORM_VERSIONS
 from aetherscan.owned_tmp import owner_scope, process_identity, process_is_live
 
 logger = logging.getLogger(__name__)
+
+
+def get_manager():
+    from aetherscan.manager import get_manager as read_manager  # noqa: PLC0415
+
+    return read_manager()
+
 
 # The producer process is started with the SPAWN method, not fork: the training parent holds
 # deep TF / NCCL / gRPC / CUDA thread state whose locks a forked child can inherit in a locked
@@ -119,6 +125,17 @@ class RoundDataPaths:
         return os.path.join(self.round_dir, "labels.npy")
 
     @property
+    def partition_path(self) -> str:
+        return os.path.join(self.round_dir, "partition.npy")
+
+    @property
+    def injection_paths(self) -> dict[str, str]:
+        return {
+            name: os.path.join(self.round_dir, f"injections_{name}.npy")
+            for name in self.array_paths
+        }
+
+    @property
     def done_path(self) -> str:
         return os.path.join(self.round_dir, f"round_{self.round_idx:02d}.done")
 
@@ -183,6 +200,24 @@ def _manifest_paths(paths: RoundDataPaths) -> dict[str, str]:
     }
 
 
+def v2_sidecar_hashes(paths: RoundDataPaths) -> dict[str, str]:
+    """Fingerprint the small, row-aligned provenance sidecars in full."""
+    sidecars = {
+        "labels": paths.labels_path,
+        "partition": paths.partition_path,
+        **{f"injections_{name}": path for name, path in paths.injection_paths.items()},
+    }
+    return {name: _file_digest(path) for name, path in sidecars.items()}
+
+
+def _file_digest(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
 def build_manifest(
     paths: RoundDataPaths,
     n_samples: int,
@@ -238,6 +273,7 @@ def validate_done_manifest(
     expected_array_dtype: str | None = None,
     *,
     expected_normalization: str,
+    expected_v2: dict | None = None,
 ) -> dict | None:
     """
     Validate a round dir's .done manifest against the arrays on disk. Returns the manifest
@@ -245,14 +281,9 @@ def validate_done_manifest(
     existence, shape, element count, and the sampled checksum values), else None.
     Older manifests carry the original legacy normalization at version 1.
 
-    NOTE: validation does NOT compare the manifest's snr_base/snr_range against what the caller
-    wants — it only proves the arrays match the manifest that was written with them. Reusing a
-    validated round dir is safe TODAY only because _setup_directories deletes every round dir
-    >= start_round before generation begins, so a reused dir is always one written earlier in
-    THIS run's curriculum. If cross-run round reuse is ever added (the obvious ~295 GB-saving
-    optimization), a dir generated under a different SNR curriculum would validate and be
-    silently trained on — add an expected_snr guard here (and at the _producer_main reuse
-    short-circuit) before relaxing the delete-on-startup policy.
+    For legacy rounds, validation does not compare the requested S/N range.
+    For v2 reuse, the expected request includes the range and other generation inputs.
+    Startup deletes rounds at or after the resume point for either generator.
     """
     try:
         if not os.path.isfile(paths.done_path):
@@ -260,6 +291,10 @@ def validate_done_manifest(
         with open(paths.done_path) as f:
             manifest = json.load(f)
 
+        generator = "legacy" if expected_v2 is None else "v2"
+        if manifest.get("generator", "legacy") != generator:
+            logger.warning(f"Manifest generator mismatch in {paths.done_path}; regenerating")
+            return None
         if manifest.get("round_idx") != paths.round_idx:
             logger.warning(f"Manifest round_idx mismatch in {paths.done_path}")
             return None
@@ -280,6 +315,21 @@ def validate_done_manifest(
                 f"in {paths.done_path}"
             )
             return None
+        if expected_v2 is not None:
+            for key, value in expected_v2.items():
+                if manifest.get(key) != value:
+                    logger.warning(f"Manifest {key} mismatch in {paths.done_path}; regenerating")
+                    return None
+            if not isinstance(manifest.get("round_seed"), int) or not isinstance(
+                manifest.get("generation_counts"), dict
+            ):
+                logger.warning(
+                    f"Manifest v2 generation metadata missing in {paths.done_path}; regenerating"
+                )
+                return None
+            if manifest.get("sidecar_hashes") != v2_sidecar_hashes(paths):
+                logger.warning(f"Manifest sidecar mismatch in {paths.done_path}; regenerating")
+                return None
         # Cadence-array dtype gate: a dir generated under a different round_array_dtype must
         # not be silently reused (a float16 round fed to a float32-config resume — or vice
         # versa — changes input numerics mid-run). Manifests predating the dtypes key are all
@@ -337,13 +387,16 @@ def load_round_arrays(paths: RoundDataPaths) -> dict[str, np.ndarray]:
     the main array's log-norm parameters ("lognorm", consumed by the latent-traversal plot)
     are small (~24 MB for the main array at full scale) and loaded eagerly.
     """
-    return {
+    arrays = {
         "concatenated": np.load(paths.main_path, mmap_mode="c"),
         "true": np.load(paths.true_path, mmap_mode="c"),
         "false": np.load(paths.false_path, mmap_mode="c"),
         "labels": np.load(paths.labels_path),
         "lognorm": np.load(paths.lognorm_paths["main"]),
     }
+    if os.path.isfile(paths.partition_path):
+        arrays["partition"] = np.load(paths.partition_path, mmap_mode="r", allow_pickle=False)
+    return arrays
 
 
 def _write_producer_record(base_dir: str, pid: int) -> None:
@@ -696,6 +749,7 @@ def prepare_round_data_dir(
     expected_array_dtype: str = "float32",
     *,
     expected_normalization: str,
+    expected_v2: bool = False,
 ) -> None:
     """
     Startup cleanup of a tag's round-data directory, mirroring checkpoint-archiving semantics
@@ -708,7 +762,7 @@ def prepare_round_data_dir(
       raises RuntimeError and deletes nothing,
     - round dirs with index >= start_round are deleted (regenerated by this run),
     - round dirs with index < start_round are kept only if their .done manifest validates
-      (reusable instead of regenerated). Dirs with missing or corrupt manifests or a
+      for inspection. Dirs with missing or corrupt manifests or a
       mismatched normalisation contract are deleted,
     - any non-round entry (e.g. a stale RF dataset dir) is deleted.
     """
@@ -733,6 +787,7 @@ def prepare_round_data_dir(
                 RoundDataPaths(entry_path, round_idx),
                 expected_array_dtype=expected_array_dtype,
                 expected_normalization=expected_normalization,
+                expected_v2={} if expected_v2 else None,
             )
             is None
         ):
@@ -746,13 +801,23 @@ def prepare_round_data_dir(
 # RoundDataProducer — background generation process
 # ---------------------------------------------------------------------------
 
-# Producer-process-local handle to its worker pool, so the SIGTERM handler can
-# terminate the pool's children before the producer itself dies.
-_PRODUCER_POOL = None
-
 
 def _default_generate(paths, round_idx, snr_base, snr_range, pool, params, stats_cb, progress_cb):
     """Real generation entry point for the producer process (test hooks can replace it)."""
+    if (v2 := params.get("v2")) is not None:
+        from aetherscan.data_generation_v2 import generate_round_v2  # noqa: PLC0415
+
+        return generate_round_v2(
+            v2,
+            paths,
+            params["n_samples"],
+            snr_base,
+            snr_range,
+            round_idx,
+            pool=pool,
+            stats_cb=stats_cb,
+            progress_cb=progress_cb,
+        )
     # Deferred import: data_generation pulls in setigen/scipy, which the parent may not need
     # at round_data import time (cli.py must stay stdlib-importable via config/cli only).
     from aetherscan.data_generation import generate_round_to_memmap  # noqa: PLC0415
@@ -789,7 +854,7 @@ def _producer_main(
     poll_interval: float = _PARENT_POLL_INTERVAL_S,
 ) -> None:
     """
-    Producer process entry point (spawn-started — see _MP_CONTEXT). Owns a private worker pool
+    Producer process entry point (spawn-started — see _MP_CONTEXT). Owns a managed worker pool
     (workers attach to the background-plate shared memory created by the main process) and
     generates rounds on request, isolated from the main process's GIL (TF's prefetch threads no
     longer slow generation down, and generation no longer steals cycles from training).
@@ -828,73 +893,74 @@ def _producer_main(
     reparents this process, and the watch terminates the pool and exits instead of leaving
     an orphan generating at full CPU and pinning the background SHM forever.
     """
-    global _PRODUCER_POOL
-
     if parent_pid is None:
         parent_pid = os.getppid()
 
-    is_main_thread = threading.current_thread() is threading.main_thread()
-    if is_main_thread:
-        signal.signal(signal.SIGUSR2, signal.SIG_IGN)
-        # The log queue is a multiprocessing.Queue — safe to use from this process.
-        init_worker_logging(log_queue)
+    from aetherscan.manager.manager import (  # noqa: PLC0415
+        pipeline_shutdown,
+        raise_if_shutdown_requested,
+    )
 
-        # Ignore SIGINT: the main process's ResourceManager coordinates Ctrl-C cleanup.
-        signal.signal(signal.SIGINT, signal.SIG_IGN)
+    with contextlib.ExitStack() as resources:
+        pool = None
+        if generate_fn is None:
+            from aetherscan.config import get_config, init_config  # noqa: PLC0415
+            from aetherscan.manager import init_manager  # noqa: PLC0415
 
-        # SIGTERM handler mirrors data_generation._init_worker's:
-        # WARN: DO NOT LOG ANYTHING IN THIS HANDLER — the log QueueHandler's feeder thread
-        # needs the GIL, which may be held elsewhere, and a blocked handler deadlocks
-        # termination (see data_generation.py's canonical worker handler).
-        def _cleanup_on_sigterm(signum, frame):
-            with contextlib.suppress(Exception):
-                if _PRODUCER_POOL is not None:
-                    # Forward termination to the pool's children so they don't outlive us
-                    # (SIGKILL on this process would otherwise orphan them).
-                    _PRODUCER_POOL.terminate()
-            signal.signal(signal.SIGTERM, signal.SIG_DFL)
-            os.kill(os.getpid(), signal.SIGTERM)
-
-        signal.signal(signal.SIGTERM, _cleanup_on_sigterm)
-
-        if sys.platform == "linux":
-            # Belt-and-braces (Linux only): ask the kernel to SIGTERM this process the moment
-            # its parent dies — covers mid-generation parent death, when the request-loop
-            # ppid watch below isn't polling. PR_SET_PDEATHSIG is set here in the child's
-            # main entry (it fires on exit of the *thread* that set it, and is cleared
-            # across this process's own fork() — the pool workers don't inherit it, but the
-            # SIGTERM handler above terminates the pool for them).
-            with contextlib.suppress(Exception):
+            init_worker_logging(log_queue)
+            if get_config() is None:
+                init_config()
+            resources.enter_context(pipeline_shutdown())
+            init_manager()
+            manager = get_manager()
+            # Ctrl-C is handled by the trainer. SIGTERM unwinds through the manager.
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGUSR2})
+            if sys.platform == "linux":
                 import ctypes  # noqa: PLC0415
 
-                _pr_set_pdeathsig = 1  # linux/prctl.h
+                # Wake the producer on parent death even while a round is in progress.
+                pr_set_pdeathsig = 1
                 ctypes.CDLL("libc.so.6", use_errno=True).prctl(
-                    _pr_set_pdeathsig, signal.SIGTERM, 0, 0, 0
+                    pr_set_pdeathsig, signal.SIGTERM, 0, 0, 0
+                )
+            if os.getppid() != parent_pid:
+                return
+
+            generate_fn = _default_generate
+            if (v2 := params.get("v2")) is not None:
+                from aetherscan.data_generation_v2 import (  # noqa: PLC0415
+                    init_v2_worker,
+                    spooled_background_pool,
                 )
 
-    pool = None
-    if generate_fn is None:
-        generate_fn = _default_generate
-        # Deferred import (setigen/scipy) — only the real producer needs it.
-        from aetherscan.data_generation import _init_worker  # noqa: PLC0415
+                if v2.workers > 1:
+                    spool = resources.enter_context(spooled_background_pool(v2.background))
+                    pool = manager.create_pool(
+                        v2.workers,
+                        name="round-producer-v2",
+                        initializer=init_v2_worker,
+                        initargs=(spool, log_queue),
+                    )
+            else:
+                from aetherscan.data_generation import _init_worker  # noqa: PLC0415
 
-        # Plain fork-context Pool: this spawned process is single-threaded, so forking its
-        # workers is safe — and they attach to the parent-created background SHM by name.
-        pool = multiprocessing.Pool(
-            processes=max(1, params["n_processes"]),
-            initializer=_init_worker,
-            initargs=(
-                params["shm_name"],
-                tuple(params["background_shape"]),
-                np.dtype(params["background_dtype"]),
-                log_queue,
-            ),
-        )
-        _PRODUCER_POOL = pool
+                pool = manager.create_pool(
+                    max(1, params["n_processes"]),
+                    name="round-producer-legacy",
+                    initializer=_init_worker,
+                    initargs=(
+                        params["shm_name"],
+                        tuple(params["background_shape"]),
+                        np.dtype(params["background_dtype"]),
+                        log_queue,
+                    ),
+                )
+            if pool is not None:
+                resources.callback(manager.close_pool, pool)
 
-    logger.info(f"RoundDataProducer started (PID {os.getpid()})")
+        logger.info(f"RoundDataProducer started (PID {os.getpid()})")
 
-    try:
         while True:
             try:
                 message = request_queue.get(timeout=poll_interval)
@@ -943,6 +1009,11 @@ def _producer_main(
                 expected_n_samples=n_samples,
                 expected_array_dtype=params.get("array_dtype", "float32"),
                 expected_normalization=params["normalization"],
+                expected_v2=(
+                    params["v2"].request(paths, snr_base, snr_range, round_idx)
+                    if params.get("v2") is not None
+                    else None
+                ),
             )
             if existing is not None:
                 logger.info(f"RoundDataProducer: reusing validated round {round_idx} data")
@@ -972,14 +1043,9 @@ def _producer_main(
                 # before await_round() unblocks on the done message
                 result_queue.put(("timing", round_idx, generation_start, time.time()))
                 result_queue.put(("done", round_idx, manifest))
-            except Exception:
+            except Exception as error:
+                raise_if_shutdown_requested(error)
                 result_queue.put(("error", round_idx, traceback.format_exc()))
-    finally:
-        _PRODUCER_POOL = None
-        if pool is not None:
-            with contextlib.suppress(Exception):
-                pool.terminate()
-                pool.join()
 
 
 class RoundDataProducer:
@@ -998,7 +1064,7 @@ class RoundDataProducer:
         *,
         base_dir: str,
         n_samples: int,
-        shm_name: str,
+        shm_name: str | None,
         background_shape: tuple,
         background_dtype: str,
         n_processes: int,
@@ -1014,6 +1080,7 @@ class RoundDataProducer:
         seed: int | None = None,
         array_dtype: str = "float32",
         normalization: str,
+        v2=None,
     ):
         self._params = {
             "base_dir": base_dir,
@@ -1036,6 +1103,7 @@ class RoundDataProducer:
             # On-disk dtype for the cadence arrays (config.training.round_array_dtype)
             "array_dtype": str(array_dtype),
             "normalization": normalization,
+            "v2": v2,
         }
         self._db = db
         self._tag = tag
@@ -1043,6 +1111,8 @@ class RoundDataProducer:
         # (mixing contexts raises "A SemLock created in a fork context is being shared with a
         # process in a spawn context" — which also rules out handing the child the Logger
         # singleton's fork-context queue directly; see the relay in start())
+        from aetherscan.manager.manager import block_shutdown_retry_for_children  # noqa: PLC0415
+
         with block_shutdown_retry_for_children():
             self._request_queue: multiprocessing.Queue = _MP_CONTEXT.Queue()
             self._result_queue: multiprocessing.Queue = _MP_CONTEXT.Queue()
@@ -1095,6 +1165,8 @@ class RoundDataProducer:
         # blanked value — intentionally acceptable ONLY because the parent's TF read the var
         # once at its own GPU init (long before this point) and nothing else in the pipeline
         # spawns GPU-visible subprocesses concurrently with training startup.
+        from aetherscan.manager.manager import block_shutdown_retry_for_children  # noqa: PLC0415
+
         original_cuda_visible = os.environ.get("CUDA_VISIBLE_DEVICES")
         os.environ["CUDA_VISIBLE_DEVICES"] = ""
         try:

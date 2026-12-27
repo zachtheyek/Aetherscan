@@ -446,6 +446,9 @@ keys on.
 
 ## Signal model v2
 
+[Training generator v2](TRAINING_PIPELINE.md#generator-v2) uses this model on native
+backgrounds before averaging and applying the selected shared normalisation.
+
 [`signal_model.py`](../src/aetherscan/signal_model.py) defines the physical model and renderer.
 A native stamp has six observations, 16 integration rows per observation, and 4096
 frequency channels. `StampGeometry` carries these counts, signed channel step `df_hz`
