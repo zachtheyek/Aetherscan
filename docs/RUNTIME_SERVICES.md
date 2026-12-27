@@ -133,6 +133,7 @@ resources — they go through the manager so cleanup is centralized and ordered.
 | --- | --- | --- |
 | `ManagedPool` | `create_pool(n_processes, name, initializer, initargs)` | `terminate()` → `join()` with `manager.pool_terminate_timeout`; workers still alive after the timeout are **SIGKILL-escalated** individually (`_force_kill_workers`). Termination sends SIGTERM first. |
 | `ManagedProcess` | `register_process(process, name)` (e.g. the RoundDataProducer) | `terminate()` → `join(timeout)` → `kill()` escalation (`close_process`). `_reap_process_subtree()` (best-effort recursive-children kill) now runs in **all three** `close()` paths — survived-SIGTERM, exception fallback, and dead-on-entry — not just the SIGKILL escalation. The dead-on-entry path is best-effort (children have already been reparented); on the producer side this is covered by the ppid watch. |
+| plot pool (`_ManagedPlotPool`) | `plot_worker_pool(max_workers, name=..., initializer, initargs)`, a context manager around a forkserver `ProcessPoolExecutor` (candidate figures, latent GIF frames, UMAP sweep, SHAP) | Leaving the block normally waits for the work. Leaving it by an exception, or manager cleanup while it is open, cancels queued work, `terminate()`s the workers, waits `manager.pool_terminate_timeout` in total and `kill()`s the survivors. Registered only while open. |
 | `ManagedSharedMemory` | `create_shared_memory(size, name)` | `close()` + `unlink()` in the creator, then a verification probe (`_check_unlinked`) that re-attaches by name to confirm the segment is really gone — leaked `/dev/shm` blocks survive process death and eat node RAM. |
 
 The **creator-unlinks rule** ([`CLAUDE.md`](../CLAUDE.md)): workers attaching to a shared
@@ -175,7 +176,8 @@ and SIGUSR2 in both commands (#463):
   was registered. The multiprocessing resource tracker is spared.
 - **Deadlines**. `manager.signal_ack_timeout` defaults to 30 seconds from handler entry.
   `manager.signal_cleanup_timeout` starts at acknowledgement. Its default (`None`) uses
-  `2 × manager.pool_terminate_timeout × (tracked pools + tracked processes)`, plus
+  `2 × manager.pool_terminate_timeout × (tracked pools + open plot pools + tracked
+  processes)`, plus
   `db.stop_drain_timeout`, `db.stop_writer_timeout`, `monitor.stop_monitor_timeout`,
   `monitor.final_plot_timeout`, and a 30-second margin for dashboard, logging, and service
   timeout rounding. With default service settings the cleanup budget is 710 seconds plus
@@ -229,10 +231,14 @@ and SIGUSR2 in both commands (#463):
 - **Group signals and plotting**. A process-group SIGTERM, such as a scheduler cancellation,
   can kill idle pool workers holding the input queue lock. Pool termination and join can
   then each wait for the full configured timeout (20 seconds total observed with the
-  10-second default), followed by a clean exit. When a plot pool unwinds on a stop request,
-  it cancels pending work, terminates its workers, and kills any that survive the configured
-  termination timeout. Manager cleanup also stops registered plot pools, including SHAP when
-  its compute thread still owns the pool (#494).
+  10-second default), followed by a clean exit. When the block that owns a plot pool is left by an exception (a stop request
+  or any other), the pool cancels pending work, terminates its workers, and kills any that
+  survive `manager.pool_terminate_timeout`. Manager cleanup also stops registered plot pools,
+  including SHAP when its compute thread still owns the pool, and finishes a stop that a
+  signal cut short (#494). A pool owned by the main thread is stopped while the stack
+  unwinds, that is before the acknowledgement: keep `manager.pool_terminate_timeout` well
+  below `manager.signal_ack_timeout` (10 s against 30 s by default), or a worker that
+  survives SIGTERM pushes the run onto the forced exit.
 
 The table lists protections after the initial 100 ms. The handoff test cases are in
 `tests/unit/test_signal_shutdown.py`.
