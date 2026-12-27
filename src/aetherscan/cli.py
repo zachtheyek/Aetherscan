@@ -2474,8 +2474,14 @@ def collect_validation_errors(
         # -------------------------------------------------------------------- Data
         data_path = _resolve(args, "data_path", config.data_path)
         inf_files = _resolve(args, "inference_files", config.data.inference_files)
-        # NOTE: Keep this input precedence in sync with inference_command in main.py.
+        # NOTE: Keep this input precedence in sync with inference_command and
+        # _post_perband_report in main.py.
         if inf_files is not None:
+            if getattr(args, "test_files", None) is not None:
+                logger.warning("--test-files is ignored: --inference-files takes precedence")
+            # The command line requires at least one file and a saved config does not carry
+            # this field, so only code that sets the list itself can make it empty. Same
+            # verdict as the run-level error for an empty catalog, at start-up.
             if not inf_files:
                 errors.append(
                     ValidationError(

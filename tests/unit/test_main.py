@@ -78,10 +78,9 @@ def test_main_config_path_only_cli_width_overrides(
         "--rf-path",
         str(forest),
     ]
-    test_file, catalog = tmp_path / "placeholder.npy", tmp_path / "catalog.csv"
-    test_file.touch()
+    catalog = tmp_path / "catalog.csv"
     catalog.touch()
-    argv.extend(["--test-files", str(test_file), "--inference-files", str(catalog)])
+    argv.extend(["--inference-files", str(catalog)])
     if cli_width is not None:
         argv.extend(["--coarse-channel-width", str(cli_width)])
     monkeypatch.setattr(sys, "argv", argv)

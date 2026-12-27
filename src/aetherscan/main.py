@@ -364,7 +364,8 @@ def _post_perband_report(tag: str) -> None:
 
         # The per-band join needs the run's inference catalog CSV(s). The legacy --test-files
         # path has no catalog (it loads a pre-built .npy), so there is nothing to group by band.
-        if not config.data.inference_files:
+        # NOTE: Keep this input precedence in sync with collect_validation_errors in cli.py.
+        if config.data.inference_files is None:
             logger.info(
                 "Per-band inference plot skipped: no inference catalog CSV (--test-files run)"
             )
@@ -1508,7 +1509,8 @@ def inference_command():
             raise_if_shutdown_requested()
             logger.info(f"Inference attempt: {attempt + 1}/{max_retries}")
 
-            # NOTE: Keep this input precedence in sync with collect_validation_errors in cli.py.
+            # NOTE: Keep this input precedence in sync with collect_validation_errors in cli.py
+            # and _post_perband_report above.
             if config.data.inference_files is not None:
                 # Streaming CSV path: per-cadence preprocess -> load -> encode -> RF ->
                 # write, with models loaded once and inference.prefetch_depth cadences in

@@ -539,13 +539,40 @@ class TestInferenceInputValidation:
             )
         ]
 
-    def test_catalog_flag_takes_precedence_over_test_files_flag(self, make_inference_csv):
+    def test_catalog_flag_takes_precedence_over_test_files_flag(self, make_inference_csv, caplog):
         csv_path = make_inference_csv()
         args = _parse(
             ["inference", "--test-files", "missing.npy", "--inference-files", csv_path.name]
         )
 
-        assert collect_validation_errors(args, None) == []
+        with caplog.at_level(logging.WARNING, logger="aetherscan.cli"):
+            assert collect_validation_errors(args, None) == []
+        # The operator is told that one of the two inputs they named is not used.
+        assert [record.getMessage() for record in caplog.records] == [
+            "--test-files is ignored: --inference-files takes precedence"
+        ]
+
+    def test_catalog_alone_logs_no_notice_about_test_files(self, make_inference_csv, caplog):
+        args = _parse(["inference", "--inference-files", make_inference_csv().name])
+
+        with caplog.at_level(logging.WARNING, logger="aetherscan.cli"):
+            assert collect_validation_errors(args, None) == []
+        assert caplog.records == []
+
+    def test_both_inputs_missing_reports_only_the_catalog(self, tmp_path):
+        args = _parse(
+            ["inference", "--inference-files", "missing.csv", "--test-files", "missing.npy"]
+        )
+        missing_path = tmp_path / "data" / "inference" / "missing.csv"
+
+        assert collect_validation_errors(args, None) == [
+            cli.ValidationError(
+                field="data.inference_files",
+                current="missing.csv",
+                message=f"--inference-files: file does not exist on disk: {missing_path}",
+                fix_kind="file_exists",
+            )
+        ]
 
     def test_empty_catalog_list_reports_catalog_error(self):
         get_config().data.inference_files = []
