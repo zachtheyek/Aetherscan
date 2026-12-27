@@ -141,15 +141,20 @@ def assign_partitions(
         strata[home].append(group)
     repairs = []
     for stratum, groups in sorted(strata.items()):
-        if len(groups) < 3:
+        if len(groups) < len(names):
             continue
-        present = {assignments[group] for group in groups}
-        available = iter(sorted((g for g in groups if assignments[g] == donor), key=hashes.get))
-        for name in (name for name in names if name != donor and name not in present):
-            group = next(available, None)
-            if group is not None:
-                assignments[group] = name
-                repairs.append({"group": group, "stratum": stratum, "partition": name})
+        counts = Counter(assignments[group] for group in groups)
+        for name in names:
+            if counts[name]:
+                continue
+            # With at least as many groups as partitions, an empty partition means another
+            # holds two or more, so the source never gives up its last group.
+            source = max(names, key=lambda partition: (counts[partition], partition == donor))
+            group = min((g for g in groups if assignments[g] == source), key=hashes.get)
+            assignments[group] = name
+            counts[source] -= 1
+            counts[name] += 1
+            repairs.append({"group": group, "stratum": stratum, "partition": name})
 
     overall = {name: Counter() for name in fractions}
     per_stratum = defaultdict(lambda: {name: Counter() for name in fractions})
@@ -193,7 +198,8 @@ def _h5_reader(fd: int) -> None:
     import h5py  # noqa: PLC0415
     import hdf5plugin  # noqa: F401, PLC0415  # Register the bitshuffle codec.
 
-    with Connection(fd) as conn:
+    # An abandoned read may finish after the compiler has closed its end of the pipe.
+    with Connection(fd) as conn, suppress(OSError):
         conn.send(None)
         while True:
             try:
@@ -202,31 +208,26 @@ def _h5_reader(fd: int) -> None:
                 return
             try:
                 with h5py.File(path, "r") as hf:
-                    if "data" not in hf or not isinstance(hf["data"], h5py.Dataset):
-                        conn.send(("invalid_observation", f"{path} has no 'data' dataset"))
-                        continue
-                    data = hf["data"]
-                    if data.ndim != 3 or data.shape[1] == 0:
-                        conn.send(
-                            (
-                                "invalid_observation",
-                                f"{path}: data has shape {data.shape}; expected "
-                                "(time, polarization, frequency) with at least one polarization",
-                            )
+                    data = hf.get("data")
+                    if not isinstance(data, h5py.Dataset):
+                        reply = ("invalid_observation", f"{path} has no 'data' dataset")
+                    elif data.ndim != 3 or data.shape[1] == 0:
+                        reply = (
+                            "invalid_observation",
+                            f"{path}: data has shape {data.shape}; expected "
+                            "(time, polarization, frequency) with at least one polarization",
                         )
-                        continue
-                    if selection is None:
-                        result = (path, dict(data.attrs), data.shape)
+                    elif selection is None:
+                        reply = (None, (path, dict(data.attrs), data.shape))
                     else:
                         time_bins, lo, hi = selection
-                        result = data[:time_bins, 0, lo:hi]
+                        reply = (None, data[:time_bins, 0, lo:hi])
             except OSError as exc:
-                conn.send(("read_error", str(exc)))
+                reply = ("read_error", str(exc))
             except (ValueError, IndexError, TypeError) as exc:
-                conn.send(("invalid_observation", f"{path}: {exc}"))
-            else:
-                conn.send((None, result))
-                del result
+                reply = ("invalid_observation", f"{path}: {exc}")
+            conn.send(reply)
+            del reply
 
 
 class _ReadError(Exception):
@@ -1194,6 +1195,12 @@ def load_background_shards(out_dir: str | Path) -> tuple[list[np.memmap], pd.Dat
 
     out_dir = Path(out_dir)
     manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    version = manifest.get("tool_version")
+    if version != TOOL_VERSION:
+        raise ValueError(
+            f"Background directory {out_dir} has tool version {version!r}. "
+            f"This loader requires tool version {TOOL_VERSION}."
+        )
     if manifest.get("complete") is not True:
         count = len(manifest.get("shards", []))
         raise ValueError(

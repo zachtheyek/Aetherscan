@@ -10,11 +10,14 @@ import os
 import random
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 from collections import Counter
 from contextlib import contextmanager
+from multiprocessing.connection import Connection
 from pathlib import Path
+from select import select
 from threading import Event
 from unittest.mock import Mock
 
@@ -462,9 +465,8 @@ def partition_rows(groups, stratum="L"):
     ]
 
 
-def _default_partition_results():
+def _default_partition_sample():
     rng = random.Random(502)
-    results = []
     for case in range(300):
         rows = []
         for group_index in range(rng.randrange(3, 19)):
@@ -477,6 +479,12 @@ def _default_partition_results():
                         "source_id": f"{group}-{cadence}",
                     }
                 )
+        yield case, rows
+
+
+def _default_partition_results():
+    results = []
+    for case, rows in _default_partition_sample():
         assignments, summary = backgrounds.assign_partitions(rows, salt=case)
         results.append((assignments, summary["repairs"]))
     encoded = json.dumps(results, sort_keys=True, separators=(",", ":")).encode()
@@ -484,10 +492,10 @@ def _default_partition_results():
 
 
 def test_default_partition_assignments_and_repairs_match_baseline():
-    # Pinned from 90fa258 before choosing the donor from the fractions.
+    # Pin assignments and repairs across the same 300 sets as the 7fa6220 baseline.
     assert _default_partition_results() == (
-        "e7e7259e2a97c734453c9085c337c869fd37bce095d3a906fa5549981d8bbb74",
-        496,
+        "325649d20eeab466f0768663185f322f74c7f4423d377b7aabc7f4279b56bffe",
+        498,
     )
 
 
@@ -500,6 +508,51 @@ def test_partition_repair_uses_largest_custom_partition():
     assignments, summary = backgrounds.assign_partitions(rows, fractions)
     assert set(assignments.values()) == set(fractions)
     assert [repair["partition"] for repair in summary["repairs"]] == ["dev", "holdout"]
+
+
+def test_partition_repair_preserves_the_only_train_group():
+    train, *test = ["session-0", "session-1", "session-6"]
+    rows = partition_rows([train, *test])
+    initial = {}
+    for row in rows:
+        assignment, _ = backgrounds.assign_partitions([row])
+        initial.update(assignment)
+    assert list(initial.values()) == ["train", "test", "test"]
+
+    moved = min(test, key=lambda group: backgrounds._digest(0, group))
+    assigned, summary = backgrounds.assign_partitions(rows)
+    assert assigned == {**initial, moved: "validation"}
+    assert summary["repairs"] == [{"group": moved, "stratum": "L", "partition": "validation"}]
+
+
+@pytest.mark.parametrize(
+    "fractions",
+    [
+        backgrounds.DEFAULT_FRACTIONS,
+        {"fit": 0.55, "dev": 0.20, "holdout": 0.15, "audit": 0.10, "unused": 0.0},
+        {"fit": 0.70, "holdout": 0.30},
+    ],
+)
+def test_partition_repair_fills_eligible_random_strata(fractions):
+    rng = random.Random(501)
+    active = {name for name, fraction in fractions.items() if fraction > 0}
+    eligible = 0
+    for salt in range(60):
+        sizes = {band: rng.randrange(1, 9) for band in ("L", "S", "C", "X")}
+        rows = [
+            row
+            for band, size in sizes.items()
+            for row in partition_rows([f"{band}-{i}" for i in range(size)], band)
+        ]
+        _, summary = backgrounds.assign_partitions(rows, fractions, salt=salt)
+        for band, size in sizes.items():
+            if size >= len(active):
+                eligible += 1
+                actual = {
+                    name for name, counts in summary["strata"][band].items() if counts["groups"]
+                }
+                assert actual == active
+    assert eligible > 100
 
 
 def test_assign_partitions():
@@ -1195,6 +1248,56 @@ def test_retries_and_outage_resume(catalog, tmp_path, monkeypatch):
     assert len(resumed["shards"]) == 2
 
 
+@pytest.mark.parametrize("outcome", ["result", "OSError", "ValueError"])
+def test_abandoned_reader_exits_quietly(tmp_path, outcome):
+    path = tmp_path / "observation.h5"
+    with h5py.File(path, "w") as hf:
+        hf.create_dataset("data", shape=(1, 1, 4), dtype="f4")
+    program = """
+import sys
+import h5py
+from aetherscan import backgrounds
+
+open_file = h5py.File
+def wait_for_peer_to_close(*args, **kwargs):
+    print("read in flight", flush=True)
+    sys.stdin.buffer.read(1)
+    if sys.argv[2] == "OSError":
+        raise OSError("simulated read error")
+    if sys.argv[2] == "ValueError":
+        raise ValueError("simulated invalid observation")
+    return open_file(*args, **kwargs)
+
+h5py.File = wait_for_peer_to_close
+backgrounds._h5_reader(int(sys.argv[1]))
+"""
+    parent, peer = socket.socketpair()
+    with parent, peer, Connection(parent.detach()) as conn:
+        fd = peer.fileno()
+        with subprocess.Popen(
+            [sys.executable, "-c", program, str(fd), outcome],
+            pass_fds=(fd,),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env={**os.environ, "PYTHONPATH": str(CLI.parents[1] / "src")},
+        ) as child:
+            peer.close()
+            try:
+                assert conn.poll(15) and conn.recv() is None
+                conn.send((str(path), None))
+                assert select([child.stdout], [], [], 10)[0]
+                assert child.stdout.readline() == b"read in flight\n"
+                conn.close()
+                _, stderr = child.communicate(input=b"\n", timeout=10)
+                assert child.returncode == 0, stderr.decode()
+                assert stderr == b""
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.communicate(timeout=10)
+
+
 def test_reader_crash_before_ready_retried_then_skipped(catalog, tmp_path, monkeypatch):
     source = write_catalog(tmp_path / "crash.csv", [("A", "G", catalog[1]["Alpha"])])
     out = tmp_path / "crash"
@@ -1214,6 +1317,20 @@ def test_reader_crash_before_ready_retried_then_skipped(catalog, tmp_path, monke
     assert skip["reason"] == "reader_crashed"
     assert skip["path"] == str(catalog[1]["Alpha"][0])
     assert "closed" in skip["detail"]
+
+
+@pytest.mark.parametrize("delta", [-1, 1])
+def test_load_background_shards_refuses_other_tool_versions(tmp_path, delta):
+    expected = backgrounds.TOOL_VERSION
+    recorded = expected + delta
+    manifest = {"complete": True, "tool_version": recorded, "shards": []}
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest))
+    with pytest.raises(ValueError) as exc:
+        backgrounds.load_background_shards(tmp_path)
+    message = str(exc.value)
+    assert str(tmp_path) in message
+    assert f"has tool version {recorded}" in message
+    assert f"requires tool version {expected}" in message
 
 
 def test_resume_rebuilds_corrupt_artifacts_only(catalog, tmp_path, monkeypatch):

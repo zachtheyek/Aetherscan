@@ -167,18 +167,21 @@ partitions, summary = assign_partitions(metadata, salt=466)
 metadata["partition"] = metadata["partition_group"].map(partitions)
 ```
 
-The loader requires a completed output directory and refuses an incomplete manifest.
+The loader requires a completed output directory whose tool version matches the loader's.
 Resume an interrupted compile with the same arguments before loading. The loader opens
 read-only memmaps and concatenates their CSV rows in manifest order.
 The default probabilities are 70% train, 15% validation, and 15% test. The initial
 assignment hashes each group with the salt independently. A group belongs to the stratum
-where it has the most distinct cadences, with alphabetical ties. In a stratum with at
-least three groups, each empty partition with a positive fraction receives the available
-group with the smallest hash from the largest partition (train by default). Ties for the
-largest fraction go to the partition name that sorts first. If the largest partition
-comes out empty in a stratum, that stratum receives no repair and the fraction warning
-reports it. Moving a group also moves its cadences in other strata to the new partition.
-This repair is the only case where adding groups can change an existing assignment.
+where it has the most distinct cadences, with alphabetical ties. A stratum with at least
+as many home groups as partitions with a positive fraction fills every such partition.
+For each empty partition, the repair moves the group with the smallest hash from the
+partition that currently holds the most home groups. Ties favor the partition with the
+largest configured fraction (train by default), then the name that sorts first.
+Each move updates the counts, and a partition keeps its last group. Moving a group also
+moves its cadences in other strata to the new partition. This repair is the only case
+where adding groups can change an existing assignment. The rule is part of the consuming
+code, so consumers that need a fixed split across code versions must record the assignments
+they used.
 
 The summary reports group, cadence and plate counts and realised fractions both overall and
 per stratum, so the effect of a repair is visible across strata. It also lists any repairs.
