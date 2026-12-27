@@ -705,7 +705,9 @@ dimensions (latent capacity to spare); rows that change everything at once sugge
 entangled space. Display inversion is an honest approximation (stated on the figure):
 downsampling is undone by ×8 nearest-neighbor repetition, and the selected transform is inverted
 where usable per-observation parameters were recorded at generation time (the `*_lognorm.npy`
-sidecars). Runs once at end of training (`vae_plots` stage); `--latent-traversal-every-round`
+sidecars). Under `observation_robust_log` a saturated decode is clamped to its row's brightest
+unsaturated power, so a flat row can be a saturated decode and not a dead dimension (the
+figure says so). Runs once at end of training (`vae_plots` stage); `--latent-traversal-every-round`
 adds per-round copies. On a resumed run whose rounds all completed before the resume, the
 in-memory viz batch never existed, so the plot skips with a warning.
 

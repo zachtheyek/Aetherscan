@@ -158,7 +158,9 @@ def invert(
     if name == "observation_robust_log":
         decoded = np.clip(np.asarray(normalised, dtype=np.float64), 0, 1)
         z = 3 * np.sinh(decoded * float(_C_LO + _C_HI) - float(_C_LO))
-        # Below the epsilon floor the inverse is zero, so skip underflow in exp.
+        # Below the epsilon floor the inverse is zero, so skip underflow in exp. The `<=`
+        # below already routes the floor to zero, so no further clamp is needed. Float64
+        # is deliberate: with the bounded exponent it is what keeps the result finite.
         log_power = z * scale + center
         floor = np.log(_EPSILON)
         linear = _finite_exp(np.maximum(log_power, floor))

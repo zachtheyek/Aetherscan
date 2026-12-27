@@ -369,6 +369,9 @@ The loader still keeps the input and normalised stamps, and the transform return
 parameter pair per observation.
 The [latent traversal](TRAINING_PIPELINE.md) uses the recorded pairs
 for approximate display inversion. The robust transform loses information at the clip bounds.
+The inverse clips its input to [0, 1], works in float64 and bounds the exponent, so any
+decode gives a finite power; the traversal additionally clamps each row to its brightest
+unsaturated power.
 
 ## Signal injection (training side)
 

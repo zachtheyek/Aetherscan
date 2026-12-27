@@ -6036,6 +6036,12 @@ class TrainingPipeline:
                 caption = (
                     f"Approximate un-preprocessing: {normalization} inverted with class-mean "
                     f"ON-obs params; frequency ×{downsample_factor} nearest-neighbor upsampled."
+                    + (
+                        " Saturated decodes are clamped to each row's brightest unsaturated "
+                        "power, so a flat row may be a saturated decode rather than a dead dim."
+                        if normalization == "observation_robust_log"
+                        else ""
+                    )
                 )
             elif inverted:
                 caption = (
