@@ -644,6 +644,7 @@ def _prefetch_cadence(
     except (InvalidInferenceDataError, PermanentCadenceInferenceError) as e:
         return cadence_result, None, e.with_traceback(None)
     except Exception as e:
+        raise_if_shutdown_requested(e)
         logger.error(
             f"Cadence {cadence_result.key}: prefetch-side load failed ({e}); "
             f"the inference thread will retry the load"
@@ -707,6 +708,7 @@ def _prune_cadence_stamps(
             f"sidecarred)"
         )
     except Exception as e:
+        raise_if_shutdown_requested(e)
         logger.error(
             f"Stamp pruning failed for cadence {cadence_result.key} ({e}); stamps kept; "
             f"run continues"
@@ -984,6 +986,7 @@ def _run_streaming_csv_inference(
                     catalog_index=unit.index,
                 )
             except Exception as e:
+                raise_if_shutdown_requested(e)
                 logger.error(
                     f"Viz collection failed for skipped cadence {unit.group.key} ({e}); "
                     f"plots will be degraded; run continues"
@@ -1136,6 +1139,7 @@ def _run_streaming_csv_inference(
                     except DatabaseWriteError:
                         raise
                     except Exception as e:
+                        raise_if_shutdown_requested(e)
                         reason = _inference_failure_reason(e)
                         failure_details: dict[str, str | int] = {"failure_reason": reason}
                         if cadence_data is not None and cadence_data.n_rejected:
@@ -1188,6 +1192,7 @@ def _run_streaming_csv_inference(
                                 catalog_index=unit.index,
                             )
                         except Exception as e:
+                            raise_if_shutdown_requested(e)
                             logger.error(
                                 f"Viz collection failed for cadence {cadence_result.key} "
                                 f"({e}); plots will be degraded; run continues"

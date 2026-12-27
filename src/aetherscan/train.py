@@ -68,6 +68,7 @@ from aetherscan.latent_variants import (
     variant_feature_names,
 )
 from aetherscan.logger import get_logger
+from aetherscan.manager.manager import raise_if_shutdown_requested
 from aetherscan.models import (
     RandomForestModel,
     create_beta_vae_model,
@@ -2246,6 +2247,7 @@ class TrainingPipeline:
                     try:
                         plot_fn()
                     except Exception as e:
+                        raise_if_shutdown_requested(e)
                         logger.error(
                             f"Skipped/failed {plot_name} for round {round_idx + 1} "
                             f"(non-critical, round continues): {e}"
@@ -2261,6 +2263,7 @@ class TrainingPipeline:
                             tag=f"round_{round_idx + 1:02d}", dir="checkpoints"
                         )
                     except Exception as e:
+                        raise_if_shutdown_requested(e)
                         logger.error(
                             f"Failed to execute plot_latent_traversal for round {round_idx + 1}: {e}"
                         )
@@ -2908,6 +2911,7 @@ class TrainingPipeline:
                         self._round_producer.await_round(self._rf_producer_request)
                         logger.info(f"RF dataset ready (waited {time.time() - wait_start:.1f}s)")
                     except RuntimeError as e:
+                        raise_if_shutdown_requested(e)
                         logger.warning(
                             f"Producer RF pre-generation failed — falling back to "
                             f"in-process generation: {e}"
@@ -7544,6 +7548,7 @@ class TrainingPipeline:
                     lead_width = self.config.data.num_observations * self.config.beta_vae.latent_dim
                     embedding = umap_model.transform(pts_features[:, :lead_width])
                 except Exception as e:
+                    raise_if_shutdown_requested(e)
                     logger.warning(f"Failed to load/transform UMAP at {umap_path}: {e}")
                     continue
 
@@ -7562,6 +7567,7 @@ class TrainingPipeline:
                 try:
                     grid_48d = umap_model.inverse_transform(grid_2d)
                 except Exception as e:
+                    raise_if_shutdown_requested(e)
                     logger.warning(
                         f"UMAP inverse_transform failed for (nn={nn}, md={md}): {e} — "
                         f"skipping decision boundary for this combo"
@@ -7976,6 +7982,7 @@ class TrainingPipeline:
             try:
                 func()
             except Exception as e:
+                raise_if_shutdown_requested(e)
                 logger.error(f"Failed to execute {name}: {e}")
                 failures.append(name)
 
@@ -8040,6 +8047,7 @@ class TrainingPipeline:
             # memoized dict read-only instead of racing the loader.
             artifacts = self._load_rf_eval_artifacts()
         except Exception as e:
+            raise_if_shutdown_requested(e)
             # No artifacts, no overlap: run the sequential group in the pre-overlap order
             # (confusion, classification, the five SHAP plots, calibration, ensemble,
             # boundary) so every plot fails individually exactly as it always has.
@@ -8066,6 +8074,7 @@ class TrainingPipeline:
         finally:
             shap_thread.join()
         if shap_errors:
+            raise_if_shutdown_requested(shap_errors[0])
             # The shared computation failed, so every SHAP plot would have raised this same
             # error — record each one exactly as _attempt_plots would have.
             for _func, name in shap_plots:
@@ -8140,6 +8149,7 @@ def _execute_training_stages(pipeline) -> None:
             with stage_timer("train.vae_plots"):
                 pipeline.plot_vae_diagnostics()
         except Exception as e:
+            raise_if_shutdown_requested(e)
             logger.error(f"Stage '{STAGE_VAE_PLOTS}' failed: {e}")
             pipeline._record_stage_failure(STAGE_VAE_PLOTS)
         else:
@@ -8161,6 +8171,7 @@ def _execute_training_stages(pipeline) -> None:
             with stage_timer("train.rf"):
                 pipeline.train_random_forest()
         except Exception as e:
+            raise_if_shutdown_requested(e)
             logger.error(f"Error in train_random_forest(): {e}")
             # Attempt to save models on RF training failure
             pipeline.rf_model = None  # Avoid saving incomplete RF model state
@@ -8176,6 +8187,7 @@ def _execute_training_stages(pipeline) -> None:
             with stage_timer("train.rf_plots"):
                 pipeline.plot_rf_diagnostics()
         except Exception as e:
+            raise_if_shutdown_requested(e)
             logger.error(f"Stage '{STAGE_RF_PLOTS}' failed: {e}")
             pipeline._record_stage_failure(STAGE_RF_PLOTS)
         else:
@@ -8215,6 +8227,7 @@ def _execute_training_stages(pipeline) -> None:
         try:
             pipeline.upload_to_hf()
         except Exception as e:
+            raise_if_shutdown_requested(e)
             logger.error(f"Stage '{STAGE_HF_UPLOAD}' failed: {e}")
             pipeline._record_stage_failure(STAGE_HF_UPLOAD)
         else:

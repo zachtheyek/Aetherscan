@@ -254,9 +254,10 @@ Python's `multiprocessing.Pool` has internal threads (feeder thread, result hand
 
 **Moderate.** A stuck pool can delay cleanup. Since #463, the main process exits with
 status 130 for SIGINT or 143 for SIGTERM even if cleanup stalls. The unwind and cleanup
-deadlines or a second signal can end the process before resource cleanup and queued writes
-finish. See [`RUNTIME_SERVICES.md`](docs/RUNTIME_SERVICES.md#signal-handling). For a run
-interrupted by a signal, check its persisted output as described in
+deadlines or a later SIGINT or SIGTERM can end the process before resource cleanup and queued
+writes finish. Signals within one second of the first request are treated as the same request.
+See [`RUNTIME_SERVICES.md`](docs/RUNTIME_SERVICES.md#signal-handling). For a run interrupted
+by a signal, check its persisted output as described in
 [entry 29](#29-sigint-and-sigterm-can-leave-runs-alive).
 
 The watchdog re-delivers shutdown with SIGUSR2. The main thread's handler checks its

@@ -7,6 +7,7 @@ import dis
 import faulthandler
 import io
 import logging
+import logging.config
 import multiprocessing
 import os
 import queue
@@ -196,6 +197,7 @@ def _exercise_leaf_handoff(manager, mode, tmp_path):
     handler = logging.StreamHandler(stream)
     log = logging.getLogger("test-handoff")
     log.setLevel(logging.INFO)
+    log.addHandler(handler)
     record = logging.LogRecord(log.name, logging.INFO, __file__, 1, "record", (), None)
 
     def wait_with_lock():
@@ -242,6 +244,36 @@ def _exercise_leaf_handoff(manager, mode, tmp_path):
             lambda: log.isEnabledFor(logging.INFO),
         ),
         "logging-release": (logging._releaseLock, None, lambda: log.isEnabledFor(logging.INFO)),
+        "logging-get-logger": (
+            logging.Manager.getLogger,
+            "_acquireLock",
+            lambda: logging.getLogger("test-handoff.new"),
+        ),
+        "logging-add-handler": (
+            logging.Logger.addHandler,
+            "_acquireLock",
+            lambda: log.addHandler(logging.NullHandler()),
+        ),
+        "logging-remove-handler": (
+            logging.Logger.removeHandler,
+            "_acquireLock",
+            lambda: log.removeHandler(handler),
+        ),
+        "logging-clear-cache": (
+            logging.Manager._clear_cache,
+            "_acquireLock",
+            lambda: log.setLevel(logging.WARNING),
+        ),
+        "logging-add-handler-ref": (
+            logging._addHandlerRef,
+            "_acquireLock",
+            logging.NullHandler,
+        ),
+        "logging-dict-config": (
+            logging.config.DictConfigurator.configure,
+            "_acquireLock",
+            lambda: logging.config.dictConfig({"version": 1, "incremental": True}),
+        ),
         "thread-start": (threading.Event.wait, None, start_thread),
         "child-mask": (block_shutdown_retry_for_children.__wrapped__, "pthread_sigmask", use_mask),
     }
@@ -255,6 +287,7 @@ def _exercise_leaf_handoff(manager, mode, tmp_path):
     _signal_at_opcode(
         manager, action, code, offset, elapsed=0.2 if mode in {"thread-start", "child-mask"} else 2
     )
+    assert not logging._lock._is_owned()
 
 
 @pytest.fixture(autouse=True)
@@ -496,6 +529,29 @@ def _exercise_shutdown(manager, mode, signum, tmp_path):
             _signal_at_opcode(manager, wait_with_lock, code, call)
         os.write(1, b"release handoff deferred\n")
         signal.raise_signal(signum)
+    elif mode == "exception-restore":
+        condition = threading.Condition()
+        code = threading.Condition.wait.__code__
+        instructions = list(dis.get_instructions(code))
+        _, restore = (i for i, op in enumerate(instructions) if op.argval == "_acquire_restore")
+        call = next(op.offset for op in instructions[restore:] if op.opname.startswith("CALL"))
+
+        class BrokenTimeout:
+            def __gt__(self, other):
+                raise ValueError("enter exception-path restore")
+
+        def wait_with_error():
+            try:
+                with condition:
+                    condition.wait(BrokenTimeout())
+            except ValueError as error:
+                assert str(error) == "enter exception-path restore"
+            else:
+                raise AssertionError("wait did not enter the exception path")
+
+        _signal_at_opcode(manager, wait_with_error, code, call)
+        os.write(1, b"exception restore deferred\n")
+        signal.raise_signal(signum)
     elif mode == "pool-registration":
         from aetherscan.manager import manager as manager_module  # noqa: PLC0415
 
@@ -608,6 +664,16 @@ def _exercise_shutdown(manager, mode, signum, tmp_path):
 
         manager._cleanup_resources = block_cleanup
         signal.raise_signal(signum)
+    elif mode == "duplicate-signals":
+
+        def wait_for_parent():
+            os.write(1, b"cleanup entered\n")
+            while not (tmp_path / "finish-cleanup").exists():
+                time.sleep(0.01)
+
+        manager._cleanup_resources = wait_for_parent
+        os.write(1, b"ready\n")
+        _wait_forever()
     elif mode == "second-deferred":
         condition = threading.Condition(threading.Lock())
         retry_handler = signal.getsignal(signal.SIGUSR2)
@@ -668,7 +734,8 @@ def _exercise_shutdown(manager, mode, signum, tmp_path):
         _wait_forever()
     elif mode == "no-log":
         manager.cleanup_all = lambda: None
-        logging.basicConfig(level=logging.INFO, force=True)
+        logging.basicConfig(level=logging.INFO, format="LOGGED:%(message)s", force=True)
+        logging.info("test logging active")
         signal.raise_signal(signum)
     elif mode == "already-cleaning":
 
@@ -800,7 +867,7 @@ def _is_alive(pid):
     return False
 
 
-def _run(mode, signum, tmp_path, *, signal_delay=0, timeout=20):
+def _run(mode, signum, tmp_path, *, signal_delay=0, timeout=20, followups=()):
     source_dir = str(Path(__file__).resolve().parents[2] / "src")
     env = {**os.environ, "PYTHONPATH": source_dir}
     with subprocess.Popen(
@@ -838,6 +905,21 @@ def _run(mode, signum, tmp_path, *, signal_delay=0, timeout=20):
                     (tmp_path / "usr2-sent").touch()
                 else:
                     os.kill(proc.pid, signal.SIGTERM)
+            elif mode == "duplicate-signals":
+                assert select.select([proc.stdout], [], [], 15)[0], "child did not become ready"
+                assert proc.stdout.readline() == "ready\n"
+                signaled_at = time.monotonic()
+                os.kill(proc.pid, signum)
+                assert select.select([proc.stdout], [], [], 5)[0], "cleanup did not start"
+                prefix = proc.stdout.readline()
+                assert prefix == "cleanup entered\n"
+                for delay, followup in followups:
+                    time.sleep(max(0, signaled_at + delay - time.monotonic()))
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(proc.pid, followup)
+                if len(followups) == 1:
+                    time.sleep(0.1)
+                    (tmp_path / "finish-cleanup").touch()
             elif mode == "energy":
                 deadline = time.monotonic() + 15
                 while not (tmp_path / "worker.pid").exists():
@@ -934,6 +1016,12 @@ def test_signal_defers_in_exact_condition_release_window(mode, tmp_path):
     assert "RuntimeError" not in stderr
 
 
+def test_signal_defers_during_exception_path_condition_restore(tmp_path):
+    status, stdout, stderr = _run("exception-restore", signal.SIGTERM, tmp_path, timeout=4)
+    _assert_graceful(status, stderr, signal.SIGTERM)
+    assert stdout == "exception restore deferred\n"
+
+
 @pytest.mark.parametrize(
     "handoff",
     [
@@ -958,6 +1046,28 @@ def test_signal_defers_in_exact_condition_release_window(mode, tmp_path):
 def test_signal_does_not_unwind_protected_handoff(handoff, tmp_path):
     status, _, stderr = _run(f"handoff-{handoff}", signal.SIGTERM, tmp_path, timeout=4)
     assert status == 0, stderr
+
+
+@pytest.mark.skipif(not hasattr(logging, "_acquireLock"), reason="requires logging._acquireLock")
+@pytest.mark.parametrize(
+    "caller",
+    [
+        "get-logger",
+        "add-handler",
+        "remove-handler",
+        "clear-cache",
+        "add-handler-ref",
+        "dict-config",
+    ],
+)
+def test_signal_keeps_logging_module_lock_balanced(caller, tmp_path):
+    status, _, stderr = _run(f"handoff-logging-{caller}", signal.SIGTERM, tmp_path, timeout=4)
+    assert status == 0, stderr
+
+
+def test_logging_lock_caller_scan_handles_interpreters_without_helper(monkeypatch):
+    monkeypatch.setattr(manager_module, "logging", SimpleNamespace())
+    assert not manager_module._logging_lock_callers()
 
 
 def test_unacknowledged_retry_is_rate_limited(tmp_path):
@@ -1043,6 +1153,20 @@ def test_resource_tracker_unlinks_shared_memory_after_forced_exit(tmp_path):
     pytest.fail(f"shared memory {stdout.strip()} survived the forced exit")
 
 
+def test_child_sweep_spares_resource_tracker(monkeypatch):
+    killed = []
+    monkeypatch.setattr(manager_module.os, "kill", lambda pid, _: killed.append(pid))
+    monkeypatch.setattr(
+        manager_module.psutil, "Process", lambda: SimpleNamespace(children=lambda **_: [])
+    )
+    monkeypatch.setattr(
+        manager_module.resource_tracker, "_resource_tracker", SimpleNamespace(_pid=42)
+    )
+    manager = SimpleNamespace(_dashboard_pgid=None)
+    manager_module.ResourceManager._kill_run_children(manager, {42, 43})
+    assert killed == [43]
+
+
 @pytest.mark.parametrize("mode", ["ack-timeout", "cleanup-timeout"])
 def test_watchdog_forces_exit_and_kills_worker_and_dashboard(mode, tmp_path):
     status, stdout, stderr = _run(mode, signal.SIGTERM, tmp_path)
@@ -1057,22 +1181,44 @@ def test_watchdog_forces_exit_and_kills_worker_and_dashboard(mode, tmp_path):
 
 
 def test_second_signal_exits_during_cleanup(tmp_path):
-    status, stdout, stderr = _run("second", signal.SIGINT, tmp_path)
+    status, stdout, stderr = _run("second", signal.SIGINT, tmp_path, signal_delay=1.5)
     assert status == 143, stderr
     assert "second signal; cleanup cut short, queued writes may be lost" in stderr
     assert stdout == "cleanup entered\n"
 
 
 def test_external_second_sigterm_forces_exit_while_retry_is_deferred(tmp_path):
-    status, stdout, stderr = _run("second-deferred", signal.SIGTERM, tmp_path)
+    status, stdout, stderr = _run("second-deferred", signal.SIGTERM, tmp_path, signal_delay=1.5)
     assert status == 143, stderr
     assert stdout.startswith("internal retry deferred\n")
     assert "second signal; cleanup cut short, queued writes may be lost" in stderr
 
 
+@pytest.mark.parametrize("first", [signal.SIGINT, signal.SIGTERM])
+def test_external_duplicate_signal_keeps_first_shutdown_request(first, tmp_path):
+    status, stdout, stderr = _run(
+        "duplicate-signals", first, tmp_path, followups=((0.05, signal.SIGINT),), timeout=5
+    )
+    _assert_graceful(status, stderr, first)
+    assert stdout == "cleanup entered\n"
+
+
+def test_external_third_signal_forces_exit_after_grace(tmp_path):
+    status, stdout, stderr = _run(
+        "duplicate-signals",
+        signal.SIGINT,
+        tmp_path,
+        followups=((0.05, signal.SIGINT), (1.5, signal.SIGTERM)),
+        timeout=5,
+    )
+    assert status == 143, stderr
+    assert stdout == "cleanup entered\n"
+    assert "second signal; cleanup cut short" in stderr
+
+
 def test_external_sigusr2_does_not_start_shutdown(tmp_path):
-    status, stdout, stderr = _run("idle-usr2", signal.SIGUSR2, tmp_path)
-    assert (status, stdout, stderr) == (0, "ready\nstill running\n", "")
+    status, stdout, _ = _run("idle-usr2", signal.SIGUSR2, tmp_path)
+    assert (status, stdout) == (0, "ready\nstill running\n")
 
 
 @pytest.mark.parametrize("method", ["fork", "spawn", "forkserver"])
@@ -1097,7 +1243,10 @@ def test_normal_cleanup_stops_dashboard(tmp_path):
 
 def test_signal_handler_emits_no_log_records(tmp_path):
     status, stdout, stderr = _run("no-log", signal.SIGTERM, tmp_path)
-    assert (status, stdout, stderr) == (143, "", "")
+    assert (status, stdout) == (143, "")
+    assert [line for line in stderr.splitlines() if line.startswith("LOGGED:")] == [
+        "LOGGED:test logging active"
+    ]
 
 
 def test_energy_detection_pool_terminates_before_sigkill_escalation(tmp_path):

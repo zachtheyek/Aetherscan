@@ -47,6 +47,7 @@ from aetherscan.preprocessing import (
     resolve_cadence_geometry,
 )
 from aetherscan.run_state import (
+    STAGE_HF_UPLOAD,
     STAGE_RF_PLOTS,
     STAGE_RF_TRAIN,
     STAGE_VAE_PLOTS,
@@ -55,6 +56,7 @@ from aetherscan.run_state import (
     load_run_state,
 )
 from aetherscan.seeding import legacy_file_content_key
+from aetherscan.train import _execute_training_stages
 
 
 @pytest.mark.parametrize(("cli_width", "resolved_width"), [(None, 1033216), (516608, 516608)])
@@ -683,6 +685,37 @@ def stubbed_streaming(tmp_path, initialized_runtime, monkeypatch):
 
 
 class TestShutdown:
+    @pytest.mark.parametrize(
+        ("stage", "method"),
+        [
+            (STAGE_VAE_PLOTS, "plot_vae_diagnostics"),
+            (STAGE_RF_PLOTS, "plot_rf_diagnostics"),
+            (STAGE_HF_UPLOAD, "upload_to_hf"),
+        ],
+    )
+    def test_replaced_shutdown_does_not_record_a_failed_training_stage(self, stage, method):
+        manager = init_manager()
+        error = RuntimeError("training unwind failed")
+        failures = []
+
+        def interrupted_stage():
+            manager._signal_exit_status = 143
+            raise error
+
+        pipeline = types.SimpleNamespace(
+            run_state=types.SimpleNamespace(is_stage_done=lambda name: name != stage),
+            config=types.SimpleNamespace(hf=types.SimpleNamespace(upload_after_training=True)),
+            try_load_rf_for_resume=lambda: True,
+            _record_stage_failure=failures.append,
+            _clear_latent_viz_data=lambda: None,
+            _clear_rf_caches=lambda: None,
+        )
+        setattr(pipeline, method, interrupted_stage)
+        with pytest.raises(main.ShutdownRequested) as caught:
+            _execute_training_stages(pipeline)
+        assert caught.value.__cause__ is error
+        assert failures == []
+
     @pytest.mark.parametrize("command", ["train", "inference"])
     def test_pending_shutdown_bypasses_retry_after_replaced_error(self, command, monkeypatch):
         manager = init_manager()
@@ -1047,6 +1080,29 @@ class TestStreamingResumeStateMachine:
             np.testing.assert_array_equal(sidecar["snippet_indices"], [3])
             np.testing.assert_array_equal(sidecar["stamps"], expected)
 
+    def test_replaced_shutdown_does_not_record_a_failed_cadence(
+        self, stubbed_streaming, monkeypatch
+    ):
+        db, make_preprocessor = stubbed_streaming
+        manager = init_manager()
+        error = RuntimeError("inference unwind failed")
+        attempts = []
+
+        def interrupted_inference(pipeline, unit, *args, **kwargs):
+            attempts.append(unit.group.key)
+            manager._signal_exit_status = 143
+            raise error
+
+        monkeypatch.setattr(main, "_infer_cadence", interrupted_inference)
+        preprocessor = make_preprocessor(keys=[("A", "1"), ("B", "2")])
+        with pytest.raises(main.ShutdownRequested) as caught:
+            _run_streaming_csv_inference(preprocessor, strategy=None)
+        assert caught.value.args == (143,)
+        assert caught.value.__cause__ is error
+        assert len(attempts) == 1
+        assert db.flush(timeout=10) is True
+        assert db.query_inference_cadences(tag="test_v1", status="failed") == []
+
     def test_prune_off_by_default_keeps_stamps(self, stubbed_streaming):
         """#399: the None default resolves OFF — a default-configured run retains every
         stamp .npy so the fingerprint-scoped cache serves re-scores out of the box."""
@@ -1262,6 +1318,29 @@ class TestStreamingResumeStateMachine:
         assert attempts == [preprocessor.units[0].npy_path]
         assert "Inference failed permanently: database failed while recording stamps" in caplog.text
         assert "no stamps produced" not in caplog.text
+        assert db.query_inference_cadences() == []
+
+    def test_prefetched_replaced_shutdown_does_not_record_a_refusal(
+        self, stubbed_streaming, monkeypatch
+    ):
+        db, make_preprocessor = stubbed_streaming
+        manager = init_manager()
+        preprocessor = make_preprocessor(keys=[("A", "1")])
+        preprocessor.process_pending_cadence = types.MethodType(
+            DataPreprocessor.process_pending_cadence, preprocessor
+        )
+        error = RuntimeError("preprocessing unwind failed")
+
+        def interrupted_cadence(group, npy_path, h5_file_stats=None):
+            manager._signal_exit_status = 143
+            raise error
+
+        monkeypatch.setattr("aetherscan.preprocessing._observation_file_stats", lambda paths: [])
+        monkeypatch.setattr(preprocessor, "_process_cadence", interrupted_cadence, raising=False)
+        with pytest.raises(main.ShutdownRequested) as caught:
+            _run_streaming_csv_inference(preprocessor, strategy=None)
+        assert caught.value.__cause__ is error
+        assert db.flush(timeout=10) is True
         assert db.query_inference_cadences() == []
 
     def test_prefetch_depth_2_completes_all_cadences(self, stubbed_streaming):

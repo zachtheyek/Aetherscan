@@ -42,6 +42,7 @@ from aetherscan.db.db import DatabaseWriteError
 from aetherscan.display_tag import display_tag
 from aetherscan.logger import init_worker_logging
 from aetherscan.manager import get_manager
+from aetherscan.manager.manager import raise_if_shutdown_requested
 from aetherscan.normalization import normalize_for_inference
 from aetherscan.pfb import edge_mid_band_slices, equalize_passband, gen_coarse_channel_response
 from aetherscan.run_state import inference_config_fingerprint, preprocessing_config_fingerprint
@@ -1999,6 +2000,7 @@ class DataPreprocessor:
                 n_hits = existing.shape[0]
                 del existing
             except Exception as e:
+                raise_if_shutdown_requested(e)
                 logger.warning(
                     f"Existing .npy at {npy_path} could not be inspected ({e}); "
                     f"reprocessing cadence"
@@ -2034,12 +2036,14 @@ class DataPreprocessor:
             except DatabaseWriteError:
                 raise
             except CadenceSkipError as skip:
+                raise_if_shutdown_requested(skip)
                 reason = skip.reason
                 log = (
                     logger.info if reason in {"no_hits", "no_in_bounds_stamps"} else logger.warning
                 )
                 log(f"Cadence {group.key}: skipping ({reason}): {skip}")
             except Exception as e:
+                raise_if_shutdown_requested(e)
                 reason = "preprocessing_error"
                 logger.exception(f"Failed to process cadence {group.key}: {e}")
                 metadata["error"] = f"{type(e).__name__}: {e}"

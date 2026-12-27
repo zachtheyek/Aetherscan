@@ -162,12 +162,16 @@ and SIGUSR2 in both commands (#463):
   a 30-second margin for dashboard, logging, and service timeout rounding. With default
   service settings the cleanup budget is 650 seconds plus 20 seconds per tracked pool
   or process. A first signal during normal cleanup starts the cleanup deadline.
-- **Forced exit**. A second SIGINT or SIGTERM uses that signal's status. An expired deadline uses the
-  first signal's status. The process sends SIGKILL to its visible descendants and the detached
+- **Repeated signals and forced exit**. SIGINT and SIGTERM received within one second of the first
+  request are treated as the same request. This covers a terminal signal that reaches the pipeline
+  directly and is also forwarded by the container runtime. A SIGINT or SIGTERM after that grace
+  period forces exit with its own status. An expired deadline uses the first signal's status.
+  The process sends SIGKILL to its visible descendants and the detached
   dashboard group, warns on stderr, and exits. The multiprocessing resource tracker stays
   alive to unlink registered shared-memory segments and semaphores after its clients exit.
   Queued writes can be lost. A native call holding the GIL on any thread can delay both
-  the Python signal handler and the watchdog.
+  the Python signal handler and the watchdog. A NumPy call took 53 seconds in the review probe
+  and delayed both deadlines. Python cannot bound this delay while native code holds the GIL.
 - **Pool workers**. The main-process handler has a PID guard. Aetherscan blocks SIGUSR2
   across multiprocessing startup so fork, spawn, and forkserver children inherit a
   protected mask. Worker initializers ignore SIGUSR2. Managed preprocessing and
@@ -190,15 +194,14 @@ The table lists protections after the initial 100 ms. The handoff test cases are
 | `Condition._release_save` | Innermost until return | The lock can be released before the caller has arranged to restore it. | `cond-release` |
 | `Condition._acquire_restore` | Innermost until return | Unwinding while reacquiring a plain lock can release the other thread's lock. | `cond-restore`, `park-reacquire` |
 | `Condition._is_owned` | Innermost until return | The ownership check on a plain lock can temporarily acquire it. | `cond-owned` |
-| `Condition.wait` release and restore bytecode | Innermost during those instructions | After release and before the `try`, or during restore in `finally`, the caller cannot unwind safely. The native RLock helpers also use this frame. The actual waiter acquire inside the `try` is interruptible. | `after-condition-release`, `after-saved-state`, parked waits |
+| `Condition.wait` release and restore bytecode | Innermost during those instructions | After release and before the `try`, or during restore on either path through `finally`, the caller cannot unwind safely. The native RLock helpers also use this frame. The waiter acquire inside the `try` is interruptible. | `after-condition-release`, `after-saved-state`, `exception-restore`, parked waits |
 | `Handler.acquire` | Innermost until return | The handler lock can be acquired before the caller installs its `finally`. | `handler-acquire` |
 | `Handler.release` | Innermost until return | Interrupting the release can leave a held handler lock. | `handler-release` |
 | `Handler.handle` | Innermost until return | The handler acquires its lock before entering `try`. | `handler-handle` |
 | `StreamHandler.flush` | Innermost until return | The stream handler acquires its lock before entering `try`. | `stream-flush` |
 | `StreamHandler.setStream` | Innermost until return | Changing the stream acquires the handler lock before entering `try`. | `stream-set` |
 | `FileHandler.close` | Innermost until return | Closing the file acquires the handler lock before entering `try`. | `file-close` |
-| `Logger.isEnabledFor` | Innermost until return | A cache miss acquires the logging module lock before entering `try`. | `is-enabled` |
-| `logging._acquireLock` | Innermost until return | The module lock can be acquired before the caller installs its `finally`. | `logging-acquire` |
+| `logging._acquireLock` and logging package callers that reference it | Innermost until return | The module lock can be acquired before its caller installs `finally`, including in logger lookup, handler mutation and level-cache invalidation. The caller code objects are collected at import on Python versions that define the helper. | `logging-acquire`, `is-enabled`, `test_signal_keeps_logging_module_lock_balanced` |
 | `logging._releaseLock` | Innermost until return | Interrupting the release can leave the module lock held. | `logging-release` |
 | `Thread.start` | Anywhere on the stack for up to one second | Startup can be interrupted after adding a thread to `_limbo` or before it finishes registering itself. | `thread-start`, `park-start` |
 | `block_shutdown_retry_for_children` | Anywhere on the stack for up to one second | The mask can change before the restoration `finally` is installed, leaving retries blocked in the parent. | `child-mask` |

@@ -12,6 +12,8 @@ import atexit
 import contextlib
 import dis
 import logging
+import logging.config
+import logging.handlers
 import multiprocessing
 import os
 import signal
@@ -22,7 +24,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from multiprocessing import Pool, resource_tracker
 from multiprocessing.shared_memory import SharedMemory
-from types import FrameType
+from types import CodeType, FrameType, FunctionType
 
 import psutil
 
@@ -80,6 +82,7 @@ _CONDITION_WAIT_HANDOFFS = _condition_wait_handoffs()
 _LOCKING_MODULES = ("logging", "threading", "queue", "concurrent.futures", "multiprocessing")
 _REDELIVERY_INTERVAL = 1.0
 _REDELIVERY_RETRY_INTERVAL = 0.02
+_SECOND_SIGNAL_GRACE = 1.0
 _REDELIVERY_STDLIB_GRACE = 0.1
 _REDELIVERY_PROTECTED_MAX = 1.0
 _REDELIVERY_PROTECTED_STACK = (
@@ -99,8 +102,39 @@ _LOCK_FRAMES = (
     logging.StreamHandler.flush.__code__,
     logging.StreamHandler.setStream.__code__,
     logging.FileHandler.close.__code__,
-    logging.Logger.isEnabledFor.__code__,
 )
+
+
+def _logging_lock_callers() -> frozenset[CodeType]:
+    if not hasattr(logging, "_acquireLock"):
+        return frozenset()
+
+    pending = []
+    for module in (logging, logging.config, logging.handlers):
+        members = [
+            value for value in vars(module).values() if isinstance(value, (type, FunctionType))
+        ]
+        while members:
+            member = members.pop()
+            if isinstance(member, (classmethod, staticmethod)):
+                member = member.__func__
+            if getattr(member, "__module__", None) != module.__name__:
+                continue
+            if isinstance(member, type):
+                members.extend(vars(member).values())
+            elif isinstance(member, FunctionType):
+                pending.append(member.__code__)
+
+    callers = set()
+    while pending:
+        code = pending.pop()
+        if "_acquireLock" in code.co_names:
+            callers.add(code)
+        pending.extend(value for value in code.co_consts if isinstance(value, CodeType))
+    return frozenset(callers)
+
+
+_LOGGING_LOCK_CALLERS = _logging_lock_callers()
 
 
 def _stack_has_code(frame: FrameType | None, codes: tuple) -> bool:
@@ -117,6 +151,7 @@ def _in_redelivery_handoff(frame: FrameType | None) -> bool:
     # cannot indefinitely shield its callback from shutdown.
     return frame is not None and (
         frame.f_code in _LOCK_FRAMES
+        or frame.f_code in _LOGGING_LOCK_CALLERS
         or (
             frame.f_code is _CONDITION_WAIT
             and any(frame.f_lasti in window for window in _CONDITION_WAIT_HANDOFFS)
@@ -573,6 +608,9 @@ class ResourceManager:
         else:
             status = 128 + signum
             if self._signal_exit_status is not None:
+                # The terminal can signal the group while the runtime also forwards the request.
+                if now - self._signal_received_at < _SECOND_SIGNAL_GRACE:
+                    return
                 self._force_signal_exit(status, b"second signal")
             self._signal_received_at = now
             self._signal_delivery = (now, now + _REDELIVERY_INTERVAL)
