@@ -118,7 +118,8 @@ class StreamToLogger:
         # Every thread's line state, so that shutdown can log the unfinished line of each.
         # Each thread writes under a lock of its own and no lock is shared: a worker process
         # forked while another thread held a shared one could never write to the stream it
-        # inherits.
+        # inherits. One entry per thread that ever wrote to or flushed the stream, kept until
+        # shutdown: it grows with the number of such threads, not with their output.
         self._states: list[_StreamState] = []
         self._closed = False
 
