@@ -286,7 +286,8 @@ co-marker. Today every `integration` test is also `gpu`+`cluster`, so the
 pins in `requirements-container.txt`, including `hdf5plugin` and `pytest`. The declared ranges must
 cover the versions the NGC base ships and the pins in `environment.yml` and
 `requirements-container.txt`. `tests/unit/test_dependency_ranges.py` checks those pins, the CI matrix,
-and installed versions, and reads back a Bitshuffle-compressed HDF5 dataset.
+and installed versions, and reads back a Bitshuffle-compressed HDF5 dataset. It also holds the
+ruff version of the pre-commit hook and the `dev` extra's ruff floor together: bumping one alone fails.
 
 `tf_keras` is installed separately with `--no-deps`. It backs legacy-Keras mode
 (`conftest.py` sets `TF_USE_LEGACY_KERAS=1`, #323, so the

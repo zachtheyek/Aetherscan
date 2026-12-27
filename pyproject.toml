@@ -108,7 +108,8 @@ aetherscan-dashboard = "aetherscan.dashboard_cli:main"
 
 [project.optional-dependencies]
 # ruff is coupled to .pre-commit-config.yaml's hook rev so local `ruff check/format`
-# agrees with the CI gate — bump both together (see the 0.16 upgrade note there).
+# agrees with the CI gate — bump both together (see the 0.16 upgrade note there);
+# tests/unit/test_dependency_ranges.py fails when only one of them moves.
 dev = ["ruff>=0.15.22,<0.16", "pre-commit>=4.5,<5", "pytest>=9.0.3,<9.2"]
 # Live monitoring dashboard (aetherscan/dashboard.py, auto-launched by main.py). Opt-in extra so a
 # bare `pip install aetherscan` stays lean; `pip install aetherscan[dashboard]` pulls the stack.
