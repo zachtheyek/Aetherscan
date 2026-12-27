@@ -8,6 +8,7 @@ import json
 import os
 import queue
 import random
+import signal
 import subprocess
 import sys
 import threading
@@ -891,6 +892,7 @@ class _FakeSpawnedProcess:
         pass
 
     alive = False
+    exitcode = 0
 
     def is_alive(self):
         return self.alive
@@ -941,6 +943,46 @@ class TestProducerPidfile:
         producer.shutdown(timeout=2.0)
         assert not pidfile.exists()
         assert not (tmp_path / "producer.json").exists()
+
+    @pytest.mark.parametrize(("exitcode", "reported"), [(0, False), (1, True), (-15, True)])
+    def test_shutdown_reports_a_producer_that_did_not_end_cleanly(
+        self, tmp_path, monkeypatch, caplog, exitcode, reported
+    ):
+        """A producer that abandons its own pool teardown leaves with status 1 and can say
+        nothing on the way (#524): its exit status is the only trace, and the main process
+        logs it."""
+        producer = RoundDataProducer(
+            base_dir=str(tmp_path),
+            n_samples=8,
+            shm_name="unused",
+            background_shape=(1, 6, 4, 16),
+            background_dtype="float32",
+            n_processes=1,
+            width_bin=16,
+            num_observations=6,
+            time_bins=4,
+            chunk_size=4,
+            task_size=2,
+            freq_resolution=_FREQ_RES,
+            time_resolution=_TIME_RES,
+            db=_FakeDB(),
+            tag="test_v1",
+            normalization=LEGACY_NORMALIZATION,
+        )
+
+        class _Ended(_FakeSpawnedProcess):
+            pass
+
+        _Ended.exitcode = exitcode
+        monkeypatch.setattr("aetherscan.round_data._MP_CONTEXT", SimpleNamespace(Process=_Ended))
+        monkeypatch.setattr("aetherscan.round_data.get_manager", lambda: None)
+        identities = {31337: ("node-ns1-b0000000", 7000), os.getpid(): ("node-ns1-b0000000", 6000)}
+        monkeypatch.setattr("aetherscan.round_data.process_identity", identities.get)
+        producer.start()
+        with caplog.at_level("WARNING", logger="aetherscan.round_data"):
+            producer.shutdown(timeout=2.0)
+        assert (f"exit status {exitcode}" in caplog.text) is reported
+        assert _producer_files(tmp_path) == []  # it has ended: its files go either way
 
     @pytest.mark.parametrize("swept", [True, False])
     def test_a_producer_that_does_not_stop_keeps_its_files(
@@ -2060,7 +2102,8 @@ def test_no_producer_file_is_judged_by_a_process_table_that_is_not_ours(
     lookups = []
     monkeypatch.setattr("aetherscan.round_data.psutil.Process", lookups.append)
     files = _producer_files(tmp_path)
-    with pytest.raises(RuntimeError, match="Could not establish"):
+    # The refusal says what can be done from outside; "check the processes" cannot be here.
+    with pytest.raises(RuntimeError, match="cannot be matched.*Make sure from the host"):
         reap_stale_producer(str(tmp_path))
     assert lookups == []  # refused before any PID was looked up
     assert _producer_files(tmp_path) == files
@@ -2677,13 +2720,21 @@ def ignore_sigterm(ready_dir):
 
 
 class NeverCloses:
+    def __init__(self, pool):
+        self.workers = {worker.pid for worker in pool._pool}
+
+    def left(self):
+        return [w for w in multiprocessing.active_children() if w.pid in self.workers]
+
     def close(self):
-        # How many workers are alive when the spool is touched (a killed one takes a moment).
+        # How many of the pool's workers are alive when the spool is touched. A killed one
+        # takes a moment to be reaped; a pool that is still running starts replacements,
+        # which are not counted.
         patience = time.monotonic() + 0.8
-        while multiprocessing.active_children() and time.monotonic() < patience:
+        while self.left() and time.monotonic() < patience:
             time.sleep(0.02)
         with open(os.path.join(sys.argv[2], "spool"), "w") as marker:
-            marker.write(str(len(multiprocessing.active_children())))
+            marker.write(str(len(self.left())))
         time.sleep(600)
 
 
@@ -2715,13 +2766,20 @@ if __name__ == "__main__":
         # the deadline comes, kills them, and leaves although the spool's removal never
         # returns.
         round_data._POOL_TEARDOWN_GRACE_S = 1.0
-        round_data._tear_down_pool(pool, NeverCloses())
+        round_data._tear_down_pool(pool, NeverCloses(pool))
         time.sleep(600)
     if mode == "raises":
         # A teardown that raises from inside the pool's own finalizer, before any worker was
         # signalled: no worker may be left for the interpreter's exit to join.
         pool._change_notifier.put = refuse
         round_data._tear_down_pool(pool, contextlib.ExitStack())
+    if mode == "sigterm":
+        # The producer's handler with a spool whose removal never returns. The pool is still
+        # running, as during a generation, so it replaces the workers the handler kills.
+        files = NeverCloses(pool)
+        signal.signal(signal.SIGTERM, lambda signum, frame: round_data._die_on_sigterm(files))
+        open(os.path.join(ready, "armed"), "w").close()
+        time.sleep(600)
 """
 
 
@@ -2829,6 +2887,35 @@ class TestProducerAndWorkersStopTogether:
             # The workers were dead by the time the spool was touched.
             assert (ready / "spool").read_text() == "0"
 
+    def test_sigterm_does_not_wait_for_a_spool_that_cannot_be_removed(self, tmp_path):
+        """The handler kills the workers (these ignore SIGTERM), gives the spool's removal its
+        moment, and dies by the signal although the removal never returns: after a SIGTERM
+        the producer is gone, whatever the file system under the spool does."""
+        with self._helper(tmp_path, "sigterm") as (owner, children, ready, look):
+
+            def started():
+                look()
+                return len(self._marked(ready)) == 2
+
+            assert _wait_until(started, 120)
+            workers = [child for child in children if child.pid in self._marked(ready)]
+            assert len(workers) == 2
+            (ready / "go").touch()
+            assert _wait_until((ready / "armed").exists, 30)
+            owner.send_signal(signal.SIGTERM)
+
+            def ended():
+                look()  # the running pool replaces the killed workers: see those too
+                return owner.poll() is not None
+
+            assert _wait_until(ended, 15), "the handler did not return"
+            assert owner.returncode == -signal.SIGTERM
+            # The pool's workers were dead by the time the spool was touched.
+            assert (ready / "spool").read_text() == "0"
+            # And nothing outlives the producer, a replacement started in between included
+            # (its watch ends it).
+            assert _gone(children, 20)
+
     def test_a_teardown_that_raises_leaves_no_worker(self, tmp_path):
         """Pool.terminate() raises, so nothing has signalled the workers, and these ignore
         SIGTERM: left alone, the interpreter's exit would join them for good. The producer
@@ -2880,19 +2967,32 @@ class TestProducerAndWorkersStopTogether:
             producer.request_generation(1, 10, 5)
 
             # Bounded, and with the handles already kept for the cleanup below: the round
-            # is done, and both workers have finished starting and wait for work.
+            # is done, and both workers have finished starting and wait for work. Only the
+            # children that are still there are workers: while it starts, the producer can
+            # fork a process that is gone a moment later (an import that runs a command),
+            # and on a slow machine a look catches it, before its exec, under the producer's
+            # own command line.
+            commands = {}
+
+            def running():
+                return [child for child in tree[1:] if _running(child)]
+
             def ready():
-                for worker in process.children():
-                    if worker not in tree:
-                        tree.append(worker)
-                idle = [w for w in tree[1:] if _running(w) and w.cpu_percent(0.2) < 5]
-                return 1 in producer._results and len(tree) == 3 and len(idle) == 2
+                for child in process.children():
+                    if child not in tree:
+                        tree.append(child)
+                        with contextlib.suppress(psutil.Error):
+                            commands[child.pid] = " ".join(child.cmdline())[:160]
+                idle = [w for w in running() if w.cpu_percent(0.2) < 5]
+                return 1 in producer._results and len(running()) == 2 and len(idle) == 2
 
             assert _wait_until(ready, 180), (
-                f"not ready: results {dict(producer._results)}, processes {tree}"
+                f"not ready: results {dict(producer._results)}, processes {tree}, "
+                f"their commands when first seen {commands}"
             )
             assert producer._results[1][0] == "done", producer._results[1]
-            workers = tree[1:]
+            workers = running()
+            assert len(workers) == 2, (tree, commands)
             yield producer, process, workers
         finally:
             # Whatever the test left: by handle, and SIGKILL because a stopped process acts
@@ -3059,6 +3159,23 @@ def test_a_log_queue_that_a_killed_writer_left_locked_does_not_hold_the_exit(tmp
         pytest.fail("the interpreter did not exit: it waited on a queue that cannot be written")
     assert output.strip() == said
     assert process.returncode == 0
+
+
+def test_the_producers_workers_take_sigterm_with_the_default_action(monkeypatch):
+    """Every worker of the producer's pool starts in _init_producer_worker. It sets the
+    default action itself, before the pool's own initializer runs: whatever starts the
+    workers, none can run the producer's handler, which removes the spool its siblings load."""
+    from aetherscan.round_data import _init_producer_worker  # noqa: PLC0415
+
+    # The watch would end THIS process when its pipe closes: give it nothing to wait for.
+    monkeypatch.setattr("aetherscan.round_data._exit_when_producer_dies", lambda alive: None)
+    seen = []
+    previous = signal.signal(signal.SIGTERM, lambda *_: None)
+    try:
+        _init_producer_worker(None, lambda: seen.append(signal.getsignal(signal.SIGTERM)))
+        assert seen == [signal.SIG_DFL]
+    finally:
+        signal.signal(signal.SIGTERM, previous)
 
 
 def test_stopping_a_listener_starts_no_thread(monkeypatch):

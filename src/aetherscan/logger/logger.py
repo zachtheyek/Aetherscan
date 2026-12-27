@@ -615,12 +615,12 @@ class Logger:
             # its exit-time join finalizer then hangs the interpreter (surfaces when a real
             # Logger is built in-process, e.g. the unit tests). close() +
             # cancel_join_thread() drops those undelivered shutdown-time records and lets
-            # the process exit cleanly. With a listener the join was cancelled above.
+            # the process exit cleanly. Both, always: the helper above cancels the join
+            # too (before its sentinel), but it may not have got that far.
             if self.log_queue is not None:
                 with contextlib.suppress(Exception):
                     self.log_queue.close()
-                    if self.log_listener is None:
-                        self.log_queue.cancel_join_thread()
+                    self.log_queue.cancel_join_thread()
 
     # NOTE:
     # currently only title is broadcasted to main channel,

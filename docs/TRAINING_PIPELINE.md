@@ -290,14 +290,26 @@ prefetch/callback threads used to make round-2+ generation far slower than round
     whatever kills it, the pipe closes and the worker ends itself, on every platform. A worker
     asleep on the task queue's lock, which a dead producer held, would otherwise sleep for
     good. The watch needs the worker to be running: a worker that is stopped (SIGSTOP) ends
-    when it is continued, and one in a long native call when that call returns.
+    when it is continued, and one in a long native call when that call returns. The kernel's
+    parent-death signal (`PR_SET_PDEATHSIG`) is not used for the workers, and must not be:
+    it follows the *thread* that started the child, and the pool starts replacement workers
+    from a thread that it ends at the start of its own teardown, so the signal would reach a
+    replacement in the middle of the teardown, possibly while it holds the task queue's lock.
+    Each worker also sets SIGTERM to the default action before anything else, so that none
+    can ever run the producer's handler.
   - The producer's SIGTERM handler sends SIGKILL straight to its pool workers (which also
-    ends one that cannot run its watch), removes the v2 spool and dies. It never calls
-    `Pool.terminate()`, which takes the task queue's lock, signals the workers and joins each
-    one without a timeout.
+    ends one that cannot run its watch), gives the removal of the v2 spool one second on a
+    thread of its own, and dies by the signal: a file system that does not answer cannot
+    keep a signalled producer alive. It never calls `Pool.terminate()`, which takes the task
+    queue's lock, signals the workers and joins each one without a timeout. A pool that was
+    still running replaces the killed workers in that moment; the replacements end through
+    their watch.
   - On a graceful exit the pool's own teardown gets five seconds. After that the producer
     kills its workers and leaves without it, so it does not depend on anyone being left to
-    signal it. A teardown that is merely slow, or that raises, is treated the same way.
+    signal it. A teardown that is merely slow, or that raises, is treated the same way. The
+    producer leaves with exit status 1 then and can log nothing on the way; `shutdown()`
+    logs a warning for any exit status other than 0, which is the trace this leaves in the
+    run's log.
   - `shutdown()` ends with a kill with or without a manager. Without one it first kills the
     children of a producer that does not react, found through the producer's PID and start
     time, so that a PID in other hands yields nothing. If the children cannot be inspected

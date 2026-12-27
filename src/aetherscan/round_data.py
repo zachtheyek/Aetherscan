@@ -707,16 +707,22 @@ def reap_stale_producer(base_dir: str, term_timeout: float = 5.0) -> None:
             f"Could not read the producer's files in {base_dir}: {e!r}. Not clearing the "
             f"directory under a producer that may be alive."
         ) from e
+    if (record is not None or recorded is not None) and not process_table_is_ours():
+        # Either file would be judged by PIDs looked up among another namespace's processes:
+        # a PID that is missing there, or a stranger that "cannot be the producer", would
+        # clear the way under a producer that is alive.
+        raise RuntimeError(
+            f"Cannot tell whether the producer recorded in {base_dir} is still running: /proc "
+            f"cannot be matched to this process's PIDs (it belongs to another PID namespace, "
+            f"or the kernel is older than 4.1), so the PIDs in {pidfile} and "
+            f"{_PRODUCER_RECORD} cannot be looked up from here. Not clearing the directory "
+            f"under a producer that may be alive. Make sure from the host, or from a shell "
+            f"whose /proc matches, that no producer of this tag is running; then remove both "
+            f"files and start again. Running where /proc belongs to the process's own PID "
+            f"namespace avoids this."
+        )
     refusal = None
     try:
-        if (record is not None or recorded is not None) and not process_table_is_ours():
-            # Either file would be judged by PIDs looked up among another namespace's
-            # processes: a PID that is missing there, or a stranger that "cannot be the
-            # producer", would clear the way under a producer that is alive.
-            raise OSError(
-                "/proc cannot be matched to this process's PIDs (it belongs to another PID "
-                "namespace, or the kernel is older than 4.1); no PID can be judged"
-            )
         if record is not None:
             refusal = _settle_recorded_producer(record, base_dir, term_timeout)
         # A pidfile that names another PID than the record is evidence of its own: a version
@@ -865,12 +871,44 @@ def _init_producer_worker(alive, initializer, *initargs) -> None:
     producer's handler and deadline and shutdown()'s sweep, all of which kill it directly.
 
     The pool is a spawn pool (_MP_CONTEXT), so a worker inherits only what it is given: the
-    read end, never the write end.
+    read end, never the write end. SIGTERM is set to the default action here, before anything
+    else: nothing to do under spawn, and it means that no worker can ever run the producer's
+    handler (which removes the spool that its siblings load), whatever starts the workers.
     """
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
     threading.Thread(
         target=_exit_when_producer_dies, args=(alive,), name="ProducerDeathWatch", daemon=True
     ).start()
     initializer(*initargs)
+
+
+def _remove_spool_within(pool_files, seconds: float = 1.0) -> None:
+    """Remove the v2 spool, waiting at most `seconds` for it: a file system that does not
+    answer must not hold a process that is on its way out. The removal runs on a daemon
+    thread; starting and joining one takes no lock that interrupted code could hold, so the
+    SIGTERM handler may do it as well."""
+    with contextlib.suppress(Exception):
+        remover = threading.Thread(target=pool_files.close, daemon=True)
+        remover.start()
+        remover.join(seconds)
+
+
+def _die_on_sigterm(pool_files) -> None:
+    """The producer's SIGTERM handler: end the workers, remove the spool, die by the signal.
+
+    DO NOT LOG ANYTHING HERE: the log QueueHandler's feeder thread needs the GIL, which may
+    be held elsewhere, and a blocked handler deadlocks termination. Nothing here may take a
+    lock or wait without a bound, either: the handler runs on top of whatever the main thread
+    was doing, the pool's own teardown included.
+    """
+    # The workers directly, never Pool.terminate() (see _kill_pool_workers), and before
+    # anything that touches a file system.
+    with contextlib.suppress(Exception):
+        _kill_pool_workers()
+    # The spool: its workers have loaded it, and nothing else removes it.
+    _remove_spool_within(pool_files)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    os.kill(os.getpid(), signal.SIGTERM)
 
 
 def _abandon_pool_teardown(pool_files) -> None:
@@ -884,10 +922,7 @@ def _abandon_pool_teardown(pool_files) -> None:
     """
     with contextlib.suppress(Exception):
         _kill_pool_workers()
-    with contextlib.suppress(Exception):
-        remover = threading.Thread(target=pool_files.close, daemon=True)
-        remover.start()
-        remover.join(1.0)
+    _remove_spool_within(pool_files)
     os._exit(1)
 
 
@@ -1014,22 +1049,9 @@ def _producer_main(
         # Ignore SIGINT: the main process's ResourceManager coordinates Ctrl-C cleanup.
         signal.signal(signal.SIGINT, signal.SIG_IGN)
 
-        # WARN: DO NOT LOG ANYTHING IN THIS HANDLER — the log QueueHandler's feeder thread
-        # needs the GIL, which may be held elsewhere, and a blocked handler deadlocks
-        # termination. Nothing here may take a lock or wait, either: the handler runs on top
-        # of whatever the main thread was doing, the pool's own teardown included.
-        def _cleanup_on_sigterm(signum, frame):
-            # The workers directly, never Pool.terminate() (see _kill_pool_workers), and
-            # before anything that touches a file system.
-            with contextlib.suppress(Exception):
-                _kill_pool_workers()
-            # The spool: its workers have loaded it, and nothing else removes it.
-            with contextlib.suppress(Exception):
-                pool_files.close()
-            signal.signal(signal.SIGTERM, signal.SIG_DFL)
-            os.kill(os.getpid(), signal.SIGTERM)
-
-        signal.signal(signal.SIGTERM, _cleanup_on_sigterm)
+        # WARN: DO NOT LOG ANYTHING IN THIS HANDLER, and nothing in it may take a lock or
+        # wait without a bound (see _die_on_sigterm).
+        signal.signal(signal.SIGTERM, lambda signum, frame: _die_on_sigterm(pool_files))
 
         if sys.platform == "linux":
             # Belt-and-braces (Linux only): ask the kernel to SIGTERM this process the moment
@@ -1448,6 +1470,7 @@ class RoundDataProducer:
                 logger.warning("RoundDataProducer's log relay did not stop; it is abandoned")
             self._log_relay = None
         survived = self._process.is_alive()
+        exitcode = None if survived else self._process.exitcode
         self._process = None
         if survived:
             # It is still there: the kill had no effect, or it was not killed. The pidfile and
@@ -1459,6 +1482,13 @@ class RoundDataProducer:
         for path in (self._pidfile, os.path.join(self._params["base_dir"], _PRODUCER_RECORD)):
             with contextlib.suppress(OSError):
                 os.remove(path)
+        if exitcode not in (0, None):
+            # The producer cannot say so itself: nothing on its way out may touch the log
+            # queue. 1 is what its own teardown deadline leaves behind (#524).
+            logger.warning(
+                f"RoundDataProducer ended with exit status {exitcode} (1: it failed or "
+                f"abandoned its own pool teardown; negative: ended by that signal)"
+            )
         logger.info("RoundDataProducer shut down")
 
     def _kill_children(self) -> bool:

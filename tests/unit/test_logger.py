@@ -713,7 +713,9 @@ class TestLoggerStop:
             ):
                 instance.stop()
             mock_close.assert_called_once()
-            mock_cancel.assert_called_once()
+            # At least once: stop() cancels the join itself, and so does the bounded stop
+            # of the listener before it sends its sentinel (the call is idempotent).
+            assert mock_cancel.called
         finally:
             # stop() ran with close()/cancel_join_thread() mocked out, so the real queue was
             # never disposed — do it for real now so its feeder thread can't outlive the test
@@ -727,7 +729,8 @@ class TestLoggerStop:
 
     def test_stop_disposes_the_queue_when_the_wait_for_the_listener_is_interrupted(self):
         # The bounded wait for the listener (#538) can be interrupted: a second signal during
-        # cleanup raises in the main thread. The queue is closed all the same, or its feeder
+        # cleanup raises in the main thread, possibly before the helper has done anything.
+        # The queue is closed and its feeder's join cancelled all the same, or the feeder
         # thread holds the interpreter's exit (#221).
         from aetherscan.logger.logger import stop_listener_within  # noqa: PLC0415
 
@@ -739,10 +742,14 @@ class TestLoggerStop:
                     side_effect=KeyboardInterrupt,
                 ),
                 patch.object(instance.log_queue, "close") as mock_close,
+                patch.object(instance.log_queue, "cancel_join_thread") as mock_cancel,
                 pytest.raises(KeyboardInterrupt),
             ):
                 instance.stop()
             mock_close.assert_called_once()
+            # The half that keeps the interpreter from hanging: the helper never ran here,
+            # so stop() itself must have cancelled the join.
+            assert mock_cancel.called
         finally:
             # The stop was replaced and close() was mocked out: stop the real listener and
             # dispose of the real queue, as in the test above.
