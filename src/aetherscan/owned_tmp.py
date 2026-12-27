@@ -102,20 +102,20 @@ def process_table_is_ours() -> bool:
 
     The kernel says so itself: the NStgid line of /proc/self/status lists this process's PID
     in every namespace from the one that procfs belongs to down to our own. One entry, our
-    PID, means that procfs is our namespace's. (Comparing /proc/self with getpid() would be
-    fooled by the same number in two namespaces; it is only the fallback for a kernel
-    without that line, before 4.1.)
+    PID, means that procfs is our namespace's. Without that line (a kernel before 4.1) it
+    cannot be established, and the answer is no: comparing /proc/self with getpid() would
+    be fooled by the same number in two namespaces.
     """
     if not _USE_PROC_STAT:
         return True
-    pid = str(os.getpid())
     try:
-        for line in Path("/proc/self/status").read_text(encoding="ascii").splitlines():
-            if line.startswith("NStgid:"):
-                return line.split()[1:] == [pid]
-        return os.readlink("/proc/self") == pid
-    except (OSError, UnicodeError):
-        return False
+        # Bytes: the file also holds the process name, which need not be ASCII.
+        for line in Path("/proc/self/status").read_bytes().splitlines():
+            if line.startswith(b"NStgid:"):
+                return line.split()[1:] == [str(os.getpid()).encode("ascii")]
+    except OSError:
+        pass
+    return False
 
 
 def _require_our_process_table() -> None:

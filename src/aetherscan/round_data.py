@@ -661,10 +661,6 @@ def _settle_bare_pidfile(recorded: str, written: float, base_dir: str) -> str | 
     if not (re.fullmatch(r"[1-9][0-9]{0,9}", recorded) and int(recorded) <= 2**31 - 1):
         return None
     pid = int(recorded)
-    if not process_table_is_ours():
-        # The PID would be looked up among another namespace's processes: a stranger there
-        # that "cannot be the producer" would clear the way under a producer that is alive.
-        raise OSError("/proc belongs to another PID namespace; the pidfile cannot be judged")
     try:
         if not _may_be_producer(psutil.Process(pid), written):
             return None
@@ -713,6 +709,11 @@ def reap_stale_producer(base_dir: str, term_timeout: float = 5.0) -> None:
         ) from e
     refusal = None
     try:
+        if (record is not None or recorded is not None) and not process_table_is_ours():
+            # Either file would be judged by PIDs looked up among another namespace's
+            # processes: a PID that is missing there, or a stranger that "cannot be the
+            # producer", would clear the way under a producer that is alive.
+            raise OSError("/proc belongs to another PID namespace; no PID can be judged")
         if record is not None:
             refusal = _settle_recorded_producer(record, base_dir, term_timeout)
         # A pidfile that names another PID than the record is evidence of its own: a version

@@ -116,18 +116,22 @@ def stop_listener_within(listener, timeout: float) -> bool:
     would wait for good. The sentinel is written by this process's feeder thread for that
     queue, which would wait on the same lock; multiprocessing joins such a thread when the
     interpreter exits, so that join is cancelled first.
+
+    This is QueueListener.stop() with a timeout on its join, and it starts no thread of its
+    own: it may run while the interpreter is shutting down, when a thread can no longer be
+    started.
     """
     with contextlib.suppress(Exception):
         listener.queue.cancel_join_thread()
-
-    def _stop() -> None:
-        with contextlib.suppress(Exception):
-            listener.stop()
-
-    stopper = threading.Thread(target=_stop, name="LogListenerStop", daemon=True)
-    stopper.start()
-    stopper.join(timeout)
-    return not stopper.is_alive()
+    thread = listener._thread
+    if thread is None:
+        return True  # never started, or stopped already
+    listener.enqueue_sentinel()
+    thread.join(timeout)
+    if thread.is_alive():
+        return False
+    listener._thread = None
+    return True
 
 
 class StreamToLogger:
@@ -583,29 +587,33 @@ class Logger:
         if self.slack_handler is not None:
             self.slack_handler.close()
 
-        # Bounded (#538): a pool worker killed in the middle of writing a record leaves the
-        # queue's write lock taken, and stop() would wait for its sentinel for good.
-        if self.log_listener is not None and not stop_listener_within(
-            self.log_listener, _LISTENER_STOP_TIMEOUT_S
-        ):
-            with contextlib.suppress(Exception):
-                sys.__stderr__.write(
-                    "aetherscan: the log listener did not stop; the last records may be "
-                    "missing from the log\n"
-                )
-        # Note, can't log after this point -- listener thread has stopped
-        # All subsequent logs will get queued but never logged
-
-        # Dispose of the multiprocessing.Queue's feeder thread. Once the listener (the
-        # consumer) is stopped, a mp.Queue with buffered records left its feeder thread
-        # blocked in _feed/_send_bytes on a pipe nobody drains; its exit-time join finalizer
-        # then hangs the interpreter (surfaces when a real Logger is built in-process, e.g.
-        # the unit tests). close() + cancel_join_thread() drops those undelivered
-        # shutdown-time records and lets the process exit cleanly.
-        if self.log_queue is not None:
-            with contextlib.suppress(Exception):
-                self.log_queue.close()
-                self.log_queue.cancel_join_thread()
+        try:
+            # Bounded (#538): a pool worker killed in the middle of writing a record leaves
+            # the queue's write lock taken, and stop() would wait for its sentinel for good.
+            # The helper cancels the feeder's exit-time join before it sends the sentinel.
+            if self.log_listener is not None and not stop_listener_within(
+                self.log_listener, _LISTENER_STOP_TIMEOUT_S
+            ):
+                with contextlib.suppress(Exception):
+                    sys.__stderr__.write(
+                        "aetherscan: the log listener did not stop; the last records may be "
+                        "missing from the log\n"
+                    )
+            # Note, can't log after this point -- listener thread has stopped
+            # All subsequent logs will get queued but never logged
+        finally:
+            # Dispose of the multiprocessing.Queue's feeder thread, whatever happened above.
+            # Once the listener (the consumer) is stopped, a mp.Queue with buffered records
+            # left its feeder thread blocked in _feed/_send_bytes on a pipe nobody drains;
+            # its exit-time join finalizer then hangs the interpreter (surfaces when a real
+            # Logger is built in-process, e.g. the unit tests). close() +
+            # cancel_join_thread() drops those undelivered shutdown-time records and lets
+            # the process exit cleanly. With a listener the join was cancelled above.
+            if self.log_queue is not None:
+                with contextlib.suppress(Exception):
+                    self.log_queue.close()
+                    if self.log_listener is None:
+                        self.log_queue.cancel_join_thread()
 
     # NOTE:
     # currently only title is broadcasted to main channel,

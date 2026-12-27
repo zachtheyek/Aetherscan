@@ -2041,15 +2041,31 @@ class TestReapBarePidfile:
             reap_stale_producer(str(tmp_path))
 
 
-def test_a_bare_pidfile_is_not_judged_by_a_process_table_that_is_not_ours(tmp_path, monkeypatch):
-    """In a container that shows an outer namespace's /proc, a producer starts without a
-    record (its identity cannot be read), so a restart finds a bare pidfile. Looking that
-    PID up would find a stranger: the start is refused and nothing is touched."""
-    (tmp_path / "producer.pid").write_text(str(os.getpid()))
+@pytest.mark.parametrize("with_record", [False, True])
+def test_no_producer_file_is_judged_by_a_process_table_that_is_not_ours(
+    tmp_path, monkeypatch, with_record
+):
+    """In a container that shows an outer namespace's /proc, the PIDs in a producer's files
+    would be looked up among another namespace's processes: a PID that is missing there, or
+    a stranger that cannot be the producer, would clear the way under a producer that is
+    alive. The start is refused and nothing is touched, for a bare pidfile (what a producer
+    started in such a place leaves) and for a record alike."""
+    (tmp_path / "producer.pid").write_text("31337")
+    if with_record:
+        _write_record(tmp_path, pid=31337)
     monkeypatch.setattr("aetherscan.round_data.process_table_is_ours", lambda: False)
+    lookups = []
+    monkeypatch.setattr("aetherscan.round_data.psutil.Process", lookups.append)
+    files = _producer_files(tmp_path)
     with pytest.raises(RuntimeError, match="Could not establish"):
         reap_stale_producer(str(tmp_path))
-    assert _producer_files(tmp_path) == ["producer.pid"]
+    assert lookups == []  # refused before any PID was looked up
+    assert _producer_files(tmp_path) == files
+
+    # No producer file at all: nothing to judge, and the table is not even asked.
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    reap_stale_producer(str(empty))
 
 
 class TestGuardBeforeClearing:
@@ -2971,7 +2987,12 @@ class TestProducerAndWorkersStopTogether:
         monkeypatch.setattr("aetherscan.round_data.process_identity", identities.get)
         producer.start()
         real_relay, never = producer._log_relay, threading.Event()
-        producer._log_relay = SimpleNamespace(stop=lambda: never.wait(60))
+        stuck = threading.Thread(target=never.wait, args=(60,), daemon=True)
+        stuck.start()
+        # A listener whose thread never sees its sentinel.
+        producer._log_relay = SimpleNamespace(
+            queue=None, _thread=stuck, enqueue_sentinel=lambda: None
+        )
         try:
             finished = threading.Event()
 
@@ -3035,6 +3056,28 @@ def test_a_log_queue_that_a_killed_writer_left_locked_does_not_hold_the_exit(tmp
         pytest.fail("the interpreter did not exit: it waited on a queue that cannot be written")
     assert output.strip() == said
     assert process.returncode == 0
+
+
+def test_stopping_a_listener_starts_no_thread(monkeypatch):
+    """The bounded stop may run while the interpreter is shutting down, when a thread can no
+    longer be started (CPython 3.12): it is the listener's own stop with a timeout on the
+    join, not a stop on a helper thread."""
+    import logging  # noqa: PLC0415
+    import queue as thread_queue  # noqa: PLC0415
+    from logging.handlers import QueueListener  # noqa: PLC0415
+
+    from aetherscan.logger.logger import stop_listener_within  # noqa: PLC0415
+
+    listener = QueueListener(thread_queue.Queue(), logging.NullHandler())
+    listener.start()
+
+    def _refuse(self):
+        raise RuntimeError("can't create new thread at interpreter shutdown")
+
+    monkeypatch.setattr(threading.Thread, "start", _refuse)
+    assert stop_listener_within(listener, 10) is True
+    assert listener._thread is None
+    assert stop_listener_within(listener, 10) is True  # a second call is a no-op
 
 
 def test_normalization_manifest_gates_reuse(tmp_path):
