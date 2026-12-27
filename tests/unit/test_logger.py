@@ -175,6 +175,31 @@ class TestStreamToLogger:
             "Separate notice",
         )
 
+    def test_stderr_multiline_message_from_the_default_excepthook(self, capture_logger):
+        log, handler = capture_logger
+        stream = StreamToLogger(log, logging.ERROR)
+        # The interpreter's excepthook writes an uncaught exception in these pieces: the type,
+        # the separator, the whole message, and the final newline on its own.
+        for piece in (
+            "Traceback (most recent call last):\n",
+            '  File "run.py", line 1, in <module>\n',
+            "ValueError",
+            ": ",
+            "first line\nsecond line\nthird line",
+            "\n",
+            "Notice after\n",
+        ):
+            stream.write(piece)
+
+        assert [(record.levelno, record.getMessage()) for record in handler.records] == [
+            (logging.ERROR, "Traceback (most recent call last):"),
+            (logging.ERROR, '  File "run.py", line 1, in <module>'),
+            (logging.ERROR, "ValueError: first line"),
+            (logging.ERROR, "second line"),
+            (logging.ERROR, "third line"),
+            (logging.WARNING, "Notice after"),
+        ]
+
     @pytest.mark.skipif(sys.version_info < (3, 11), reason="ExceptionGroup needs Python 3.11")
     def test_stderr_real_exception_group_ends_before_next_write(self, capture_logger):
         log, handler = capture_logger

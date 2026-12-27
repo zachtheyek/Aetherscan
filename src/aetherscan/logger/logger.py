@@ -91,6 +91,7 @@ class _StreamState(threading.local):
         self.trailing_cr = False
         self.stderr_mode = "normal"
         self.summary_in_write = False
+        self.line_follows_summary = False
         self.line_level: int | None = None
         self.line_has_whitespace_prefix = False
 
@@ -134,6 +135,10 @@ class StreamToLogger:
             self._emit_stderr_line()
             start = delimiter.end()
         self._buffer_stderr(text[start:])
+        # A line that begins in a summary's write belongs to it even when a later write ends
+        # the line: the interpreter's own excepthook writes the final newline separately.
+        if state.summary_in_write and state.pending_size:
+            state.line_follows_summary = True
         state.trailing_cr = text.endswith("\r")
 
     def _buffer_stderr(self, text: str):
@@ -168,6 +173,7 @@ class StreamToLogger:
                 state.stderr_mode = "normal"
             state.line_level = None
             state.line_has_whitespace_prefix = False
+            state.line_follows_summary = False
         elif state.line_level is None:
             state.line_has_whitespace_prefix = True
 
@@ -194,6 +200,7 @@ class StreamToLogger:
 
         if (
             state.summary_in_write
+            or state.line_follows_summary
             or line in _EXCEPTION_CHAIN
             or _PYTHON_EXCEPTION.match(line)
             or line.startswith(

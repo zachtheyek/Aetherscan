@@ -49,8 +49,8 @@ thread that drains it into the real handlers, each with its own configured level
 
 `Logger.__init__` redirects Python's `sys.stdout` to INFO. On `sys.stderr`, ordinary text
 and Python warnings are WARNING. Tracebacks through their summary, exception-group blocks,
-chaining lines, and recognizable Python exception diagnostics are ERROR. Continuations in the
-same write as a traceback summary also stay at ERROR. `add_note` text and a logging error's
+chaining lines, and recognizable Python exception diagnostics are ERROR. Lines that begin in
+the same write as a traceback summary also stay at ERROR. `add_note` text and a logging error's
 `Call stack` / `Message` / `Arguments` lines are WARNING when they arrive in separate writes.
 Blank lines are skipped and end an incomplete plain traceback. Newlines and carriage returns
 end stderr lines, and pieces of a line emitted at the 8 KiB limit keep the line's level. Split
