@@ -147,7 +147,10 @@ and SIGUSR2 in both commands (#463):
 - **SIGUSR2**. The watchdog sends this internal signal directly to the main thread
   using `pthread_kill` until it acknowledges shutdown. A delivery the handler deferred
   is retried after about 20 ms. While a delivery remains unhandled, or if a weakref
-  callback or finalizer discards the exception, the interval is about a second. The same frame
+  callback or finalizer discards the exception, the interval is about a second. Python
+  reports a discarded exception on stderr, so the log of an interrupted run can contain an
+  "Exception ignored in:" block whose traceback ends in `ShutdownRequested`; the shutdown
+  itself proceeds on the next retry. The same frame
   checks apply to the first signal and each retry. While the handler is installed,
   an external SIGUSR2 outside a pending shutdown has no effect and does not terminate
   the process. Retries after acknowledgement also have no effect.
