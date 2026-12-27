@@ -14,6 +14,7 @@ import sys
 from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
+from threading import Event
 from unittest.mock import Mock
 
 import h5py
@@ -247,7 +248,7 @@ def test_seed_exclusions_and_resume(catalog, tmp_path, monkeypatch):
         "exclude_targets_file": exclusions,
     }
     reference_dir, resumed_dir, different_dir = [tmp_path / name for name in "abc"]
-    # Give L band two good cadences so the worker batch can stage both before interruption.
+    # Give L band two good cadences so resume has another cadence to sample.
     with catalog[0].open("a", newline="") as stream:
         writer = csv.writer(stream)
         for index, path in enumerate(catalog[1]["Beta"]):
@@ -264,20 +265,26 @@ def test_seed_exclusions_and_resume(catalog, tmp_path, monkeypatch):
         "Mismatch",
     }
 
-    publish = backgrounds._publish_shard
+    compile_cadence = backgrounds._compile_cadence
 
-    def interrupt(shard, scratch, out_dir):
-        publish(shard, scratch, out_dir)
-        signal.raise_signal(signal.SIGINT)
+    def interrupt(*args):
+        outcome = compile_cadence(*args)
+        os.kill(os.getpid(), signal.SIGINT)
+        return outcome
 
     with monkeypatch.context() as patch:
-        patch.setattr(backgrounds, "_publish_shard", interrupt)
+        patch.setattr(backgrounds, "_compile_cadence", interrupt)
         with pytest.raises(KeyboardInterrupt):
-            compile_fixture(catalog, resumed_dir, **options)
+            compile_fixture(catalog, resumed_dir, **options, workers=1)
+    checkpoint = json.loads((resumed_dir / "manifest.json").read_text())
+    assert not checkpoint["complete"] and checkpoint["cadences_examined"] == 1
+    assert checkpoint["shards"] == reference["shards"][:1]
+    assert checkpoint["counts"] == {"L": reference["shards"][0]["counts"]}
+    for name in checkpoint["shards"][0]["sha256"]:
+        assert (resumed_dir / name).read_bytes() == (reference_dir / name).read_bytes()
     shard = resumed_dir / reference["shards"][0]["npy"]
     original_mtime = shard.stat().st_mtime_ns
-    stage = resumed_dir / ".staging" / reference["shards"][1]["npy"]
-    assert stage.exists() and not (resumed_dir / stage.name).exists()
+    assert not (resumed_dir / reference["shards"][1]["npy"]).exists()
     moved = resumed_dir.rename(tmp_path / "moved")
     shard = moved / shard.name
     with monkeypatch.context() as patch:
@@ -306,6 +313,64 @@ def test_seed_exclusions_and_resume(catalog, tmp_path, monkeypatch):
     assert list(table.start_fine_channel) != list(different.start_fine_channel)
     with pytest.raises(ValueError, match="resume"):
         compile_fixture(catalog, resumed_dir, **{**options, "seed": 7})
+
+
+@pytest.mark.parametrize("second_signal", [signal.SIGINT, signal.SIGTERM])
+def test_second_signal_terminates_compiler_during_cadence(catalog, tmp_path, second_signal):
+    context = multiprocessing.get_context("fork")
+    source = write_catalog(tmp_path / "signals.csv", [("Alpha", "G", catalog[1]["Alpha"])])
+    first_signal = signal.SIGTERM if second_signal == signal.SIGINT else signal.SIGINT
+    receive, send = context.Pipe(duplex=False)
+
+    def compile_until_signalled():
+        receive.close()
+        install = signal.signal
+
+        def observe_handler(signum, handler):
+            if not callable(handler):
+                return install(signum, handler)
+
+            def wrapped(received, frame):
+                handler(received, frame)
+                send.send(received)
+
+            return install(signum, wrapped)
+
+        def block_cadence(*args):
+            send.send("cadence in flight")
+            Event().wait()
+
+        signal.signal = observe_handler
+        backgrounds._compile_cadence = block_cadence
+        compile_fixture(source, tmp_path / "signals", workers=1)
+
+    with receive, send:
+        child = context.Process(target=compile_until_signalled)
+        child.start()
+        send.close()
+        try:
+            assert receive.poll(15) and receive.recv() == "cadence in flight"
+            os.kill(child.pid, first_signal)
+            assert receive.poll(10) and receive.recv() == first_signal
+            assert child.is_alive()
+            os.kill(child.pid, second_signal)
+            child.join(5)
+            assert child.exitcode == -second_signal
+        finally:
+            if child.is_alive():
+                child.kill()
+                child.join(5)
+
+
+def test_checkpoint_interrupts_restores_default_for_none(monkeypatch):
+    install = Mock(return_value=None)
+    monkeypatch.setattr(backgrounds.signal, "signal", install)
+    with backgrounds._checkpoint_interrupts() as check:
+        check()
+    assert [call.args for call in install.call_args_list[2:]] == [
+        (signal.SIGTERM, signal.SIG_DFL),
+        (signal.SIGINT, signal.SIG_DFL),
+    ]
 
 
 def test_hit_sampling_log_strata_and_spacing():
@@ -489,6 +554,47 @@ def test_overlap_uses_full_observation_duration(catalog, tmp_path, gap_s):
         assert len(array) > 0 and array.shape[1:] == (6, ROWS, STAMP)
 
 
+def _timed_observations(spans):
+    return [
+        (f"obs-{i}.h5", {"tstart": 60000.0 + offset / 86400, "tsamp": 1}, (duration, 1, WIDTH))
+        for i, (offset, duration) in enumerate(spans)
+    ]
+
+
+def test_long_file_spanning_later_observations_is_refused():
+    from aetherscan.preprocessing import CadenceSkipError  # noqa: PLC0415
+
+    # A file long enough to reach past its successor is caught at the successor.
+    with pytest.raises(CadenceSkipError) as exc:
+        backgrounds._observation_starts(_timed_observations([(0, 600), (400, 100), (800, 100)]))
+    assert exc.value.reason == "invalid_observation"
+    assert "obs-1.h5: observation overlaps obs-0.h5" in str(exc.value)
+    assert f"end MJD {60000.0 + 600 / 86400}" in str(exc.value)
+
+
+def test_accepted_start_times_never_overlap_any_earlier_file():
+    from aetherscan.preprocessing import CadenceSkipError  # noqa: PLC0415
+
+    # The rule compares each file with its predecessor only. That is complete: whenever a
+    # sequence is accepted, every start is at or after EVERY earlier end.
+    rng = np.random.default_rng(501)
+    accepted = 0
+    for _ in range(400):
+        durations = rng.integers(1, 900, 6)
+        # Each file starts a little before or well after its predecessor's end.
+        gaps = rng.integers(-40, 400, 5)
+        offsets = np.concatenate([[0], np.cumsum(durations[:-1] + gaps)])
+        spans = list(zip(offsets.tolist(), durations.tolist(), strict=True))
+        try:
+            backgrounds._observation_starts(_timed_observations(spans))
+        except CadenceSkipError:
+            continue
+        accepted += 1
+        ends = np.maximum.accumulate(offsets + durations)
+        assert np.all(offsets[1:] >= ends[:-1])
+    assert 100 <= accepted <= 350
+
+
 def test_compiler_refuses_non_six_observation_config(tmp_path):
     from aetherscan.config import get_config  # noqa: PLC0415
 
@@ -650,8 +756,9 @@ def test_symlink_cannot_hide_cross_partition_file(catalog, tmp_path):
             ("B", "G2", [alias, *catalog[1]["Beta"][1:]]),
         ],
     )
-    with pytest.raises(ValueError, match=rf"{original.name}: G1, G2"):
+    with pytest.raises(ValueError) as exc:
         compile_fixture(source, tmp_path / "symlink", partition_by="Epoch")
+    assert f"{original.resolve()} (via {original} for G1, {alias} for G2): G1, G2" in str(exc.value)
 
 
 def test_two_dimensional_dataset_is_invalid_at_reader_and_compile(catalog, tmp_path):

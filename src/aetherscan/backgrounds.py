@@ -18,7 +18,7 @@ import sys
 from bisect import bisect_right
 from collections import Counter, defaultdict, deque
 from collections.abc import Iterable, Mapping
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager, suppress
 from multiprocessing.connection import Connection
 from pathlib import Path
@@ -387,7 +387,7 @@ def _observation_starts(observations):
     from aetherscan.preprocessing import CadenceSkipError  # noqa: PLC0415
 
     starts = []
-    previous_path, previous_end = "", 0.0
+    previous_path, previous_end = "", -math.inf
     for path, header, shape in observations:
         start = _finite_or_none(header.get("tstart"))
         if start is None:
@@ -405,7 +405,10 @@ def _observation_starts(observations):
                 f"{path}: tstart is not strictly increasing after {previous_path} "
                 f"(start MJD {start}, previous end MJD {previous_end})",
             )
-        if starts and start < previous_end:
+        # NOTE: comparing with the predecessor alone is complete. Starts strictly increase and
+        # every start is at or after its predecessor's end, so by induction every start is at
+        # or after every earlier end.
+        if start < previous_end:
             raise CadenceSkipError(
                 "invalid_observation",
                 f"{path}: observation overlaps {previous_path}: "
@@ -679,7 +682,7 @@ def _catalog_attrs(catalog, settings, input_base, args):
     columns = settings["group_by_cols"]
     path_col = settings["h5_path_col"]
     by_cadence = defaultdict(set)
-    by_path = defaultdict(set)
+    by_path = defaultdict(dict)
     resolved_paths = {}
     with catalog.open(newline="") as stream:
         reader = csv.DictReader(stream)
@@ -712,12 +715,14 @@ def _catalog_attrs(catalog, settings, input_base, args):
             absolute = _absolute_h5(path, input_base)
             if absolute not in resolved_paths:
                 resolved_paths[absolute] = os.path.realpath(absolute)
-            by_path[resolved_paths[absolute]].add(partition_group)
-    conflicts = [
-        f"{path}: {', '.join(sorted(groups))}"
-        for path, groups in sorted(by_path.items())
-        if len(groups) > 1
-    ]
+            by_path[resolved_paths[absolute]].setdefault(partition_group, path)
+    conflicts = []
+    for path, groups in sorted(by_path.items()):
+        if len(groups) > 1:
+            catalog_paths = ", ".join(
+                f"{alias} for {group}" for group, alias in sorted(groups.items())
+            )
+            conflicts.append(f"{path} (via {catalog_paths}): {', '.join(sorted(groups))}")
     if conflicts:
         raise ValueError(
             f"Paths belong to multiple {partition_by} partition groups:\n" + "\n".join(conflicts)
@@ -884,6 +889,18 @@ def _report_exclusions(manifest, args):
         )
 
 
+def _await(futures: list[Future]) -> None:
+    """Block until the futures finish, returning to the interpreter five times a second.
+
+    Python runs a signal handler only when the main thread executes bytecode, and a thread
+    parked in an untimed wait is not woken by a signal that the kernel delivers to another
+    thread of the process. Without the timeout a deferred stop, and the second signal that
+    ends it at once, could both wait for the cadence in flight.
+    """
+    while not all(future.done() for future in futures):
+        wait(futures, timeout=0.2)
+
+
 @contextmanager
 def _checkpoint_interrupts():
     """Defer process signals until progress is safe to checkpoint."""
@@ -891,6 +908,9 @@ def _checkpoint_interrupts():
 
     def request_stop(signum, _frame):
         nonlocal interrupted_by
+        if interrupted_by is not None:
+            signal.signal(signum, signal.SIG_DFL)
+            os.kill(os.getpid(), signum)
         interrupted_by = signum
 
     def check():
@@ -903,7 +923,9 @@ def _checkpoint_interrupts():
         if current_thread() is main_thread():
             for signum in (signal.SIGINT, signal.SIGTERM):
                 previous = signal.signal(signum, request_stop)
-                stack.callback(signal.signal, signum, previous)
+                stack.callback(
+                    signal.signal, signum, signal.SIG_DFL if previous is None else previous
+                )
         yield check
 
 
@@ -985,6 +1007,7 @@ def _run_compile(catalog, out_dir, args, settings):
     scratch = out_dir / ".staging"
     scratch.mkdir(exist_ok=True)
     read_failures = []
+    futures: list[Future] = []
     next_checkpoint = monotonic() + args["manifest_interval_s"]
     with (
         _checkpoint_interrupts() as check_interrupt,
@@ -1012,8 +1035,8 @@ def _run_compile(catalog, out_dir, args, settings):
                         for _, paths, metadata in batch
                     ]
                     for (rank, _, metadata), future in zip(batch, futures, strict=True):
+                        _await([future])
                         shard, skip, matches = future.result()
-                        check_interrupt()
                         target_matches.update(matches)
                         manifest["matched_targets"] = sorted(target_matches)
                         if skip is not None and skip["reason"] in _READ_FAILURES:
@@ -1023,6 +1046,7 @@ def _run_compile(catalog, out_dir, args, settings):
                                     f"Stopped after {len(read_failures)} consecutive cadence read failures. "
                                     f"Last failure: {skip['path']}: {skip['detail']}. Resume to retry this streak."
                                 )
+                            check_interrupt()
                             continue
                         if skip is None:
                             _publish_shard(shard, scratch, out_dir)
@@ -1039,6 +1063,7 @@ def _run_compile(catalog, out_dir, args, settings):
                         if monotonic() >= next_checkpoint:
                             _write_manifest(manifest_path, manifest)
                             next_checkpoint = monotonic() + args["manifest_interval_s"]
+                        check_interrupt()
             check_interrupt()
             manifest["cadences_examined"] += len(read_failures)
             _record_skips(manifest, read_failures)
@@ -1046,6 +1071,9 @@ def _run_compile(catalog, out_dir, args, settings):
             manifest["complete"] = True
         finally:
             _write_manifest(manifest_path, manifest)
+            # The executor joins its threads on exit; wait for them here, where a signal
+            # handler can still run.
+            _await(futures)
     shutil.rmtree(scratch)
     return manifest
 

@@ -35,8 +35,8 @@ one split. Sliding cadences can share observations even when their ordered path 
 `--partition-by` selects the grouping column (default `Session`), and `--stratify-by`
 selects the stratification column (default `Band`). Both values must be constant within a
 cadence. Compilation fails if the same resolved HDF5 path belongs to more than one
-partition group and lists the conflicting paths. The check follows symbolic links.
-Shard provenance retains the catalog paths.
+partition group. The error lists the resolved path and one catalog path per group.
+The check follows symbolic links. Shard provenance retains the catalog paths.
 
 The compiler visits groups round-robin within each band, with seeded group and within-group
 orders. Each pass visits up to one cadence per group. A skipped cadence leaves room for
@@ -58,7 +58,8 @@ finalizes the manifest without a separate header audit.
 
 Before sampling, each cadence must have six finite `tstart` values in strictly increasing
 order and a finite, positive `tsamp` in every header. Each observation must start at or
-after the previous file's start plus its full dataset row count times its own `tsamp`.
+after the latest end time of all earlier files. A file's end is its start plus its full
+dataset row count times its own `tsamp`.
 Overlap details report the two file paths and the compared start and end times in MJD.
 Shared geometry validation checks for a finite, nonzero frequency increment. The manifest
 records unusable timing or frequency increments as `invalid_observation` and names the
@@ -128,9 +129,13 @@ The manifest records the tool version, catalog SHA-256, effective sampling argum
 and settings, counts, skipped cadences, and SHA-256 hashes for each registered shard.
 The compiler fsyncs shard files and directories before registering them. It writes an
 initial manifest and checkpoints progress at most once per `--manifest-interval-s`
-seconds (default 30). It also checkpoints at completion, on a handled SIGINT or SIGTERM,
-and on a sampling error. After an abrupt kill, resume rebuilds and atomically replaces
-any published shard absent from the last checkpoint. Resume verifies the recorded hashes,
+seconds (default 30). It also checkpoints at completion and on a sampling error.
+The first SIGINT or SIGTERM waits for the cadence in flight, publishes any shard from
+that cadence, and checkpoints. Other active workers may still be finishing. A second
+SIGINT or SIGTERM terminates the process immediately. At most the progress since the last
+checkpoint is lost.
+On resume, the compiler rebuilds and atomically replaces any published shard absent
+from that checkpoint. Resume verifies the recorded hashes,
 rebuilding missing or corrupt shards. The tool version, catalog hash and
 content-changing settings must match. Worker count, timeout, retries, paths and git
 commit are recorded per invocation. Relative observation paths resolve against the
