@@ -38,7 +38,8 @@ arrays) plus the one being inferred — **independent of catalog size**. Two inp
 - `--test-files <file.npy> [<file.npy> ...]` — legacy path for already-preprocessed
   arrays. One pipeline scores each file separately and builds one reference cloud.
 
-A configured catalog list (`--inference-files`) takes precedence over `--test-files`.
+A configured catalog list (`--inference-files`) takes precedence over `--test-files`; when
+both flags are given, start-up validation logs at WARNING that `--test-files` is ignored.
 Startup validation checks file existence only for the active mode and rejects an empty
 catalog list.
 

@@ -400,8 +400,9 @@ Three things to know:
 
    For inference inputs, startup validation checks file existence only for the active
    mode. A configured catalog list (`--inference-files`) takes precedence over
-   `--test-files`. An empty catalog list is a validation error. With no catalog list
-   configured, validation checks the legacy test arrays.
+   `--test-files`, and passing both flags logs at WARNING that `--test-files` is ignored.
+   An empty catalog list is a validation error. With no catalog list configured, validation
+   checks the legacy test arrays.
 
 ## Runtime dispatch (main.py)
 

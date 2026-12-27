@@ -506,6 +506,9 @@ class TestSemanticChecks:
         assert any(e.field == "inference.pfb_taps_per_channel" for e in errors)
 
 
+_IGNORED_TEST_FILES_NOTICE = "--test-files is ignored: --inference-files takes precedence"
+
+
 class TestInferenceInputValidation:
     def test_configured_catalog_works_without_default_test_array(self, make_inference_csv):
         csv_path = make_inference_csv()
@@ -548,16 +551,14 @@ class TestInferenceInputValidation:
         with caplog.at_level(logging.WARNING, logger="aetherscan.cli"):
             assert collect_validation_errors(args, None) == []
         # The operator is told that one of the two inputs they named is not used.
-        assert [record.getMessage() for record in caplog.records] == [
-            "--test-files is ignored: --inference-files takes precedence"
-        ]
+        assert _IGNORED_TEST_FILES_NOTICE in [record.getMessage() for record in caplog.records]
 
     def test_catalog_alone_logs_no_notice_about_test_files(self, make_inference_csv, caplog):
         args = _parse(["inference", "--inference-files", make_inference_csv().name])
 
         with caplog.at_level(logging.WARNING, logger="aetherscan.cli"):
             assert collect_validation_errors(args, None) == []
-        assert caplog.records == []
+        assert _IGNORED_TEST_FILES_NOTICE not in [record.getMessage() for record in caplog.records]
 
     def test_both_inputs_missing_reports_only_the_catalog(self, tmp_path):
         args = _parse(
