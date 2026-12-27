@@ -113,6 +113,7 @@ def assign_partitions(
     ):
         raise ValueError("Partition fractions must be finite, nonnegative, and sum to 1")
     names = sorted(name for name, fraction in fractions.items() if fraction)
+    donor = max(names, key=fractions.__getitem__)
     cuts = [math.fsum(fractions[name] for name in names[:i]) for i in range(1, len(names))]
     if hasattr(metadata, "columns"):
         rows = zip(
@@ -143,9 +144,9 @@ def assign_partitions(
         if len(groups) < 3:
             continue
         present = {assignments[group] for group in groups}
-        train = iter(sorted((g for g in groups if assignments[g] == "train"), key=hashes.get))
-        for name in (name for name in names if name != "train" and name not in present):
-            group = next(train, None)
+        available = iter(sorted((g for g in groups if assignments[g] == donor), key=hashes.get))
+        for name in (name for name in names if name != donor and name not in present):
+            group = next(available, None)
             if group is not None:
                 assignments[group] = name
                 repairs.append({"group": group, "stratum": stratum, "partition": name})
@@ -722,7 +723,7 @@ def _catalog_attrs(catalog, settings, input_base, args):
             catalog_paths = ", ".join(
                 f"{alias} for {group}" for group, alias in sorted(groups.items())
             )
-            conflicts.append(f"{path} (via {catalog_paths}): {', '.join(sorted(groups))}")
+            conflicts.append(f"{path} (via {catalog_paths})")
     if conflicts:
         raise ValueError(
             f"Paths belong to multiple {partition_by} partition groups:\n" + "\n".join(conflicts)
@@ -1188,11 +1189,18 @@ def compile_backgrounds(
 
 
 def load_background_shards(out_dir: str | Path) -> tuple[list[np.memmap], pd.DataFrame]:
-    """Open committed arrays read-only and concatenate their CSV rows in manifest order."""
+    """Open a completed compile's arrays read-only and concatenate its CSV rows."""
     import pandas as pd  # noqa: PLC0415
 
     out_dir = Path(out_dir)
     manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    if manifest.get("complete") is not True:
+        count = len(manifest.get("shards", []))
+        raise ValueError(
+            f"Background compilation in {out_dir} is incomplete with {count} recorded "
+            f"{'shard' if count == 1 else 'shards'}. "
+            "Run the compiler again with the same arguments to resume."
+        )
     arrays, tables = [], []
     dtype = dict.fromkeys(
         ("plate_id", "source_id", "partition_group", "partition_stratum", *_CATALOG_FIELDS),

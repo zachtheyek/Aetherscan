@@ -7,6 +7,7 @@ import hashlib
 import json
 import multiprocessing
 import os
+import random
 import shutil
 import signal
 import subprocess
@@ -315,6 +316,73 @@ def test_seed_exclusions_and_resume(catalog, tmp_path, monkeypatch):
         compile_fixture(catalog, resumed_dir, **{**options, "seed": 7})
 
 
+def test_two_worker_interrupt_checkpoints_first_and_stages_second(catalog, tmp_path, monkeypatch):
+    source = write_catalog(
+        tmp_path / "two-workers.csv",
+        [(name, name, catalog[1][name]) for name in ("Alpha", "Beta")],
+    )
+    options = {"cadences_per_band": 2, "workers": 2, "manifest_interval_s": 3600}
+    reference_dir, resumed_dir = tmp_path / "reference", tmp_path / "resumed"
+    reference = compile_fixture(source, reference_dir, **options)
+    first, second = reference["shards"]
+    blocked_path = str(catalog[1][second["target"]][0])
+    read_started, release_read = Event(), Event()
+    original_reader, original_await = backgrounds._observation_reader, backgrounds._await
+
+    @contextmanager
+    def block_second_reader(*args):
+        with original_reader(*args) as read:
+
+            def read_or_wait(path, selection=None):
+                if path == blocked_path and selection is None:
+                    read_started.set()
+                    assert release_read.wait(15), "second cadence's read was not released"
+                return read(path, selection)
+
+            yield read_or_wait
+
+    def interrupt_after_first_result(futures):
+        if len(futures) == 2:
+            try:
+                assert futures[0].done() and not futures[1].done()
+            finally:
+                release_read.set()
+            original_await(futures)
+        else:
+            original_await(futures)
+            assert read_started.wait(10), "second cadence did not start reading"
+            signal.raise_signal(signal.SIGINT)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(backgrounds, "_observation_reader", block_second_reader)
+        patch.setattr(backgrounds, "_await", interrupt_after_first_result)
+        with pytest.raises(KeyboardInterrupt):
+            compile_fixture(source, resumed_dir, **options)
+
+    checkpoint = json.loads((resumed_dir / "manifest.json").read_text())
+    assert not checkpoint["complete"] and checkpoint["cadences_examined"] == 1
+    assert checkpoint["shards"] == [first]
+    assert checkpoint["counts"] == {"L": first["counts"]}
+    for name in first["sha256"]:
+        assert (resumed_dir / name).read_bytes() == (reference_dir / name).read_bytes()
+    for name in second["sha256"]:
+        assert (resumed_dir / ".staging" / name).read_bytes() == (reference_dir / name).read_bytes()
+        assert not (resumed_dir / name).exists()
+
+    with pytest.raises(ValueError, match="1 recorded shard.*same arguments to resume") as exc:
+        backgrounds.load_background_shards(resumed_dir)
+    assert str(resumed_dir) in str(exc.value)
+
+    resumed = compile_fixture(source, resumed_dir, **options)
+    assert resumed["complete"] and resumed["shards"] == reference["shards"]
+    assert not (resumed_dir / ".staging").exists()
+    for shard in resumed["shards"]:
+        for name in shard["sha256"]:
+            assert (resumed_dir / name).read_bytes() == (reference_dir / name).read_bytes()
+    arrays, table = backgrounds.load_background_shards(resumed_dir)
+    assert len(arrays) == 2 and set(table["target"]) == {"Alpha", "Beta"}
+
+
 @pytest.mark.parametrize("second_signal", [signal.SIGINT, signal.SIGTERM])
 def test_second_signal_terminates_compiler_during_cadence(catalog, tmp_path, second_signal):
     context = multiprocessing.get_context("fork")
@@ -392,6 +460,46 @@ def partition_rows(groups, stratum="L"):
         {"partition_group": group, "partition_stratum": stratum, "source_id": f"{group}-one"}
         for group in groups
     ]
+
+
+def _default_partition_results():
+    rng = random.Random(502)
+    results = []
+    for case in range(300):
+        rows = []
+        for group_index in range(rng.randrange(3, 19)):
+            group = f"session-{case}-{group_index}"
+            for cadence in range(rng.randrange(1, 5)):
+                rows.append(
+                    {
+                        "partition_group": group,
+                        "partition_stratum": rng.choice(("L", "S", "C")),
+                        "source_id": f"{group}-{cadence}",
+                    }
+                )
+        assignments, summary = backgrounds.assign_partitions(rows, salt=case)
+        results.append((assignments, summary["repairs"]))
+    encoded = json.dumps(results, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest(), sum(len(repairs) for _, repairs in results)
+
+
+def test_default_partition_assignments_and_repairs_match_baseline():
+    # Pinned from 90fa258 before choosing the donor from the fractions.
+    assert _default_partition_results() == (
+        "e7e7259e2a97c734453c9085c337c869fd37bce095d3a906fa5549981d8bbb74",
+        496,
+    )
+
+
+def test_partition_repair_uses_largest_custom_partition():
+    fractions = {"fit": 0.7, "dev": 0.15, "holdout": 0.15}
+    rows = partition_rows(["session-0", "session-2", "session-3"])
+    for row in rows:
+        assignment, _ = backgrounds.assign_partitions([row], fractions)
+        assert assignment[row["partition_group"]] == "fit"
+    assignments, summary = backgrounds.assign_partitions(rows, fractions)
+    assert set(assignments.values()) == set(fractions)
+    assert [repair["partition"] for repair in summary["repairs"]] == ["dev", "holdout"]
 
 
 def test_assign_partitions():
@@ -581,9 +689,7 @@ def test_accepted_start_times_never_overlap_any_earlier_file():
     accepted = 0
     for _ in range(400):
         durations = rng.integers(1, 900, 6)
-        # Each file starts a little before or well after its predecessor's end.
-        gaps = rng.integers(-40, 400, 5)
-        offsets = np.concatenate([[0], np.cumsum(durations[:-1] + gaps)])
+        offsets = np.concatenate([[0], np.cumsum(rng.integers(1, 1200, 5))])
         spans = list(zip(offsets.tolist(), durations.tolist(), strict=True))
         try:
             backgrounds._observation_starts(_timed_observations(spans))
@@ -592,7 +698,7 @@ def test_accepted_start_times_never_overlap_any_earlier_file():
         accepted += 1
         ends = np.maximum.accumulate(offsets + durations)
         assert np.all(offsets[1:] >= ends[:-1])
-    assert 100 <= accepted <= 350
+    assert 25 <= accepted <= 65
 
 
 def test_compiler_refuses_non_six_observation_config(tmp_path):
@@ -758,7 +864,10 @@ def test_symlink_cannot_hide_cross_partition_file(catalog, tmp_path):
     )
     with pytest.raises(ValueError) as exc:
         compile_fixture(source, tmp_path / "symlink", partition_by="Epoch")
-    assert f"{original.resolve()} (via {original} for G1, {alias} for G2): G1, G2" in str(exc.value)
+    assert (
+        str(exc.value).splitlines()[-1]
+        == f"{original.resolve()} (via {original} for G1, {alias} for G2)"
+    )
 
 
 def test_two_dimensional_dataset_is_invalid_at_reader_and_compile(catalog, tmp_path):
