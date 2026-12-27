@@ -887,9 +887,9 @@ def _tear_down_pool(pool, pool_files) -> None:
         pool.terminate()
         pool.join()
     except Exception:
-        # The interpreter's exit would join whatever worker is left, without a timeout.
-        with contextlib.suppress(Exception):
-            _kill_pool_workers()
+        # Nothing may have signalled the workers, and the interpreter's exit would join
+        # whatever is left of them without a timeout: leave the same way as at the deadline.
+        _abandon_pool_teardown(pool_files)
     deadline.cancel()
 
 
@@ -1380,6 +1380,9 @@ class RoundDataProducer:
         success, raise RuntimeError (carrying the producer traceback) on generation failure
         or if the producer died without answering.
         """
+        # This wait's own handle: shutdown() clears self._process, and the wait must still
+        # be able to see that the producer is gone.
+        process = self._process
         dead_since = None
         while True:
             with self._condition:
@@ -1390,21 +1393,21 @@ class RoundDataProducer:
                     raise RuntimeError(
                         f"RoundDataProducer exited before producing round {round_idx} data"
                     )
+                # The drainer notices a dead producer when its queue is empty. A producer
+                # that died in the middle of writing a message leaves part of a frame
+                # instead, and the drainer in a read that never completes (#537): give it
+                # time for what was written whole, then stop waiting. Only here, after the
+                # look at the results above, so that a result that has just arrived wins.
+                if process is not None and not process.is_alive():
+                    dead_since = dead_since or time.monotonic()
+                    if time.monotonic() - dead_since > _DEAD_PRODUCER_GRACE_S:
+                        raise RuntimeError(
+                            f"RoundDataProducer died before producing round {round_idx} data"
+                        )
                 # NOTE: the drainer's notify_all() wakes this immediately on done/error; the
                 # 1 s timeout is not a polling latency, just a liveness re-check so a drainer
                 # that died without notifying can't strand this wait forever
                 self._condition.wait(timeout=1.0)
-            # The drainer notices a dead producer when its queue is empty. A producer that
-            # died in the middle of writing a message leaves part of a frame instead, and the
-            # drainer in a read that never completes (#537): give it time for what was
-            # written whole, then stop waiting.
-            process = self._process
-            if process is not None and not process.is_alive():
-                dead_since = dead_since or time.monotonic()
-                if time.monotonic() - dead_since > _DEAD_PRODUCER_GRACE_S:
-                    raise RuntimeError(
-                        f"RoundDataProducer died before producing round {round_idx} data"
-                    )
 
         if kind == "db_error":
             raise payload
@@ -1435,9 +1438,17 @@ class RoundDataProducer:
             self._process.terminate()
             self._process.join(timeout)
             if self._process.is_alive():
-                self._kill_children()
-                self._process.kill()
-                self._process.join(timeout)
+                if self._kill_children():
+                    self._process.kill()
+                    self._process.join(timeout)
+                else:
+                    # Killing it now would orphan whatever it still holds, and its files
+                    # would go: it stays, with its files, for the next start or the kill
+                    # script.
+                    logger.error(
+                        "RoundDataProducer does not react and its children could not be "
+                        "inspected; it is left running"
+                    )
 
         if self._drainer is not None:
             self._drainer.join(timeout=timeout)
@@ -1448,8 +1459,9 @@ class RoundDataProducer:
         survived = self._process.is_alive()
         self._process = None
         if survived:
-            # Not even the kill took effect. The pidfile and the record stay, so that the
-            # next start (of this process or another) still knows of it.
+            # It is still there: the kill had no effect, or it was not killed. The pidfile and
+            # the record stay, so that the next start (of this process or another) still
+            # knows of it.
             logger.error("RoundDataProducer did not stop; its pidfile and record are kept")
             return
         # Graceful shutdown: the pidfile and the record only exist to mark an orphan candidate.
@@ -1458,19 +1470,24 @@ class RoundDataProducer:
                 os.remove(path)
         logger.info("RoundDataProducer shut down")
 
-    def _kill_children(self) -> None:
+    def _kill_children(self) -> bool:
         """Kill the descendants of the producer that start() recorded, and of no other process:
         the handle is tied to the PID and its start time (see _exact_process), so a PID that
-        has changed hands by now yields nothing."""
+        has changed hands by now yields nothing. True if the sweep was carried out: the
+        producer was identified, its descendants were listed, and each was killed or already
+        gone."""
         if self._identity is None:
-            return
-        with contextlib.suppress(psutil.Error, OSError, ValueError, IndexError):
+            return False
+        try:
             producer = _exact_process(self._process.pid, self._identity[1])
             if producer is None:
-                return
+                return False
             for child in _children(producer, self._identity[1]):
-                with contextlib.suppress(psutil.Error):
+                with contextlib.suppress(psutil.NoSuchProcess):
                     child.kill()
+        except (psutil.Error, OSError, ValueError, IndexError):
+            return False
+        return True
 
     def _handle_message(self, message: tuple) -> None:
         """Dispatch one producer message (runs on the drainer thread)."""

@@ -297,10 +297,11 @@ prefetch/callback threads used to make round-2+ generation far slower than round
     one without a timeout.
   - On a graceful exit the pool's own teardown gets five seconds. After that the producer
     kills its workers and leaves without it, so it does not depend on anyone being left to
-    signal it. A teardown that is merely slow is treated the same way.
+    signal it. A teardown that is merely slow, or that raises, is treated the same way.
   - `shutdown()` ends with a kill with or without a manager. Without one it first kills the
     children of a producer that does not react, found through the producer's PID and start
-    time, so that a PID in other hands yields nothing.
+    time, so that a PID in other hands yields nothing. If the children cannot be inspected
+    the producer is not killed: it stays, with its files, and the error says so.
   - `shutdown()` stops waiting for the log relay after its timeout, and the main process does
     not wait at exit for its own write to that queue: a process killed while it held the log
     queue's write lock would otherwise hold the main process in either place.
@@ -308,9 +309,18 @@ prefetch/callback threads used to make round-2+ generation far slower than round
     finished by then: a producer that died in the middle of writing a message leaves the
     drainer in a read that never completes
     ([#537](https://github.com/zachtheyek/Aetherscan/issues/537)).
-  - What is left to the restart-race guard below and to the kill script: a producer that is
-    stopped when its main dies (it can run nothing, and its workers stay with it), and a
-    worker that is stopped when its producer is killed outright with SIGKILL.
+  - What is left:
+    - A producer that is stopped when its main dies can run nothing, and its workers stay
+      with it. The restart-race guard below and the kill script find that tree through the
+      producer's files.
+    - A worker that is stopped when its producer is killed outright with SIGKILL stays until
+      it is continued. Nothing in the pipeline finds it: it was never recorded, and both
+      the guard and the kill script start from a producer that is still there.
+    - Older than this fix and unchanged by it: the producer's own kernel death signal is
+      not checked when it is registered, and while the producer is generating (outside its
+      request loop and its teardown) only that signal tells it that its main has died; the
+      manager's sweep of a producer's children goes by the PID alone
+      ([#528](https://github.com/zachtheyek/Aetherscan/issues/528)).
 - **Pidfile (`producer.pid`) and producer record (`producer.json`).**
   `start()` writes both into `{round_data_root}/{tag}/`; `shutdown()` removes
   them on graceful exit, and leaves them if the producer did not stop. The

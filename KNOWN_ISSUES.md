@@ -322,7 +322,8 @@ that signal, or if it is not acted on at once, the request loop's five-second
 check of its parent ends it while it waits for a request, and the five-second
 deadline of its pool's teardown once it has left that loop. Each worker also
 watches its producer and ends itself when the producer dies, whatever killed
-it. Before the fix, one or two workers stayed for good in 2 of 30 kills of the
+it, provided the worker itself is running (one that is stopped ends when it
+is continued). Before the fix, one or two workers stayed for good in 2 of 30 kills of the
 main of a generating producer with eight workers (blpc3), and a producer could
 wait in its pool's teardown until it was signalled again. What the sweep, or
 `--tag`, reaps is an orphan from an older version, or a producer that was
