@@ -1,7 +1,8 @@
 """Declared dependency ranges must cover the environment the suite is running in (#483).
 
 Check the build and conda pins, the CI runtime matrix, and the versions installed where the
-suite runs. Exercise the installed HDF5 stack with a Bitshuffle round trip.
+suite runs. Exercise the installed HDF5 stack with a Bitshuffle round trip. Hold the lint
+tooling's two coupled ruff pins together (#516).
 """
 
 from __future__ import annotations
@@ -358,6 +359,7 @@ def test_image_build_pins_everything_it_installs():
 def test_ruff_hook_and_dev_extra_pin_the_same_version():
     # The lint gate (the pre-commit hook) and a contributor's own ruff (the dev extra) are held
     # together by convention; bumping one alone makes them disagree about what passes (#516).
+    # The extra declares a range (`>=floor,<ceiling`), which is the form _bounds reads.
     config = yaml.safe_load((_REPO_ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8"))
     revs = [
         repo["rev"]
