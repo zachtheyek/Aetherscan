@@ -208,7 +208,8 @@ prefetch/callback threads used to make round-2+ generation far slower than round
   a space-free interpreter path. Flags such as `-uB` can precede `-m`. Flags
   with separate arguments, such as `-X faulthandler`, are unsupported.
   The script checks that the producer's
-  start time is no later than the pidfile's modification time plus one second
+  start time is no later than the pidfile's modification time plus one minute
+  (the two can come from different clocks when the directory is on a file server)
   and verifies its Python spawn command line. It removes the pidfile of a
   reaped orphan and leaves other pidfiles in place for the pipeline's
   `_reap_stale_producer()`. Use `--pid` for a live run without a producer.

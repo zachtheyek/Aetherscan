@@ -287,14 +287,25 @@ def processes(tmp_path):
         yield root, tree, orphan, run, start
     finally:
         for proc, pids in started:
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.killpg(proc.pid, signal.SIGKILL)
+            # The group id is the launcher's PID. It is the fixture's for as long as the
+            # launcher, or a recorded process still in that group, exists; once they are all
+            # gone the number can belong to anybody.
+            if proc.poll() is None or any(_in_group(pid, proc.pid) for pid in pids):
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(proc.pid, signal.SIGKILL)
             for pid in pids:
                 with contextlib.suppress(ProcessLookupError, PermissionError):
                     if os.getsid(pid) == proc.pid:
                         os.kill(pid, signal.SIGKILL)
             proc.wait(timeout=10)
             proc.stdout.close()
+
+
+def _in_group(pid, group):
+    try:
+        return os.getpgid(pid) == group
+    except ProcessLookupError:
+        return False
 
 
 def _exited_pid():
@@ -417,6 +428,20 @@ def test_escalation(processes):
     assert all(map(alive, b))
 
 
+def test_pidfile_written_by_a_slower_clock_is_still_believed(processes):
+    # The pidfile's time is the file server's, the start time the node's: half a minute of
+    # skew must not turn a live producer into a stale pidfile.
+    root, tree, _, run, _ = processes
+    _, (main, producer) = tree("test", full_tag=FULL_A)
+    pidfile = root / FULL_A / "producer.pid"
+    behind = pidfile.stat().st_mtime - 30
+    os.utime(pidfile, (behind, behind))
+    result = run("--tag", FULL_A, "--dry-run")
+    assert_status(result, 0)
+    assert f"Main process: {main}" in result.stdout
+    assert alive(main) and alive(producer)
+
+
 def test_tag_selects_orphan(processes):
     root, tree, orphan, run, _ = processes
     pid = orphan(FULL_A)
@@ -460,6 +485,7 @@ def test_tag_without_live_producer(processes, stale):
     assert_status(result, 3)
     assert "No live producer is recorded" in result.stderr
     assert "Use --pid" in result.stderr
+    assert "Live Aetherscan main processes for UID" in result.stderr
     assert f"PID {a[0]} | started" in result.stderr
     assert f"PID {b[0]} | started" in result.stderr
     assert pidfile.exists() == stale
@@ -508,7 +534,7 @@ def test_newer_process_in_stale_pidfile(processes, selector):
     root, _, orphan, run, _ = processes
     pid = orphan(FULL_A)
     pidfile = root / FULL_A / "producer.pid"
-    older = int(pidfile.stat().st_mtime) - 60
+    older = int(pidfile.stat().st_mtime) - 600
     os.utime(pidfile, (older, older))
     result = run("--tag", FULL_A) if selector else run()
     assert_status(result, 3 if selector else 0)
@@ -542,6 +568,8 @@ def test_invalid_producer_pidfiles_are_left_in_place(processes, entry):
     result = run("--tag", FULL_A)
     assert_status(result, 3)
     assert "left in place" in result.stderr
+    assert "No live Aetherscan main process for UID" in result.stderr
+    assert "Live Aetherscan main processes" not in result.stderr
     assert pidfile.read_text() == value
     if pid:
         assert alive(pid)

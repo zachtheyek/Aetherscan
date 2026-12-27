@@ -19,6 +19,13 @@ INTEGER='^[0-9]+$'
 PID_PATTERN='^[1-9][0-9]*$'
 START_PATTERN='^[A-Za-z]{3}[[:space:]]+[A-Za-z]{3}[[:space:]]+[0-9]{1,2}[[:space:]]+[0-9]{2}:[0-9]{2}:[0-9]{2}[[:space:]]+[0-9]{4}$'
 
+# A pidfile's PID is believed only if that process was already running when the pidfile
+# was written. The two times can come from different clocks: the process start is this
+# node's, the file's is whatever holds the round-data directory (a file server, perhaps).
+# A minute survives ordinary skew, and a PID recycled within a minute by another spawn
+# child of the same user is not a realistic event.
+PIDFILE_CLOCK_SLACK=60
+
 # Where RoundDataProducer.start() drops its per-tag producer.pid (config default:
 # {data_path}/training/round_data — see config.py get_training_file_path).
 ROUND_DATA_ROOT="${AETHERSCAN_DATA_PATH:-/datax/scratch/zachy/data/aetherscan}/training/round_data"
@@ -235,7 +242,8 @@ producer_matches() {
         mtime=$(stat -f %m "$pidfile" 2>/dev/null) || return 1
         epoch=$(LC_ALL=C TZ=UTC0 date -j -f '%a %b %e %T %Y' "$started" +%s 2>/dev/null) || return 1
     fi
-    [[ "$mtime" =~ ^-?[0-9]+$ && "$epoch" =~ ^-?[0-9]+$ ]] && ((epoch <= mtime + 1)) || return 1
+    [[ "$mtime" =~ ^-?[0-9]+$ && "$epoch" =~ ^-?[0-9]+$ ]] &&
+        ((epoch <= mtime + PIDFILE_CLOCK_SLACK)) || return 1
 
     # CPython's spawn command calls spawn_main(...) via -c and passes
     # --multiprocessing-fork. A generic Python interpreter is insufficient.
@@ -274,7 +282,11 @@ classify_producer_parent() {
             validate_main "$PRODUCER_PARENT" >/dev/null || status=$?
             ((status != 2)) || exit 3
             ((status != 0)) || return 0
-            echo "Producer PID $PRODUCER_PID has a Python parent (PID $PRODUCER_PARENT) that is not this run's main. Leaving both alone." >&2
+            if ((status == 3)); then
+                echo "Could not inspect the parent of PID $PRODUCER_PARENT, the Python parent of producer PID $PRODUCER_PID. Leaving both alone." >&2
+            else
+                echo "Producer PID $PRODUCER_PID has a Python parent (PID $PRODUCER_PARENT) that is not this run's main. Leaving both alone." >&2
+            fi
             return 2
         fi
     fi
@@ -304,8 +316,12 @@ elif [[ -n "$TAG" ]]; then
         ((producer_status != 2)) || exit 3
         echo "No live producer is recorded for tag '$TAG'. Use --pid for a run without a producer, such as inference." >&2
         find_main_pids || exit 3
-        echo "Live Aetherscan main processes for UID $USER_ID:" >&2
-        list_main_pids ${MAIN_PIDS[@]+"${MAIN_PIDS[@]}"} >&2
+        if [[ -n "${MAIN_PIDS[0]:-}" ]]; then
+            echo "Live Aetherscan main processes for UID $USER_ID:" >&2
+            list_main_pids "${MAIN_PIDS[@]}" >&2
+        else
+            echo "No live Aetherscan main process for UID $USER_ID." >&2
+        fi
         exit 3
     fi
     parent_status=0
