@@ -23,10 +23,12 @@ concurrency:
 jobs:
   claude-dependency-check:
     runs-on: ubuntu-latest
-    # Scanning every manifest + querying registries/advisories shouldn't take more than 20 mins
-    # (refine if data shows otherwise)
+    # Scanning every manifest + querying registries/advisories. The first limit was 20 minutes,
+    # and the data showed otherwise: 9 of the 13 scheduled runs between 2026-07-13 and
+    # 2026-10-19 were cancelled at it without filing a report (#508). Settle the value from
+    # the durations of the next runs (#479 records them).
     # If Claude continues going down rabbit holes, consider refining the prompt to be more focused
-    timeout-minutes: 20
+    timeout-minutes: 45
     permissions:
       contents: read
       issues: write

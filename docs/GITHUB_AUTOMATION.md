@@ -93,7 +93,9 @@ closing keyword: label sync and the contribution check both key on the formal li
 ## Assistant-driven workflows
 
 All of these run `anthropics/claude-code-action` (version-pinned by commit SHA) with a
-scoped prompt and a `timeout-minutes` cap. Where they create issues/comments, a
+scoped prompt and a `timeout-minutes` cap. The dependency check's cap is 45 minutes: at the
+original 20, 9 of its 13 scheduled runs between July and October 2026 were cancelled before
+they filed a report (#508). Where they create issues/comments, a
 **deterministic dedup guard** runs first — a plain shell step that searches for a hidden
 HTML marker and skips the assistant step entirely when found, so re-runs can never
 double-post.
