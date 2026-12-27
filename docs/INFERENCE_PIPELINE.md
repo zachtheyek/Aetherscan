@@ -434,15 +434,15 @@ For one cadence's snippet array `(n, 6, 16, 512)`:
    already preserved catalog-order independence. A small cadence pays for one full
    encoder step. With 5 GPUs and 256 stamps per replica, a 10-stamp cadence uses
    1,270 padded slots. On blpc3 with released weights, after tracing in one process
-   with ten 10-stamp files, the median encode time over 8 files was 0.13 s on master
-   (0.12–0.14 s) and 0.49 s here (0.48–0.51 s) under either decision rule.
-   These timings precede the per-replica host gather. A 1,290-stamp cadence,
-   with one full step and 10 tail stamps, took 0.56–1.2 s
-   on master and 0.80–1.06 s here. The small-tail cost is about 0.36 s per cadence,
-   or roughly half an hour over the full survey’s 4,841 cadences. Each replica
-   gathers its own padded input on the host (48 MiB of stamp data per replica at
-   this geometry). The device transfer and forward still cover the full padded
-   step. The output contains only real rows in input order. The loop is a
+   with ten 10-stamp files, the median encode time over 8 files was 0.13 s with the
+   previous tail buckets (0.13–0.15 s) and 0.51 s with the fixed shape (0.50–0.55 s)
+   under either decision rule. A 1,290-stamp cadence, with one full step and 10 tail
+   stamps, took 0.59–1.09 s before and 0.85–0.86 s with the fixed shape. The small-tail
+   cost is about 0.38 s per cadence, or roughly half an hour over the full survey’s
+   4,841 cadences. Each replica gathers its own padded input on the host (48 MiB of
+   stamp data per replica at this geometry), which avoids a 240 MiB host copy but not
+   the time: the device transfer and the forward still cover the full padded step. The
+   output contains only real rows in input order. The loop is a
    **one-step-deep software pipeline** (#301). Step k+1 is dispatched (eager TF enqueues
    its h2d + kernels asynchronously) *before* step k's
    results are harvested, so the host-side d2h + numpy writes overlap the next step's
