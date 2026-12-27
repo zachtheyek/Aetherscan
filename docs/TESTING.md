@@ -248,11 +248,17 @@ either way. The wall-clock bounds are deliberately loose to allow shared-runner 
 while still detecting hung cleanup, forced escalation, and excessive retry delivery.
 
 [`.github/workflows/tests.yml`](../.github/workflows/tests.yml) runs on every PR and on
-pushes to master, on Python **3.10, 3.11, and 3.12** (the full `requires-python` range —
-3.10 and 3.12 are the conda and NGC-container runtimes; `fail-fast: false` so all report):
+pushes to master, on Python **3.10, 3.11, and 3.12**. All jobs report independently
+(`fail-fast: false`). The workflow substitutes the job's `base-provided` arguments below.
+
+| Job | Runtime exercised | `base-provided` install arguments |
+| --- | --- | --- |
+| 3.10 | Conda pins, including its narrower pytest range | `"h5py==3.11.*" "pandas>=2.3,<2.4" "psutil==6.0.*" "pytest>=9.0.3,<9.1"` |
+| 3.11 | Declared ranges | `"h5py>=3.10,<3.12" "pandas>=2.2,<2.4" "psutil>=6.0,<6.2"` |
+| 3.12 | NGC base minor versions | `"h5py==3.10.*" "pandas==2.2.*" "psutil==6.1.*"` |
 
 ```
-pip install "tensorflow-cpu==2.17.*" -r requirements-container.txt "h5py>=3.10,<3.12" "hdf5plugin>=7.0,<7.1" "pandas>=2.2,<2.4" "psutil>=6.0,<6.2" "pytest>=9.0.3,<9.2"
+pip install "tensorflow-cpu==2.17.*" -r requirements-container.txt ${{ matrix.base-provided }}
 pip install --no-deps "tf_keras==2.17.*"   # legacy-Keras backend; --no-deps avoids the GPU TF wheel
 pytest -m "not gpu and not cluster and not integration" -q
 ```
@@ -263,11 +269,11 @@ fixture) that would otherwise leak into CI without a `gpu` or `cluster`
 co-marker. Today every `integration` test is also `gpu`+`cluster`, so the
 `and not integration` clause is a no-op on the current suite.
 
-`tensorflow-cpu` stands in for the container's GPU TF 2.17 build. CI installs `h5py`, `hdf5plugin`,
-`pandas`, `psutil`, and `pytest` explicitly using the ranges in `pyproject.toml`. The declared
-ranges must cover the versions the NGC base ships and the pins in `environment.yml`.
-`tests/unit/test_dependency_ranges.py` checks installed versions in every runtime where the unit
-suite runs, checks that the CI ranges match, and reads back a Bitshuffle-compressed HDF5 dataset.
+`tensorflow-cpu` stands in for the container's GPU TF 2.17 build. All three jobs use the image-build
+pins in `requirements-container.txt`, including `hdf5plugin` and `pytest`. The declared ranges must
+cover the versions the NGC base ships and the pins in `environment.yml` and
+`requirements-container.txt`. `tests/unit/test_dependency_ranges.py` checks those pins, the CI matrix,
+and installed versions, and reads back a Bitshuffle-compressed HDF5 dataset.
 
 `tf_keras` is installed separately with `--no-deps`. It backs legacy-Keras mode
 (`conftest.py` sets `TF_USE_LEGACY_KERAS=1`, #323, so the

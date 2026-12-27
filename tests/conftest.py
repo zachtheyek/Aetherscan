@@ -177,9 +177,8 @@ def make_h5_observation(tmp_path):
 
     Returns a callable(filename, n_chans=2048, time_bins=16, chunks=None, compression=None)
     -> Path that writes an .h5 with a 'data' dataset of shape (time_bins, 1, n_chans) plus
-    fch1/foff/nchans attrs (plain h5py, no bitshuffle). chunks/compression pass through to
-    create_dataset for tests exercising chunked/compressed read paths (CI-safe gzip stands in
-    for bitshuffle — the chunk-cache mechanics are codec-independent).
+    fch1/foff/nchans attrs. chunks/compression pass through to create_dataset so tests can
+    exercise chunked reads and codecs such as gzip or hdf5plugin.Bitshuffle().
     """
     import h5py  # noqa: PLC0415
 

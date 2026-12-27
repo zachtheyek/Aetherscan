@@ -1,33 +1,38 @@
 """Declared dependency ranges must cover the environment the suite is running in (#483).
 
-The release container (NGC base), the conda environment and CI each install the packages the
-NGC base provides from a different place. pyproject.toml's ranges are the contract that covers
-all three, so this file checks the running environment against them, checks that CI installs
-inside them, and reads a Bitshuffle-compressed dataset with the installed h5py and hdf5plugin.
+Check the build and conda pins, the CI runtime matrix, and the versions installed where the
+suite runs. Exercise the installed HDF5 stack with a Bitshuffle round trip.
 """
 
 from __future__ import annotations
 
 import ast
+import re
 import shlex
+from collections.abc import Iterable
 from contextlib import suppress
 from importlib import metadata
 from pathlib import Path
 
 import numpy as np
+import pytest
+import yaml
 from packaging.requirements import Requirement
+from packaging.specifiers import SpecifierSet
 from packaging.utils import canonicalize_name
+from packaging.version import Version
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-_CI_PACKAGES = ("h5py", "hdf5plugin", "pandas", "psutil", "pytest")
+_GROUPS = ("dependencies", "dashboard", "dev")
+_CI_BASE_PACKAGES = {"h5py", "pandas", "psutil"}
+_IMAGE_BASE_PROVIDED = {"tensorflow", "tf-keras", "h5py", "psutil", "pandas"}
 
 
-def _line_parse_requirements(text: str) -> list[str]:
-    groups = (
-        ("[project]", "dependencies"),
-        ("[project.optional-dependencies]", "dashboard"),
-        ("[project.optional-dependencies]", "dev"),
-    )
+def _line_parse_requirements(text: str) -> dict[str, list[str]]:
+    sections = {
+        "[project]": ("dependencies",),
+        "[project.optional-dependencies]": ("dashboard", "dev"),
+    }
     parsed = {}
     section = ""
     lines = iter(text.splitlines())
@@ -36,26 +41,36 @@ def _line_parse_requirements(text: str) -> list[str]:
         if line.startswith("["):
             section = line
         key, _, value = line.partition("=")
-        group = (section, key.strip())
-        if group in groups:
+        group = key.strip()
+        if group in sections.get(section, ()):
             array = [value.strip()]
             while not array[-1].partition("#")[0].rstrip().endswith("]"):
                 array.append(next(lines))
             parsed[group] = ast.literal_eval("\n".join(array))
-    return [requirement for group in groups for requirement in parsed[group]]
+    return parsed
 
 
-def _declared_requirements() -> list[str]:
+def _dependency_groups() -> dict[str, list[str]]:
     path = _REPO_ROOT / "pyproject.toml"
     try:
         import tomllib  # noqa: PLC0415 — stdlib on 3.11+
     except ModuleNotFoundError:
-        return _line_parse_requirements(path.read_text(encoding="utf-8"))
+        groups = _line_parse_requirements(path.read_text(encoding="utf-8"))
+    else:
+        with path.open("rb") as f:
+            project = tomllib.load(f).get("project", {})
+        groups = dict(project.get("optional-dependencies", {}))
+        if "dependencies" in project:
+            groups["dependencies"] = project["dependencies"]
 
-    with path.open("rb") as f:
-        project = tomllib.load(f)["project"]
-    extras = project["optional-dependencies"]
-    return [*project["dependencies"], *extras["dashboard"], *extras["dev"]]
+    missing = set(_GROUPS) - groups.keys()
+    assert not missing, f"Missing dependency groups in pyproject.toml: {', '.join(sorted(missing))}"
+    return groups
+
+
+def _declared_requirements() -> list[str]:
+    groups = _dependency_groups()
+    return [requirement for group in _GROUPS for requirement in groups[group]]
 
 
 def _out_of_range(requirements: list[Requirement], installed: dict[str, str]) -> list[str]:
@@ -114,27 +129,195 @@ def test_range_checker_with_synthetic_versions():
     assert _out_of_range(requirements, installed) == expected
 
 
-def test_ci_install_ranges_match_pyproject():
-    workflow = (_REPO_ROOT / ".github/workflows/tests.yml").read_text(encoding="utf-8")
+def _specs(requirements: Iterable[Requirement]) -> dict[str, SpecifierSet]:
+    return {canonicalize_name(req.name): req.specifier for req in requirements}
+
+
+def _bounds(specifiers: SpecifierSet) -> tuple[Version | None, Version | None]:
+    lower = []
+    upper = []
+    for spec in specifiers:
+        if spec.operator == ">=":
+            lower.append(Version(spec.version))
+        elif spec.operator == "<":
+            upper.append(Version(spec.version))
+        elif spec.operator == "==" and re.fullmatch(r"\d+\.\d+\.\*", spec.version):
+            major, minor, _ = spec.version.split(".")
+            lower.append(Version(f"{major}.{minor}"))
+            upper.append(Version(f"{major}.{int(minor) + 1}"))
+        else:
+            raise AssertionError(f"Unsupported dependency specifier {spec!s} in {specifiers!s}")
+    return max(lower, default=None), min(upper, default=None)
+
+
+def _is_contained(pin: SpecifierSet, declared: SpecifierSet) -> bool:
+    lower, upper = _bounds(pin)
+    declared_lower, declared_upper = _bounds(declared)
+    return (declared_lower is None or (lower is not None and lower >= declared_lower)) and (
+        declared_upper is None or (upper is not None and upper <= declared_upper)
+    )
+
+
+@pytest.mark.parametrize(
+    ("pin", "declared", "expected"),
+    [
+        (">=3.11,<3.12", ">=3.10,<3.13", True),
+        (">=3.9,<3.12", ">=3.10,<3.13", False),
+        (">=3.11,<3.14", ">=3.10,<3.13", False),
+        (">=3.11", ">=3.10,<3.13", False),
+        ("<3.12", ">=3.10,<3.13", False),
+        ("==3.11.*", ">=3.10,<3.12", True),
+        ("==3.12.*", ">=3.10,<3.12", False),
+    ],
+)
+def test_specifier_containment(pin, declared, expected):
+    assert _is_contained(SpecifierSet(pin), SpecifierSet(declared)) is expected
+
+
+def test_specifier_bounds_reject_unsupported_operator():
+    with pytest.raises(AssertionError, match="Unsupported dependency specifier ~=3.11"):
+        _bounds(SpecifierSet("~=3.11"))
+
+
+def _ci_job() -> dict:
+    workflow = yaml.safe_load(
+        (_REPO_ROOT / ".github/workflows/tests.yml").read_text(encoding="utf-8")
+    )
+    return workflow["jobs"]["tests"]
+
+
+def _ci_matrix() -> dict[str, list[Requirement]]:
+    entries = _ci_job()["strategy"]["matrix"]["include"]
+    versions = [row["python-version"] for row in entries]
+    assert sorted(versions) == ["3.10", "3.11", "3.12"], (
+        f"Unexpected CI matrix versions: {versions}"
+    )
+    return {
+        row["python-version"]: list(map(Requirement, shlex.split(row["base-provided"])))
+        for row in entries
+    }
+
+
+def _conda_requirements() -> list[Requirement]:
+    environment = yaml.safe_load((_REPO_ROOT / "environment.yml").read_text(encoding="utf-8"))
+    requirements = []
+    for entry in environment["dependencies"]:
+        if isinstance(entry, str):
+            requirements.append(Requirement(re.sub(r"^([\w.-]+)=(?!=)", r"\1==", entry)))
+        else:
+            requirements.extend(map(Requirement, entry["pip"]))
+    return requirements
+
+
+def _container_requirements() -> list[Requirement]:
+    text = (_REPO_ROOT / "requirements-container.txt").read_text(encoding="utf-8")
+    lines = [line.partition("#")[0].strip() for line in text.splitlines()]
+    return [Requirement(line) for line in lines if line]
+
+
+def test_ci_installs_inside_declared_ranges():
+    install = next(
+        step["run"] for step in _ci_job()["steps"] if step.get("name") == "Install dependencies"
+    )
     install_lines = [
-        line.strip()
-        for line in workflow.splitlines()
-        if line.lstrip().startswith("pip install ") and "-r requirements-container.txt" in line
+        line for line in install.splitlines() if "-r requirements-container.txt" in line
     ]
     assert len(install_lines) == 1, f"Expected one CI dependency install line, got {install_lines}"
-    arguments = shlex.split(install_lines[0])[2:]
+    matrix_ref = "${{ matrix.base-provided }}"
+    assert matrix_ref in install_lines[0], "CI dependency install must use matrix.base-provided"
+    arguments = shlex.split(install_lines[0].replace(matrix_ref, ""))[2:]
     requirements_file = arguments.index("-r")
     del arguments[requirements_file : requirements_file + 2]
-    ci = {Requirement(raw).name: raw for raw in arguments}
-    declared = {Requirement(raw).name: raw for raw in _declared_requirements()}
-
-    differences = [
-        f"{name}: CI {ci.get(name, '<missing>')!r}, pyproject.toml {declared.get(name, '<missing>')!r}"
-        for name in _CI_PACKAGES
-        if name not in declared or ci.get(name) != declared[name]
+    matrix = _ci_matrix()
+    install_requirements = {"CI install line": list(map(Requirement, arguments)), **matrix}
+    unversioned = [
+        f"{location}: {req.name}"
+        for location, requirements in install_requirements.items()
+        for req in requirements
+        if not req.specifier
     ]
-    assert not differences, "CI dependency ranges differ from pyproject.toml:\n" + "\n".join(
-        differences
+    assert not unversioned, "CI installs requirements without a version specifier:\n" + "\n".join(
+        unversioned
+    )
+
+    declared = _specs(map(Requirement, _declared_requirements()))
+    offenders = []
+    for version, requirements in matrix.items():
+        for req in requirements:
+            expected = declared.get(canonicalize_name(req.name))
+            if expected is None or not _is_contained(req.specifier, expected):
+                offenders.append(f"Python {version}: {req} vs pyproject.toml {expected}")
+    assert not offenders, "CI matrix requirements outside declared ranges:\n" + "\n".join(offenders)
+
+
+def _assert_ci_specs_match(version: str, expected: dict[str, SpecifierSet], source: str):
+    actual = _specs(_ci_matrix()[version])
+    required = _CI_BASE_PACKAGES | ({"pytest"} if version == "3.10" else set())
+    differences = [
+        f"{name}: CI {actual.get(name)} vs {source} {expected.get(name)}"
+        for name in sorted(actual.keys() | required)
+        if name not in actual or actual[name] != expected.get(name)
+    ]
+    assert not differences, f"Python {version} install ranges differ:\n" + "\n".join(differences)
+
+
+def test_ci_conda_job_matches_environment_yml():
+    _assert_ci_specs_match("3.10", _specs(_conda_requirements()), "environment.yml")
+
+
+def test_ci_range_job_matches_declared_ranges():
+    _assert_ci_specs_match(
+        "3.11", _specs(map(Requirement, _declared_requirements())), "pyproject.toml"
+    )
+
+
+def test_ci_container_job_matches_the_container():
+    try:
+        tensorflow = Version(metadata.version("tensorflow"))
+    except metadata.PackageNotFoundError:
+        pytest.skip("NGC TensorFlow distribution is absent")
+    if "nv" not in (tensorflow.local or ""):
+        pytest.skip("Requires an NGC TensorFlow local version label containing 'nv'")
+
+    specs = _specs(_ci_matrix()["3.12"])
+    missing = _CI_BASE_PACKAGES - specs.keys()
+    assert not missing, f"Python 3.12 entry is missing packages: {', '.join(sorted(missing))}"
+    offenders = []
+    for name in sorted(_CI_BASE_PACKAGES):
+        try:
+            version = metadata.version(name)
+        except metadata.PackageNotFoundError:
+            offenders.append(f"{name}: CI {specs[name]} vs NGC distribution missing")
+        else:
+            if not specs[name].contains(version):
+                offenders.append(f"{name}: CI {specs[name]} vs NGC installed {version}")
+    assert not offenders, "Python 3.12 install ranges differ from NGC:\n" + "\n".join(offenders)
+
+
+def test_manifest_pins_are_inside_declared_ranges():
+    declared = _specs(map(Requirement, _declared_requirements()))
+    offenders = []
+    for filename, requirements in (
+        ("environment.yml", _conda_requirements()),
+        ("requirements-container.txt", _container_requirements()),
+    ):
+        for req in requirements:
+            name = canonicalize_name(req.name)
+            if name in declared and not _is_contained(req.specifier, declared[name]):
+                offenders.append(
+                    f"{filename}: {name} {req.specifier or '<unversioned>'} vs pyproject.toml {declared[name]}"
+                )
+    assert not offenders, "Manifest pins outside declared ranges:\n" + "\n".join(offenders)
+
+
+def test_image_build_pins_everything_it_installs():
+    groups = _dependency_groups()
+    image_requirements = [*groups["dependencies"], *groups["dashboard"]]
+    expected = _specs(map(Requirement, image_requirements)).keys() | {"pytest"}
+    pinned = {name for name, spec in _specs(_container_requirements()).items() if spec}
+    missing = expected - pinned - _IMAGE_BASE_PROVIDED
+    assert not missing, (
+        f"Image build is missing requirements-container.txt pins: {', '.join(sorted(missing))}"
     )
 
 

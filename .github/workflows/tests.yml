@@ -18,6 +18,9 @@ permissions:
 
 jobs:
   tests:
+    # Named by Python version only, so the check names stay "tests (3.10)" and so on
+    # whatever else the matrix carries
+    name: tests (${{ matrix.python-version }})
     runs-on: ubuntu-latest
     strategy:
       # Let every Python version report rather than cancelling the siblings on first failure
@@ -25,7 +28,16 @@ jobs:
       matrix:
         # The two supported runtimes — conda env (3.10) and NGC container (3.12) — plus 3.11,
         # which requires-python (pyproject.toml) permits and the classifiers claim
-        python-version: ["3.10", "3.11", "3.12"]
+        include:
+          - python-version: "3.10"
+            base-provided: >-
+              "h5py==3.11.*" "pandas>=2.3,<2.4" "psutil==6.0.*" "pytest>=9.0.3,<9.1"
+          - python-version: "3.11"
+            base-provided: >-
+              "h5py>=3.10,<3.12" "pandas>=2.2,<2.4" "psutil>=6.0,<6.2"
+          - python-version: "3.12"
+            base-provided: >-
+              "h5py==3.10.*" "pandas==2.2.*" "psutil==6.1.*"
 
     steps:
       # Pull repo contents into GitHub Actions runner
@@ -44,13 +56,12 @@ jobs:
             requirements-container.txt
             .github/workflows/tests.yml
 
-      # Mirror the NGC container's dependency surface on a CPU-only runner:
-      # tensorflow-cpu stands in for the container's GPU TF 2.17 build, the pinned
-      # extras come from requirements-container.txt, and h5py/hdf5plugin/pandas/
-      # psutil/pytest are installed explicitly because the NGC base image ships them
-      # (so the requirements file intentionally omits them; hdf5plugin is pinned
-      # explicitly in environment.yml too — don't rely on setigen pulling it
-      # transitively). tf_keras backs legacy-Keras mode (TF_USE_LEGACY_KERAS) and is
+      # tensorflow-cpu stands in for the container's GPU TF 2.17 build. The image-build
+      # pins, including hdf5plugin and pytest, come from requirements-container.txt.
+      # The matrix selects h5py, pandas, and psutil from the conda pins on 3.10,
+      # the declared ranges on 3.11, and the pinned NGC base's minor lines on 3.12.
+      # The 3.10 job also applies conda's narrower pytest pin.
+      # tf_keras backs legacy-Keras mode (TF_USE_LEGACY_KERAS) and is
       # installed separately with --no-deps: pulling it normally would drag in the
       # 601 MB GPU tensorflow wheel on top of tensorflow-cpu, because its
       # `tensorflow>=2.17` edge isn't satisfied by the -cpu distribution name. tf_keras
@@ -59,7 +70,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install "tensorflow-cpu==2.17.*" -r requirements-container.txt "h5py>=3.10,<3.12" "hdf5plugin>=7.0,<7.1" "pandas>=2.2,<2.4" "psutil>=6.0,<6.2" "pytest>=9.0.3,<9.2"
+          pip install "tensorflow-cpu==2.17.*" -r requirements-container.txt ${{ matrix.base-provided }}
           pip install --no-deps "tf_keras==2.17.*"
 
       # GPU- and cluster-marked tests need physical GPUs / cluster-resident data;

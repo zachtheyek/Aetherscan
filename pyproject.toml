@@ -51,12 +51,10 @@ dependencies = [
     # Floor >=78.1.1 per GHSA-5rjg-fvgr-3xxf (CVE-2025-47273; fixed in 78.1.1).
     "setuptools>=78.1.1,<81",
     "setigen>=2.7,<2.8",
-    # The NGC base image provides these implicitly (so requirements-container.txt omits
-    # them); a pip install has no base image to lean on and must declare them. Each range
-    # covers both environment.yml's pin and what the NGC 25.02 base ships (h5py 3.10.0 on
-    # HDF5 1.14.2, psutil 6.1.1; likewise pandas 2.2.3 and pytest 9.1.1 in the extras
-    # below), and tests/unit/test_dependency_ranges.py checks the running environment
-    # against them (#483).
+    # The NGC 25.02 base provides TensorFlow, tf_keras, h5py 3.10.0 (HDF5 1.14.2),
+    # psutil 6.1.1, and pandas 2.2.3. Their ranges cover the base versions and the
+    # environment.yml pins. requirements-container.txt pins hdf5plugin and pytest
+    # for the image build. tests/unit/test_dependency_ranges.py checks both paths (#483).
     "tensorflow[and-cuda]==2.17.*",
     # tf_keras backs legacy-Keras mode (TF_USE_LEGACY_KERAS, set in aetherscan/__init__.py):
     # the v1.0.0 .keras weights are Keras-2 format, so a bare pip install must pull it (#323).

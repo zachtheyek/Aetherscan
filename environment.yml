@@ -44,8 +44,8 @@ dependencies:
   # once blimpy migrates off pkg_resources (upstream issue). Floor >=78.1.1 per
   # GHSA-5rjg-fvgr-3xxf (CVE-2025-47273, path traversal; fixed in 78.1.1).
   - setuptools>=78.1.1,<81
-  # Conda-only deps (the NGC base image already ships h5py / psutil / pytest
-  # so requirements-container.txt doesn't pin them).
+  # The NGC base provides h5py, psutil, and pandas. The image build gets its
+  # hdf5plugin and pytest pins from requirements-container.txt.
   - h5py=3.11.*
   - hdf5plugin>=7.0,<7.1
   - psutil=6.0.*

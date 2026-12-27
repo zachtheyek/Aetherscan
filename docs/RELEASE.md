@@ -107,7 +107,7 @@ compatibility promises; from `1.0.0` onward, these rules hold.
 - **Dependencies**: `[project].dependencies` mirrors
   [`requirements-container.txt`](../requirements-container.txt)'s ranges **plus** the
   packages the NGC base image provides implicitly (`tensorflow[and-cuda]==2.17.*`, `tf_keras`,
-  `h5py`, `hdf5plugin`, `psutil`) — a pip install has no base image to lean on.
+  `h5py`, `psutil`) — a pip install has no base image to lean on.
   Optional extras:
   `dev = ["ruff>=0.15.22,<0.16", "pre-commit>=4.5,<5", "pytest>=9.0.3,<9.2"]`
   (the `pytest` floor is a
