@@ -140,11 +140,14 @@ The **creator-unlinks rule** ([`CLAUDE.md`](../CLAUDE.md)): workers attaching to
 block never unlink it; their mapping goes when the worker ends. Only the main process, via
 the manager, unlinks.
 
-**Pool workers take SIGTERM with the default action.** The four initializers of fork-started
-pools set it explicitly, because a forked worker inherits its parent's handler
-(`data_generation._init_worker`, `data_generation_v2.init_v2_worker`, and
-`preprocessing`'s `_init_worker` and `_init_plain_worker`); the forkserver plot workers are
-forked from a server that never had a handler, so theirs is the default without being set.
+**Pool workers take SIGTERM with the default action.** A forked worker inherits its parent's
+handler, so the default is set explicitly: once in `init_shutdown_neutral_worker`, through
+which every managed pool starts its workers whatever their own initializer does, and again
+in the four worker initializers themselves (`data_generation._init_worker`,
+`data_generation_v2.init_v2_worker`, and `preprocessing`'s `_init_worker` and
+`_init_plain_worker`), which are also used outside the manager. The forkserver plot workers
+are forked from a server that never had a handler, and the round-data producer's workers
+are spawn-started, so theirs is the default from the start.
 A handler written in Python runs only
 when the main thread returns to the interpreter, and a worker that is about to sleep on the
 task queue's lock looks at signals only if that sleep is interrupted: a SIGTERM that lands just

@@ -346,8 +346,11 @@ def _in_stdlib_locking_code(frame: FrameType | None) -> bool:
 
 
 def init_shutdown_neutral_worker(initializer, *initargs):
-    """Keep internal shutdown retries inert in a multiprocessing worker."""
+    """Keep internal shutdown retries inert in a multiprocessing worker, and leave SIGTERM to
+    the kernel: every managed pool starts its workers through here, so none of them keeps the
+    main process's Python-level handler, whatever its own initializer does (#524)."""
     signal.signal(signal.SIGUSR2, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
     if initializer is not None:
         initializer(*initargs)
 

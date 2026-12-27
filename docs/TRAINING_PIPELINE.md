@@ -250,7 +250,7 @@ prefetch/callback threads used to make round-2+ generation far slower than round
   holds locks a forked child can inherit mid-acquisition and deadlock on). The producer owns
   a private worker pool. Legacy workers attach to the background-plate shared memory
   created by the main process. v2 workers open the spooled background-pool file by path.
-  The producer removes the spool after pool teardown, including on SIGTERM.
+  The producer removes the spool after pool teardown, and first of all on SIGTERM.
 - Protocol over two spawn-context queues: main sends `("generate", round_idx, snr_base,
   snr_range[, overrides])` / `("shutdown",)`; the producer streams back `stats` (per
   class-segment injection statistics), `progress`, and terminal `done`/`error` messages.
