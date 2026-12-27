@@ -307,8 +307,8 @@ def _observation_reader(args, skip_error):
                 if attempt == args["read_retries"]:
                     raise _ReadError(reason, detail, path)
                 logger.warning(
-                    f"HDF5 read attempt {attempt + 1} for {path} failed "
-                    f"({reason}): {detail}; restarting the reader"
+                    f"HDF5 read attempt {attempt + 1}/{args['read_retries'] + 1} for {path} "
+                    f"failed ({reason}): {detail}; restarting the reader"
                 )
 
         yield read
