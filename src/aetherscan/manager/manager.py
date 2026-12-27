@@ -85,7 +85,7 @@ def plot_worker_pool(
     private = ("_shutdown_lock", "_shutdown_thread", "_executor_manager_thread", "_call_queue")
     if not (
         isinstance(getattr(executor, "_processes", None), Mapping)
-        and all(hasattr(executor, name) for name in private)
+        and all(hasattr(executor, attr) for attr in private)
     ):
         executor.shutdown(wait=False, cancel_futures=True)
         raise RuntimeError(
@@ -135,8 +135,17 @@ class _ManagedPlotPool:
         with self._lock:
             if self._closed:
                 return
-        # Not under the lock: a stop from another thread must be able to cut the wait short.
-        self.executor.shutdown(wait=True)
+        try:
+            # Not under the lock: a stop from another thread must be able to cut the wait short.
+            self.executor.shutdown(wait=True)
+        except AttributeError:
+            # The executor's shutdown reads its own attributes twice, and a stop from another
+            # thread clears them in between (it is not written to be called from two threads).
+            # That stop has the pool now; without one, the error is somebody else's.
+            with self._lock:
+                if self._stopping is None:
+                    raise
+            return
         with self._lock:
             self._closed = True
 

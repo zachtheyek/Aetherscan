@@ -42,6 +42,13 @@ def _assert_workers_gone(workers):
             os.kill(worker.pid, 0)
 
 
+def _assert_one_worker_gone(workers):
+    (worker,) = workers
+    assert not worker.is_alive()
+    with pytest.raises(ProcessLookupError):
+        os.kill(worker.pid, 0)
+
+
 def _kill_leftovers(workers):
     for worker in workers:
         if worker.is_alive():
@@ -261,6 +268,46 @@ def test_cleanup_finishes_a_stop_that_a_shutdown_request_cut_short(manager, tmp_
             assert all(worker.is_alive() for worker in workers)
             manager.cleanup_all()
         _assert_workers_gone(workers)
+        assert not manager._plot_pools
+    finally:
+        _kill_leftovers(workers)
+
+
+@pytest.mark.parametrize("stop_in_between", [True, False], ids=["a-stop-did-it", "unrelated"])
+def test_owner_wait_and_the_executors_own_shutdown_race(manager, tmp_path, stop_in_between):
+    # ProcessPoolExecutor.shutdown reads its attributes twice. A stop from another thread can
+    # clear them in between, and the owner's call then fails with AttributeError. The window
+    # is two bytecodes wide, so the test opens it by hand: the owner's wait runs a stop on
+    # another thread and then fails the way the executor would.
+    marker = tmp_path / "running"
+    workers = []
+
+    def leave_the_block():
+        with manager_module.plot_worker_pool(1, name="race") as pool:
+            pool.submit(_sleep, marker)
+            workers.extend(pool._processes.values())
+            _wait_for_start(marker)
+            (managed,) = manager._plot_pools
+            real_shutdown = pool.shutdown
+
+            def shutdown(wait=True, *, cancel_futures=False):
+                if not wait:
+                    return real_shutdown(wait=False, cancel_futures=cancel_futures)
+                if stop_in_between:
+                    stopper = threading.Thread(target=managed.stop)
+                    stopper.start()
+                    stopper.join(timeout=10)
+                raise AttributeError("'NoneType' object has no attribute 'join'")
+
+            pool.shutdown = shutdown
+
+    try:
+        if stop_in_between:
+            leave_the_block()  # the stop has the pool: the owner returns as if it had waited
+        else:
+            with pytest.raises(AttributeError, match="has no attribute 'join'"):
+                leave_the_block()
+        _assert_one_worker_gone(workers)
         assert not manager._plot_pools
     finally:
         _kill_leftovers(workers)

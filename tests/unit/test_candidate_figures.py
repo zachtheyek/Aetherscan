@@ -182,8 +182,7 @@ class TestRenderCandidateFigures:
         with patch.object(
             candidate_figures,
             "plot_worker_pool",
-            wraps=getattr(candidate_figures, "plot_worker_pool", None),
-            create=True,
+            wraps=candidate_figures.plot_worker_pool,
         ) as worker_pool:
             results = render_candidate_figures(
                 rows, "test_v1", str(tmp_path), n_workers=2, normalization=LEGACY_NORMALIZATION

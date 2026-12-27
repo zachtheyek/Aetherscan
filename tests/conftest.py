@@ -76,6 +76,9 @@ def _teardown_singletons():
         for managed_pool in list(manager._pools):
             with contextlib.suppress(Exception):
                 managed_pool.close(timeout=5.0)
+        for managed_plot in list(manager._plot_pools):
+            with contextlib.suppress(Exception):
+                managed_plot.stop()
         for managed_shm in list(manager._shared_memories):
             with contextlib.suppress(Exception):
                 managed_shm.close()

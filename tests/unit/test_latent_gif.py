@@ -60,8 +60,7 @@ class TestRenderLatentGifFrames:
         with patch.object(
             latent_gif,
             "plot_worker_pool",
-            wraps=getattr(latent_gif, "plot_worker_pool", None),
-            create=True,
+            wraps=latent_gif.plot_worker_pool,
         ) as worker_pool:
             paths_n = render_latent_gif_frames(
                 frames,
@@ -71,7 +70,7 @@ class TestRenderLatentGifFrames:
                 legend_kwargs=_LEGEND,
                 out_dir=str(tmp_path / "many"),
                 method_name="bench",
-                n_workers=2,
+                n_workers=3,
             )
         worker_pool.assert_called_once()
         assert len(paths_1) == len(paths_n) == 6
@@ -245,8 +244,7 @@ class TestRunUmapGifSweep:
         with patch.object(
             latent_gif,
             "plot_worker_pool",
-            wraps=getattr(latent_gif, "plot_worker_pool", None),
-            create=True,
+            wraps=latent_gif.plot_worker_pool,
         ) as worker_pool:
             pooled = run_umap_gif_sweep(self._tasks(bundle_path, str(tmp_path), "p"), n_workers=2)
         worker_pool.assert_called_once()

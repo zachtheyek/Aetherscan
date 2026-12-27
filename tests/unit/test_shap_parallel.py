@@ -81,13 +81,13 @@ def small_rf(tmp_path_factory):
 @pytest.mark.parametrize("kind", ["summary", "interaction", "logloss"])
 def test_parallel_matches_single_process(small_rf, kind):
     """The pooled result must equal the single-process result for every pass, in sample order.
-    24 samples across 2 workers split into 8 chunks (~4 per worker), so this also pins the
+    24 samples across 4 workers now split into 16 chunks (~4 per worker), so this also pins the
     multi-chunk-per-worker path against the serial computation."""
     pytest.importorskip("shap")  # the compute path needs shap in the workers
     rf_path, val_x, val_y, background = small_rf
     extra = {"background": background, "y": val_y} if kind == "logloss" else {}
     serial = parallel_shap(rf_path, val_x, kind, 1, **extra)
-    pooled = parallel_shap(rf_path, val_x, kind, 2, **extra)
+    pooled = parallel_shap(rf_path, val_x, kind, 4, **extra)
     assert serial.shape == pooled.shape
     assert serial.shape[0] == len(val_x)  # sample axis preserved
     # TreeSHAP is per-sample deterministic, so chunking yields a bitwise-identical result.
@@ -110,10 +110,9 @@ def test_shared_pool_all_passes_match_single_process(small_rf):
         patch.object(
             shap_parallel,
             "plot_worker_pool",
-            wraps=getattr(shap_parallel, "plot_worker_pool", None),
-            create=True,
+            wraps=shap_parallel.plot_worker_pool,
         ) as worker_pool,
-        shap_pool(rf_path, 2, background=background) as run_pass,
+        shap_pool(rf_path, 4, background=background) as run_pass,
     ):
         pooled = {
             "summary": run_pass("summary", val_x),
