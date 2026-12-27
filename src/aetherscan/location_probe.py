@@ -212,20 +212,19 @@ def select_bandpass_flattener(
 ) -> tuple[Callable[[NDArray[Any]], NDArray[Any]], str, str]:
     """Return the flattener, the method used, and a note when something needs saying.
 
-    With the PFB method the probe divides by the same passband response as a run. When the
-    response's cache file is missing or does not hold that response, the probe uses the one it
-    computed to check the file, instead of writing it: the numbers are a run's either way.
-    The response is therefore computed on every call, with or without a cache; at GBT scale
-    that is a large FFT with a transient of tens of GB. Fewer than two complete coarse
-    channels fall back to the spline, as in a run.
+    With the PFB method the probe divides by the same passband response as a run: the array
+    that the run's cache file is checked against. It reads the cache only to say when the file
+    is missing or does not hold that response, and never writes it; the division always uses
+    the array in memory, so the file cannot change between the check and the use. The numbers
+    are a run's either way. The response is computed in every probe that takes this path,
+    cache or not: at GBT scale a large FFT with a transient of tens of GB (once per process
+    and geometry; `gen_coarse_channel_response` keeps its last results). Fewer than two
+    complete coarse channels fall back to the spline, as in a run.
     """
     import numpy as np  # noqa: PLC0415
 
     from aetherscan.pfb import equalize_passband, gen_coarse_channel_response  # noqa: PLC0415
-    from aetherscan.preprocessing import (  # noqa: PLC0415
-        _pfb_flatten_bandpass,
-        _spline_flatten_bandpass,
-    )
+    from aetherscan.preprocessing import _spline_flatten_bandpass  # noqa: PLC0415
 
     method = config.inference.bandpass_method
     # The read-only probe never creates or repairs the PFB cache.
@@ -239,27 +238,22 @@ def select_bandpass_flattener(
             "pfb",
             f"pfb_response_w{width}_c{n_coarse_channels}_t{taps}.npy",
         )
+        # Read-only and shared, as the generator returns it.
         expected = gen_coarse_channel_response(width, n_coarse_channels, taps)
         try:
             usable = np.array_equal(np.load(response_path), expected)
             reason = "" if usable else "it differs from the configured response"
         except Exception as exc:
             usable, reason = False, str(exc)
-        if usable:
-            return (
-                functools.partial(_pfb_flatten_bandpass, response_path=response_path),
-                "pfb",
-                "",
+        note = ""
+        if not usable:
+            note = (
+                f"PFB response cache is not usable at {response_path} ({reason}); "
+                "using the same response computed in memory and leaving the cache as it is"
             )
-        # A run would write the response it computes and read it back. The file holds
-        # exactly this array, so dividing by it from memory gives the run's numbers (#476).
-        # (gen_coarse_channel_response already returns it read-only and shared.)
-        return (
-            functools.partial(equalize_passband, response=expected),
-            "pfb",
-            f"PFB response cache is not usable at {response_path} ({reason}); "
-            "using the same response computed in memory and leaving the cache as it is",
-        )
+        # A run divides by its cache file, which it has checked against this array and
+        # rewritten if it differed (#476).
+        return functools.partial(equalize_passband, response=expected), "pfb", note
     warning = ""
     if method == "pfb":
         warning = (

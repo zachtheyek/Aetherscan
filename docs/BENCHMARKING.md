@@ -257,15 +257,15 @@ MC mean and spread when sampled, with per-location verdict lines, optional
 candidate from a prior search drops out) — see [#436](https://github.com/zachtheyek/Aetherscan/issues/436).
 
 Read-only by contract: no DB rows, manifests, or caches are touched. A missing or mismatched
-PFB response cache is neither written nor repaired: the probe uses the response it computes
-to check the cache, says so on stderr, and gives the numbers a run would give. (The response
-is computed on every probe, cache or not; at GBT scale that is a large FFT with a transient of
-tens of GB.) To reproduce a
-stored candidate, pass its stamp center, the same ordered observation paths, model artifacts,
-and the run's scoring settings. This includes `--seed` and any `--per-replica-batch-size`
-override. Production stamps are centered on merged hits or their overlap offsets. At a band
-edge the probe clamps the stamp while production may skip it. A shifted stamp has different
-input pixels and therefore can have different scores.
+PFB response cache is neither written nor repaired: the probe always divides by the response it
+computes to check the cache, says so on stderr when the file is not usable, and gives the
+numbers a run would give. (With the PFB method that response is computed in every probe, cache
+or not; at GBT scale that is a large FFT with a transient of tens of GB.) To reproduce a stored
+candidate, pass its stamp center, the same ordered observation paths, model artifacts, and the
+run's scoring settings. This includes `--seed` and any `--per-replica-batch-size` override.
+Production stamps are centered on merged hits or their overlap offsets. At a band edge the
+probe clamps the stamp while production may skip it. A shifted stamp has different input pixels
+and therefore can have different scores.
 
 ## Standalone benchmarks (`benchmarks/`)
 

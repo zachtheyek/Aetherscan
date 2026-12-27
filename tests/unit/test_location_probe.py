@@ -401,6 +401,40 @@ def test_cli_csv_reader_parity(synthetic_cadence, probe_cli, capsys):
         )
 
 
+@pytest.mark.parametrize("cache", ["present", "missing"])
+def test_pfb_flattener_gives_what_the_runs_flattener_gives(synthetic_cadence, cache):
+    # The probe divides by the response in memory, a run by its cache file. This compares the
+    # probe's flattener with the function a run uses, on the file a run writes: a difference
+    # in either, or a probe that stopped flattening, shows here bit for bit.
+    from aetherscan.pfb import ensure_pfb_response  # noqa: PLC0415
+    from aetherscan.preprocessing import _pfb_flatten_bandpass  # noqa: PLC0415
+
+    config, _, axis, _, _ = synthetic_cadence
+    config.inference.bandpass_method = "pfb"
+    cache_dir = Path(config.data_path) / "cache" / "pfb"
+    geometry = (
+        axis.coarse_channel_width,
+        axis.n_coarse_channels,
+        config.inference.pfb_taps_per_channel,
+    )
+    if cache == "present":
+        ensure_pfb_response(cache_dir, *geometry)
+    flatten, method, note = location_probe.select_bandpass_flattener(config, axis)
+    assert method == "pfb"
+    assert bool(note) == (cache == "missing")
+    assert not cache_dir.exists() or cache == "present"
+
+    run_path, _ = ensure_pfb_response(cache_dir, *geometry)  # what a run does at its start
+    rng = np.random.default_rng(476)
+    for dtype in (np.float32, np.float64):
+        channel = rng.normal(1000.0, 30.0, size=(16, axis.coarse_channel_width)).astype(dtype)
+        expected = _pfb_flatten_bandpass(channel, response_path=run_path)
+        flattened = flatten(channel)
+        assert flattened.dtype == expected.dtype
+        np.testing.assert_array_equal(flattened, expected)
+        assert not np.array_equal(flattened, channel)
+
+
 def test_pfb_with_one_coarse_channel_falls_back_to_the_spline_as_a_run_does(synthetic_cadence):
     config, _, axis, _, _ = synthetic_cadence
     config.inference.bandpass_method = "pfb"
@@ -417,6 +451,7 @@ def test_pfb_with_one_coarse_channel_falls_back_to_the_spline_as_a_run_does(synt
 
 
 def test_unknown_bandpass_method_is_refused(synthetic_cadence):
+    # Reachable only through a hand-edited saved configuration; a run refuses it too.
     config, _, axis, _, _ = synthetic_cadence
     config.inference.bandpass_method = "median"
     with pytest.raises(ValueError, match="Unknown bandpass_method 'median'"):
@@ -427,7 +462,8 @@ def test_scoring_seeds_tensorflow_for_the_cadence_before_it_encodes(
     synthetic_cadence, probe_cli, monkeypatch
 ):
     # #476: two identical probe runs differed in the third decimal while TensorFlow was left
-    # unseeded. The seed is the run's root seed and the cadence's own key, as in a run.
+    # unseeded. The call must stay identical to a run's per-cadence seeding in inference.py,
+    # seed_tensorflow(root_seed, False, 1, cadence_key); nothing else pins the two together.
     from aetherscan import seeding  # noqa: PLC0415
 
     _, paths, _, _, _ = synthetic_cadence
