@@ -27,7 +27,7 @@ inference_command() (main.py)
                                  (energy detection → stamp .npy → snippet array)
             [main thread]        encode cadence i on GPUs → RF → write
                                  inference_results (positives) + inference_cadences row
-        render_inference_visualizations()           # on a fully successful pass
+        render_inference_visualizations()           # with no unresolved transient failures
 ```
 
 Peak memory is up to `inference.prefetch_depth` in-flight cadences (stamps + loaded
@@ -35,8 +35,8 @@ arrays) plus the one being inferred — **independent of catalog size**. Two inp
 
 - `--inference-files <catalog.csv>` — the production path described here: raw `.h5`
   observations grouped into cadences, energy-detection preprocessing, streaming inference.
-- `--test-files <file.npy>` — legacy path for already-preprocessed arrays: one
-  `run_inference_pipeline()` shot over the whole file, no manifest/streaming machinery.
+- `--test-files <file.npy> [<file.npy> ...]` — legacy path for already-preprocessed
+  arrays. One pipeline scores each file separately and builds one reference cloud.
 
 ## Input: CSV catalogs and cadence grouping
 
@@ -296,7 +296,7 @@ proportionally longer.)
    agreeing across both grids. Historical context: the
    #301 8-cadence A/B that set the old default 3 measured depth 2 → 3 at ~10–20%. A
    `ThreadPoolExecutor` keeps that many `_prefetch_cadence` futures in flight — each
-   preprocesses AND loads/normalises its cadence (`load_inference_data(parallel=False)`:
+   preprocesses AND loads/normalises its cadence (`load_inference_data(path, parallel=False)`:
    the sequential vectorized branch, since the persistent energy-detection pool already
    owns the CPU) — consumed in **completion order** (#401): the main thread takes
    whichever future finishes first and submits a replacement immediately, so one
@@ -323,8 +323,8 @@ proportionally longer.)
    observed tails from the subset benchmark; unknown bands assume the C figure) and logs
    a WARNING with a suggested `--prefetch-depth` when that exceeds ~90% of host RAM —
    deliberately warn-only, never a clamp, so cross-host wall-clock comparisons stay
-   comparable. A prefetch-side load failure degrades to loading on the inference thread
-   under the per-cadence containment below.
+   comparable. The inference thread retries a transient prefetch load failure and records
+   a permanent prefetch failure directly, using the per-cadence handling below.
 5. **Per-cadence inference** (`main.py:_infer_cadence`):
    - provenance derived from the group key + metadata JSON
      (`preprocessing.derive_cadence_provenance`): target, session, band, cadence id, header
@@ -388,16 +388,29 @@ proportionally longer.)
    > completion-order consumption (#401), which hide the stragglers instead of
    > truncating them.
 
-7. **Failure containment.** A cadence whose inference stage throws is logged, recorded as
-   `status='failed'` in the manifest, and the loop moves on — one bad cadence never aborts
-   the catalog. After the loop, the pass raises so the retry loop re-attempts, and the
-   manifest skip means **only the failed cadences re-run**. Permanent conditions (no work
-   units from the CSVs, no cadence produced stamps) raise `NonRetryableInferenceError`, which
-   fails fast instead of burning retries.
-8. **Finalization.** On a fully successful pass, the reference cloud is MC-scored and
-   persisted (`finalize_reference_cloud()`, best-effort — see below), then (with
-   `inference.inference_viz_enabled`) `render_inference_visualizations()` draws the whole
-   suite, every figure individually exception-guarded.
+7. **Failure containment.** The streaming driver records cadence input failures as
+   `status='failed'` in the manifest with their reasons. The legacy path logs and records
+   file failures in the run's error summary. Both paths continue scoring other
+   inputs and report permanent and unresolved transient failures separately before
+   exiting non-zero.
+
+   | Cause | Class | Streaming path | Legacy path |
+   | --- | --- | --- | --- |
+   | Stamp file missing at load time or read fails | `NoInferenceDataError` | Transient. Retry on the inference thread in the same pass, then on a later pass if attempts remain. | Transient. Log at ERROR and retry the file if attempts remain. |
+   | Wrong array rank, unsupported stored width, empty row selection, or failed normalization spot-check | `InvalidInferenceDataError` | Permanent. Record the reason and skip the cadence on later passes in this invocation. | Permanent. Log at ERROR and skip the file on later passes in this invocation. |
+   | All rows rejected, or invalid stamp index count, bounds, or uniqueness | `PermanentCadenceInferenceError` | Permanent. Record the reason and skip the cadence on later passes in this invocation. | Permanent. Log at ERROR and skip the file on later passes in this invocation. |
+   | Per-stamp frequency count differs from the stamp file row count | `PermanentCadenceInferenceError` in streaming | Permanent. Record the reason and skip the cadence on later passes in this invocation. | Warn and score the file. Legacy scoring uses the stamp pixels alone. |
+   | Database writer failure or unknown commit outcome | `DatabaseWriteError` or `DatabaseCommitOutcomeUnknownError` | End the run without retrying or recording an input failure. | End the run without retrying or recording an input failure. |
+   | Other operational failure during inference | Other exception | Transient. Retry on a later pass if attempts remain. | Transient. Log at ERROR and retry on a later pass if attempts remain. |
+   | No inputs produced for inference | Run-level no-work error | An empty catalog or a catalog producing no stamp files raises `NonRetryableInferenceError`. | An empty input list ends the run without retrying. If every configured file failed permanently, the run reports zero scored rows and lists their reasons before exiting 1. |
+
+8. **Finalization.** On a pass with no unresolved transient failures, the reference cloud
+   is MC-scored and persisted (`finalize_reference_cloud()`, best-effort — see below).
+   With `inference.inference_viz_enabled`, `render_inference_visualizations()` then draws
+   the whole suite, every figure individually exception-guarded.
+
+   The command saves its config snapshot, logs the scoring summary, and posts the run
+   reports before returning a non-zero status for permanent failures or exhausted retries.
 
 The retry loop wraps all of it: transient failures (I/O hiccups, GPU errors) retry up to
 `inference.max_retries` with `inference.retry_delay` between passes; `KeyboardInterrupt`
@@ -461,10 +474,15 @@ For one cadence's snippet array `(n, 6, 16, 512)`:
    (`1 − cal(p₁) ≠ cal(p₀)` in general) — every persisted probability now lives on the one
    deployed scale.
 5. `_write_inference_results()` writes **positives only** to `inference_results` (a deliberate
-   size trade — see [`DATABASE.md`](DATABASE.md)), each row carrying: snippet index (== row
-   in the `.npy`), confidence, the flattened 48-dim latent vector (the deterministic `z_mean`
-   rows), the schema-v5 score columns (`screening_proba`, `mc_mean`, `mc_std`), and full
-   provenance (target/session/band/cadence id/per-stamp frequency/observation
+   size trade — see [`DATABASE.md`](DATABASE.md)). The loader carries each kept snippet's
+   original `.npy` row index through scoring. Persistence uses it as `snippet_index` and
+   to look up the center frequency in the metadata. Figures use the same index to read
+   the raw stamp or its pruned candidate sidecar and to label the frequency axis. A
+   per-stamp frequency list with a length different from the full `.npy` permanently fails
+   the cadence before scoring. Each result row also carries confidence,
+   the flattened 48-dim latent vector (the deterministic `z_mean` rows), the schema-v5
+   score columns (`screening_proba`, `mc_mean`, `mc_std`), and full provenance
+   (target/session/band/cadence id/per-stamp frequency/observation
    timestamp/`h5` path/tag). Aggregates for *all* snippets (count, threshold, above-threshold
    count, mean/min/max, quantiles p01–p99 via `summarize_confidences`) go into the cadence's
    manifest row, so run-level summaries never depend on the positives-only table.
@@ -545,7 +563,7 @@ One row per (cadence, stage transition), superseding predecessors
 | --- | --- | --- |
 | `preprocessed` | Stamp `.npy` + metadata land on disk | Preprocessing is done; skip to inference (the `.npy`'s existence is the actual resume key). |
 | `inferred` | Inference rows and their aggregates commit together | Cadence fully done; skipped entirely, aggregates reused. |
-| `failed` | Inference stage threw for this cadence | Re-attempted on the next pass. |
+| `failed` | Inference stage threw for this cadence | Transient failures are re-attempted. Permanent failures are skipped for the current invocation. |
 | `skipped_<reason>` | Preprocessing refused the cadence, failed, or yielded no stamps | Input refusals resume when the tag, config fingerprint, and recorded files match. Other skips are retried. |
 
 Input refusals use `grid_mismatch`, `unresolved_channelisation`, `short_observation`,
@@ -566,6 +584,11 @@ record a `failed` row. Once the writer starts, inference waits for the result th
 statements and commit. If the outcome remains unknown past the hard deadline, inference
 exits nonzero, keeps the stamps, and writes no `failed` row for that cadence. The next
 run skips a live, matching `inferred` row or reruns the cadence from the kept stamps.
+
+The `inferred` row's confidence summary records `n_load_rejected`, the number of stamp
+rows discarded by the load-time validity filter. Its confidence statistics cover the
+rows that reached the scorer. If the filter rejects every stamp, the failure names the
+number of rejected rows and the `failed` manifest row retains that count.
 
 ## Artifacts of an inference run
 
@@ -687,11 +710,15 @@ python utils/candidate_rfi_report.py --save-tag <tag> \
 
 ## Legacy `--test-files` path
 
-When `--inference-files` is not set, `inference_command` falls back to loading
-`config.data.test_files[0]` (a preprocessed `.npy` under `{data_path}/testing/`) in one shot
-and calling `inference.run_inference_pipeline()` once. No manifest, no streaming, no viz
-suite; the load repeats on retry. This path exists for model smoke-testing against curated
-arrays; the CSV path is the production surface.
+When `--inference-files` is not set, `inference_command` loads each configured test file
+(a preprocessed `.npy` under `{data_path}/testing/`) and scores it with the same
+`InferencePipeline`. Candidates retain their original row within that file. With several
+files, each file's position in `--test-files` selects its seed stream and labels its
+`inference.infer_file_{i:03d}` and `.load_lognorm` timings. A single file keeps the
+legacy seed stream. File failures follow the classification above. After scoring files,
+the pipeline checks a strict database flush before reporting the pass outcome. It then
+finalizes one reference cloud from the pass-1 rejects across the scored files when a pass
+has no transient failures and at least one file was scored.
 
 ## Configuration quick reference
 

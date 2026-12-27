@@ -811,8 +811,8 @@ options:
                         Multiplicative factor for learning rate reduction
                         (e.g., 0.2 reduces LR by 20%)
   --max-retries MAX_RETRIES
-                        Maximum number of retry attempts when training fails
-                        due to errors
+                        Maximum total number of training attempts (1 = one
+                        attempt, no retries)
   --retry-delay RETRY_DELAY
                         Delay in seconds between retry attempts after training
                         failure
@@ -1160,8 +1160,8 @@ options:
                         bounded by the reported side alone (default: 50; the
                         candidate gallery is unaffected)
   --max-retries MAX_RETRIES
-                        Maximum number of retry attempts for inference
-                        (including preprocessing) on failure
+                        Maximum total number of inference attempts, including
+                        preprocessing (1 = one attempt, no retries)
   --retry-delay RETRY_DELAY
                         Delay in seconds between inference retry attempts
   --hf-repo-id HF_REPO_ID

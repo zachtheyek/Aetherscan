@@ -21,13 +21,25 @@ import pytest
 
 from aetherscan import main
 from aetherscan.benchmark import stage_timer
-from aetherscan.config import get_config
+from aetherscan.candidate_figures import (
+    candidate_frequency_range_mhz,
+    candidate_sidecar_path,
+    load_display_cadence,
+)
+from aetherscan.config import LEGACY_NORMALIZATION, get_config
+from aetherscan.data_generation import log_norm
 from aetherscan.db import get_db
+from aetherscan.inference import (
+    InferencePipeline,
+    PermanentCadenceInferenceError,
+    ReferenceCloudReservoir,
+)
 from aetherscan.main import NonRetryableInferenceError, _run_streaming_csv_inference
 from aetherscan.preprocessing import (
     CadenceGroup,
     CadenceResult,
     DataPreprocessor,
+    LoadedInferenceData,
     PendingCadence,
     resolve_cadence_geometry,
 )
@@ -210,6 +222,105 @@ def initialized_runtime():
     return init_db()
 
 
+@pytest.mark.parametrize("mode", ["filtered", "unfiltered", "short_sidecar", "long_sidecar"])
+def test_candidates_keep_stamp_rows_after_validity_filter(tmp_path, initialized_runtime, mode):
+    config = get_config()
+    config.data.width_bin = 64
+    config.data.downsample_factor = 8
+    config.checkpoint.save_tag = "stamp_indices"
+    db = initialized_runtime
+    unit = _StubPreprocessor(tmp_path, [("TGT", "1")]).units[0]
+    stamps = np.random.default_rng(461).uniform(1, 10, size=(3, 6, 16, 8)).astype(np.float32)
+    if mode != "unfiltered":
+        stamps[1, 0, 0, 0] = np.nan
+    np.save(unit.npy_path, stamps)
+    metadata_path = DataPreprocessor.cadence_metadata_path(unit.npy_path)
+    metadata = {
+        "header": {"fch1": 1500.0, "foff": -0.5},
+        "stamp_starts": [100, 200, 300],
+        "stamp_width": 64,
+        "stamp_frequencies_mhz": [1434.0, 1384.0, 1334.0],
+    }
+    if mode == "short_sidecar":
+        # A sidecar that happens to match the compacted length is still malformed.
+        metadata["stamp_frequencies_mhz"].pop()
+    elif mode == "long_sidecar":
+        metadata["stamp_frequencies_mhz"].append(1284.0)
+    with open(metadata_path, "w") as f:
+        json.dump(metadata, f)
+    cadence = CadenceResult(
+        npy_path=unit.npy_path,
+        h5_paths=unit.group.h5_paths,
+        key=unit.group.key,
+        n_hits=len(stamps),
+        metadata_path=metadata_path,
+    )
+    kept_rows = [0, 1, 2] if mode == "unfiltered" else [0, 2]
+    expected = np.stack([log_norm(stamps[idx]) for idx in kept_rows])
+
+    def encode(data):
+        assert mode in {"filtered", "unfiltered"}, "Malformed metadata must fail before encoding"
+        np.testing.assert_allclose(data, expected)
+        latents = np.zeros((data.shape[0] * 6, 1), dtype=np.float32)
+        return latents, latents
+
+    pipeline = InferencePipeline.__new__(InferencePipeline)
+    pipeline.config, pipeline.db = config, db
+    pipeline.latent_dim, pipeline.num_observations = 1, 6
+    pipeline.encoder = object()
+    pipeline._distributed_encode = encode
+    pipeline.rf_model = types.SimpleNamespace(
+        model=types.SimpleNamespace(
+            predict_proba=lambda features: np.tile([0.005, 0.995], (len(features), 1))
+        )
+    )
+    pipeline.threshold, pipeline.screening_threshold = 0.99, 0.5
+    pipeline.mc_draws = 2
+    pipeline.calibrator = None
+    pipeline._reference_reservoir = ReferenceCloudReservoir(capacity=0)
+
+    loaded = DataPreprocessor().load_inference_data(unit.npy_path, parallel=False)
+    np.testing.assert_array_equal(loaded.snippet_indices, kept_rows)
+    if mode in {"short_sidecar", "long_sidecar"}:
+        frequency_count = len(metadata["stamp_frequencies_mhz"])
+        with pytest.raises(
+            PermanentCadenceInferenceError,
+            match=rf"stamp_frequencies_mhz has {frequency_count} entries.*has 3 rows",
+        ):
+            main._infer_cadence(pipeline, unit, cadence, "test", loaded)
+        assert db.flush(timeout=10)
+        assert db.query_inference_result(tag="stamp_indices") == []
+        return
+
+    results = main._infer_cadence(pipeline, unit, cadence, "test", loaded)
+    assert db.flush(timeout=10)
+    [manifest] = db.query_inference_cadences(tag="stamp_indices", status="inferred")
+    assert json.loads(manifest["confidence_summary"])["n_load_rejected"] == 3 - len(kept_rows)
+    rows = sorted(
+        db.query_inference_result(tag="stamp_indices"), key=lambda row: row["snippet_index"]
+    )
+    assert [(row["snippet_index"], row["frequency_mhz"]) for row in rows] == [
+        (idx, metadata["stamp_frequencies_mhz"][idx]) for idx in kept_rows
+    ]
+    assert candidate_frequency_range_mhz(rows[-1]) == (1350.0, 1318.5)
+    for row, pixels in zip(rows, expected, strict=True):
+        np.testing.assert_allclose(
+            load_display_cadence(unit.npy_path, row["snippet_index"], LEGACY_NORMALIZATION),
+            pixels,
+        )
+
+    main._prune_cadence_stamps(cadence, results, collector=None)
+    assert not Path(unit.npy_path).exists()
+    with np.load(candidate_sidecar_path(unit.npy_path)) as sidecar:
+        np.testing.assert_array_equal(sidecar["snippet_indices"], kept_rows)
+        np.testing.assert_array_equal(sidecar["stamps"], stamps[kept_rows])
+    for row, pixels in zip(rows, expected, strict=True):
+        np.testing.assert_allclose(
+            load_display_cadence(unit.npy_path, row["snippet_index"], LEGACY_NORMALIZATION),
+            pixels,
+        )
+
+
 class TestStreamingInferenceNonRetryable:
     def test_empty_catalog_raises_non_retryable(self, initialized_runtime):
         # No inference_files configured -> plan_cadences yields no units. This is a
@@ -224,6 +335,209 @@ class TestStreamingInferenceNonRetryable:
         # Sanity: it must be catchable as a plain Exception (cleanup paths) while being
         # distinguishable from transient failures by the retry loop.
         assert issubclass(NonRetryableInferenceError, RuntimeError)
+
+    @pytest.mark.parametrize("legacy", [False, True])
+    @pytest.mark.parametrize(
+        "error_type", [main.DatabaseWriteError, main.DatabaseCommitOutcomeUnknownError]
+    )
+    def test_scoring_database_failure_ends_run_without_input_failure(
+        self, stubbed_streaming, monkeypatch, caplog, legacy, error_type
+    ):
+        db, make_preprocessor = stubbed_streaming
+        preprocessor = make_preprocessor(keys=[("A", "1")])
+        unit = preprocessor.units[0]
+        config = get_config()
+        config.inference.max_retries = 2
+        config.inference.retry_delay = 0
+        if legacy:
+            preprocessor.process_pending_cadence(unit)
+            config.data.test_files = [unit.npy_path]
+            monkeypatch.setattr(
+                DataPreprocessor,
+                "load_inference_data",
+                lambda self, filepath: preprocessor.load_inference_data(filepath),
+            )
+        else:
+            config.data.inference_files = ["test.csv"]
+            monkeypatch.setattr(main, "DataPreprocessor", lambda: preprocessor)
+        attempts = []
+
+        def fail_scoring(self, data, npy_path, **kwargs):
+            attempts.append(npy_path)
+            raise error_type("database failed while scoring")
+
+        monkeypatch.setattr(_StubPipeline, "run_inference", fail_scoring)
+        monkeypatch.setattr(main, "setup_gpu_strategy", object)
+        with pytest.raises(SystemExit) as exc:
+            main.inference_command()
+
+        assert exc.value.code == 1
+        assert attempts == [unit.npy_path]
+        assert "Inference failed permanently: database failed while scoring" in caplog.text
+        assert "continuing with remaining cadences" not in caplog.text
+        assert "scoring failure" not in caplog.text
+        assert db.flush(timeout=5)
+        assert db.query_inference_cadences(npy_path=unit.npy_path, status="failed") == []
+
+    def test_escaped_permanent_error_ends_without_retry(
+        self, stubbed_streaming, monkeypatch, caplog
+    ):
+        _, make_preprocessor = stubbed_streaming
+        config = get_config()
+        config.data.inference_files = ["catalog.csv"]
+        config.inference.max_retries = 3
+        config.inference.retry_delay = 0
+        calls = []
+
+        def fail_pass(*args, **kwargs):
+            calls.append("attempt")
+            raise PermanentCadenceInferenceError("invalid stamp metadata")
+
+        monkeypatch.setattr(main, "DataPreprocessor", make_preprocessor)
+        monkeypatch.setattr(main, "setup_gpu_strategy", object)
+        monkeypatch.setattr(main, "_run_streaming_csv_inference", fail_pass)
+        monkeypatch.setattr(main, "_post_benchmark_report", lambda tag: calls.append("benchmark"))
+        monkeypatch.setattr(main, "_post_perband_report", lambda tag: calls.append("per-band"))
+
+        with pytest.raises(SystemExit) as exc:
+            main.inference_command()
+
+        assert exc.value.code == 1
+        assert calls == ["attempt", "benchmark", "per-band"]
+        assert (
+            "PermanentCadenceInferenceError: invalid stamp metadata"
+            in caplog.records[-1].getMessage()
+        )
+
+    @pytest.mark.parametrize("permanent_reason", ["mismatch", "all_rejected", "bad_width"])
+    def test_permanent_cadence_failure_does_not_stop_or_retry_the_catalog(
+        self, stubbed_streaming, monkeypatch, caplog, permanent_reason
+    ):
+        db, make_preprocessor = stubbed_streaming
+        keys = [("A", "1"), ("B", "2"), ("C", "3")]
+        if permanent_reason != "all_rejected":
+            keys.append(("D", "4"))  # Force a retry of just the transient failure.
+        preprocessor = make_preprocessor(keys=keys)
+        first, bad, last, *transient = preprocessor.units
+        process = preprocessor.process_pending_cadence
+
+        def process_with_bad_stamps(unit):
+            cadence = process(unit)
+            if unit == bad:
+                if permanent_reason == "mismatch":
+                    _write_long_frequency_sidecar(cadence.metadata_path)
+                elif permanent_reason == "bad_width":
+                    np.save(unit.npy_path, np.ones((4, 6, 16, 7), dtype=np.float32))
+                else:
+                    np.save(unit.npy_path, np.zeros((4, 6, 16, 8), dtype=np.float32))
+            return cadence
+
+        def fail_if_encoded(data):
+            pytest.fail("Mismatched metadata reached the encoder")
+
+        config = get_config()
+        config.data.inference_files = ["catalog.csv"]
+        config.data.width_bin = 64
+        config.data.downsample_factor = 8
+        config.inference.max_retries = 2
+        config.inference.retry_delay = 0
+        config.inference.inference_viz_enabled = True
+        guard = InferencePipeline.__new__(InferencePipeline)
+        guard.config = config
+        guard.encoder, guard.rf_model = object(), object()
+        guard._distributed_encode = fail_if_encoded
+        score = _StubPipeline.run_inference
+
+        def score_or_validate(self, data, npy_path, snippet_indices, **kwargs):
+            if npy_path == bad.npy_path and permanent_reason == "mismatch":
+                return guard.run_inference(
+                    data, npy_path, snippet_indices=snippet_indices, **kwargs
+                )
+            return score(self, data, npy_path, snippet_indices, **kwargs)
+
+        _StubPipeline._fail_paths = {unit.npy_path for unit in transient}
+        monkeypatch.setattr(_StubPipeline, "run_inference", score_or_validate)
+        monkeypatch.setattr(main, "setup_gpu_strategy", object)
+        monkeypatch.setattr(main, "DataPreprocessor", lambda: preprocessor)
+        monkeypatch.setattr(preprocessor, "process_pending_cadence", process_with_bad_stamps)
+        load = DataPreprocessor().load_inference_data
+        loaded_paths = []
+
+        def record_load(filepath, parallel=True):
+            loaded_paths.append(filepath)
+            return load(filepath, parallel=parallel)
+
+        monkeypatch.setattr(preprocessor, "load_inference_data", record_load)
+        figures = []
+        monkeypatch.setattr(
+            main,
+            "render_inference_visualizations",
+            lambda collector, preprocessor, totals: figures.append(totals["n_cadences"]),
+        )
+        reports = []
+        monkeypatch.setattr(
+            main, "_log_report_exclusion_summary", lambda config: reports.append("summary")
+        )
+
+        def post_benchmark(tag):
+            [snapshot] = list(Path(config.output_path).glob("config_*.json"))
+            assert json.loads(snapshot.read_text())["data"]["inference_files"] == ["catalog.csv"]
+            assert "Candidates found: 2" in caplog.text
+            reports.append("benchmark")
+
+        monkeypatch.setattr(main, "_post_benchmark_report", post_benchmark)
+        monkeypatch.setattr(main, "_post_perband_report", lambda tag: reports.append("per-band"))
+        caplog.set_level(logging.INFO, logger=main.__name__)
+
+        with pytest.raises(SystemExit) as exc:
+            main.inference_command()
+        assert exc.value.code == 1
+        assert reports == ["summary", "benchmark", "per-band"]
+        assert figures == ([] if transient else [2])
+        finalized = [paths for pipe in _StubPipeline.instances for paths in pipe.finalized_paths]
+        assert [sorted(paths) for paths in finalized] == (
+            [] if transient else [[first.npy_path, last.npy_path]]
+        )
+        assert "Inference completed successfully" not in caplog.text
+        assert preprocessor.processed_keys.count(bad.group.key) == 1
+        assert loaded_paths.count(bad.npy_path) == 1
+        assert sorted(path for pipe in _StubPipeline.instances for path in pipe.inferred_paths) == [
+            first.npy_path,
+            last.npy_path,
+        ]
+        assert len(_StubPipeline.instances) == (2 if transient else 1)
+        assert db.flush(timeout=10)
+        [failed] = db.query_inference_cadences(
+            tag="test_v1", status="failed", npy_path=bad.npy_path
+        )
+        summary = json.loads(failed["confidence_summary"])
+        assert failed["n_stamps"] == 4
+        if permanent_reason == "mismatch":
+            assert "has 5 entries" in summary["failure_reason"]
+            assert "has 4 rows" in summary["failure_reason"]
+        elif permanent_reason == "bad_width":
+            assert "InvalidInferenceDataError" in summary["failure_reason"]
+            assert "unsupported stored width 7" in summary["failure_reason"]
+        else:
+            assert summary["n_load_rejected"] == 4
+            assert (
+                summary["failure_reason"]
+                == "PermanentCadenceInferenceError: all 4 rows rejected by the load-time validity filter"
+            )
+        final_error = caplog.records[-1].getMessage()
+        assert "Permanent failures" in final_error and bad.npy_path in final_error
+        assert summary["failure_reason"] in final_error
+        if transient:
+            assert preprocessor.processed_keys.count(transient[0].group.key) == 2
+            assert "Transient failures" in final_error and transient[0].npy_path in final_error
+            assert "simulated mid-cadence death" in final_error
+
+
+def _write_long_frequency_sidecar(metadata_path):
+    path = Path(metadata_path)
+    metadata = json.loads(path.read_text())
+    metadata["stamp_frequencies_mhz"] = [1500.0] * 5
+    path.write_text(json.dumps(metadata))
 
 
 class _StubPreprocessor:
@@ -276,14 +590,11 @@ class _StubPreprocessor:
             freshly_extracted=True,
         )
 
-    def load_inference_data(self, override_filepaths=None, parallel=True):
-        # override_filepaths=None mirrors the legacy --test-files call shape, which loads
-        # the configured test_files with no arguments
-        if override_filepaths is None:
-            override_filepaths = [get_config().data.test_files[0]]
-        self.loaded_paths.extend(override_filepaths)
+    def load_inference_data(self, filepath, parallel=True):
+        self.loaded_paths.append(filepath)
         self.load_parallel_flags.append(parallel)
-        return np.load(override_filepaths[0])
+        data = np.load(filepath)
+        return LoadedInferenceData(data, np.arange(len(data)), len(data), 0)
 
 
 class _StubPipeline:
@@ -295,15 +606,22 @@ class _StubPipeline:
     def __init__(self, strategy=None):
         self.strategy = strategy
         self.inferred_paths: list[str] = []
+        self.seed_keys: list[int | None] = []
+        self.finalized_paths: list[list[str]] = []
         self.fail_paths: set[str] = set(type(self)._fail_paths)
         type(self).instances.append(self)
 
     _fail_paths: set = set()
 
-    def run_inference(self, data, npy_path, *, write_buffer=None, **provenance):
+    def run_inference(
+        self, data, npy_path, snippet_indices, seed_key=None, *, write_buffer=None, **provenance
+    ):
+        if len(data) == 0:
+            pytest.fail("The scorer must only receive usable stamps")
         if npy_path in self.fail_paths:
             raise RuntimeError("simulated mid-cadence death")
         self.inferred_paths.append(npy_path)
+        self.seed_keys.append(seed_key)
         n = data.shape[0]
         proba = np.linspace(0.05, 0.95, n)
         predictions = (proba > 0.9).astype(int)
@@ -312,20 +630,26 @@ class _StubPipeline:
         db = get_db()
         tag = get_config().checkpoint.save_tag
         for idx in np.nonzero(predictions)[0]:
-            if write_buffer is None:
-                db.write_inference_result(npy_path, int(idx), 1, float(proba[idx]), tag=tag)
-            else:
-                db.write_inference_result(
-                    npy_path, int(idx), 1, float(proba[idx]), tag=tag, write_buffer=write_buffer
-                )
+            db.write_inference_result(
+                npy_path,
+                int(snippet_indices[idx]),
+                1,
+                float(proba[idx]),
+                tag=tag,
+                write_buffer=write_buffer,
+            )
         return {
             "n_cadence_snippets": n,
             "n_processed": n,
             "n_candidates": int(predictions.sum()),
             "proba_true": proba,
             "predictions": predictions,
+            "snippet_indices": snippet_indices,
             "latents": np.zeros((n * 6, 8), dtype=np.float32),
         }
+
+    def finalize_reference_cloud(self):
+        self.finalized_paths.append(self.inferred_paths.copy())
 
 
 @pytest.fixture
@@ -347,6 +671,44 @@ def stubbed_streaming(tmp_path, initialized_runtime, monkeypatch):
 
 
 class TestStreamingResumeStateMachine:
+    def test_all_cadences_no_stamps_is_non_retryable(self, stubbed_streaming, monkeypatch):
+        _, make_preprocessor = stubbed_streaming
+        preprocessor = make_preprocessor()
+        monkeypatch.setattr(_StubPreprocessor, "process_pending_cadence", lambda self, unit: None)
+        with pytest.raises(NonRetryableInferenceError, match="No cadence results"):
+            _run_streaming_csv_inference(preprocessor, strategy=None)
+
+    def test_all_rows_rejected_records_count_and_reason(
+        self, stubbed_streaming, monkeypatch, caplog
+    ):
+        db, make_preprocessor = stubbed_streaming
+        preprocessor = make_preprocessor(keys=[("A", "1")])
+        config = get_config()
+        config.data.width_bin = 64
+        config.data.downsample_factor = 8
+        process = preprocessor.process_pending_cadence
+
+        def process_invalid_stamps(unit):
+            cadence = process(unit)
+            np.save(cadence.npy_path, np.zeros((4, 6, 16, 8), dtype=np.float32))
+            return cadence
+
+        monkeypatch.setattr(preprocessor, "process_pending_cadence", process_invalid_stamps)
+        monkeypatch.setattr(
+            preprocessor, "load_inference_data", DataPreprocessor().load_inference_data
+        )
+        with pytest.raises(RuntimeError, match="Inference stage failed"):
+            _run_streaming_csv_inference(preprocessor, strategy=None)
+
+        assert db.flush(timeout=10)
+        [failed] = db.query_inference_cadences(tag="test_v1", status="failed")
+        assert json.loads(failed["confidence_summary"]) == {
+            "failure_reason": "PermanentCadenceInferenceError: all 4 rows rejected by the load-time validity filter",
+            "n_load_rejected": 4,
+        }
+        assert _StubPipeline.instances[0].inferred_paths == []
+        assert "all 4 rows rejected by the load-time validity filter" in caplog.text
+
     def test_fresh_run_infers_all_and_writes_manifest(self, stubbed_streaming):
         db, make_preprocessor = stubbed_streaming
         preprocessor = make_preprocessor()
@@ -365,8 +727,9 @@ class TestStreamingResumeStateMachine:
         assert all(r["n_stamps"] == 4 for r in rows)
         assert all(json.loads(r["confidence_summary"])["n"] == 4 for r in rows)
 
-    def test_inferred_cadence_skipped_on_retry_after_unrelated_row_rejection(
-        self, stubbed_streaming, monkeypatch
+    @pytest.mark.parametrize("unrelated_row_rejection", [False, True])
+    def test_inferred_cadence_skipped_on_retry(
+        self, stubbed_streaming, monkeypatch, unrelated_row_rejection
     ):
         """A live 'inferred' manifest row short-circuits the whole cadence: neither
         preprocessing nor inference runs for it, and its stored aggregates fold into the
@@ -378,7 +741,8 @@ class TestStreamingResumeStateMachine:
             db.write_training_stat(None, "s", 1.0, tag="rejected")
             return infer(self, *args, **kwargs)
 
-        monkeypatch.setattr(_StubPipeline, "run_inference", infer_with_bad_stat)
+        if unrelated_row_rejection:
+            monkeypatch.setattr(_StubPipeline, "run_inference", infer_with_bad_stat)
         first = make_preprocessor()
         _run_streaming_csv_inference(first, strategy=None)
 
@@ -391,8 +755,9 @@ class TestStreamingResumeStateMachine:
         assert second.processed_keys == []  # preprocessing never ran
         # No second pipeline was even constructed (nothing pending -> no model load)
         assert len(_StubPipeline.instances) == 1
-        assert db.pending_row_loss_counts() == (2, 0)
-        assert not db.flush(strict=True)
+        if unrelated_row_rejection:
+            assert db.pending_row_loss_counts() == (2, 0)
+            assert not db.flush(strict=True)
         assert db.pending_row_loss_counts() == (0, 0)
         assert db.flush(strict=True)
 
@@ -429,13 +794,21 @@ class TestStreamingResumeStateMachine:
         fp_after = {r["config_fingerprint"] for r in live}
         assert fp_after.isdisjoint(fp_before)  # fresh rows carry the new config fingerprint
 
-    def test_failed_cadence_recorded_and_retried_alone(self, stubbed_streaming):
+    def test_failed_cadence_recorded_and_retried_alone(self, stubbed_streaming, monkeypatch):
         """Inference-stage containment: cadence B's failure doesn't abort cadence A; the
         pass raises so the retry loop re-attempts, and the retry re-runs ONLY B."""
         db, make_preprocessor = stubbed_streaming
         first = make_preprocessor()
         fail_path = first.units[1].npy_path
         _StubPipeline._fail_paths = {fail_path}
+        score = _StubPipeline.run_inference
+
+        def score_or_fail(self, data, npy_path, *args, **kwargs):
+            if npy_path in self.fail_paths:
+                raise ValueError()
+            return score(self, data, npy_path, *args, **kwargs)
+
+        monkeypatch.setattr(_StubPipeline, "run_inference", score_or_fail)
 
         with pytest.raises(RuntimeError, match="failed for 1 cadence"):
             _run_streaming_csv_inference(first, strategy=None)
@@ -444,9 +817,9 @@ class TestStreamingResumeStateMachine:
         assert [
             r["npy_path"] for r in db.query_inference_cadences(tag="test_v1", status="inferred")
         ] == [first.units[0].npy_path]
-        assert [
-            r["npy_path"] for r in db.query_inference_cadences(tag="test_v1", status="failed")
-        ] == [fail_path]
+        [failed] = db.query_inference_cadences(tag="test_v1", status="failed")
+        assert failed["npy_path"] == fail_path
+        assert json.loads(failed["confidence_summary"])["failure_reason"] == "ValueError"
 
         # Retry pass: A skipped via manifest, B re-attempted and now succeeds
         _StubPipeline._fail_paths = set()
@@ -461,6 +834,22 @@ class TestStreamingResumeStateMachine:
         assert db.flush(timeout=10) is True
         b_rows = db.query_inference_cadences(tag="test_v1", npy_path=fail_path)
         assert [r["status"] for r in b_rows] == ["inferred"]
+
+    def test_list_predictions_keeps_candidate_pixels(self, stubbed_streaming):
+        _, make_preprocessor = stubbed_streaming
+        preprocessor = make_preprocessor(keys=[("A", "1")])
+        cadence = preprocessor.process_pending_cadence(preprocessor.units[0])
+        stamp_path = Path(cadence.npy_path)
+        expected = np.load(stamp_path)[[3]]
+
+        main._prune_cadence_stamps(
+            cadence, {"snippet_indices": np.array([0, 3]), "predictions": [0, 1]}, collector=None
+        )
+
+        assert not stamp_path.exists()
+        with np.load(candidate_sidecar_path(cadence.npy_path)) as sidecar:
+            np.testing.assert_array_equal(sidecar["snippet_indices"], [3])
+            np.testing.assert_array_equal(sidecar["stamps"], expected)
 
     def test_prune_off_by_default_keeps_stamps(self, stubbed_streaming):
         """#399: the None default resolves OFF — a default-configured run retains every
@@ -731,11 +1120,11 @@ class TestStreamingResumeStateMachine:
         original_load = preprocessor.load_inference_data
         failed: list[str] = []
 
-        def flaky_load(override_filepaths=None, parallel=True):
-            if override_filepaths == [fail_once_path] and fail_once_path not in failed:
+        def flaky_load(filepath, parallel=True):
+            if filepath == fail_once_path and fail_once_path not in failed:
                 failed.append(fail_once_path)
                 raise OSError("simulated transient read failure")
-            return original_load(override_filepaths=override_filepaths, parallel=parallel)
+            return original_load(filepath, parallel=parallel)
 
         preprocessor.load_inference_data = flaky_load
 
@@ -880,27 +1269,34 @@ class TestStreamingResumeStateMachine:
 
 
 class TestLegacyTestFilesSupersede:
-    def test_rejected_legacy_result_fails_inference(self, initialized_runtime, monkeypatch, caplog):
-        database = initialized_runtime
+    @pytest.mark.parametrize("with_input_failure", [False, True])
+    def test_rejected_legacy_result_fails_inference(
+        self, stubbed_streaming, tmp_path, monkeypatch, caplog, with_input_failure
+    ):
+        database, _ = stubbed_streaming
         config = get_config()
         config.data.inference_files = None
-        config.data.test_files = ["/legacy.npy"]
+        config.data.width_bin = 64
+        config.data.downsample_factor = 8
+        config.manager.n_processes = 1
         config.inference.max_retries = 1
         tag = "legacy_rejection"
         config.checkpoint.save_tag = tag
+        stamp_file = tmp_path / "legacy.npy"
+        np.save(stamp_file, np.ones((2, 6, 16, 8), dtype=np.float32))
+        config.data.test_files = [str(stamp_file)]
+        if with_input_failure:
+            bad_file = tmp_path / "bad_width.npy"
+            np.save(bad_file, np.ones((2, 6, 16, 7), dtype=np.float32))
+            config.data.test_files.append(str(bad_file))
 
-        def score(cadence_data, npy_path, strategy):
+        def score(self, data, npy_path, **kwargs):
             database.write_inference_result(npy_path, 0, 1, 0.99, tag=tag)
             database.write_inference_result(npy_path, 1, 1, 0.98, target=[], tag=tag)
             return {"n_cadence_snippets": 2, "n_processed": 2, "n_candidates": 2}
 
         monkeypatch.setattr(main, "setup_gpu_strategy", object)
-        monkeypatch.setattr(
-            main,
-            "DataPreprocessor",
-            lambda: types.SimpleNamespace(load_inference_data=lambda: np.empty(0)),
-        )
-        monkeypatch.setattr(main, "run_inference_pipeline", score)
+        monkeypatch.setattr(_StubPipeline, "run_inference", score)
         monkeypatch.setattr(main, "_post_benchmark_report", lambda tag: None)
         monkeypatch.setattr(main, "_post_perband_report", lambda tag: None)
 
@@ -909,50 +1305,327 @@ class TestLegacyTestFilesSupersede:
 
         assert exc.value.code == 1
         assert "Rejected 1 of the buffered rows for inference_results" in caplog.text
-        assert "Database flush failed for inference results from /legacy.npy" in caplog.text
+        assert f"Database flush failed for inference results from {stamp_file}" in caplog.text
         assert [row["snippet_index"] for row in database.query_inference_result(tag=tag)] == [0]
 
-    def test_stale_rows_superseded_before_rerun(self, stubbed_streaming, monkeypatch):
+    def test_legacy_scores_stamp_file_with_mismatched_sidecar(self, stubbed_streaming, caplog):
+        db, make_preprocessor = stubbed_streaming
+        stub = make_preprocessor()
+        cadences = [stub.process_pending_cadence(unit) for unit in stub.units]
+        _write_long_frequency_sidecar(cadences[0].metadata_path)
+        config = get_config()
+        config.data.width_bin = 64
+        config.data.downsample_factor = 8
+        config.manager.n_processes = 1
+        config.data.test_files = [cadence.npy_path for cadence in cadences]
+
+        totals = main._run_legacy_test_files_inference(DataPreprocessor(), strategy=None)
+
+        assert totals["n_candidates"] == 2
+        assert db.flush(timeout=10)
+        rows = db.query_inference_result(tag="test_v1")
+        assert {row["npy_path"] for row in rows} == set(config.data.test_files)
+        assert all(row["frequency_mhz"] is None for row in rows)
+        assert any(
+            record.levelno == logging.WARNING
+            and cadences[0].metadata_path in record.getMessage()
+            and "has 5 entries" in record.getMessage()
+            and "has 4 rows" in record.getMessage()
+            for record in caplog.records
+        )
+
+    @pytest.mark.parametrize("n_files", [1, 2])
+    def test_stale_rows_superseded_before_rerun(self, stubbed_streaming, n_files):
         """The legacy --test-files path must retire a dead attempt's partial positives
         before the re-run's rows land — one live set for the npy_path, no duplicates
         (mirrors _infer_cadence's supersede-on-retry step on the streaming path)."""
         db, make_preprocessor = stubbed_streaming
-        stub = make_preprocessor(keys=[("A", "1")])
+        stub = make_preprocessor(keys=[("A", "1"), ("B", "2")][:n_files])
         unit = stub.units[0]
-        stub.process_pending_cadence(unit)  # lay down a real .npy for the no-arg load
-        get_config().data.test_files = [unit.npy_path]
+        for test_unit in stub.units:
+            stub.process_pending_cadence(test_unit)
+        get_config().data.test_files = [test_unit.npy_path for test_unit in stub.units]
 
         # Simulate a dead attempt's partial write for this file under the same tag
         db.write_inference_result(unit.npy_path, 0, 1, 0.999, tag="test_v1")
         assert db.flush(timeout=10) is True
 
-        def fake_run_inference_pipeline(cadence_data, npy_path, strategy):
-            db.write_inference_result(npy_path, 1, 1, 0.7, tag="test_v1")
-            n = int(cadence_data.shape[0])
-            return {"n_cadence_snippets": n, "n_processed": n, "n_candidates": 1}
-
-        monkeypatch.setattr(main, "run_inference_pipeline", fake_run_inference_pipeline)
-
         results = main._run_legacy_test_files_inference(stub, strategy=None)
-        assert results["n_candidates"] == 1
+        assert results["n_candidates"] == n_files
+        [pipeline] = _StubPipeline.instances
+        assert pipeline.seed_keys == ([None] if n_files == 1 else [0, 1])
+        assert pipeline.finalized_paths == [[test_unit.npy_path for test_unit in stub.units]]
 
         assert db.flush(timeout=10) is True
+        rows = db.query_inference_result(tag="test_v1")
+        assert sorted((row["npy_path"], row["snippet_index"]) for row in rows) == [
+            (test_unit.npy_path, 3) for test_unit in stub.units
+        ]
         live = db.query_inference_result(tag="test_v1", npy_path=unit.npy_path)
         assert len(live) == 1  # exactly the fresh attempt's row survives un-superseded
         assert live[0]["superseded"] == 0
-        assert live[0]["confidence"] == pytest.approx(0.7)
+        assert live[0]["confidence"] == pytest.approx(0.95)
         everything = db.query_inference_result(
             tag="test_v1", npy_path=unit.npy_path, include_superseded=True
         )
         stale = [r for r in everything if r["superseded"] == 1]
         assert [r["confidence"] for r in stale] == [0.999]
+        assert {row["stage"] for row in db.query_pipeline_stages(tag="test_v1")} == {
+            f"inference.infer_file_{index:03d}{suffix}"
+            for index in range(n_files)
+            for suffix in ("", ".load_lognorm")
+        }
 
-    def test_all_cadences_no_stamps_is_non_retryable(self, stubbed_streaming, monkeypatch):
+    @pytest.mark.parametrize("legacy", [False, True])
+    @pytest.mark.parametrize("bad_file", ["missing", "bad_width", "wrong_rank"])
+    def test_load_failure_is_classified_and_reported(
+        self, stubbed_streaming, monkeypatch, caplog, legacy, bad_file
+    ):
         db, make_preprocessor = stubbed_streaming
-        preprocessor = make_preprocessor()
-        monkeypatch.setattr(_StubPreprocessor, "process_pending_cadence", lambda self, unit: None)
-        with pytest.raises(NonRetryableInferenceError, match="No cadence results"):
-            _run_streaming_csv_inference(preprocessor, strategy=None)
+        stub = make_preprocessor(keys=[("A", "1"), ("B", "2"), ("C", "3")])
+        first, bad, last = stub.units
+        config = get_config()
+        config.data.width_bin = 64
+        config.data.downsample_factor = 8
+        config.manager.n_processes = 1
+        config.inference.max_retries = 2
+        config.inference.retry_delay = 0
+        process = stub.process_pending_cadence
+
+        def process_with_bad_file(unit):
+            cadence = process(unit)
+            if unit == bad:
+                if bad_file == "missing":
+                    Path(unit.npy_path).unlink()
+                elif bad_file == "bad_width":
+                    np.save(unit.npy_path, np.ones((4, 6, 16, 7), dtype=np.float32))
+                else:
+                    np.save(unit.npy_path, np.ones((6, 16, 8), dtype=np.float32))
+            elif legacy and unit == last:
+                # Legacy runs can mix downsampled and full-width stamp files.
+                np.save(unit.npy_path, np.ones((4, 6, 16, 64), dtype=np.float32))
+            return cadence
+
+        load = DataPreprocessor().load_inference_data
+        loads = []
+
+        def record_load(filepath, parallel=True):
+            loads.append(filepath)
+            loaded = load(filepath, parallel=parallel)
+            assert loaded.data.shape == (4, 6, 16, 8)
+            return loaded
+
+        if legacy:
+            for unit in stub.units:
+                process_with_bad_file(unit)
+            config.data.test_files = [unit.npy_path for unit in stub.units]
+            monkeypatch.setattr(
+                DataPreprocessor,
+                "load_inference_data",
+                lambda self, filepath: record_load(filepath),
+            )
+        else:
+            config.data.inference_files = ["catalog.csv"]
+            monkeypatch.setattr(stub, "process_pending_cadence", process_with_bad_file)
+            monkeypatch.setattr(stub, "load_inference_data", record_load)
+            monkeypatch.setattr(main, "DataPreprocessor", lambda: stub)
+        monkeypatch.setattr(main, "setup_gpu_strategy", object)
+        reports = []
+        monkeypatch.setattr(main, "_post_benchmark_report", reports.append)
+        monkeypatch.setattr(main, "_post_perband_report", reports.append)
+
+        with pytest.raises(SystemExit) as exc:
+            main.inference_command()
+
+        assert exc.value.code == 1
+        permanent = bad_file != "missing"
+        assert len(_StubPipeline.instances) == (1 if permanent else 2)
+        assert loads.count(bad.npy_path) == (1 if permanent else (2 if legacy else 4))
+        assert reports == ["test_v1", "test_v1"]
+        assert db.flush(timeout=10)
+        assert {row["npy_path"] for row in db.query_inference_result(tag="test_v1")} == {
+            first.npy_path,
+            last.npy_path,
+        }
+        reason = {
+            "missing": "file not found",
+            "bad_width": "stored width 7",
+            "wrong_rank": "(6, 16, 8)",
+        }[bad_file]
+        final_error = caplog.records[-1].getMessage()
+        assert ("Permanent failures" if permanent else "Transient failures") in final_error
+        assert bad.npy_path in final_error and reason in final_error
+        if legacy:
+            kind = "permanent" if permanent else "transient"
+            assert f"Test file {bad.npy_path}: {kind} load failure" in caplog.text
+        else:
+            failed_rows = db.query_inference_cadences(npy_path=bad.npy_path, status="failed")
+            assert len(failed_rows) == (1 if permanent else 2)
+            for row in failed_rows:
+                failure = json.loads(row["confidence_summary"])["failure_reason"]
+                assert bad.npy_path in failure and reason in failure
+
+    @pytest.mark.parametrize("transient_stage", [None, "load", "scoring"])
+    def test_permanent_test_file_failure_does_not_stop_or_retry_other_files(
+        self, stubbed_streaming, monkeypatch, caplog, transient_stage
+    ):
+        db, make_preprocessor = stubbed_streaming
+        keys = [("A", "1"), ("B", "2"), ("C", "3")]
+        if transient_stage is not None:
+            keys.append(("D", "4"))
+        stub = make_preprocessor(keys=keys)
+        cadences = [stub.process_pending_cadence(unit) for unit in stub.units]
+        first, bad, *transient, last = cadences
+        np.save(bad.npy_path, np.zeros((4, 6, 16, 8), dtype=np.float32))
+        reason = "all 4 rows rejected by the load-time validity filter"
+        config = get_config()
+        config.data.width_bin = 64
+        config.data.downsample_factor = 8
+        config.manager.n_processes = 1
+        config.data.test_files = [cadence.npy_path for cadence in cadences]
+        config.inference.max_retries = 2
+        config.inference.retry_delay = 0
+        if transient_stage == "scoring":
+            _StubPipeline._fail_paths = {transient[0].npy_path}
+        load = DataPreprocessor.load_inference_data
+        loaded_paths = []
+
+        def record_load(self, filepath):
+            loaded_paths.append(filepath)
+            if transient_stage == "load" and filepath == transient[0].npy_path:
+                raise OSError("simulated load failure")
+            return load(self, filepath)
+
+        score = _StubPipeline.run_inference
+
+        def score_after_failures(self, data, npy_path, *args, **kwargs):
+            if npy_path == last.npy_path and transient:
+                assert any(
+                    record.levelno == logging.ERROR
+                    and f"transient {transient_stage} failure" in record.getMessage()
+                    and transient[0].npy_path in record.getMessage()
+                    for record in caplog.records
+                )
+            return score(self, data, npy_path, *args, **kwargs)
+
+        monkeypatch.setattr(DataPreprocessor, "load_inference_data", record_load)
+        monkeypatch.setattr(_StubPipeline, "run_inference", score_after_failures)
+        monkeypatch.setattr(main, "setup_gpu_strategy", object)
+        monkeypatch.setattr(main, "_post_benchmark_report", lambda tag: None)
+        monkeypatch.setattr(main, "_post_perband_report", lambda tag: None)
+
+        with pytest.raises(SystemExit) as exc:
+            main.inference_command()
+        assert exc.value.code == 1
+        assert loaded_paths.count(bad.npy_path) == 1
+        assert len(_StubPipeline.instances) == (2 if transient else 1)
+        if transient:
+            assert loaded_paths.count(transient[0].npy_path) == 2
+        assert db.flush(timeout=10)
+        assert {row["npy_path"] for row in db.query_inference_result(tag="test_v1")} == {
+            first.npy_path,
+            last.npy_path,
+        }
+        final_error = caplog.records[-1].getMessage()
+        assert "Permanent failures" in final_error and bad.npy_path in final_error
+        assert reason in final_error
+        if transient:
+            assert "Transient failures" in final_error and transient[0].npy_path in final_error
+            detail = (
+                "simulated load failure"
+                if transient_stage == "load"
+                else "simulated mid-cadence death"
+            )
+            assert detail in final_error
+
+    @pytest.mark.parametrize("legacy", [False, True])
+    def test_inference_with_no_work_fails_once(
+        self, stubbed_streaming, monkeypatch, caplog, legacy
+    ):
+        _, make_preprocessor = stubbed_streaming
+        stub = make_preprocessor(keys=[("A", "1")])
+        calls = []
+        config = get_config()
+        config.inference.max_retries = 3
+        config.inference.retry_delay = 0
+        monkeypatch.setattr(main, "setup_gpu_strategy", object)
+        if legacy:
+
+            def never_score(*args, **kwargs):
+                pytest.fail("Empty legacy configuration opened an inference pass")
+
+            config.data.test_files = []
+            monkeypatch.setattr(main, "_run_legacy_test_files_inference", never_score)
+            reason = "nothing to load for inference"
+        else:
+            config.data.inference_files = ["catalog.csv"]
+
+            def process_without_stamps(unit):
+                calls.append(unit.npy_path)
+
+            monkeypatch.setattr(stub, "process_pending_cadence", process_without_stamps)
+            monkeypatch.setattr(main, "DataPreprocessor", lambda: stub)
+            reason = "No cadence results produced by preprocessing"
+
+        with pytest.raises(SystemExit) as exc:
+            main.inference_command()
+        assert exc.value.code == 1
+        assert calls == ([] if legacy else [stub.units[0].npy_path])
+        assert reason in caplog.records[-1].getMessage()
+
+    def test_zero_attempts_reports_then_exits(self, initialized_runtime, monkeypatch, caplog):
+        config = get_config()
+        config.data.inference_files = ["catalog.csv"]
+        config.inference.max_retries = 0
+        config.checkpoint.save_tag = "zero_attempts"
+        reports = []
+
+        def never_score(*args, **kwargs):
+            pytest.fail("Zero attempts must not open an inference pass")
+
+        monkeypatch.setattr(main, "setup_gpu_strategy", object)
+        monkeypatch.setattr(main, "_run_streaming_csv_inference", never_score)
+        monkeypatch.setattr(main, "_post_benchmark_report", lambda tag: reports.append("benchmark"))
+        monkeypatch.setattr(main, "_post_perband_report", lambda tag: reports.append("per-band"))
+        caplog.set_level(logging.INFO, logger=main.__name__)
+
+        with pytest.raises(SystemExit) as exc:
+            main.inference_command()
+
+        assert exc.value.code == 1
+        assert "Inference completed successfully" not in caplog.text
+        assert "Scoring totals unavailable" in caplog.text
+        assert reports == ["benchmark", "per-band"]
+        assert "No inference attempts were configured" in caplog.records[-1].getMessage()
+
+    def test_all_legacy_files_permanently_failed_reports_once(
+        self, stubbed_streaming, tmp_path, monkeypatch, caplog
+    ):
+        config = get_config()
+        config.data.width_bin = 64
+        config.data.downsample_factor = 8
+        config.inference.max_retries = 3
+        files = [tmp_path / "wrong_width.npy", tmp_path / "empty.npy"]
+        np.save(files[0], np.ones((1, 6, 16, 7), dtype=np.float32))
+        np.save(files[1], np.ones((0, 6, 16, 8), dtype=np.float32))
+        config.data.test_files = [str(path) for path in files]
+        reports = []
+        monkeypatch.setattr(main, "setup_gpu_strategy", object)
+        monkeypatch.setattr(main, "_post_benchmark_report", reports.append)
+        monkeypatch.setattr(main, "_post_perband_report", reports.append)
+        caplog.set_level(logging.INFO, logger=main.__name__)
+
+        with pytest.raises(SystemExit) as exc:
+            main.inference_command()
+
+        assert exc.value.code == 1
+        assert _StubPipeline.instances == []
+        assert caplog.text.count("Inference attempt:") == 1
+        assert reports == ["test_v1", "test_v1"]
+        assert "Processed: 0" in caplog.text
+        [final_error] = [r.message for r in caplog.records if "Permanent failures:" in r.message]
+        assert "stored width 7" in final_error and str(files[0]) in final_error
+        assert "no rows to score" in final_error and str(files[1]) in final_error
 
 
 class TestPostBenchmarkReport:
@@ -1150,3 +1823,16 @@ class TestPrefetchRamPreflight:
         with caplog.at_level(logging.WARNING, logger="aetherscan.main"):
             _run_streaming_csv_inference(preprocessor, strategy=None)
         assert any("RAM preflight" in record.message for record in caplog.records)
+
+
+def test_undecodable_legacy_sidecar_warns_and_does_not_raise(tmp_path, caplog):
+    # A sidecar that is not valid UTF-8 raises UnicodeDecodeError, a ValueError that is not a
+    # JSONDecodeError. The sidecar is advisory on the legacy path, so the stamp file it
+    # describes must still be scored.
+    stamps = tmp_path / "stamps.npy"
+    stamps.touch()
+    sidecar = Path(DataPreprocessor.cadence_metadata_path(str(stamps)))
+    sidecar.write_bytes(b"\xff\xfe{not json")
+    with caplog.at_level(logging.WARNING, logger="aetherscan.main"):
+        main._warn_on_stale_test_file_sidecar(str(stamps), 4)
+    assert "Could not read test file metadata" in caplog.text

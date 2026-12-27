@@ -14,6 +14,7 @@ from aetherscan.config import get_config
 from aetherscan.inference import (
     _MIN_ENCODE_BUCKET,
     InferencePipeline,
+    PermanentCadenceInferenceError,
     ReferenceCloudReservoir,
     _batched_mc_scores,
     summarize_confidences,
@@ -136,9 +137,40 @@ class TestDistributedEncodeSlicing:
         pipeline.calibrator = None
         pipeline._reference_reservoir = ReferenceCloudReservoir(capacity=0)
         pipeline._write_inference_results = lambda **kwargs: 0
-        with pytest.raises(ValueError, match="Not enough samples"):
+        with pytest.raises(PermanentCadenceInferenceError, match="Not enough samples"):
             pipeline.run_inference(
                 data=np.zeros((0, 6, 4, 8), dtype=np.float32), npy_path="/fake.npy"
+            )
+
+    @pytest.mark.parametrize("invalid_index", [-1, 3])
+    def test_run_inference_rejects_out_of_range_stamp_indices(self, invalid_index):
+        pipeline = _bare_pipeline(per_replica_batch=16)
+        pipeline.rf_model = _RecordingRF()
+        pipeline._distributed_encode = lambda data: pytest.fail("Invalid indices reached encoding")
+        with pytest.raises(
+            PermanentCadenceInferenceError, match=r"Original stamp indices must be in \[0, 3\)"
+        ):
+            pipeline.run_inference(
+                data=_make_data(2),
+                npy_path="/fake.npy",
+                snippet_indices=np.array([1, invalid_index]),
+                n_file_rows=3,
+            )
+
+    def test_run_inference_rejects_duplicate_stamp_indices(self):
+        pipeline = _bare_pipeline(per_replica_batch=16)
+        pipeline.rf_model = _RecordingRF()
+        pipeline._distributed_encode = lambda data: pytest.fail(
+            "Duplicate indices reached encoding"
+        )
+        with pytest.raises(
+            PermanentCadenceInferenceError, match="Duplicate original stamp indices"
+        ):
+            pipeline.run_inference(
+                data=_make_data(3),
+                npy_path="/fake.npy",
+                snippet_indices=np.array([1, 0, 1]),
+                n_file_rows=3,
             )
 
 

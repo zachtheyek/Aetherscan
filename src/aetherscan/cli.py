@@ -741,7 +741,7 @@ def _add_train_flags_to(parser):
         "--max-retries",
         type=int,
         default=None,
-        help="Maximum number of retry attempts when training fails due to errors",
+        help="Maximum total number of training attempts (1 = one attempt, no retries)",
     )
     parser.add_argument(
         "--retry-delay",
@@ -1098,7 +1098,7 @@ def _add_inference_flags_to(parser):
         "--max-retries",
         type=int,
         default=None,
-        help="Maximum number of retry attempts for inference (including preprocessing) on failure",
+        help="Maximum total number of inference attempts, including preprocessing (1 = one attempt, no retries)",
     )
     parser.add_argument(
         "--retry-delay",
@@ -2822,14 +2822,14 @@ def collect_validation_errors(
 
         # Retries (inference-scoped)
         mr = _resolve(args, "max_retries", config.inference.max_retries)
-        if mr is not None and mr < 0:
+        if mr is not None and mr < 1:
             errors.append(
                 ValidationError(
                     field="inference.max_retries",
                     current=mr,
-                    message=f"--max-retries must be >= 0, got {mr}",
+                    message=f"--max-retries must be >= 1 (the run needs at least one attempt), got {mr}",
                     fix_kind="clamp_low",
-                    min_val=0,
+                    min_val=1,
                 )
             )
         rd = _resolve(args, "retry_delay", config.inference.retry_delay)

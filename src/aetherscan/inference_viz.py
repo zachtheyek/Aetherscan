@@ -1853,7 +1853,7 @@ def render_inference_visualizations(
     collector: InferenceVizCollector, preprocessor, totals: dict
 ) -> None:
     """Render every figure of the suite, each individually exception-guarded. Called by
-    main._run_streaming_csv_inference after a fully successful pass (and gated on
+    main._run_streaming_csv_inference after a pass with no unresolved transient failures (gated on
     config.inference.inference_viz_enabled by the caller)."""
     config = get_config()
     if config is None:
