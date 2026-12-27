@@ -167,8 +167,9 @@ and SIGUSR2 in both commands (#463):
   or process. A first signal during normal cleanup starts the cleanup deadline.
   At acknowledgement, the main thread logs the signal and cleanup budget. The watchdog
   writes elapsed time and the budget to stderr after 10 seconds and every 30 seconds
-  thereafter. Each heartbeat is written by a daemon thread so a stalled stderr consumer
-  cannot hold up the watchdog. Both messages explain how to force exit.
+  thereafter. Each heartbeat is written by a thread of its own so a stalled stderr consumer
+  cannot hold up the watchdog; if no thread can be started, the line is written without
+  blocking. Both messages explain how to force exit.
   `utils/kill_pipeline.sh` waits 120 seconds by default before escalating to SIGKILL.
 - **Repeated signals and forced exit**. SIGINT and SIGTERM received within one second of the first
   request are treated as the same request. This covers a terminal signal that reaches the pipeline

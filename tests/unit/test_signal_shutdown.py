@@ -1113,6 +1113,7 @@ def test_logging_lock_caller_scan_handles_interpreters_without_helper(monkeypatc
 def test_unacknowledged_retry_is_rate_limited(tmp_path):
     status, stdout, stderr = _run("unhandled-retry", signal.SIGTERM, tmp_path, timeout=10)
     _assert_graceful(status, stderr, signal.SIGTERM)
+    assert stdout, stderr
     sends = [float(value) for value in stdout.strip("[]").split(", ")]
     assert len(sends) >= 2
     assert all(second - first >= 0.95 for first, second in zip(sends, sends[1:], strict=False))

@@ -51,15 +51,17 @@ def test_blocked_heartbeat_leaves_stderr_flags_and_watchdog_deadline_alone(manag
     monkeypatch.setattr(manager, "_cleanup_window", (now, 15.0))
     started = threading.Event()
     release = threading.Event()
+    finished = threading.Event()
     forced = threading.Event()
     writers = []
     flag_changes = []
     exits = []
 
     def write(fd, message):
-        writers.append((threading.current_thread(), fd, message))
+        writers.append((threading.get_ident(), fd, message))
         started.set()
         release.wait()
+        finished.set()
 
     def sleep(delay):
         nonlocal now
@@ -69,7 +71,7 @@ def test_blocked_heartbeat_leaves_stderr_flags_and_watchdog_deadline_alone(manag
         now += delay
 
     def force(status, reason):
-        exits.append((status, reason, now))
+        exits.append((status, reason, now, finished.is_set()))
         forced.set()
 
     monkeypatch.setattr(manager_module, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep))
@@ -88,16 +90,43 @@ def test_blocked_heartbeat_leaves_stderr_flags_and_watchdog_deadline_alone(manag
     try:
         assert started.wait(timeout=3)
         assert forced.wait(timeout=3), "blocked stderr prevented forced exit"
-        assert exits == [(143, b"cleanup deadline", 115.0)]
+        # Forced at the deadline while the heartbeat's write was still blocked.
+        assert exits == [(143, b"cleanup deadline", 115.0, False)]
         [(writer, fd, message)] = writers
-        assert writer is not watchdog and writer.daemon and writer.is_alive()
+        assert writer != watchdog.ident
         assert fd == 2 and b"cleanup running for 10.0s (budget 15s)" in message
         assert flag_changes == []
     finally:
         release.set()
         watchdog.join(timeout=3)
-        for writer, _, _ in writers:
-            writer.join(timeout=3)
+        assert finished.wait(timeout=3)
+
+
+def test_heartbeat_without_a_spare_thread_is_written_without_blocking(manager, monkeypatch):
+    now = 100.0
+    monkeypatch.setattr(manager, "_cleanup_window", (now, 15.0))
+    written = []
+    exits = []
+
+    def no_thread(*_):
+        raise RuntimeError("can't start new thread")
+
+    def sleep(delay):
+        nonlocal now
+        now += delay
+
+    monkeypatch.setattr(manager_module, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep))
+    monkeypatch.setattr(manager_module, "_thread", SimpleNamespace(start_new_thread=no_thread))
+    monkeypatch.setattr(manager, "_write_shutdown_stderr", written.append)
+    monkeypatch.setattr(
+        manager, "_force_signal_exit", lambda status, reason: exits.append((status, reason, now))
+    )
+
+    manager._watch_signal_cleanup(143, now)
+
+    [message] = written
+    assert b"cleanup running for 10.0s (budget 15s)" in message
+    assert exits == [(143, b"cleanup deadline", 115.0)]
 
 
 @pytest.mark.parametrize("tracker", [SimpleNamespace(_pid=1001), SimpleNamespace(_pid=None), None])

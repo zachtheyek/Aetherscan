@@ -707,11 +707,14 @@ class ResourceManager:
                     f"Aetherscan: cleanup running for {now - started_at:.1f}s "
                     f"(budget {budget:g}s). {_FORCE_EXIT_NOTICE}\n"
                 ).encode()
-                # A stalled stderr consumer must not delay the cleanup deadline.
-                with contextlib.suppress(RuntimeError):
-                    threading.Thread(
-                        target=self._write_cleanup_heartbeat, args=(message,), daemon=True
-                    ).start()
+                # A stalled stderr consumer must not delay the cleanup deadline, so the line
+                # gets a thread of its own, started like the watchdog itself: without
+                # Thread.start() and its bookkeeping locks.
+                try:
+                    _thread.start_new_thread(self._write_cleanup_heartbeat, (message,))
+                except RuntimeError:
+                    # No thread to spare. A non-blocking write cannot park the watchdog.
+                    self._write_shutdown_stderr(message)
                 heartbeat = now + _CLEANUP_HEARTBEAT_INTERVAL
             time.sleep(max(0.0, min(heartbeat, deadline) - time.monotonic()))
         self._force_signal_exit(status, b"cleanup deadline")
@@ -723,8 +726,9 @@ class ResourceManager:
 
     @staticmethod
     def _write_shutdown_stderr(message: bytes):
-        # Only used immediately before forced exit. The toggle affects every
-        # descriptor sharing stderr's file description, including stdout under 2>&1.
+        # Used immediately before forced exit, and for a heartbeat only when no thread
+        # could be started. The toggle affects every descriptor sharing stderr's file
+        # description, including stdout under 2>&1.
         with contextlib.suppress(OSError):
             blocking = os.get_blocking(2)
             try:
