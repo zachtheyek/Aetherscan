@@ -1189,6 +1189,9 @@ class _FakeProcessTable:
         monkeypatch.setattr("aetherscan.round_data.owner_scope", lambda: scope)
         monkeypatch.setattr("aetherscan.round_data.process_identity", self._identity)
         monkeypatch.setattr("aetherscan.round_data.process_is_live", self._is_live)
+        # This table is the one the guard reads, so it is "ours": the real answer compares the
+        # kernel's record with os.getpid(), which a test here replaces.
+        monkeypatch.setattr("aetherscan.round_data.process_table_is_ours", lambda: True)
 
     def add(self, pid, start, **spec):
         proc = self.live[pid] = _FakeReapProc(self, pid, start, **spec)
