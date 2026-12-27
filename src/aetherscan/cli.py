@@ -2295,7 +2295,10 @@ def collect_validation_errors(
                     except ValueError as exc:
                         errors.append(
                             ValidationError(
-                                field="training.partition_period", current=period, message=str(exc)
+                                field="training.partition_period",
+                                current=period,
+                                message=str(exc),
+                                fix_kind="cross_param",
                             )
                         )
                     val_samples = nsb - train_samples

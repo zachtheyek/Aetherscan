@@ -225,6 +225,17 @@ class TestSemanticChecks:
         messages = [error.message for error in errors if error.field == field]
         assert messages == ([] if generator == "v2" else [f"{flag} requires --generator v2"])
 
+    @pytest.mark.parametrize(
+        "argv", [["--train-val-split", "0.99"], ["--num-samples-beta-vae", "4"]]
+    )
+    def test_v2_partition_that_cannot_be_filled_is_reported(self, argv):
+        # With the replica count known, the v2 branch asks partition_rows for the row counts.
+        # A setting it refuses (a partition left empty) has to come back as a validation
+        # error like any other; it used to raise TypeError while building that error.
+        errors = collect_validation_errors(_parse(["train", "--generator", "v2", *argv]), 1)
+        reported = [e for e in errors if e.field == "training.partition_period"]
+        assert reported and all(e.fix_kind == "cross_param" for e in reported)
+
     def test_save_tag_format_error(self):
         errors = collect_validation_errors(_parse(["train", "--save-tag", "bogus"]), None)
         assert any(e.field == "checkpoint.save_tag" and e.fix_kind == "format" for e in errors)

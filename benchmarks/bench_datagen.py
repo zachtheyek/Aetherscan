@@ -272,7 +272,19 @@ def _benchmark_v2(args) -> None:
     print(f"Wall: {wall:.2f} s ({per_second:.1f} triplets/s, {3 * per_second:.1f} cadences/s)")
     write_result(
         "bench_datagen_v2",
-        {"n_samples": args.n_samples, "workers": args.workers, "seed": args.seed},
+        {
+            key: getattr(args, key)
+            for key in (
+                "n_samples",
+                "chunk_size",
+                "partition_period",
+                "task_size",
+                "workers",
+                "seed",
+                "snr_base",
+                "snr_range",
+            )
+        },
         {
             "wall_s": wall,
             "triplets_per_s": per_second,

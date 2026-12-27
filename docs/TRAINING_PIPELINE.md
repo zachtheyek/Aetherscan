@@ -44,7 +44,9 @@ python -m aetherscan.main train --generator v2 --background-dir /path/to/shards 
 ```
 
 When resuming a v2 run with `--load-tag`, pass `--generator v2`, `--background-dir` and
-`--normalization` again. Training does not restore these options from the saved config.
+`--normalization` again, and `--injection-spec` if the run used one (a resume without it
+has the default spec and so a different fingerprint). Training does not restore these
+options from the saved config.
 With v2 selected, omitting the background directory or shared normalisation stops startup.
 Without `--generator v2`, either `--background-dir` or `--injection-spec` also stops
 startup. If you omit the generator and both v2-only options, startup uses the legacy
