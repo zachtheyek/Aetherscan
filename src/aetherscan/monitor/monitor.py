@@ -363,18 +363,18 @@ class ResourceMonitor:
 
         self.tag = self.config.checkpoint.save_tag
         self.get_gpu_timeout = self.config.monitor.get_gpu_timeout
+        for name in ("stop_monitor_timeout", "final_plot_timeout"):
+            timeout = getattr(self.config.monitor, name)
+            if (
+                isinstance(timeout, bool)
+                or not isinstance(timeout, Real)
+                or not 0 < timeout < math.inf
+            ):
+                raise ValueError(
+                    f"monitor.{name} must be a positive finite timeout, got {timeout!r}"
+                )
         self.stop_monitor_timeout = self.config.monitor.stop_monitor_timeout
-        final_plot_timeout = self.config.monitor.final_plot_timeout
-        if (
-            isinstance(final_plot_timeout, bool)
-            or not isinstance(final_plot_timeout, Real)
-            or not 0 < final_plot_timeout < math.inf
-        ):
-            raise ValueError(
-                f"monitor.final_plot_timeout must be a positive finite timeout, "
-                f"got {final_plot_timeout!r}"
-            )
-        self.final_plot_timeout = final_plot_timeout
+        self.final_plot_timeout = self.config.monitor.final_plot_timeout
         self.monitor_interval = self.config.monitor.monitor_interval
         self.monitor_retry_delay = self.config.monitor.monitor_retry_delay
 
@@ -530,6 +530,7 @@ class ResourceMonitor:
             return
 
         self.stop_event.clear()
+        self.start_time = time.time()
         self.monitor_thread = threading.Thread(target=self._monitor_loop, daemon=True)
         self.monitor_thread.start()
         logger.info("Resource monitoring thread started")
@@ -545,10 +546,11 @@ class ResourceMonitor:
         with self._sampling_lock:
             self.stop_event.set()
         sampler.join(timeout=self.stop_monitor_timeout)
-        if sampler.is_alive():
-            logger.warning("Resource sampling did not stop before its timeout")
-            return
-        logger.info("Resource sampling stopped")
+        sampling_stopped = not sampler.is_alive()
+        if sampling_stopped:
+            logger.info("Resource sampling stopped")
+        else:
+            logger.warning("Resource sampling did not stop before its timeout. Continuing to plot")
 
         abandoned = threading.Event()
         result = None
@@ -556,7 +558,7 @@ class ResourceMonitor:
 
         def render():
             nonlocal result, failure
-            db_logger = logging.getLogger("aetherscan.db.db")
+            db_logger = logging.getLogger(type(self.db).__module__)
             render_thread_id = threading.get_ident()
 
             def allow_other_threads(record):
@@ -584,7 +586,10 @@ class ResourceMonitor:
         plot.join(timeout=remaining_timeout())
         if plot.is_alive():
             abandoned.set()
-            logger.warning("Final resource plot abandoned after timeout; sampling stopped normally")
+            sampling_status = (
+                "sampling stopped normally" if sampling_stopped else "sample writes are disabled"
+            )
+            logger.warning(f"Final resource plot abandoned after timeout; {sampling_status}")
             return
 
         try:
@@ -640,7 +645,6 @@ class ResourceMonitor:
 
     def _monitor_loop(self):
         """Background monitoring loop with database writes"""
-        self.start_time = time.time()
 
         # Keep looping until told to stop
         while not self.stop_event.is_set():
@@ -748,7 +752,9 @@ class ResourceMonitor:
         flush_note = ""
         if self.config.monitor.annotate_stages:
             try:
-                # The writer owns the flush and is drained by the caller after monitor stop.
+                # This timeout bounds only the queue wait. The caller's join bounds the plot
+                # wait. An abandoned worker can remain in a started flush until the writer
+                # finishes, the database stops, or the database's hard timeout expires.
                 flushed = self.db.flush(timeout=min(self.db.flush_timeout, self.final_plot_timeout))
                 if abandoned.is_set():
                     return None
@@ -770,7 +776,7 @@ class ResourceMonitor:
                 message = " ".join(str(error).splitlines())
                 annotation_message = (
                     logging.WARNING,
-                    f"Failed to annotate pipeline stages on resource plot: {message}",
+                    f"Failed to annotate pipeline stages on resource plot: {message}{flush_note}",
                 )
         if abandoned.is_set():
             return None
@@ -1009,7 +1015,7 @@ class ResourceMonitor:
                 message = " ".join(str(error).splitlines())
                 annotation_message = (
                     logging.WARNING,
-                    f"Failed to annotate pipeline stages on resource plot: {message}",
+                    f"Failed to annotate pipeline stages on resource plot: {message}{flush_note}",
                 )
 
         # Reserve the headroom band above each panel for the external legends and lifted titles

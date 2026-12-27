@@ -83,9 +83,13 @@ def log_path_for_tag(output_path: str, tag: str) -> str:
     return os.path.join(output_path, "logs", f"aetherscan_{tag}.log")
 
 
-class _StreamState(threading.local):
+class _StreamState:
+    """One thread's unfinished stderr line and its place in the classifier's state machine."""
+
     def __init__(self):
-        self.writing = False
+        # Taken by the owning thread for each write, and by shutdown when it drains the line.
+        self.lock = threading.Lock()
+        self.closed = False
         self.fragments: list[bytes] = []
         self.pending_size = 0
         self.trailing_cr = False
@@ -97,52 +101,76 @@ class _StreamState(threading.local):
 
 
 class StreamToLogger:
-    """Redirect stdout, or classify stderr when configured with logging.ERROR."""
+    """Redirect a stream to a fixed level or classify its text by line."""
 
-    def __init__(self, logger, level):
+    def __init__(self, logger, level, *, classify: bool = False):
         self.logger = logger
         self.level = level
+        self.classify = classify
         # Re-entrancy guard (#281): if anything downstream of logger.log ever writes back to
         # this stream (e.g. logging's handleError printing to a redirected stderr), the
         # second entry is dropped instead of recursing without bound. Thread-local so
         # concurrent writers on other threads are unaffected.
-        self._state = _StreamState()
+        self._local = threading.local()
+        # Every thread's line state, so that shutdown can log the unfinished line of each.
+        # Threads share no lock on the write path: a worker process forked while another
+        # thread held one could never write to the stream it inherits.
+        self._states: list[_StreamState] = []
+        self._closed = False
 
     def write(self, buf):
-        if self._state.writing:
+        if getattr(self._local, "writing", False):
             return
-        self._state.writing = True
+        self._local.writing = True
         try:
             if isinstance(buf, bytes):
                 buf = buf.decode(errors="replace")
-            if self.level == logging.ERROR:
-                self._write_stderr(buf)
-            else:
+            if not self.classify:
                 for line in buf.rstrip().splitlines():
                     self.logger.log(self.level, line.rstrip())
+            elif buf:
+                state = self._thread_state()
+                with state.lock:
+                    records = None if state.closed else list(self._write_stderr(state, buf))
+                if records is None:
+                    # Shutdown has drained this stream. The redirect is over.
+                    if sys.__stderr__ is not None:
+                        sys.__stderr__.write(buf)
+                    return
+                for level, line in records:
+                    self.logger.log(level, line)
         finally:
-            self._state.writing = False
+            self._local.writing = False
 
-    def _write_stderr(self, text: str):
-        if not text:
-            return
-        state = self._state
+    def _thread_state(self) -> _StreamState:
+        state = getattr(self._local, "state", None)
+        if state is None:
+            state = self._local.state = _StreamState()
+            # Register first, then read the flag. Shutdown sets the flag first, then reads
+            # the registry. So a state that shutdown does not find is created closed here.
+            self._states.append(state)
+            if self._closed:
+                state.closed = True
+        return state
+
+    def _write_stderr(self, state: _StreamState, text: str):
         state.summary_in_write = False
         # A CR is a complete progress update. Swallow the LF of a split CRLF delimiter.
         start = int(state.trailing_cr and text.startswith("\n"))
         for delimiter in _STDERR_LINE_END.finditer(text, start):
-            self._buffer_stderr(text[start : delimiter.start()])
-            self._emit_stderr_line()
+            yield from self._buffer_stderr(state, text[start : delimiter.start()])
+            record = self._take_stderr_line(state)
+            if record is not None:
+                yield record
             start = delimiter.end()
-        self._buffer_stderr(text[start:])
+        yield from self._buffer_stderr(state, text[start:])
         # A line that begins in a summary's write belongs to it even when a later write ends
         # the line: the interpreter's own excepthook writes the final newline separately.
         if state.summary_in_write and state.pending_size:
             state.line_follows_summary = True
         state.trailing_cr = text.endswith("\r")
 
-    def _buffer_stderr(self, text: str):
-        state = self._state
+    def _buffer_stderr(self, state: _StreamState, text: str):
         data = text.encode("utf-8", errors="surrogatepass")
         start = 0
         while start < len(data):
@@ -155,19 +183,21 @@ class StreamToLogger:
                 state.pending_size += end - start
                 start = end
             if end < len(data):
-                self._emit_stderr_line(complete=False)
+                record = self._take_stderr_line(state, complete=False)
+                if record is not None:
+                    yield record
 
-    def _emit_stderr_line(self, *, complete: bool = True):
-        state = self._state
+    def _take_stderr_line(
+        self, state: _StreamState, *, complete: bool = True
+    ) -> tuple[int, str] | None:
         line = b"".join(state.fragments).decode("utf-8", errors="surrogatepass").rstrip()
         state.fragments.clear()
         state.pending_size = 0
-        if line:
-            if state.line_level is None:
-                # A cap can consume an entire indentation prefix before any text arrives.
-                prefix = " " if state.line_has_whitespace_prefix else ""
-                state.line_level = self._stderr_level(prefix + line)
-            self.logger.log(state.line_level, line)
+        if line and state.line_level is None:
+            # A cap can consume an entire indentation prefix before any text arrives.
+            prefix = " " if state.line_has_whitespace_prefix else ""
+            state.line_level = self._stderr_level(state, prefix + line)
+        level = state.line_level
         if complete:
             if state.line_level is None and state.stderr_mode == "traceback":
                 state.stderr_mode = "normal"
@@ -176,9 +206,9 @@ class StreamToLogger:
             state.line_follows_summary = False
         elif state.line_level is None:
             state.line_has_whitespace_prefix = True
+        return (level, line) if line and level is not None else None
 
-    def _stderr_level(self, line: str) -> int:
-        state = self._state
+    def _stderr_level(self, state: _StreamState, line: str) -> int:
         stripped = line.lstrip(" \t")
         if state.stderr_mode == "group":
             if stripped.startswith(("|", "+")):
@@ -216,16 +246,48 @@ class StreamToLogger:
         return logging.WARNING
 
     def flush(self):
-        if self._state.writing:
+        if getattr(self._local, "writing", False):
             return
-        self._state.writing = True
+        self._local.writing = True
         try:
-            if self._state.fragments:
-                self._emit_stderr_line()
-            for handler in self.logger.handlers:
-                handler.flush()
+            state = getattr(self._local, "state", None)
+            if state is not None:
+                if state.closed:
+                    if sys.__stderr__ is not None:
+                        sys.__stderr__.flush()
+                    return
+                self._flush_stderr_state(state)
+            self._flush_handlers()
         finally:
-            self._state.writing = False
+            self._local.writing = False
+
+    def _flush_stderr_state(self, state: _StreamState, *, close: bool = False):
+        with state.lock:
+            state.closed = state.closed or close
+            record = self._take_stderr_line(state) if state.fragments else None
+        # Logged outside the lock: a handler may take as long as it likes.
+        if record is not None:
+            self.logger.log(*record)
+
+    def _flush_handlers(self):
+        for handler in self.logger.handlers:
+            handler.flush()
+
+    def _drain_stderr(self):
+        """
+        Log every thread's unfinished line and end the redirect, before the logging queue is
+        closed. Waits for no other thread: text written through this stream from here on
+        goes to the original stderr.
+        """
+        writing = getattr(self._local, "writing", False)
+        self._local.writing = True
+        try:
+            self._closed = True
+            for state in list(self._states):
+                self._flush_stderr_state(state, close=True)
+            self._flush_handlers()
+        finally:
+            self._local.writing = writing
 
     # File-protocol probes: libraries that write to sys.stdout/sys.stderr (tqdm progress
     # bars via huggingface_hub, click, rich, ...) probe the stream for interactivity and
@@ -427,7 +489,9 @@ class Logger:
         # This captures writes to Python's streams.
         # Note that workers will reset these with init_worker_logging to avoid inheritance issues
         sys.stdout = StreamToLogger(logging.getLogger("STDOUT"), logging.INFO)
-        sys.stderr = StreamToLogger(logging.getLogger("STDERR"), logging.ERROR)
+        self._stderr = sys.stderr = StreamToLogger(
+            logging.getLogger("STDERR"), logging.ERROR, classify=True
+        )
 
         logger.info(f"Logger initialized at: {self.log_path}")
 
@@ -467,10 +531,11 @@ class Logger:
         # top of ours (e.g. pytest's capture) is left alone.
         if isinstance(sys.stdout, StreamToLogger):
             sys.stdout = sys.__stdout__
-        if isinstance(sys.stderr, StreamToLogger):
-            stderr = sys.stderr
-            sys.stderr = sys.__stderr__
-            stderr.flush()
+        stderr = getattr(self, "_stderr", None)
+        if stderr is not None:
+            if sys.stderr is stderr:
+                sys.stderr = sys.__stderr__
+            stderr._drain_stderr()
 
         # Flush and close Slack handler first (while listener is still running)
         if self.slack_handler is not None:

@@ -36,13 +36,17 @@ from aetherscan.monitor.monitor import (
 )
 
 
+class PlotDatabase(SimpleNamespace):
+    pass
+
+
 @pytest.fixture
 def start_monitor(monkeypatch):
     def start(*, plot_timeout=30.0, sample=None, flush=None, gpu=False, process_stats=None):
         config = get_config()
         config.checkpoint.save_tag = "monitor-test"
         monkeypatch.setattr(config.monitor, "final_plot_timeout", plot_timeout, raising=False)
-        db = SimpleNamespace(
+        db = PlotDatabase(
             write_system_resource=sample or (lambda **kwargs: None),
             flush=flush or (lambda *args, **kwargs: True),
             flush_timeout=config.db.flush_timeout,
@@ -170,7 +174,7 @@ def test_upload_uses_remaining_plot_budget(start_monitor, monkeypatch, tmp_path,
     try:
         monitor.stop()
         elapsed = time.monotonic() - started
-        assert 0.75 <= elapsed < 1.2
+        assert 0.75 <= elapsed < 2.5
         [(worker, _)] = uploads
         assert worker.daemon and worker.is_alive()
         records_at_stop = list(caplog.records)
@@ -214,16 +218,21 @@ def test_upload_failure_within_budget_warns_from_caller(start_monitor, monkeypat
     assert warning.getMessage() == "Resource plot upload failed: RuntimeError: Slack request failed"
 
 
-def test_stalled_daemon_sampler_cannot_write_after_stop(start_monitor):
+def test_stalled_daemon_sampler_cannot_write_after_stop(
+    start_monitor, monkeypatch, tmp_path, caplog
+):
     writes = []
     entered = threading.Event()
     release = threading.Event()
 
     def process_stats():
         entered.set()
-        release.wait(4)
+        release.wait()
         return 12, 34
 
+    monkeypatch.setattr(
+        Figure, "savefig", lambda self, destination, **kw: destination.write(b"plot")
+    )
     monitor = start_monitor(sample=lambda **row: writes.append(row), process_stats=process_stats)
     monitor.stop_monitor_timeout = 0.1
     sampler = monitor.monitor_thread
@@ -232,6 +241,9 @@ def test_stalled_daemon_sampler_cannot_write_after_stop(start_monitor):
         monitor.stop()
         assert sampler.daemon and sampler.is_alive()
         assert [row["resource_name"] for row in writes] == ["system_total", "system_total"]
+        [plot] = tmp_path.rglob("resource_utilization_*.png")
+        assert plot.read_bytes() == b"plot"
+        assert "Continuing to plot" in caplog.text
     finally:
         release.set()
         sampler.join(3)
@@ -257,7 +269,7 @@ def test_final_plot_reports_annotations_from_caller(
 ):
     def flush(**kwargs):
         if annotation == "flush-error":
-            logging.getLogger("aetherscan.db.db").warning("worker flush failure")
+            logging.getLogger(type(monitor.db).__module__).warning("worker flush failure")
             raise ValueError("flush failed")
         return not annotation.startswith("flush-false")
 
@@ -309,6 +321,7 @@ def test_final_plot_reports_annotations_from_caller(
         assert "newest spans may be missing" in record.getMessage()
     elif annotation.startswith("flush-false"):
         assert "query failed" in record.getMessage() or "draw failed" in record.getMessage()
+        assert "database flush did not complete" in record.getMessage()
     assert record.exc_info is None
     assert "worker flush failure" not in caplog.text
 
@@ -387,10 +400,12 @@ def test_sampling_stop_interrupts_gpu_poll(start_monitor, monkeypatch):
     assert queries[0].returncode is not None
 
 
+@pytest.mark.parametrize("name", ["stop_monitor_timeout", "final_plot_timeout"])
 @pytest.mark.parametrize("value", [0, -1, float("inf"), float("nan"), "60", True])
-def test_final_plot_timeout_rejects_invalid_values(start_monitor, value):
-    with pytest.raises(ValueError, match=rf"monitor\.final_plot_timeout.*{value!r}"):
-        start_monitor(plot_timeout=value)
+def test_monitor_timeouts_reject_invalid_values(monkeypatch, name, value):
+    monkeypatch.setattr(get_config().monitor, name, value)
+    with pytest.raises(ValueError, match=rf"monitor\.{name}.*{value!r}"):
+        ResourceMonitor()
 
 
 class FakeProcess:

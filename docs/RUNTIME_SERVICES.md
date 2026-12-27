@@ -54,7 +54,12 @@ the same write as a traceback summary also stay at ERROR. `add_note` text and a 
 `Call stack` / `Message` / `Arguments` lines are WARNING when they arrive in separate writes.
 Blank lines are skipped and end an incomplete plain traceback. Newlines and carriage returns
 end stderr lines, and pieces of a line emitted at the 8 KiB limit keep the line's level. Split
-writes are buffered per thread. A flush logs only the calling thread's unfinished line.
+writes are buffered per thread. An ordinary flush logs the calling thread's unfinished line.
+Shutdown logs the unfinished line of every thread that wrote, including threads that have
+exited, and waits for none of them. From then on the redirect is over: text written through a
+reference to the old stream goes to the original stderr. Threads share no lock when they
+write, so a worker process forked in the middle of another thread's write can still use the
+stream it inherits.
 
 Native writes to file descriptor 2, including TensorFlow startup output written there,
 bypass Python stream redirection. Child processes keep their existing stderr handling,
@@ -291,18 +296,21 @@ core count, so 100 % means "all cores busy".
 
 ### The shutdown plot
 
-The package defaults `MPLBACKEND` to `Agg` for headless plotting, including training plots.
-An explicit `MPLBACKEND` takes precedence. The monitor renders its own figure with an Agg canvas.
+The package defaults an unset or empty `MPLBACKEND` to `Agg` for headless plotting, including
+training plots. This takes effect when `aetherscan` is imported before Matplotlib, as the pipeline
+entry point guarantees. A nonempty `MPLBACKEND` takes precedence, and programs that import
+Matplotlib first keep their backend. The monitor renders its own figure with an Agg canvas.
 
 Cleanup stops sampling first, within `monitor.stop_monitor_timeout` (default 10 s), then
 logs its outcome separately from the final plot. The plot has its own budget because it can
 take longer than sampling takes to stop: in a local SQLite probe with 300,000 rows, the
 resource query took 1.4 s and rendering took 2.0 s, and with a busy writer `db.flush()`
 alone took 9 s.
+If the sampler stalls past its timeout, cleanup still renders the plot with sample writes disabled.
 
 `monitor.final_plot_timeout` (default 60 s) gives one budget to the database queries, flush
 wait, Agg rendering, and Slack upload. If rendering times out, the cleanup caller logs one
-WARNING that it abandoned the plot and that sampling stopped normally. Sampling stops
+WARNING with the plot and sampling outcomes. Sampling stops
 queuing writes before the caller joins the sampler. The plot worker renders to memory and
 the database writer owns the flush under its normal shutdown rules. The cleanup caller
 publishes the completed PNG and waits for the Slack upload only for the remaining budget.

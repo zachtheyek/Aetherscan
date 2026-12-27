@@ -19,8 +19,9 @@ from importlib.metadata import PackageNotFoundError, version
 # NGC container, which already exports it) always wins.
 os.environ.setdefault("TF_USE_LEGACY_KERAS", "1")
 
-# The pipeline is headless. An explicit MPLBACKEND takes precedence.
-os.environ.setdefault("MPLBACKEND", "Agg")
+# The pipeline is headless. A nonempty MPLBACKEND takes precedence.
+if not os.environ.get("MPLBACKEND"):
+    os.environ["MPLBACKEND"] = "Agg"
 
 # Version is single-sourced from pyproject.toml's [project].version via the installed
 # distribution's metadata. Source-tree runs (PYTHONPATH=src, the NGC container) have no

@@ -116,9 +116,9 @@ subcommand uses it:
 
 `monitor.stop_monitor_timeout` (10 s) is the wait for sampling to stop during cleanup.
 `monitor.final_plot_timeout` (60 s) is the separate budget for the final plot's database
-queries, flush wait, rendering, and Slack upload. The monitor checks that the plot timeout is
-a positive, finite number at startup. Both timeouts are recorded in the saved run config and settable
-through the Python runtime config.
+queries, flush wait, rendering, and Slack upload. The monitor checks at startup that both timeouts
+are positive, finite numbers. Both are recorded in the saved run config and can be set through the
+Python runtime config.
 
 For energy detection, `inference.coarse_channel_width` defaults to `None` and preprocessing
 resolves the width from each cadence's observation files. Released weights therefore use

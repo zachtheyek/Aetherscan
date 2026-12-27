@@ -9,7 +9,7 @@ import sys
 import pytest
 
 
-@pytest.mark.parametrize(("override", "expected"), [(None, "Agg"), ("svg", "svg")])
+@pytest.mark.parametrize(("override", "expected"), [(None, "Agg"), ("", "Agg"), ("svg", "svg")])
 def test_import_selects_headless_backend(override, expected):
     env = dict(os.environ)
     env.pop("MPLBACKEND", None)
