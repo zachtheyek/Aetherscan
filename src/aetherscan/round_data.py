@@ -46,6 +46,7 @@ from aetherscan.logger import init_worker_logging
 from aetherscan.manager import get_manager
 from aetherscan.manager.manager import block_shutdown_retry_for_children
 from aetherscan.normalization import TRANSFORM_VERSIONS
+from aetherscan.owned_tmp import owner_scope, process_identity, process_is_live
 
 logger = logging.getLogger(__name__)
 
@@ -65,8 +66,23 @@ _MANIFEST_SAMPLE_COUNT = 8
 # Pidfile written next to a tag's round dirs by RoundDataProducer.start() (removed on graceful
 # shutdown). An ungraceful main-process death (SIGKILL/OOM) leaves the producer orphaned with
 # an argv of `... spawn_main ...` that no process-discovery pattern can attribute to Aetherscan
-# — this file is what lets utils/kill_pipeline.sh and _reap_stale_producer() find the tree.
+# — this file is what lets utils/kill_pipeline.sh find the tree.
 _PRODUCER_PIDFILE = "producer.pid"
+
+# Written next to the pidfile: the producer's PID with its start time, the same pair for the
+# main that started it, and the scope (host, PID namespace, boot) in which those PIDs mean
+# anything. A PID alone can be held by another process later; with its start time it names one
+# process, with no clock but the kernel's (#523). reap_stale_producer() decides by this record;
+# the kill script still reads the pidfile.
+_PRODUCER_RECORD = "producer.json"
+
+# For a pidfile without a record (written by a version before the record, or when the record
+# could not be written): how far a process's start may lie after the pidfile's modification
+# time for it still to be, possibly, the producer. The two come from different clocks: the
+# start is this node's, the file's time is that of whatever holds the round-data directory (a
+# file server, perhaps). A minute survives ordinary skew; utils/kill_pipeline.sh allows the
+# same (PIDFILE_CLOCK_SLACK).
+_PIDFILE_CLOCK_SLACK_S = 60.0
 
 # How long the producer's request loop waits on its queue before re-checking that the parent
 # process is still alive (see the ppid watch in _producer_main).
@@ -330,52 +346,348 @@ def load_round_arrays(paths: RoundDataPaths) -> dict[str, np.ndarray]:
     }
 
 
-def _reap_stale_producer(base_dir: str, term_timeout: float = 5.0) -> None:
+def _write_producer_record(base_dir: str, pid: int) -> None:
+    """Record who the producer is and who started it (this process); see _PRODUCER_RECORD."""
+    path = os.path.join(base_dir, _PRODUCER_RECORD)
+    # An earlier producer's record must never stand next to this one's pidfile.
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(path)
+    try:
+        producer, main = process_identity(pid), process_identity(os.getpid())
+    except (OSError, psutil.Error, ValueError, IndexError):
+        producer = main = None
+    if producer is None or main is None:
+        # The process table cannot be read from here. The producer still starts; its pidfile
+        # then stands alone, and a later run will not signal a process on a PID alone.
+        return
+    record = {
+        "scope": producer[0],
+        "pid": pid,
+        "start": producer[1],
+        "main_pid": os.getpid(),
+        "main_start": main[1],
+    }
+    _save_producer_record(record, base_dir)
+
+
+def _read_producer_record(base_dir: str) -> dict | None:
     """
-    Restart-race guard: a previous run's producer that survived an ungraceful main-process
-    death (see the pidfile written by RoundDataProducer.start()) may still be writing into
-    this tag's round_XX dirs — racing prepare_round_data_dir's rmtree against those live
-    writes corrupts the very dirs this run is about to regenerate or reuse. Read the recorded
-    PID and terminate that tree (SIGTERM first, so the producer's handler reaps its own pool;
-    then SIGKILL any survivors) before any deletion happens. Always removes the pidfile.
+    The producer record, or None if there is none or the file is not one (the pidfile alone
+    is then all there is). An error reading it is raised.
+    """
+    try:
+        with open(os.path.join(base_dir, _PRODUCER_RECORD)) as f:
+            record = json.load(f)
+    except FileNotFoundError:
+        return None
+    except (ValueError, RecursionError):  # not JSON, or not text
+        return None
+    numbers = ("pid", "start", "main_pid", "main_start")
+    if not (
+        isinstance(record, dict)
+        and isinstance(record.get("scope"), str)
+        and all(type(record.get(key)) is int and record[key] >= 0 for key in numbers)
+        and record["pid"] > 0
+        and record["main_pid"] > 0
+    ):
+        return None
+    stopping = record.setdefault("stopping", [])
+    if not (
+        isinstance(stopping, list)
+        and all(
+            isinstance(entry, list)
+            and len(entry) == 2
+            and all(type(n) is int for n in entry)
+            and entry[0] > 0
+            and entry[1] >= 0
+            for entry in stopping
+        )
+    ):
+        return None
+    return record
+
+
+def _save_producer_record(record: dict, base_dir: str) -> None:
+    path = os.path.join(base_dir, _PRODUCER_RECORD)
+    tmp = f"{path}.tmp"
+    try:
+        with open(tmp, "w") as f:
+            json.dump(record, f)
+        os.replace(tmp, path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+        raise
+
+
+def _exact_process(pid: int, start: int) -> psutil.Process | None:
+    """
+    A handle on the process `pid` that started at `start`, or None if that process is not
+    running (it is gone, a zombie, or the PID belongs to another process now). The handle is
+    taken before the start time is compared, so it is that process's: psutil refuses to list
+    children or send a signal through it once the PID has been reused.
+    """
+    try:
+        proc = psutil.Process(pid)
+        if process_is_live(pid, start) and proc.status() != psutil.STATUS_ZOMBIE:
+            return proc
+    except psutil.NoSuchProcess:
+        pass
+    return None
+
+
+def _identities(processes: list[psutil.Process]) -> dict[int, int]:
+    """{pid: start} of those of the given processes that are running."""
+    found = {}
+    for process in processes:
+        identity = process_identity(process.pid)
+        # Read between two looks at the handle (psutil pinned it to one process when it
+        # was constructed; is_running() checks that again), so the start time is this
+        # process's. The order matters: read first, then look.
+        if identity is not None and process.is_running():
+            found[process.pid] = identity[1]
+    return found
+
+
+def _children(proc: psutil.Process, start: int) -> list[psutil.Process]:
+    """
+    The descendants of the process `proc` that started at `start`. psutil checks the handle
+    and then scans the process table; if the PID is another process's by the end of the scan,
+    the scan may have listed that process's children, and NoSuchProcess is raised. A process
+    that merely exited during the scan still has its children returned: they are the ones
+    that have to be stopped.
+    """
+    children = proc.children(recursive=True)
+    identity = process_identity(proc.pid)
+    if identity is not None and identity[1] != start:
+        raise psutil.NoSuchProcess(proc.pid)
+    return children
+
+
+def _settle_recorded_producer(record: dict, base_dir: str, term_timeout: float) -> str | None:
+    """
+    Decide by the producer record, which identifies its processes by PID and start time.
+    Stops an orphaned producer's tree. Returns why the directory must not be cleared, or None
+    once it is established that none of the recorded processes is running.
+
+    The producer and the workers found with it are written into the record before the first
+    signal, and workers found at the second look before anything is killed, so that an
+    attempt that is cut short leaves the next one knowing of them. Workers are only ever
+    found through a producer that is still there: those of a producer that has gone are not
+    known (they finish the task in hand and exit when they cannot report it).
+    """
+    path = os.path.join(base_dir, _PRODUCER_RECORD)
+    if record["scope"] != owner_scope():
+        # Another host, PID namespace or boot: these PIDs name nothing here, and what they
+        # named cannot be looked at from here.
+        logger.info(f"Producer record {path} is from another host, container or boot; dropped")
+        return None
+
+    pid, start, main_pid = record["pid"], record["start"], record["main_pid"]
+    # What an earlier attempt set out to stop and did not see go.
+    targets = {entry[0]: entry[1] for entry in record["stopping"]}
+    errors = []
+    proc = _exact_process(pid, start)
+    if proc is not None:
+        try:
+            if (
+                main_pid != os.getpid()
+                and proc.ppid() == main_pid
+                and process_is_live(main_pid, record["main_start"])
+            ):
+                return (
+                    f"Round-data directory {base_dir} is in use: producer PID {pid} recorded "
+                    f"in {path} is running under the main that started it (PID {main_pid}), "
+                    f"so a run with this tag is still alive. Stop that run first "
+                    f"(utils/kill_pipeline.sh --tag {os.path.basename(base_dir)} "
+                    f"--round-data-root {os.path.dirname(base_dir)})."
+                )
+            # Its main is gone, or its main is this process and it is left from an earlier
+            # attempt: an orphan either way.
+            logger.warning(f"Reaping orphaned RoundDataProducer (PID {pid}) recorded in {path}")
+            # Its workers are found while it is alive: once it dies they reparent and can no
+            # longer be found through it. A PID found now is that process now, whatever an
+            # earlier attempt recorded for it.
+            found = _identities([proc, *_children(proc, start)])
+            targets = found | {p: s for p, s in targets.items() if p not in found}
+            record["stopping"] = [[p, s] for p, s in targets.items()]
+            _save_producer_record(record, base_dir)
+            # SIGTERM first, so that the producer's handler reaps its own pool.
+            proc.terminate()
+            with contextlib.suppress(psutil.TimeoutExpired):
+                proc.wait(timeout=term_timeout)
+            # A producer that outlived the grace period may have started workers during it.
+            # If this look fails, the tree is not known and nothing more is signalled: the
+            # producer has been asked to stop and reaps its own pool when it does.
+            late = _identities(_children(proc, start))
+            if late.items() - targets.items():
+                targets |= late
+                record["stopping"] = [[p, s] for p, s in targets.items()]
+                try:
+                    _save_producer_record(record, base_dir)
+                except OSError as e:
+                    # Known in full, though not written down: killed all the same. Left
+                    # alone, they would outlive a producer that has been told to stop.
+                    logger.warning(f"Could not record the workers found for {path}: {e!r}")
+                    errors.append(e)
+        except psutil.NoSuchProcess:
+            pass  # it went while it was being handled; what was found of its tree is below
+
+    # SIGKILL for whatever of the tree still runs, the producer first: once it is gone, its
+    # pool cannot replace a worker that is killed. One target that cannot be signalled or
+    # inspected does not spare the others.
+    for target_pid, target_start in targets.items():
+        try:
+            target = _exact_process(target_pid, target_start)
+            if target is not None:
+                target.kill()
+        except psutil.NoSuchProcess:
+            pass
+        except Exception as e:
+            logger.warning(f"Could not stop PID {target_pid} recorded in {path}: {e!r}")
+            errors.append(e)
+    # A signal sent is not a process gone: wait until none of them runs.
+    running = dict(targets)
+    deadline = time.monotonic() + term_timeout
+    while not errors:
+        try:
+            running = {p: s for p, s in targets.items() if _exact_process(p, s) is not None}
+        except Exception as e:
+            logger.warning(f"Could not look at the processes recorded in {path}: {e!r}")
+            errors.append(e)
+            break
+        if not running or time.monotonic() >= deadline:
+            break
+        time.sleep(0.05)
+    if running:
+        # What the next attempt has to signal and check again (best effort: all of it but
+        # workers whose record failed above is on disk already).
+        record["stopping"] = [[p, s] for p, s in running.items()]
+        with contextlib.suppress(OSError):
+            _save_producer_record(record, base_dir)
+    if errors:
+        raise errors[0]
+    if running:
+        return (
+            f"The producer recorded in {path} was signalled, but {len(running)} process(es) "
+            f"of its tree are still running ({', '.join(map(str, running))}). Not clearing "
+            f"{base_dir} under them; the next start signals and checks them again."
+        )
+    return None
+
+
+def _may_be_producer(proc: psutil.Process, written: float) -> bool:
+    """
+    For a pidfile without a record: whether the process that holds the recorded PID could be
+    the producer, by the conditions utils/kill_pipeline.sh puts on the process itself. It is
+    this user's and not a zombie; it was already running when the pidfile was written, at
+    `written` (a process created later than that, beyond the allowance for two clocks, cannot
+    be it; whole seconds, as the script compares them); and its command line is a
+    multiprocessing spawn child's, which the producer's is (so is that of the workers forked
+    from a producer). A command line that cannot be seen rules nothing out.
+    """
+    if proc.uids().real != os.getuid() or proc.status() == psutil.STATUS_ZOMBIE:
+        return False
+    if math.floor(proc.create_time()) > math.floor(written) + _PIDFILE_CLOCK_SLACK_S:
+        return False
+    cmdline = proc.cmdline()
+    if not cmdline:
+        return True
+    return "--multiprocessing-fork" in cmdline and any("spawn_main(" in arg for arg in cmdline)
+
+
+def _settle_bare_pidfile(recorded: str, written: float, base_dir: str) -> str | None:
+    """
+    Decide by a pidfile that has no record of its process next to it. It names a PID and
+    nothing else, and no process is signalled on that: if the process that holds the PID
+    could be the producer, the directory is not cleared and the user is told what to do.
     """
     pidfile = os.path.join(base_dir, _PRODUCER_PIDFILE)
-    if not os.path.exists(pidfile):
-        return
-
+    # A positive 32-bit PID, as the kill script reads it; anything else names no process.
+    if not (re.fullmatch(r"[1-9][0-9]{0,9}", recorded) and int(recorded) <= 2**31 - 1):
+        return None
+    pid = int(recorded)
     try:
-        with open(pidfile) as f:
-            pid = int(f.read().strip())
-    except (OSError, ValueError):
-        pid = None
+        if not _may_be_producer(psutil.Process(pid), written):
+            return None
+    except psutil.NoSuchProcess:
+        return None  # already gone — the common case (producer exited via its own ppid watch)
+    return (
+        f"PID {pid}, recorded in {pidfile}, may be a producer of this tag that is still "
+        f"running. The pidfile has no producer record for that process next to it, so the "
+        f"process cannot be identified and is not signalled from here. Not clearing "
+        f"{base_dir} under it. utils/kill_pipeline.sh --tag {os.path.basename(base_dir)} "
+        f"--round-data-root {os.path.dirname(base_dir)} stops an orphaned producer; if it "
+        f"declines, check PID {pid} and stop it yourself. If PID {pid} has nothing to do "
+        f"with this tag, remove the pidfile."
+    )
 
-    if pid is not None:
+
+def reap_stale_producer(base_dir: str, term_timeout: float = 5.0) -> None:
+    """
+    Restart-race guard: a previous run's producer that survived an ungraceful main-process
+    death (see the files written by RoundDataProducer.start()) may still be writing into
+    this tag's round_XX dirs — racing prepare_round_data_dir's rmtree against those live
+    writes corrupts the very dirs this run is about to regenerate or reuse. Stop that tree
+    before any deletion happens, and remove the pidfile and the producer record.
+
+    Only a process that the record identifies exactly is signalled. Raises RuntimeError, and
+    leaves both files where they are, whenever it is not established that no producer is
+    writing there: the recorded producer runs under the main that started it (a run with this
+    tag is still alive); a file or a process could not be inspected; part of the tree was
+    still running after the kill; or a pidfile without a record of its process names a
+    process that could be the producer.
+    """
+    pidfile = os.path.join(base_dir, _PRODUCER_PIDFILE)
+    try:
+        record = _read_producer_record(base_dir)
         try:
-            proc = psutil.Process(pid)
-            # PID-reuse guard: the recorded producer was already alive when its pidfile was
-            # written, so a process created after the pidfile's mtime cannot be it.
-            if proc.create_time() <= os.path.getmtime(pidfile) + 1.0:
-                logger.warning(
-                    f"Reaping orphaned RoundDataProducer (PID {pid}) recorded in {pidfile}"
-                )
-                # Snapshot the subtree while the producer is alive: once it dies, its
-                # children reparent and can no longer be found through its PID.
-                children = proc.children(recursive=True)
-                proc.terminate()
-                with contextlib.suppress(psutil.TimeoutExpired):
-                    proc.wait(timeout=term_timeout)
-                for child in children:
-                    with contextlib.suppress(psutil.NoSuchProcess):
-                        child.kill()
-                with contextlib.suppress(psutil.NoSuchProcess):
-                    proc.kill()
-        except psutil.NoSuchProcess:
-            pass  # already gone — the common case (producer exited via its own ppid watch)
-        except Exception as e:
-            logger.warning(f"Failed to reap producer recorded in {pidfile}: {e}")
+            # Content and time from one open: one view of the file, whatever removes it later.
+            with open(pidfile, "rb") as f:
+                recorded = f.read().decode("ascii", "replace").strip()
+                written = os.fstat(f.fileno()).st_mtime
+        except FileNotFoundError:
+            recorded = written = None
+    except OSError as e:
+        raise RuntimeError(
+            f"Could not read the producer's files in {base_dir}: {e!r}. Not clearing the "
+            f"directory under a producer that may be alive."
+        ) from e
+    refusal = None
+    try:
+        if record is not None:
+            refusal = _settle_recorded_producer(record, base_dir, term_timeout)
+        # A pidfile that names another PID than the record is evidence of its own: a version
+        # without the record wrote it later (the kill script removes a pidfile and leaves the
+        # record), or it was never replaced. The record says nothing about that process.
+        if (
+            refusal is None
+            and recorded is not None
+            and (record is None or recorded != str(record["pid"]))
+        ):
+            refusal = _settle_bare_pidfile(recorded, written, base_dir)
+    except Exception as e:
+        # Neither confirmed gone nor ruled out.
+        raise RuntimeError(
+            f"Could not establish whether the producer recorded in {base_dir} is still "
+            f"running, or could not stop it: {e!r}. Not clearing the directory under a "
+            f"producer that may be alive. Check the processes named in {pidfile} and in "
+            f"{_PRODUCER_RECORD}; once they are gone, remove both files and start again."
+        ) from e
+    if refusal is not None:
+        raise RuntimeError(refusal)
 
-    with contextlib.suppress(OSError):
+    # The pidfile first, and the record only once the pidfile is gone: a pidfile must not be
+    # left standing alone, since on its own it names a PID and nothing else.
+    try:
         os.remove(pidfile)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return
+    for name in (_PRODUCER_RECORD, f"{_PRODUCER_RECORD}.tmp"):
+        with contextlib.suppress(OSError):
+            os.remove(os.path.join(base_dir, name))
 
 
 def prepare_round_data_dir(
@@ -391,7 +703,9 @@ def prepare_round_data_dir(
     archived (a round is ~295 GB; archiving would silently double the disk budget):
 
     - any orphaned producer recorded in the tag's pidfile is reaped first (it could still be
-      writing into the round dirs this cleanup is about to delete or validate),
+      writing into the round dirs this cleanup is about to delete or validate); if the
+      recorded producer belongs to a run that is still alive, or cannot be ruled out, this
+      raises RuntimeError and deletes nothing,
     - round dirs with index >= start_round are deleted (regenerated by this run),
     - round dirs with index < start_round are kept only if their .done manifest validates
       (reusable instead of regenerated). Dirs with missing or corrupt manifests or a
@@ -399,7 +713,7 @@ def prepare_round_data_dir(
     - any non-round entry (e.g. a stale RF dataset dir) is deleted.
     """
     os.makedirs(base_dir, exist_ok=True)
-    _reap_stale_producer(base_dir)
+    reap_stale_producer(base_dir)
 
     for entry in sorted(os.listdir(base_dir)):
         entry_path = os.path.join(base_dir, entry)
@@ -792,12 +1106,18 @@ class RoundDataProducer:
             else:
                 os.environ["CUDA_VISIBLE_DEVICES"] = original_cuda_visible
 
-        # Record the producer PID for post-mortem discovery: the orphan left by an ungraceful
+        # Record the producer for post-mortem discovery: the orphan left by an ungraceful
         # main-process death has a bare spawn_main argv that utils/kill_pipeline.sh's pattern
-        # can't attribute to Aetherscan, so the kill script (and the next run's
-        # _reap_stale_producer) read this file instead. Removed on graceful shutdown.
-        try:
+        # can't attribute to Aetherscan, so the kill script reads the pidfile instead, and the
+        # next run's reap_stale_producer the record. Both are removed on graceful shutdown.
+        with contextlib.suppress(OSError):
             os.makedirs(self._params["base_dir"], exist_ok=True)
+        # Each on its own: a record that cannot be written must not cost the pidfile.
+        try:
+            _write_producer_record(self._params["base_dir"], self._process.pid)
+        except OSError as e:
+            logger.warning(f"Failed to write the producer record next to {self._pidfile}: {e}")
+        try:
             with open(self._pidfile, "w") as f:
                 f.write(str(self._process.pid))
         except OSError as e:
@@ -893,10 +1213,17 @@ class RoundDataProducer:
             with contextlib.suppress(Exception):
                 self._log_relay.stop()
             self._log_relay = None
+        survived = self._process.is_alive()
         self._process = None
-        # Graceful shutdown: the pidfile only exists to mark an orphan candidate.
-        with contextlib.suppress(OSError):
-            os.remove(self._pidfile)
+        if survived:
+            # Not even the kill took effect. The pidfile and the record stay, so that the
+            # next start (of this process or another) still knows of it.
+            logger.error("RoundDataProducer did not stop; its pidfile and record are kept")
+            return
+        # Graceful shutdown: the pidfile and the record only exist to mark an orphan candidate.
+        for path in (self._pidfile, os.path.join(self._params["base_dir"], _PRODUCER_RECORD)):
+            with contextlib.suppress(OSError):
+                os.remove(path)
         logger.info("RoundDataProducer shut down")
 
     def _handle_message(self, message: tuple) -> None:

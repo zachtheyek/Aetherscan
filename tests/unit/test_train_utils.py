@@ -461,6 +461,41 @@ def test_in_process_rounds_use_configured_normalization(tmp_path, monkeypatch, r
     np.testing.assert_array_equal(actual["lognorm"][0], params)
 
 
+def test_a_refused_start_touches_nothing_else_of_the_tag(tmp_path, monkeypatch):
+    # #523: the stale-producer guard runs before the run manifest is loaded or written, rows
+    # are superseded, checkpoints are archived or a round directory is cleared. A start that
+    # is refused because the tag's producer belongs to a run that is still alive must leave
+    # that run's state as it found it.
+    config = get_config()
+    config.checkpoint.save_tag = "train_20260101_000000"
+    config.training.round_data_dir = str(tmp_path / "round_data")
+    guarded = []
+
+    def _refuse(base_dir):
+        guarded.append(base_dir)
+        raise RuntimeError("appears to be in use")
+
+    monkeypatch.setattr("aetherscan.train.get_db", Mock)
+    monkeypatch.setattr("aetherscan.train.seed_tensorflow", lambda *args: None)
+    monkeypatch.setattr("aetherscan.train.reap_stale_producer", _refuse)
+    init_run_state, setup_directories = Mock(), Mock()
+    monkeypatch.setattr(TrainingPipeline, "_init_run_state", init_run_state)
+    monkeypatch.setattr(TrainingPipeline, "_setup_directories", setup_directories)
+
+    pipeline = TrainingPipeline.__new__(TrainingPipeline)
+    with pytest.raises(RuntimeError, match="appears to be in use"):
+        TrainingPipeline.__init__(pipeline, background_data=None)
+
+    assert guarded == [
+        os.path.join(
+            str(tmp_path / "round_data"),
+            display_tag("train_20260101_000000", get_machine_name()),
+        )
+    ]
+    init_run_state.assert_not_called()
+    setup_directories.assert_not_called()
+
+
 def test_vae_training_passes_configured_normalization_to_producer(tmp_path, monkeypatch):
     config = get_config()
     config.data.normalization = "observation_robust_log"
