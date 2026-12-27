@@ -5,8 +5,11 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import psutil
@@ -22,12 +25,10 @@ _HEX = "0123456789abcdef0123456789abcdef"
 def test_name_round_trip(tmp_path, monkeypatch, npy_suffix):
     monkeypatch.setattr(owned_tmp.socket, "gethostname", lambda: "bl.pc_3")
     scope = owned_tmp._owner_scope()
-    # Linux adds the PID namespace: two containers can share a host name, not a PID space.
-    namespace = r"-ns[0-9]+" if os.path.exists("/proc/self/ns/pid") else ""
-    assert re.fullmatch(rf"bl-pc-3{namespace}", scope)
+    assert re.fullmatch(r"bl-pc-3(?:-ns[0-9]+)?(?:-b[0-9a-f]{8})?", scope)
     target = tmp_path / ("cadence.npy" if npy_suffix else "cadence.candidates.npz")
     path = Path(owned_tmp.build_tmp_path(str(target), npy_suffix=npy_suffix))
-    start = int(psutil.Process().create_time() * 100)
+    start = owned_tmp._process_start(os.getpid())
     prefix = target.stem if npy_suffix else target.name
     suffix = ".tmp.npy" if npy_suffix else ".tmp"
     assert path.parent == tmp_path
@@ -41,6 +42,160 @@ def test_name_round_trip(tmp_path, monkeypatch, npy_suffix):
 @pytest.mark.parametrize("suffix", [".tmp.npy", ".tmp"])
 def test_old_format_has_no_owner(suffix):
     assert owned_tmp.parse_tmp_owner(f"cadence.12345.{_HEX}{suffix}") is None
+
+
+def test_scope_includes_namespace_and_boot_id(monkeypatch):
+    monkeypatch.setattr(owned_tmp.socket, "gethostname", lambda: "bl.pc_3")
+
+    def stat(path):
+        assert path == "/proc/self/ns/pid"
+        return SimpleNamespace(st_ino=4026531836)
+
+    def boot_id(path, *, encoding):
+        assert path == Path("/proc/sys/kernel/random/boot_id")
+        return "abcd1234-1234-1234-1234-123456abcdef\n"
+
+    with monkeypatch.context() as patch:
+        patch.setattr(owned_tmp.os, "stat", stat)
+        patch.setattr(Path, "read_text", boot_id)
+        assert owned_tmp._owner_scope() == "bl-pc-3-ns4026531836-babcd1234"
+
+
+def test_proc_stat_parses_parentheses_and_matches_ticks_exactly(tmp_path, monkeypatch):
+    monkeypatch.setattr(owned_tmp, "_USE_PROC_STAT", True)
+
+    def read_stat(path):
+        assert path == Path(f"/proc/{os.getpid()}/stat")
+        return b"42 (radio ) ( worker) R" + b" 0" * 18 + b" 12345 999"
+
+    monkeypatch.setattr(Path, "read_bytes", read_stat)
+    monkeypatch.setattr(
+        owned_tmp.psutil, "Process", lambda *args: pytest.fail("used wall-clock start time")
+    )
+    live = Path(owned_tmp.build_tmp_path(str(tmp_path / "cadence.npy"), npy_suffix=True))
+    scope, pid, start = owned_tmp.parse_tmp_owner(str(live))
+    assert start == 12345
+    stale = tmp_path / f"cadence.{scope}.{pid}.{start - 1}.{_HEX}.tmp.npy"
+    stale.touch()
+    live.touch()
+    os.utime(live, (time.time() - 2 * 86400,) * 2)
+
+    owned_tmp.sweep_abandoned_tmps(str(tmp_path))
+
+    assert live.exists()
+    assert not stale.exists()
+
+
+@pytest.mark.skipif(not owned_tmp._USE_PROC_STAT, reason="requires real Linux procfs")
+def test_linux_owner_survives_changed_psutil_boot_time(tmp_path, monkeypatch):
+    real_create_time = psutil.Process.create_time
+    pid = os.getpid()
+    live = Path(owned_tmp.build_tmp_path(str(tmp_path / "cadence.npy"), npy_suffix=True))
+    ticks = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()[19]
+    assert owned_tmp.parse_tmp_owner(str(live)) == (owned_tmp._owner_scope(), pid, int(ticks))
+    live.touch()
+    os.utime(live, (time.time() - 2 * 86400,) * 2)
+    monkeypatch.setattr(psutil.Process, "create_time", lambda proc: real_create_time(proc) + 300)
+
+    owned_tmp.sweep_abandoned_tmps(str(tmp_path))
+
+    assert live.exists()
+
+
+def test_remove_live_temps_unlinks_under_blocked_writer(tmp_path, caplog):
+    target = tmp_path / "cadence.npy"
+    ready = threading.Event()
+    release = threading.Event()
+    paths = []
+
+    def write():
+        with owned_tmp.owned_tmp_path(str(target), npy_suffix=True) as path:
+            paths.append(Path(path))
+            with open(path, "wb") as file:
+                file.write(b"stamps")
+                file.flush()
+                ready.set()
+                assert release.wait(timeout=10)
+                file.write(b"more stamps")
+            os.replace(path, target)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        writer = executor.submit(write)
+        try:
+            assert ready.wait(timeout=10)
+            assert paths[0].exists()
+            with caplog.at_level(logging.INFO, logger=owned_tmp.__name__):
+                assert owned_tmp.remove_live_tmps() == 1
+                assert owned_tmp.remove_live_tmps() == 0
+            assert not paths[0].exists()
+        finally:
+            release.set()
+        with pytest.raises(FileNotFoundError):
+            writer.result(timeout=10)
+
+    assert not target.exists() and not paths[0].exists()
+    assert not owned_tmp._live_tmps
+    assert [(r.levelno, r.message) for r in caplog.records] == [
+        (logging.INFO, "Removed 1 open cache temporaries (6 bytes)")
+    ]
+    # A later write can still register and publish.
+    with owned_tmp.owned_tmp_path(str(target)) as path:
+        Path(path).touch()
+        os.replace(path, target)
+    assert target.exists()
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_registry_is_empty_after_write(tmp_path, fail):
+    target = tmp_path / "cadence.npy"
+
+    def write():
+        with owned_tmp.owned_tmp_path(str(target), npy_suffix=True) as path:
+            assert path in owned_tmp._live_tmps
+            Path(path).write_bytes(b"stamps")
+            if fail:
+                raise RuntimeError("write failed")
+            os.replace(path, target)
+
+    if fail:
+        with pytest.raises(RuntimeError, match="write failed"):
+            write()
+    else:
+        write()
+    assert not owned_tmp._live_tmps
+    assert target.exists() == (not fail)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires os.fork")
+def test_forked_child_cannot_remove_parent_temps(tmp_path):
+    script = """
+import os
+import sys
+from pathlib import Path
+from aetherscan.owned_tmp import owned_tmp_path, remove_live_tmps
+
+class ChildUnwind(Exception):
+    pass
+
+try:
+    with owned_tmp_path(sys.argv[1]) as tmp:
+        Path(tmp).write_bytes(b"parent's stamps")
+        pid = os.fork()
+        if pid == 0:
+            assert remove_live_tmps() == 0
+            raise ChildUnwind
+        assert os.waitpid(pid, 0) == (pid, 0)
+        assert Path(tmp).read_bytes() == b"parent's stamps"
+        assert remove_live_tmps() == 1
+except ChildUnwind:
+    os._exit(0 if Path(tmp).exists() else 1)
+"""
+    subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path / "cadence.npy")],
+        cwd=Path(owned_tmp.__file__).resolve().parents[1],
+        check=True,
+        timeout=10,
+    )
 
 
 @pytest.fixture
@@ -62,7 +217,7 @@ def test_exited_owner_is_removed_while_young(tmp_path, caplog):
     with subprocess.Popen(
         [sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE
     ) as child:
-        start = int(psutil.Process(child.pid).create_time() * 100)
+        start = owned_tmp._process_start(child.pid)
         path = tmp_path / f"cadence.{owned_tmp._owner_scope()}.{child.pid}.{start}.{_HEX}.tmp.npy"
         path.write_bytes(b"1234")
         child.communicate(timeout=5)
@@ -95,7 +250,7 @@ def test_uninspectable_owner_is_kept(tmp_path, live_tmp, monkeypatch, caplog):
     def deny_access(pid):
         raise psutil.AccessDenied(pid)
 
-    monkeypatch.setattr(owned_tmp.psutil, "Process", deny_access)
+    monkeypatch.setattr(owned_tmp, "_process_start", deny_access)
     owned_tmp.sweep_abandoned_tmps(str(tmp_path))
     assert live_tmp.exists()
     assert not caplog.records
@@ -103,15 +258,20 @@ def test_uninspectable_owner_is_kept(tmp_path, live_tmp, monkeypatch, caplog):
 
 @pytest.mark.parametrize(
     "owner",
-    ["remote-host.12345.123456", "local-host-ns1.12345.123456", "12345"],
-    ids=["another-host", "another-pid-namespace", "old-format"],
+    [
+        "remote-host.12345.123456",
+        "local-host-ns1-babcd1234.12345.123456",
+        "local-host-ns2-b1234abcd.12345.123456",
+        "12345",
+    ],
+    ids=["another-host", "another-pid-namespace", "another-boot", "old-format"],
 )
 @pytest.mark.parametrize("old", [False, True])
 def test_owners_that_cannot_be_judged_use_mtime(tmp_path, monkeypatch, caplog, owner, old):
     # PID 12345 does not have to exist here: none of these owners is looked up.
-    monkeypatch.setattr(owned_tmp, "_owner_scope", lambda: "local-host-ns2")
+    monkeypatch.setattr(owned_tmp, "_owner_scope", lambda: "local-host-ns2-babcd1234")
     monkeypatch.setattr(
-        owned_tmp.psutil, "Process", lambda pid: pytest.fail("looked up a foreign owner")
+        owned_tmp, "_process_start", lambda pid: pytest.fail("looked up a foreign owner")
     )
     path = tmp_path / f"cadence.{owner}.{_HEX}.tmp"
     path.touch()

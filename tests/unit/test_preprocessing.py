@@ -581,6 +581,12 @@ def initialized_runtime():
     return init_db()
 
 
+def _fail_extraction_in_pool(task):
+    _, owner_pid, _ = parse_tmp_owner(task[0])
+    assert os.getpid() != owner_pid
+    raise RuntimeError("stamp extraction task failed in pool")
+
+
 class TestProcessCadenceEndToEnd:
     """Sequential (no pool) end-to-end run of _process_cadence on synthetic .h5 observations
     with an injected non-Gaussian feature: exercises fused detection, both bandpass
@@ -656,10 +662,28 @@ class TestProcessCadenceEndToEnd:
             assert os.path.getsize(task[0]) > 0
             raise error("interrupted extraction")
 
-        monkeypatch.setattr(preprocessing, "_extract_stamps_worker", fail_extraction)
-        with pytest.raises(error, match="interrupted extraction"):
-            preprocessor._process_cadence(group, str(npy_path))
+        with monkeypatch.context() as patch:
+            patch.setattr(preprocessing, "_extract_stamps_worker", fail_extraction)
+            with pytest.raises(error, match="interrupted extraction"):
+                preprocessor._process_cadence(group, str(npy_path))
         assert not list(npy_path.parent.iterdir())
+
+        result = preprocessor._process_cadence(group, str(npy_path))
+        assert result is not None
+        assert np.load(npy_path).shape[0] == result.n_hits > 0
+        assert not list(npy_path.parent.glob("*.tmp*"))
+
+    def test_pool_task_failure_cleans_tmp(self, extraction, monkeypatch):
+        preprocessor, group, npy_path = extraction
+        monkeypatch.setattr(preprocessor.config.manager, "n_processes", 2)
+        monkeypatch.setattr(preprocessing, "_extract_stamps_worker", _fail_extraction_in_pool)
+        preprocessor.start_energy_detection_pool()
+        try:
+            with pytest.raises(RuntimeError, match="stamp extraction task failed in pool"):
+                preprocessor._process_cadence(group, str(npy_path))
+            assert not list(npy_path.parent.iterdir())
+        finally:
+            preprocessor.stop_energy_detection_pool()
 
     @pytest.mark.parametrize("stage", ["write", "replace"])
     def test_metadata_cleans_tmp_on_failure(self, extraction, monkeypatch, stage):

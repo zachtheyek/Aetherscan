@@ -9,17 +9,13 @@ is still filling from one that a dead run left behind:
 
     <target>.<scope>.<pid>.<start>.<hex>.tmp      (.tmp.npy for the stamp array)
 
-`scope` is the host name with the PID namespace, the range over which a PID identifies a
-process; `start` is the writer's start time, so a reused PID does not protect a dead run's
-file.
+`scope` includes the host name, PID namespace and boot ID where available. The writer's
+start time lets a sweep tell whether a PID has been reused.
 
-A writer removes its own temporary when the write ends in any exception, a shutdown request
-included (owned_tmp_path). A sweep removes what is left behind by writers that could not: at
-once when the owner is a process of this scope and this user that no longer exists, and after
-24 hours when the owner cannot be judged from here (another machine or PID namespace, another
-user's process, a name from before this scheme). A live owner's file is never removed,
-however old it looks. Only names in one of the two formats this code has ever written are
-touched.
+A writer removes its own temporary when the write raises. Run cleanup removes registered
+temporaries after the pools stop. A sweep reclaims what a hard kill left behind: immediately
+when the owner is known to be gone, and after 24 hours when the owner cannot be judged from
+here. The sweep matches only the file name formats written by this cache code.
 """
 
 from __future__ import annotations
@@ -29,10 +25,12 @@ import logging
 import os
 import re
 import socket
+import threading
 import time
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
+from pathlib import Path
 
 import psutil
 
@@ -45,28 +43,65 @@ _OWNER_TOKEN = re.compile(
 )
 # The format before the owner token: <target>.<pid>.<hex>.tmp
 _LEGACY_NAME = re.compile(r"\.[1-9][0-9]*\.[0-9a-f]{32}\.tmp(?:\.npy)?\Z")
+_USE_PROC_STAT = Path("/proc/self/stat").is_file()
+_live_tmps: set[str] = set()
+_live_tmps_lock = threading.Lock()
+
+
+def _reset() -> None:
+    with _live_tmps_lock:
+        _live_tmps.clear()
+
+
+def _reset_after_fork() -> None:
+    global _live_tmps_lock
+    _live_tmps_lock = threading.Lock()
+    _reset()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_after_fork)
 
 
 def _owner_scope() -> str:
-    """Host name and PID namespace: the range over which a PID identifies a process."""
+    """Identify the host, PID namespace and boot where a PID can be checked."""
     scope = re.sub(r"[^A-Za-z0-9-]", "-", socket.gethostname())
     # Two containers on one host can share the host name and still number their processes
     # separately. No such file outside Linux: the host name alone, then.
     with suppress(OSError):
         scope += f"-ns{os.stat('/proc/self/ns/pid').st_ino}"
+    with suppress(OSError):
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii")[:8]
+        if re.fullmatch(r"[0-9a-f]{8}", boot):
+            scope += f"-b{boot}"
     return scope
+
+
+def _process_start(pid: int) -> int | None:
+    """Read start ticks from procfs or centiseconds from psutil; return None for a dead PID."""
+    try:
+        if _USE_PROC_STAT:
+            stat = Path(f"/proc/{pid}/stat").read_bytes()
+            # Field 3 follows the last ')'; field 22 is starttime.
+            return int(stat.rsplit(b")", 1)[1].split()[19])
+        return int(psutil.Process(pid).create_time() * 100)
+    except (FileNotFoundError, ProcessLookupError, psutil.NoSuchProcess):
+        return None
 
 
 def build_tmp_path(target: str, *, npy_suffix: bool = False) -> str:
     """Build a unique sibling path tagged with the creating process's identity."""
     stem = os.path.splitext(target)[0] if npy_suffix else target
     suffix = ".tmp.npy" if npy_suffix else ".tmp"
-    start = int(psutil.Process().create_time() * 100)
-    return f"{stem}.{_owner_scope()}.{os.getpid()}.{start}.{uuid.uuid4().hex}{suffix}"
+    pid = os.getpid()
+    start = _process_start(pid)
+    if start is None:
+        raise ProcessLookupError(pid)
+    return f"{stem}.{_owner_scope()}.{pid}.{start}.{uuid.uuid4().hex}{suffix}"
 
 
 def parse_tmp_owner(path: str) -> tuple[str, int, int] | None:
-    """Return (scope, PID, start in centiseconds), if the name carries an owner token."""
+    """Return (scope, PID, start ticks or centiseconds) for an owner-tagged name."""
     match = _OWNER_TOKEN.search(os.path.basename(path))
     if match is None:
         return None
@@ -78,12 +113,40 @@ def parse_tmp_owner(path: str) -> tuple[str, int, int] | None:
 def owned_tmp_path(target: str, *, npy_suffix: bool = False) -> Iterator[str]:
     """Yield a temporary for the caller to publish with os.replace; clean up on failure."""
     path = build_tmp_path(target, npy_suffix=npy_suffix)
+    owner_pid = os.getpid()
     try:
+        with _live_tmps_lock:
+            _live_tmps.add(path)
         yield path
     except BaseException:
-        with suppress(OSError):
-            os.remove(path)
+        if os.getpid() == owner_pid:
+            with suppress(OSError):
+                os.remove(path)
         raise
+    finally:
+        with _live_tmps_lock:
+            _live_tmps.discard(path)
+
+
+def remove_live_tmps() -> int:
+    """Remove files still registered by this process at cleanup time."""
+    with _live_tmps_lock:
+        paths = tuple(_live_tmps)
+        _live_tmps.clear()
+    removed = total_bytes = 0
+    for path in paths:
+        size = 0
+        with suppress(OSError):
+            size = os.stat(path).st_size
+        try:
+            os.remove(path)
+        except OSError:
+            continue
+        removed += 1
+        total_bytes += size
+    if removed:
+        logger.info(f"Removed {removed} open cache temporaries ({total_bytes:,} bytes)")
+    return removed
 
 
 def _abandonment_reason(path: str, info: os.stat_result, cutoff: float) -> str | None:
@@ -91,12 +154,12 @@ def _abandonment_reason(path: str, info: os.stat_result, cutoff: float) -> str |
     if owner is not None and owner[0] == _owner_scope():
         _, pid, start = owner
         try:
-            if abs(psutil.Process(pid).create_time() - start / 100) <= 2:
-                return None
-        except psutil.AccessDenied:
+            live_start = _process_start(pid)
+        except (OSError, psutil.AccessDenied, ValueError, IndexError):
             return None
-        except psutil.NoSuchProcess:
-            pass
+        tolerance = 0 if _USE_PROC_STAT else 200
+        if live_start is not None and abs(live_start - start) <= tolerance:
+            return None
         # A process of our own would be visible to us. Another user's may only be hidden.
         if info.st_uid == os.getuid():
             return "its owner process is gone"

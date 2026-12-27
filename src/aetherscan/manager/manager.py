@@ -887,6 +887,10 @@ class ResourceManager:
             if not managed.closed:
                 self._close_managed_pool(managed)
 
+        from aetherscan.owned_tmp import remove_live_tmps  # noqa: PLC0415
+
+        remove_live_tmps()
+
         # Close managed shared memory
         logger.info("Closing shared memory...")
         for managed in list(self._shared_memories):

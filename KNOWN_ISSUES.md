@@ -1358,9 +1358,9 @@ can leave the temporary array behind.
 
 ### Impact
 
-**Moderate.** Abandoned arrays can consume disk space after the run ends. A later extraction
-of the same cadence for the same cache entry sweeps those files once they are older than
-24 hours.
+**Moderate.** Abandoned arrays can consume disk space after the run ends. In the published
+release, a later extraction of the same cadence for the same cache entry sweeps those files
+once they are older than 24 hours.
 
 ### Workaround
 
@@ -1373,15 +1373,14 @@ and sidecars in place.
 
 **Closed.** Fixed by [#PRNUM](https://github.com/zachtheyek/Aetherscan/pull/PRNUM) (on master,
 unreleased), closing [#472](https://github.com/zachtheyek/Aetherscan/issues/472). On master a
-writer removes its own temporary when its write ends in an exception or a shutdown request, and
-every temporary's name records its writer (host and PID namespace, PID, start time). A later
-run sweeps the stamp cache directory once at start-up, files next to completed cadences
-included: a temporary whose writer was a process of the same machine and user and no longer
-exists is removed at once, a live writer's file is never removed, and one whose writer cannot
-be judged from there (another machine, another user, a name from an older checkout) is removed
-after 24 hours as before. A run killed with SIGKILL still leaves its temporaries behind, until
-the next run's sweep. See [`INFERENCE_PIPELINE.md`](docs/INFERENCE_PIPELINE.md). The workaround
-above applies to the published release.
+writer removes its own temporary when a write fails on the writing thread. When a run is told
+to stop, the resource manager removes its remaining open temporaries after the pools stop.
+A kill or forced exit can leave files for the next run's startup sweep, which checks the stamp
+cache even next to completed cadences. The sweep removes a temporary immediately when its
+writer belonged to the same machine, boot, PID namespace, and user account and is known to be
+gone. It keeps files of known live writers and uses the 24-hour cutoff when the owner cannot
+be judged. See [`INFERENCE_PIPELINE.md`](docs/INFERENCE_PIPELINE.md). The workaround above
+applies to the published release.
 [Audit section 4](docs/audits/2026-12-pre-roadmap-audit.md#4-operations-and-robustness).
 
 ---
