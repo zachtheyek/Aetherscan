@@ -317,15 +317,15 @@ parent any more. They finish what they are doing and exit on their own
 30 s), so in that window automatic selection can list them or pick one. A
 training run's producer ends when its main dies
 ([#524](https://github.com/zachtheyek/Aetherscan/issues/524)): the kernel
-signals it, its handler kills its pool workers and it exits, and if that signal
-is not acted on at once while the producer is idle, the request loop's
-five-second check of its parent ends it. On Linux the kernel also kills each
-worker when the producer dies, whatever killed it. Measured on blpc3 with a
-generating producer and eight workers, SIGKILL to the main: everything gone
-within 0.06 s in 30 of 30 runs; before the fix, one or two workers stayed for
-good in 2 of 30, and a producer could wait in its pool's teardown until it was
-signalled again. What the sweep, or `--tag`, reaps is an orphan from an older
-version, or a producer that cannot act on its signal (a stopped one).
+signals it, its handler kills its pool workers and it exits; if that signal
+is not acted on at once, the request loop's five-second check of its parent,
+or the five-second deadline of its pool's teardown, ends it. Each worker also
+watches its producer and ends itself when the producer dies, whatever killed
+it. Before the fix, one or two workers stayed for good in 2 of 30 kills of the
+main of a generating producer with eight workers (blpc3), and a producer could
+wait in its pool's teardown until it was signalled again. What the sweep, or
+`--tag`, reaps is an orphan from an older version, or a producer that was
+stopped (SIGSTOP) when its main died.
 A training start with the same tag stops such an orphan itself, first of all,
 before it touches anything of the tag. It knows the producer by the record
 that the producer's start leaves next to the pidfile (`producer.json`: the PID

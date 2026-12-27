@@ -977,13 +977,18 @@ class TestProducerPidfile:
             "aetherscan.round_data._MP_CONTEXT", SimpleNamespace(Process=_Unkillable)
         )
         monkeypatch.setattr("aetherscan.round_data.get_manager", lambda: None)
+        # The stand-in's PID is made up: the real helper would look for a process with it.
+        monkeypatch.setattr(
+            "aetherscan.round_data._reap_process_subtree", lambda pid: signals.append(("reap", pid))
+        )
         identities = {31337: ("node-ns1-b0000000", 7000), os.getpid(): ("node-ns1-b0000000", 6000)}
         monkeypatch.setattr("aetherscan.round_data.process_identity", identities.get)
         producer.start()
         with caplog.at_level("ERROR", logger="aetherscan.round_data"):
             producer.shutdown(timeout=0.1)
-        # Without a manager the escalation is shutdown()'s own, and it ends with a kill.
-        assert signals == ["terminate", "kill"]
+        # Without a manager the escalation is shutdown()'s own: the producer's children go
+        # while it still identifies them, then the producer.
+        assert signals == ["terminate", ("reap", 31337), "kill"]
         # The next start still has to know of it.
         assert _producer_files(tmp_path) == ["producer.json", "producer.pid"]
         assert "did not stop" in caplog.text
@@ -2495,16 +2500,77 @@ def _gone(procs, timeout):
         time.sleep(0.1)
 
 
+_POOL_OWNER = """
+import os
+import sys
+import time
+
+from aetherscan.round_data import _MP_CONTEXT, _init_producer_worker
+
+
+def hold(lock, ready_dir):
+    global LOCK, READY
+    LOCK, READY = lock, ready_dir
+
+
+def wait_for_the_lock(_):
+    open(os.path.join(READY, f"worker_{os.getpid()}"), "w").close()
+    LOCK.acquire()
+
+
+if __name__ == "__main__":
+    lock = _MP_CONTEXT.Lock()
+    lock.acquire()
+    reader, writer = _MP_CONTEXT.Pipe(duplex=False)
+    pool = _MP_CONTEXT.Pool(2, initializer=_init_producer_worker, initargs=(reader, hold, lock, sys.argv[1]))
+    pool.map_async(wait_for_the_lock, range(2), chunksize=1)
+    time.sleep(600)
+"""
+
+
 class TestProducerAndWorkersStopTogether:
-    """#524: a real producer with real pool workers, one of which does not react.
+    """#524: real processes, a real pool, and workers that do not react.
 
     What happened on the cluster (2 of 1,500 shutdowns, with stacks): a worker's SIGTERM
     was recorded and never acted on (its Python-level handler could not run while the
     main thread slept on the task queue's lock), Pool.terminate() joined that worker
     without a timeout, shutdown()'s SIGTERM then killed the producer, and the worker
-    stayed for good. The race cannot be forced in a test. A worker that is STOPPED stands
-    in for it: it does not act on SIGTERM either, and only SIGKILL ends it.
+    stayed for good, asleep on a lock that a dead process held. The race cannot be forced
+    in a test. Two stand-ins: workers asleep on a lock that their parent holds (the state
+    the orphan was in), and a worker that is STOPPED (it acts on no signal but SIGKILL,
+    and cannot run its own watch).
     """
+
+    def test_workers_asleep_on_their_parents_lock_die_with_it(self, tmp_path):
+        """The orphan's own state, made on purpose: both workers sleep in a semaphore wait
+        on a lock that their parent holds, and the parent is killed. Nothing signals them
+        and the lock is never released; only their watch on the parent ends them."""
+        script = tmp_path / "pool_owner.py"
+        script.write_text(_POOL_OWNER)
+        ready = tmp_path / "ready"
+        ready.mkdir()
+        environment = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
+        owner = subprocess.Popen([sys.executable, str(script), str(ready)], env=environment)
+        workers = []
+        try:
+            deadline = time.time() + 120
+            while len(list(ready.iterdir())) < 2 and time.time() < deadline:
+                assert owner.poll() is None, "the pool's owner ended early"
+                time.sleep(0.1)
+            pids = [int(path.name.split("_")[1]) for path in ready.iterdir()]
+            workers = [psutil.Process(pid) for pid in pids]
+            assert len(workers) == 2
+            time.sleep(0.5)  # from the marker file into the semaphore wait
+            owner.kill()
+            owner.wait()
+            assert _gone(workers, 15), "a worker asleep on its dead parent's lock stayed"
+        finally:
+            for proc in workers:
+                with contextlib.suppress(psutil.Error):
+                    proc.kill()
+            if owner.poll() is None:
+                owner.kill()
+                owner.wait()
 
     @contextlib.contextmanager
     def _producer(self, tmp_path):
@@ -2534,13 +2600,23 @@ class TestProducerAndWorkersStopTogether:
                 normalization=LEGACY_NORMALIZATION,
             )
             producer.start()
-            # A finished round proves that the pool is up and both workers are initialised.
-            producer.request_generation(1, 10, 5)
-            producer.await_round(1)
             process = psutil.Process(producer._process.pid)
-            workers = process.children()
-            assert len(workers) == 2
-            tree.extend([process, *workers])
+            tree.append(process)
+            producer.request_generation(1, 10, 5)
+            # Bounded, and with the handles already kept for the cleanup below: the round
+            # is done, and both workers have finished starting and wait for work.
+            workers = []
+            deadline = time.time() + 180
+            while time.time() < deadline:
+                for worker in process.children():
+                    if worker not in tree:
+                        tree.append(worker)
+                workers = tree[1:]
+                idle = [w for w in workers if _running(w) and w.cpu_percent(0.2) < 5]
+                if 1 in producer._results and len(workers) == 2 and len(idle) == 2:
+                    break
+            assert 1 in producer._results, "the producer did not generate its first round"
+            assert len(workers) == 2, f"expected the pool's two workers, found {workers}"
             yield producer, process, workers
         finally:
             # Whatever the test left: by handle, and SIGKILL because a stopped process acts
@@ -2554,6 +2630,7 @@ class TestProducerAndWorkersStopTogether:
             shm.unlink()
 
     def test_sigterm_ends_the_producer_and_a_worker_that_does_not_react(self, tmp_path):
+        """The producer's handler ends its workers itself; it does not wait for them."""
         with self._producer(tmp_path) as (_, process, workers):
             workers[0].suspend()
             process.terminate()
@@ -2569,23 +2646,74 @@ class TestProducerAndWorkersStopTogether:
             assert _gone([process], 10)
             assert _gone(workers, 10), "a worker outlived its producer"
 
-    @pytest.mark.skipif(sys.platform != "linux", reason="PR_SET_PDEATHSIG is Linux-only")
-    def test_workers_die_when_the_producer_is_killed(self, tmp_path):
-        """No handler of the producer runs on SIGKILL: the kernel ends the workers."""
-        with self._producer(tmp_path) as (_, process, workers):
-            workers[0].suspend()
-            process.kill()
-            assert _gone([process], 10)
-            assert _gone(workers, 10), "a worker outlived a killed producer"
-
-    def test_shutdown_kills_a_producer_that_does_not_react(self, tmp_path):
-        """Without a ResourceManager, shutdown() used to stop at SIGTERM."""
+    def test_the_teardown_has_its_own_deadline(self, tmp_path):
+        """Nobody escalates here (a main that died could not): the producer is asked to stop,
+        its pool's teardown waits for the stopped worker, and after its grace the producer
+        ends the workers and itself."""
         with self._producer(tmp_path) as (producer, process, workers):
+            workers[0].suspend()
+            producer._request_queue.put(("shutdown",))
+            assert _gone([process], 20), "the producer waited in its pool's teardown"
+            assert _gone(workers, 10)
+
+    def test_shutdown_ends_a_producer_and_a_worker_that_cannot_act(self, tmp_path):
+        """Without a ResourceManager, shutdown() used to stop at SIGTERM. A stopped producer
+        runs no handler and a stopped worker no watch: the worker goes first, while the
+        producer still identifies it, then the producer."""
+        with self._producer(tmp_path) as (producer, process, workers):
+            workers[0].suspend()
             process.suspend()
             producer.shutdown(timeout=1)
             assert _gone([process], 10)
-            if sys.platform == "linux":
-                assert _gone(workers, 10)
+            assert _gone(workers, 10)
+
+    def test_shutdown_does_not_wait_for_a_log_relay_that_cannot_stop(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        """A process killed while it held the log queue's write lock leaves the relay's stop()
+        waiting for good; the producer's files must still be dealt with."""
+        producer = RoundDataProducer(
+            base_dir=str(tmp_path),
+            n_samples=8,
+            shm_name="unused",
+            background_shape=(1, 6, 4, 16),
+            background_dtype="float32",
+            n_processes=1,
+            width_bin=16,
+            num_observations=6,
+            time_bins=4,
+            chunk_size=4,
+            task_size=2,
+            freq_resolution=_FREQ_RES,
+            time_resolution=_TIME_RES,
+            db=_FakeDB(),
+            tag="test_v1",
+            normalization=LEGACY_NORMALIZATION,
+        )
+        monkeypatch.setattr(
+            "aetherscan.round_data._MP_CONTEXT", SimpleNamespace(Process=_FakeSpawnedProcess)
+        )
+        monkeypatch.setattr("aetherscan.round_data.get_manager", lambda: None)
+        identities = {31337: ("node-ns1-b0000000", 7000), os.getpid(): ("node-ns1-b0000000", 6000)}
+        monkeypatch.setattr("aetherscan.round_data.process_identity", identities.get)
+        producer.start()
+        real_relay, never = producer._log_relay, threading.Event()
+        producer._log_relay = SimpleNamespace(stop=lambda: never.wait(60))
+        try:
+            finished = threading.Event()
+
+            def _shutdown():
+                producer.shutdown(timeout=0.3)
+                finished.set()
+
+            with caplog.at_level("WARNING", logger="aetherscan.round_data"):
+                threading.Thread(target=_shutdown, daemon=True).start()
+                assert finished.wait(10), "shutdown() waited for the log relay"
+            assert "log relay did not stop" in caplog.text
+            assert _producer_files(tmp_path) == []
+        finally:
+            never.set()
+            real_relay.stop()
 
 
 def test_normalization_manifest_gates_reuse(tmp_path):

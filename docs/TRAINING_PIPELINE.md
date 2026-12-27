@@ -281,19 +281,28 @@ prefetch/callback threads used to make round-2+ generation far slower than round
   Linux, `prctl(PR_SET_PDEATHSIG, SIGTERM)` provides immediate coverage for
   mid-generation parent death via the existing SIGTERM handler.
 - **The producer and its workers stop together**
-  ([#524](https://github.com/zachtheyek/Aetherscan/issues/524)). The producer's SIGTERM
-  handler removes the v2 spool, sends SIGKILL straight to its pool workers and dies; it
-  never calls `Pool.terminate()`, which takes the task queue's lock, signals the workers and
-  joins each one without a timeout. The workers take SIGTERM with the default action, so the
-  pool's own teardown on a graceful exit cannot be held by a worker that lost its signal
-  (see [RUNTIME_SERVICES.md](RUNTIME_SERVICES.md)). On Linux each worker also asks the kernel
-  for SIGKILL when the producer dies (`PR_SET_PDEATHSIG`), whatever killed it: a worker
-  waiting for a lock that a dead producer held would otherwise wait for good. On other
-  platforms an orphaned worker ends when the task pipe closes, unless it is waiting for
-  that lock. The producer itself keeps SIGTERM as its own death signal, because its handler
-  has work to do (the spool). One case is therefore left to the restart-race guard below
-  and to the kill script: a producer that is waiting in its pool's teardown when its main
-  dies, and loses that one signal, stays with its workers until one of the two reaps it.
+  ([#524](https://github.com/zachtheyek/Aetherscan/issues/524)).
+  - The workers take SIGTERM with the default action (see
+    [RUNTIME_SERVICES.md](RUNTIME_SERVICES.md)), so the pool's own teardown cannot be held by
+    a worker that lost its signal.
+  - Every worker watches its producer: it holds the read end of a pipe whose only write end
+    the producer keeps and never uses, and a thread that waits on it. When the producer dies,
+    whatever kills it, the pipe closes and the worker ends itself, on every platform and
+    whatever its main thread is doing. A worker asleep on the task queue's lock, which a dead
+    producer held, would otherwise sleep for good.
+  - The producer's SIGTERM handler removes the v2 spool, sends SIGKILL straight to its pool
+    workers (for one that cannot run its watch) and dies. It never calls `Pool.terminate()`,
+    which takes the task queue's lock, signals the workers and joins each one without a
+    timeout.
+  - On a graceful exit the pool's own teardown gets five seconds. After that the producer
+    ends its workers and itself without it, so it does not depend on anyone being left to
+    signal it.
+  - `shutdown()` ends with a kill with or without a manager, and kills the children of a
+    producer that does not react before the producer itself. It stops waiting for the log
+    relay after its timeout: a process killed while it held the log queue's write lock would
+    otherwise hold the main process there, with the producer's files still in place.
+  - What is left to the restart-race guard below and to the kill script: a producer that is
+    stopped (SIGSTOP) when its main dies. It can run nothing, and its workers stay with it.
 - **Pidfile (`producer.pid`) and producer record (`producer.json`).**
   `start()` writes both into `{round_data_root}/{tag}/`; `shutdown()` removes
   them on graceful exit, and leaves them if the producer did not stop. The
@@ -383,12 +392,9 @@ prefetch/callback threads used to make round-2+ generation far slower than round
   while its run is alive, so a second run of the same tag is not refused in
   the stages without a producer, and two starts racing each other can still
   interleave (the second check is there for a record that appears between the
-  two); workers are only found through a producer that is still there. On
-  Linux that leaves none behind since #524: the kernel kills each worker when
-  its producer dies. Elsewhere, those of a producer that has already gone
-  (before the guard runs, between its looks, or when it had to be killed
-  during shutdown) are not stopped: a pool worker without its parent finishes
-  the task in hand and exits when it cannot report it; a PID that changes hands within one of
+  two); workers are only found through a producer that is still there, which
+  leaves none behind since #524: each worker ends itself when its producer
+  dies (a stopped worker when it is continued); a PID that changes hands within one of
   `psutil`'s own scans of the process table, or between its identity check
   and the signal, is beyond what a signal by PID can rule out; and an orphan
   in another container's PID namespace cannot be seen from here.
