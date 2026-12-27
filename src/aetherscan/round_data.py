@@ -338,11 +338,14 @@ def load_round_arrays(paths: RoundDataPaths) -> dict[str, np.ndarray]:
 
 def _is_recorded_producer(proc: psutil.Process, pidfile: str) -> bool:
     """
-    PID-reuse guard for a pidfile's process. The recorded producer was already running when
-    its pidfile was written, so a process created later than that (beyond the allowance for
-    two clocks) cannot be it; and the producer is a multiprocessing spawn child, which most
-    processes that could have taken its PID are not.
+    PID-reuse guard for a pidfile's process, the conditions utils/kill_pipeline.sh puts on the
+    process itself: it is this user's and not a zombie; it was already running when the
+    pidfile was written (a process created later than that, beyond the allowance for two
+    clocks, cannot be the recorded producer); and its command line is a multiprocessing spawn
+    child's, which the producer's is (so is that of the workers forked from a producer).
     """
+    if proc.uids().real != os.getuid() or proc.status() == psutil.STATUS_ZOMBIE:
+        return False
     if proc.create_time() > os.path.getmtime(pidfile) + _PIDFILE_CLOCK_SLACK_S:
         return False
     cmdline = proc.cmdline()
@@ -356,7 +359,9 @@ def _reap_stale_producer(base_dir: str, term_timeout: float = 5.0) -> None:
     this tag's round_XX dirs — racing prepare_round_data_dir's rmtree against those live
     writes corrupts the very dirs this run is about to regenerate or reuse. Read the recorded
     PID and terminate that tree (SIGTERM first, so the producer's handler reaps its own pool;
-    then SIGKILL any survivors) before any deletion happens. Always removes the pidfile.
+    then SIGKILL any survivors) before any deletion happens. Removes the pidfile, except when
+    the check or the reap itself failed: the producer may then still be there, and the pidfile
+    is what lets utils/kill_pipeline.sh find it.
     """
     pidfile = os.path.join(base_dir, _PRODUCER_PIDFILE)
     if not os.path.exists(pidfile):
@@ -368,6 +373,7 @@ def _reap_stale_producer(base_dir: str, term_timeout: float = 5.0) -> None:
     except (OSError, ValueError):
         pid = None
 
+    undecided = False
     if pid is not None:
         try:
             proc = psutil.Process(pid)
@@ -389,10 +395,13 @@ def _reap_stale_producer(base_dir: str, term_timeout: float = 5.0) -> None:
         except psutil.NoSuchProcess:
             pass  # already gone — the common case (producer exited via its own ppid watch)
         except Exception as e:
+            # Neither confirmed gone nor ruled out.
+            undecided = True
             logger.warning(f"Failed to reap producer recorded in {pidfile}: {e}")
 
-    with contextlib.suppress(OSError):
-        os.remove(pidfile)
+    if not undecided:
+        with contextlib.suppress(OSError):
+            os.remove(pidfile)
 
 
 def prepare_round_data_dir(

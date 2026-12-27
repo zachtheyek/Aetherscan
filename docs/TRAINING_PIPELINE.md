@@ -216,9 +216,12 @@ prefetch/callback threads used to make round-2+ generation far slower than round
 - **Restart-race guard.** `prepare_round_data_dir()` calls
   `_reap_stale_producer()` before any `rmtree`, terminating a live orphan
   recorded in the pidfile so a new run cannot race an orphan's live writes.
-  The PID-reuse guard is the kill script's: the process started no later than
-  a minute after the pidfile's modification time (two clocks), and it is a
-  multiprocessing spawn child.
+  The PID-reuse guard puts the kill script's conditions on the process: it is
+  this user's and not a zombie, it started no later than a minute after the
+  pidfile's modification time (two clocks), and it is a multiprocessing spawn
+  child. (The kill script also looks at the producer's parent before it
+  signals.) When the check or the reap fails, the pidfile is kept for the kill
+  script; otherwise it is removed.
 
 `--no-overlap-data-generation` falls back to sequential in-process generation (the debugging
 path, also used automatically when `manager.n_processes == 1`).

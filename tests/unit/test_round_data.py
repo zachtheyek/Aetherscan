@@ -941,11 +941,15 @@ _SPAWN_CHILD = [
 
 
 class _FakeReapProc:
-    def __init__(self, pid, create_time, children=(), cmdline=_SPAWN_CHILD):
+    def __init__(
+        self, pid, create_time, children=(), cmdline=_SPAWN_CHILD, uid=None, status="sleeping"
+    ):
         self.pid = pid
         self._create_time = create_time
         self._children = list(children)
-        self._cmdline = list(cmdline)
+        self._cmdline = cmdline
+        self._uid = os.getuid() if uid is None else uid
+        self._status = status
         self.terminated = False
         self.killed = False
 
@@ -953,7 +957,15 @@ class _FakeReapProc:
         return self._create_time
 
     def cmdline(self):
-        return self._cmdline
+        if isinstance(self._cmdline, Exception):
+            raise self._cmdline
+        return list(self._cmdline)
+
+    def uids(self):
+        return SimpleNamespace(real=self._uid, effective=self._uid, saved=self._uid)
+
+    def status(self):
+        return self._status
 
     def children(self, recursive=False):
         return self._children
@@ -985,6 +997,8 @@ class TestReapStaleProducer:
                 Process=process_cls,
                 NoSuchProcess=psutil.NoSuchProcess,
                 TimeoutExpired=psutil.TimeoutExpired,
+                AccessDenied=psutil.AccessDenied,
+                STATUS_ZOMBIE=psutil.STATUS_ZOMBIE,
             ),
         )
 
@@ -1021,18 +1035,46 @@ class TestReapStaleProducer:
         assert not proc.terminated and not proc.killed
         assert not os.path.exists(path)  # the stale pidfile is still cleared
 
-    def test_producer_is_reaped_when_the_file_servers_clock_is_behind(self, tmp_path, monkeypatch):
-        # #523: the pidfile's time is the file system's clock, the start time the node's. Half
-        # a minute of skew must not turn a live orphan into "not the recorded process": its
-        # round directories would then be deleted under it.
+    @pytest.mark.parametrize(("skew_s", "reaped"), [(30.0, True), (59.0, True), (61.0, False)])
+    def test_the_allowance_for_the_file_servers_clock_is_a_minute(
+        self, tmp_path, monkeypatch, skew_s, reaped
+    ):
+        # #523: the pidfile's time is the file system's clock, the start time the node's. Skew
+        # must not turn a live orphan into "not the recorded process": its round directories
+        # would then be deleted under it. The figure is the kill script's (PIDFILE_CLOCK_SLACK).
         path = self._write_pidfile(str(tmp_path))
         children = [_FakeReapChild()]
-        proc = _FakeReapProc(424242, os.path.getmtime(path) + 30.0, children=children)
+        proc = _FakeReapProc(424242, os.path.getmtime(path) + skew_s, children=children)
         self._patch_psutil(monkeypatch, lambda pid: proc)
         _reap_stale_producer(str(tmp_path), term_timeout=0.1)
-        assert proc.terminated and proc.killed
-        assert all(child.killed for child in children)
+        assert (proc.terminated and proc.killed) == reaped
+        assert all(child.killed for child in children) == reaped
         assert not os.path.exists(path)
+
+    @pytest.mark.parametrize(
+        "other", [{"uid": os.getuid() + 1}, {"status": psutil.STATUS_ZOMBIE}], ids=["uid", "zombie"]
+    )
+    def test_another_users_process_or_a_zombie_is_ruled_out(self, tmp_path, monkeypatch, other):
+        path = self._write_pidfile(str(tmp_path))
+        proc = _FakeReapProc(424242, os.path.getmtime(path) - 60.0, **other)
+        self._patch_psutil(monkeypatch, lambda pid: proc)
+        _reap_stale_producer(str(tmp_path))
+        assert not proc.terminated and not proc.killed
+        assert not os.path.exists(path)  # ruled out: the pidfile is stale
+
+    def test_a_check_that_cannot_decide_keeps_the_pidfile(self, tmp_path, monkeypatch, caplog):
+        # Neither confirmed nor ruled out: the producer may still be there, and the pidfile is
+        # what lets utils/kill_pipeline.sh find it.
+        path = self._write_pidfile(str(tmp_path))
+        proc = _FakeReapProc(
+            424242, os.path.getmtime(path) - 60.0, cmdline=psutil.AccessDenied(424242)
+        )
+        self._patch_psutil(monkeypatch, lambda pid: proc)
+        with caplog.at_level("WARNING", logger="aetherscan.round_data"):
+            _reap_stale_producer(str(tmp_path))
+        assert not proc.terminated and not proc.killed
+        assert os.path.exists(path)
+        assert "Failed to reap producer" in caplog.text
 
     @pytest.mark.parametrize(
         "cmdline",
