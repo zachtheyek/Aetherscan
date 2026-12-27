@@ -198,7 +198,7 @@ prefetch/callback threads used to make round-2+ generation far slower than round
   mid-generation parent death via the existing SIGTERM handler.
 - **Pidfile (`producer.pid`) and producer record (`producer.json`).** `start()`
   writes both into `{round_data_root}/{tag}/`; `shutdown()` removes them on
-  graceful exit. The pidfile holds the producer's PID and is what the kill
+  graceful exit, and leaves them if the producer did not stop. The pidfile holds the producer's PID and is what the kill
   script reads. The record holds that PID with the producer's kernel start
   time, the same pair for the main that started it, and the scope (host, PID
   namespace, boot) in which those PIDs mean anything: a PID with its start time
@@ -223,9 +223,12 @@ prefetch/callback threads used to make round-2+ generation far slower than round
   checkpoints are archived, and again in `prepare_round_data_dir()` before any
   `rmtree`. A new run therefore cannot race an orphan's live writes.
 
-  With a producer record the decision is exact (the start time has to match
-  with no allowance, and a process is only ever signalled through a handle
-  that was taken before its start time was compared):
+  With a producer record a process is known by its PID and start time
+  together, within one host, PID namespace and boot. The start time has to
+  match with no allowance; a process is only signalled through a handle that
+  was taken before its start time was compared, and `psutil` compares the
+  identity once more immediately before each signal (the signal itself still
+  goes by PID, as every signal does):
   - The recorded producer is gone, or another process holds its PID now:
     nothing is signalled, both files are removed, the start goes on.
   - It is running and its parent is still the main that started it: a run with
@@ -244,8 +247,9 @@ prefetch/callback threads used to make round-2+ generation far slower than round
     nothing that can be looked at from here, and it is dropped.
   - The pidfile names another PID than the record (the kill script removes a
     pidfile and leaves the record; a version without the record may then have
-    written a new pidfile): the record is ignored and the pidfile's rule
-    below decides.
+    written a new pidfile): each file is judged by its own rule, the record
+    first, then the pidfile by the rule below. A pidfile that is empty or was
+    never replaced says nothing against the record.
 
   A pidfile without a record (written by a version before the record, or when
   the record could not be written) names a PID and nothing else, and no
@@ -262,10 +266,12 @@ prefetch/callback threads used to make round-2+ generation far slower than round
   file that cannot be read, a process that cannot be inspected, or part of an
   orphan's tree still running after the kill. Because the tree is in the
   record, the next attempt signals and checks those processes again, even
-  when the producer itself has gone by then or the earlier attempt failed
-  half-way. An error is never read as an answer. A start refused by the first
-  check has touched nothing of the tag, and the training retry loop repeats
-  the check on each attempt.
+  when the producer itself has gone by then or the earlier attempt was cut
+  short. From the first signal on, a failure no longer ends the attempt
+  early: what is known is still killed and checked, and the failure is
+  reported afterwards. An error is never read as an answer. A start refused
+  by the first check has touched nothing of the tag, and the training retry
+  loop repeats the check on each attempt.
 
   Limits ([#528](https://github.com/zachtheyek/Aetherscan/issues/528)): the
   kill script still goes by the pidfile and a time window; nothing holds a tag
