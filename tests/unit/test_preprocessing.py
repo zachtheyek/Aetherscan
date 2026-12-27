@@ -2301,14 +2301,17 @@ class TestValidityRejectionWarning:
         assert "(file rows 1–4)" in warning
         assert "original rows [2, 3]" in warning
 
+    @pytest.mark.parametrize("stored_width", [8, 64], ids=["vectorized", "legacy-sequential"])
     def test_all_rejected_rows_keep_count_and_bound_warning(
-        self, initialized_runtime, tmp_path, caplog
+        self, initialized_runtime, tmp_path, caplog, stored_width
     ):
+        # Width 8 is already downsampled (the vectorized branch); width 64 is a full-width
+        # legacy file, whose empty block comes from the other branch's shape expression.
         config = get_config()
         config.data.downsample_factor = 8
         config.data.width_bin = 64
         npy_path = tmp_path / "all_invalid.npy"
-        np.save(npy_path, np.zeros((12, 6, 16, 8), dtype=np.float32))
+        np.save(npy_path, np.zeros((12, 6, 16, stored_width), dtype=np.float32))
 
         loaded = DataPreprocessor().load_inference_data(str(npy_path), parallel=False)
 

@@ -1821,3 +1821,16 @@ class TestPrefetchRamPreflight:
         with caplog.at_level(logging.WARNING, logger="aetherscan.main"):
             _run_streaming_csv_inference(preprocessor, strategy=None)
         assert any("RAM preflight" in record.message for record in caplog.records)
+
+
+def test_undecodable_legacy_sidecar_warns_and_does_not_raise(tmp_path, caplog):
+    # A sidecar that is not valid UTF-8 raises UnicodeDecodeError, a ValueError that is not a
+    # JSONDecodeError. The sidecar is advisory on the legacy path, so the stamp file it
+    # describes must still be scored.
+    stamps = tmp_path / "stamps.npy"
+    stamps.touch()
+    sidecar = Path(DataPreprocessor.cadence_metadata_path(str(stamps)))
+    sidecar.write_bytes(b"\xff\xfe{not json")
+    with caplog.at_level(logging.WARNING, logger="aetherscan.main"):
+        main._warn_on_stale_test_file_sidecar(str(stamps), 4)
+    assert "Could not read test file metadata" in caplog.text

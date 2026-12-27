@@ -1215,7 +1215,9 @@ def _warn_on_stale_test_file_sidecar(filepath: str, n_file_rows: int) -> None:
             metadata = json.load(f)
     except FileNotFoundError:
         return
-    except (OSError, json.JSONDecodeError) as e:
+    except (OSError, ValueError) as e:
+        # ValueError covers malformed JSON and undecodable bytes: an advisory sidecar must
+        # never fail the stamp file it describes.
         logger.warning(f"Could not read test file metadata at {metadata_path} ({e})")
         return
     frequencies = metadata.get("stamp_frequencies_mhz") if isinstance(metadata, dict) else None
@@ -1463,7 +1465,7 @@ def inference_command():
             logger.error(f"Inference failed permanently: {e}")
             sys.exit(1)
 
-        except PermanentCadenceInferenceError as e:
+        except (PermanentCadenceInferenceError, InvalidInferenceDataError) as e:
             final_error = _inference_failure_reason(e)
             break
 

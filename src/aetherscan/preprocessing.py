@@ -1265,7 +1265,11 @@ def group_observations_from_csv(
 
 
 class NoInferenceDataError(ValueError):
-    """The requested stamp file could not be loaded. The caller may retry."""
+    """The requested stamp file could not be loaded. The caller may retry.
+
+    NOTE: InvalidInferenceDataError subclasses this and is NOT retryable. A handler must test
+    the subclass first; a bare `except NoInferenceDataError` also catches permanent failures.
+    """
 
 
 class InvalidInferenceDataError(NoInferenceDataError):
