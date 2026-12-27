@@ -1213,6 +1213,18 @@ class TestMaxRetriesValidation:
         errors = collect_validation_errors(_parse(["train", "--max-retries", "1"]), None)
         assert not any(e.field == "training.max_retries" for e in errors)
 
+    def test_inference_zero_rejected(self):
+        # The inference retry loop is the same shape: zero attempts would score nothing.
+        errors = collect_validation_errors(_parse(["inference", "--max-retries", "0"]), None)
+        assert any(
+            e.field == "inference.max_retries" and e.fix_kind == "clamp_low" and e.min_val == 1
+            for e in errors
+        )
+
+    def test_inference_one_accepted(self):
+        errors = collect_validation_errors(_parse(["inference", "--max-retries", "1"]), None)
+        assert not any(e.field == "inference.max_retries" for e in errors)
+
 
 class TestReportExcludeFrequencyRangeValidation:
     """#395: report-time exclusion ranges must be finite, positive, ordered pairs; the

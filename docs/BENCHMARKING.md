@@ -104,11 +104,11 @@ are shown at full depth; the leaf component is what the report tool and resource
 | `train.rf` (`.data_generation`, `.encode`, `.fit`) | `train.py` | RF training and its sub-stages |
 | `train.rf_plots` | `train.py` | RF plot stage |
 | `train.final_save` | `train.py` | Final model + config save (+ HF upload) |
-| `inference.infer` | `inference.py` | Legacy single-array `run_inference` span |
-| `inference.load_lognorm` | `main.py` | Legacy `--test-files` load span (top-level; distinct from the per-cadence `.load_lognorm` child below) |
+| `inference.infer_file_{i:03d}` | `main.py` | Legacy `--test-files` scoring span, one per input file (#461) |
+| `inference.infer_file_{i:03d}.load_lognorm` | `main.py` | Legacy `--test-files` load span, one per input file (recorded before the scoring span opens; distinct from the per-cadence `.load_lognorm` child below) |
 | `inference.preprocess_cadence_{i:03d}` (`.read_ed`, `.dedup`, `.extract`) | `preprocessing.py` | Per-cadence energy detection |
 | `inference.infer_cadence_{i:03d}` (`.load_lognorm`, `.encode`, `.rf`, `.db_write`) | `main.py` / `inference.py` | Per-cadence GPU inference + write |
-| `inference.reference_cloud` | `main.py` | #282 MC reference-cloud finalization (best-effort, once per successful pass) |
+| `inference.reference_cloud` | `main.py` | #282 MC reference-cloud finalization (best-effort, on a pass with no unresolved transient failures) |
 | `inference.viz` | `main.py` | Visualization suite |
 
 ## The `pipeline_stages` table (schema v4)

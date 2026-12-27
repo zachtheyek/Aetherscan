@@ -38,7 +38,14 @@ from aetherscan.db import get_db, get_machine_name, init_db
 from aetherscan.db.db import DatabaseCommitOutcomeUnknownError, DatabaseWriteError
 from aetherscan.display_tag import display_tag
 from aetherscan.hf_hub import resolve_inference_artifacts
-from aetherscan.inference import InferencePipeline, run_inference_pipeline, summarize_confidences
+from aetherscan.inference import (
+    InferencePassError,
+    InferencePipeline,
+    NonRetryableInferenceError,
+    PermanentCadenceInferenceError,
+    summarize_confidences,
+    validate_stamp_frequency_count,
+)
 from aetherscan.inference_viz import InferenceVizCollector, render_inference_visualizations
 from aetherscan.logger import get_logger, init_logger
 from aetherscan.manager import get_manager, init_manager, register_logger
@@ -46,6 +53,8 @@ from aetherscan.monitor import init_monitor
 from aetherscan.preprocessing import (
     CadenceResult,
     DataPreprocessor,
+    InvalidInferenceDataError,
+    LoadedInferenceData,
     PendingCadence,
     derive_cadence_provenance,
     refusal_provenance_matches,
@@ -597,46 +606,42 @@ def _prefetch_ram_preflight(
     )
 
 
-class NonRetryableInferenceError(RuntimeError):
-    """A permanent inference failure (bad catalog/config) that retrying cannot fix.
-
-    inference_command's retry loop re-raises this immediately instead of burning retry
-    attempts on it; transient failures (I/O hiccups, GPU errors) stay plain exceptions and
-    keep the existing retry semantics.
-    """
-
-
-def _prefetch_cadence(preprocessor: DataPreprocessor, unit: PendingCadence) -> tuple:
+def _prefetch_cadence(
+    preprocessor: DataPreprocessor, unit: PendingCadence
+) -> tuple[CadenceResult | None, LoadedInferenceData | None, Exception | None]:
     """
     Prefetch-thread task for one cadence: preprocess (energy detection -> stamp .npy), then
     load + log-norm the stamps (#298 I5-overlap — the load_lognorm span used to run on the
     GPU main thread between cadences; here it hides under the prefetch pipeline).
 
-    Returns (cadence_result, cadence_data). cadence_result is None when the cadence produced
-    no stamps. cadence_data is None when the load failed — the load is retried on the
-    inference thread inside _infer_cadence, whose per-cadence failure containment covers it
-    (a prefetch-side load exception must not abort the whole pass one iteration later).
+    Returns (cadence_result, cadence_data, permanent_load_error). A cadence without stamps
+    returns no result. The inference thread records permanent load failures and retries
+    transient prefetch failures, which return neither data nor a permanent error.
     """
     cadence_result = preprocessor.process_pending_cadence(unit)
     if cadence_result is None:
-        return None, None
+        return None, None, None
     try:
-        # copy=False: the loader already returns float32; don't duplicate GBs of stamps.
+        # The loader already returns float32. Keep its array (like astype(copy=False))
+        # to avoid copying gigabytes of stamps in the prefetch thread.
         # parallel=False: this loads exactly one already-downsampled cadence .npy whose
         # per-cadence work is one vectorized log-norm pass, while the persistent
         # energy-detection pool is busy at full n_processes width — forking a second
         # chunk pool here would double-subscribe the CPU.
         with stage_timer("load_lognorm"):
-            cadence_data = preprocessor.load_inference_data(
-                override_filepaths=[cadence_result.npy_path], parallel=False
-            ).astype(np.float32, copy=False)
+            cadence_data = preprocessor.load_inference_data(cadence_result.npy_path, parallel=False)
+    except DatabaseWriteError:
+        raise
+    # Defensive: keep the classification if a permanent cadence check moves into the loader.
+    except (InvalidInferenceDataError, PermanentCadenceInferenceError) as e:
+        return cadence_result, None, e.with_traceback(None)
     except Exception as e:
         logger.error(
             f"Cadence {cadence_result.key}: prefetch-side load failed ({e}); "
             f"the inference thread will retry the load"
         )
         cadence_data = None
-    return cadence_result, cadence_data
+    return cadence_result, cadence_data, None
 
 
 def _resolve_prune_stamps(config) -> bool:
@@ -662,7 +667,7 @@ def _prune_cadence_stamps(
     run continues (disk pressure is a slow failure; a science pass must not die for it)."""
     npy_path = cadence_result.npy_path
     try:
-        candidate_idx = np.nonzero(np.asarray(results["predictions"]) == 1)[0]
+        candidate_idx = results["snippet_indices"][np.asarray(results["predictions"]) == 1]
         if len(candidate_idx):
             write_candidate_snippet_sidecar(npy_path, candidate_idx)
         if collector is not None:
@@ -683,17 +688,29 @@ def _prune_cadence_stamps(
         )
 
 
+def _inference_failure_reason(error: Exception) -> str:
+    detail = str(error).strip()
+    name = type(error).__name__
+    return f"{name}: {detail}" if detail else name
+
+
+def _check_all_rows_rejected(cadence_data: LoadedInferenceData) -> None:
+    if cadence_data.n_rejected and len(cadence_data.data) == 0:
+        raise PermanentCadenceInferenceError(
+            f"all {cadence_data.n_rejected} rows rejected by the load-time validity filter"
+        )
+
+
 def _infer_cadence(
     pipeline: InferencePipeline,
-    preprocessor: DataPreprocessor,
     unit: PendingCadence,
     cadence_result: CadenceResult,
     config_fingerprint: str,
-    cadence_data: np.ndarray | None = None,
+    cadence_data: LoadedInferenceData,
 ) -> dict:
     """
-    Run the inference stage for one preprocessed cadence: derive provenance, load its stamps
-    (memmap -> log-norm), encode on the GPUs, classify with the RF, and record the result in
+    Run the inference stage for one loaded cadence: derive provenance, encode on the GPUs,
+    classify with the RF, and record the result in
     both DB tables. Returns run_inference's results dict augmented with the provenance dict
     and the stage's duration_s. Exceptions propagate to the caller's per-cadence containment.
 
@@ -707,6 +724,8 @@ def _infer_cadence(
     if db is None:
         raise ValueError("get_db() returned None")
     tag = config.checkpoint.save_tag
+
+    _check_all_rows_rejected(cadence_data)
 
     # Per-cadence provenance from the group key + metadata JSON
     try:
@@ -726,28 +745,21 @@ def _infer_cadence(
 
     stage_start = time.time()
 
-    # Umbrella stage span for this cadence's inference phase — the encode / rf / db_write
-    # sub-stages inside nest under it via thread-local naming (load_lognorm normally ran
-    # on the prefetch thread already — see _prefetch_cadence)
+    # The encode / rf / db_write sub-stages nest under this span via thread-local naming.
     with stage_timer(f"inference.infer_cadence_{unit.index:03d}"):
-        if cadence_data is None:
-            # Fallback: the prefetch task's load failed (or a caller passed none) — load
-            # here so the per-cadence containment around this function covers a bad .npy
-            with stage_timer("load_lognorm"):
-                cadence_data = preprocessor.load_inference_data(
-                    override_filepaths=[cadence_result.npy_path], parallel=False
-                ).astype(np.float32, copy=False)
-
         write_buffer: list[tuple[str, tuple]] = []
         results = pipeline.run_inference(
-            data=cadence_data,
+            data=cadence_data.data,
             npy_path=cadence_result.npy_path,
+            snippet_indices=cadence_data.snippet_indices,
+            n_file_rows=cadence_data.n_file_rows,
             # Stable per-catalog cadence index -> reproducible per-cadence TF stream (#279)
             seed_key=unit.index,
             write_buffer=write_buffer,
             **provenance,
         )
-        # cadence_data is a plain ndarray (no cycles): the del refcount-frees it, and
+        n_rejected = cadence_data.n_rejected
+        # The load result has no cycles: the del releases its reference to the stamps, and
         # run_inference's finally block already ran this cadence's one gc pass (#298 I7)
         del cadence_data
 
@@ -756,6 +768,7 @@ def _infer_cadence(
         confidence_summary = summarize_confidences(
             results["proba_true"], config.inference.classification_threshold
         )
+        confidence_summary["n_load_rejected"] = n_rejected
         db.write_inference_cadence(
             npy_path=cadence_result.npy_path,
             status="inferred",
@@ -791,6 +804,8 @@ def _run_streaming_csv_inference(
     preprocessor: DataPreprocessor,
     strategy: tf.distribute.Strategy,
     gallery_pool: list | None = None,
+    *,
+    permanent_failures: dict[str, str] | None = None,
 ) -> dict:
     """
     Per-cadence streaming inference over the configured CSV catalogs, with stage-aware
@@ -813,13 +828,10 @@ def _run_streaming_csv_inference(
                                  COMPLETION order (#401) — scores are order-free (seeded
                                  on the catalog index), only row/log order varies
 
-    Failure containment mirrors preprocessing's: a cadence whose inference stage fails is
-    logged, recorded as status='failed' in the manifest, and the loop continues; the pass
-    raises at the end so inference_command's retry loop re-attempts — and the manifest skip
-    means only the failed cadences re-run. Raises NonRetryableInferenceError when the
-    catalog yields no work units or no cadence produces a stamp .npy — permanent conditions
-    the retry loop must not retry. On a fully successful pass the visualization suite is
-    rendered (config.inference.inference_viz_enabled; every figure is exception-guarded).
+    Cadence failures are recorded as status='failed' in the manifest. The pass processes
+    the remaining cadences before reporting any failures. A later pass in the same run
+    retries transient failures and skips the entries in permanent_failures. An empty
+    catalog or a catalog yielding no stamp files raises NonRetryableInferenceError.
 
     Returns aggregate {n_cadence_snippets, n_processed, n_candidates, n_cadences,
     n_skipped, n_resumed_refusals}. Resumed inferred cadences contribute their aggregates.
@@ -832,6 +844,8 @@ def _run_streaming_csv_inference(
     if db is None:
         raise ValueError("get_db() returned None")
     tag = config.checkpoint.save_tag
+    if permanent_failures is None:
+        permanent_failures = {}
 
     units = preprocessor.plan_cadences()
     if not units:
@@ -879,6 +893,8 @@ def _run_streaming_csv_inference(
     pending = []
     stale_config = 0
     for unit in units:
+        if unit.npy_path in permanent_failures:
+            continue
         manifest_row = final_rows.get(unit.npy_path)
         if manifest_row is None:
             pending.append(unit)
@@ -980,7 +996,7 @@ def _run_streaming_csv_inference(
     except Exception as e:
         logger.info(f"RAM preflight skipped ({e}); run is unaffected")
 
-    failed_keys: list[tuple] = []
+    transient_failures: dict[str, str] = {}
     if pending:
         # Start the persistent energy-detection pool from the main thread BEFORE any
         # background thread exists (forking after threads spin up risks inheriting
@@ -1028,14 +1044,12 @@ def _run_streaming_csv_inference(
                     # but fatal database failures propagate through the future.
                     future = next(iter(done))
                     unit = in_flight.pop(future)
-                    cadence_result, cadence_data = future.result()
-                    # Drop the future AND the done set immediately: Future._result pins
-                    # the (cadence_result, cadence_data) tuple, so a surviving reference
-                    # would keep a cadence-sized array (~65 GB worst case) resident
-                    # through this iteration's encode and the next blocking wait() —
-                    # exactly what the `del cadence_data` below exists to prevent. (The
-                    # old popleft().result() shape dropped the future as a temporary;
-                    # this is that shape's explicit equivalent.)
+                    cadence_result, cadence_data, permanent_load_error = future.result()
+                    # Drop the future and done set immediately. Future._result holds the
+                    # cadence array (~65 GB worst case), so keeping a reference would pin
+                    # it through encoding and the next blocking wait(), even after
+                    # `del cadence_data` below. The old popleft().result() call released
+                    # its temporary future immediately.
                     del future, done
                     n_consumed += 1
 
@@ -1051,13 +1065,20 @@ def _run_streaming_csv_inference(
                         logger.info(f"Cadence {unit.group.key}: no stamps produced; skipping")
                         continue
 
-                    # Inference-stage failure containment: log, record in the manifest,
-                    # move on — one bad cadence must not abort the catalog. The pass
-                    # raises after the loop so the retry loop re-attempts failed cadences.
+                    # Record failed cadences and continue with the rest of the catalog.
                     try:
+                        if permanent_load_error is not None:
+                            raise permanent_load_error
+                        if cadence_data is None:
+                            # Retry a failed prefetch load on the inference thread.
+                            with stage_timer(
+                                f"inference.infer_cadence_{unit.index:03d}.load_lognorm"
+                            ):
+                                cadence_data = preprocessor.load_inference_data(
+                                    cadence_result.npy_path, parallel=False
+                                )
                         results = _infer_cadence(
                             pipeline,
-                            preprocessor,
                             unit,
                             cadence_result,
                             current_fingerprint,
@@ -1072,22 +1093,35 @@ def _run_streaming_csv_inference(
                     except DatabaseWriteError:
                         raise
                     except Exception as e:
-                        logger.error(
-                            f"Cadence {cadence_result.key}: inference stage failed ({e}); "
-                            f"continuing with remaining cadences"
-                        )
-                        failed_keys.append(cadence_result.key)
+                        reason = _inference_failure_reason(e)
+                        failure_details: dict[str, str | int] = {"failure_reason": reason}
+                        if cadence_data is not None and cadence_data.n_rejected:
+                            failure_details["n_load_rejected"] = cadence_data.n_rejected
+                        del cadence_data
                         db.write_inference_cadence(
                             npy_path=cadence_result.npy_path,
                             status="failed",
                             tag=tag,
                             csv_path=unit.group.csv_path,
                             cadence_key=cadence_result.key,
-                            # Despite the historical field name, CadenceResult.n_hits is
-                            # the .npy's stamp-row count — the same quantity as the
-                            # 'preprocessed'/'inferred' rows' n_stamps, so the manifest
-                            # stays consistent across all three statuses.
+                            # Despite its name, n_hits is the original stamp file's row
+                            # count, the same count on the preprocessed manifest row.
                             n_stamps=cadence_result.n_hits,
+                            confidence_summary=failure_details,
+                        )
+                        failures = (
+                            permanent_failures
+                            if isinstance(
+                                e, (PermanentCadenceInferenceError, InvalidInferenceDataError)
+                            )
+                            else transient_failures
+                        )
+                        failures[cadence_result.npy_path] = (
+                            f"cadence {cadence_result.key}: {reason}"
+                        )
+                        logger.error(
+                            f"Cadence {cadence_result.key}: inference stage failed ({reason}); "
+                            f"continuing with remaining cadences"
                         )
                         continue
 
@@ -1135,14 +1169,10 @@ def _run_streaming_csv_inference(
             tf.keras.backend.clear_session()
             logger.info("Cleared TensorFlow session state")
 
-        if failed_keys:
-            # Whole-pass retry over the remaining failed set: cadences that completed are
-            # skipped via their 'inferred' manifest rows on the next attempt
-            raise RuntimeError(
-                f"Inference stage failed for {len(failed_keys)} cadence(s): {failed_keys}"
-            )
+        if transient_failures:
+            raise InferencePassError(permanent_failures, transient_failures, totals=totals)
 
-        # Reference cloud (#282): MC-score the seeded reject reservoir once per successful
+        # Reference cloud (#282): MC-score the seeded reject reservoir after the last
         # pass. On a resumed run only the final attempt's cadences feed the reservoir
         # (manifest-skipped cadences never re-offer their rejects) — the npz records the
         # subsample size and rejects seen for provenance. Best-effort: the cloud degrades
@@ -1157,6 +1187,8 @@ def _run_streaming_csv_inference(
             )
 
     if totals["n_cadences"] == 0:
+        if permanent_failures:
+            raise InferencePassError(permanent_failures, transient_failures, totals=totals)
         # Preserve the historical contract: preprocessing producing no stamp .npy at all is
         # an error (bad paths/catalog), not a legitimate empty result
         raise NonRetryableInferenceError("No cadence results produced by preprocessing")
@@ -1166,21 +1198,44 @@ def _run_streaming_csv_inference(
         with stage_timer("inference.viz"):
             render_inference_visualizations(collector, preprocessor, totals)
 
+    if permanent_failures:
+        raise InferencePassError(permanent_failures, transient_failures, totals=totals)
     return totals
 
 
-def _run_legacy_test_files_inference(
-    preprocessor: DataPreprocessor, strategy: tf.distribute.Strategy
-) -> dict:
-    """Legacy --test-files path: load + infer in one shot. The load repeats on retry (the
-    old cross-attempt cadence_data cache is gone — the manifest made it obsolete on the
-    streaming path, and holding a catalog-sized array across attempts was its only
-    remaining use).
+def _warn_on_stale_test_file_sidecar(filepath: str, n_file_rows: int) -> None:
+    """Warn about stale legacy metadata because scoring uses only the stamp pixels.
 
-    Before the fresh positives land, any inference_results rows a dead attempt wrote for
-    this npy_path are retired — the legacy counterpart of _infer_cadence's
-    supersede-on-retry step 1; without it a failure after partial writes plus a retry
-    would leave duplicate live candidate rows for the same npy_path.
+    Streaming inference stores the sidecar frequencies with the results, so a mismatch
+    there permanently fails the cadence.
+    """
+    metadata_path = DataPreprocessor.cadence_metadata_path(filepath)
+    try:
+        with open(metadata_path) as f:
+            metadata = json.load(f)
+    except FileNotFoundError:
+        return
+    except (OSError, json.JSONDecodeError) as e:
+        logger.warning(f"Could not read test file metadata at {metadata_path} ({e})")
+        return
+    frequencies = metadata.get("stamp_frequencies_mhz") if isinstance(metadata, dict) else None
+    if isinstance(frequencies, list):
+        try:
+            validate_stamp_frequency_count(frequencies, n_file_rows, filepath)
+        except PermanentCadenceInferenceError as e:
+            logger.warning(f"Ignoring legacy test file sidecar {metadata_path}: {e}")
+
+
+def _run_legacy_test_files_inference(
+    preprocessor: DataPreprocessor,
+    strategy: tf.distribute.Strategy,
+    *,
+    permanent_failures: dict[str, str] | None = None,
+) -> dict:
+    """Score usable --test-files inputs with a shared pipeline and reference reservoir.
+
+    Retire stale results before scoring each file and check a strict flush before
+    reporting the pass outcome. Streaming inference commits both tables together instead.
     """
     config = get_config()
     if config is None:
@@ -1188,24 +1243,97 @@ def _run_legacy_test_files_inference(
     db = get_db()
     if db is None:
         raise ValueError("get_db() returned None")
-    npy_path = config.data.test_files[0]  # TODO: handle multiple test_files properly
+    totals = {"n_cadence_snippets": 0, "n_processed": 0, "n_candidates": 0}
+    if permanent_failures is None:
+        permanent_failures = {}
+    transient_failures: dict[str, str] = {}
+    scored_paths: list[str] = []
+    test_files = config.data.test_files
+    pipeline = None
+    try:
+        for file_index, npy_path in enumerate(test_files):
+            if npy_path in permanent_failures:
+                continue
+            filepath = config.get_test_file_path(npy_path)
+            stage = f"inference.infer_file_{file_index:03d}"
+            cadence_data = None
+            try:
+                with stage_timer(f"{stage}.load_lognorm"):
+                    cadence_data = preprocessor.load_inference_data(filepath)
+                    _check_all_rows_rejected(cadence_data)
+                    _warn_on_stale_test_file_sidecar(filepath, cadence_data.n_file_rows)
+            except DatabaseWriteError:
+                raise
+            except (PermanentCadenceInferenceError, InvalidInferenceDataError) as e:
+                reason = _inference_failure_reason(e)
+                permanent_failures[npy_path] = reason
+                logger.error(f"Test file {filepath}: permanent load failure ({reason})")
+                cadence_data = None
+                continue
+            except Exception as e:
+                reason = _inference_failure_reason(e)
+                transient_failures[npy_path] = reason
+                logger.error(f"Test file {filepath}: transient load failure ({reason})")
+                cadence_data = None
+                continue
 
-    with stage_timer("inference.load_lognorm"):
-        cadence_data = preprocessor.load_inference_data().astype(np.float32)
+            if pipeline is None:
+                pipeline = InferencePipeline(strategy=strategy)
+            # NOTE: The raw --test-files entry is the legacy result and supersede key.
+            if not db.mark_superseded(
+                "inference_results", config.checkpoint.save_tag, npy_path=npy_path
+            ):
+                db.raise_if_failed()
+                raise RuntimeError(f"Could not supersede stale inference results for {npy_path}")
+            try:
+                with stage_timer(stage):
+                    results = pipeline.run_inference(
+                        data=cadence_data.data,
+                        npy_path=npy_path,
+                        snippet_indices=cadence_data.snippet_indices,
+                        n_file_rows=cadence_data.n_file_rows,
+                        seed_key=file_index if len(test_files) > 1 else None,
+                    )
+            except DatabaseWriteError:
+                raise
+            except PermanentCadenceInferenceError as e:
+                reason = _inference_failure_reason(e)
+                permanent_failures[npy_path] = reason
+                logger.error(f"Test file {filepath}: permanent scoring failure ({reason})")
+                continue
+            except Exception as e:
+                reason = _inference_failure_reason(e)
+                transient_failures[npy_path] = reason
+                logger.error(f"Test file {filepath}: transient scoring failure ({reason})")
+                continue
+            finally:
+                cadence_data = None
+            scored_paths.append(npy_path)
+            for key in totals:
+                totals[key] += results[key]
+            del results
 
-    if not db.mark_superseded("inference_results", config.checkpoint.save_tag, npy_path=npy_path):
-        db.raise_if_failed()
-        raise RuntimeError(f"Could not supersede stale inference results for {npy_path}")
-    results = run_inference_pipeline(
-        cadence_data=cadence_data,
-        npy_path=npy_path,
-        strategy=strategy,
-    )
-    del cadence_data
-    if not db.flush(strict=True):
-        db.raise_if_failed()
-        raise RuntimeError(f"Database flush failed for inference results from {npy_path}")
-    return results
+        if scored_paths and not db.flush(strict=True):
+            db.raise_if_failed()
+            raise RuntimeError(
+                f"Database flush failed for inference results from {', '.join(scored_paths)}"
+            )
+        if transient_failures:
+            raise InferencePassError(permanent_failures, transient_failures, totals=totals)
+        if pipeline is None and not permanent_failures:
+            raise NonRetryableInferenceError("No test files contained scorable stamps")
+        if pipeline is not None and totals["n_processed"]:
+            try:
+                pipeline.finalize_reference_cloud()
+            except Exception as e:
+                logger.error(f"Reference-cloud finalization failed ({e}); continuing")
+        if permanent_failures:
+            raise InferencePassError(permanent_failures, transient_failures, totals=totals)
+    finally:
+        if pipeline is not None:
+            tf.keras.backend.clear_session()
+            logger.info("Cleared TensorFlow session state")
+    return totals
 
 
 def _log_report_exclusion_summary(config) -> None:
@@ -1290,11 +1418,15 @@ def inference_command():
     max_retries = config.inference.max_retries
     retry_delay = config.inference.retry_delay
     results = None
+    final_error = None
     # Run-scoped stamp-gallery pixel pool: persists across the retry attempts below so a
     # cadence pruned in an earlier attempt still renders in the final attempt's gallery
     # (#305). Bounded to top-K pixels (~2.4 MB); the preprocessor likewise persists, so its
     # freshly-extracted set survives too.
     gallery_pool: list = []
+    # Track permanent input failures for this invocation, so a fresh run can retry
+    # a file that the operator has repaired on disk.
+    permanent_failures: dict[str, str] = {}
 
     for attempt in range(max_retries):
         try:
@@ -1305,7 +1437,9 @@ def inference_command():
                 # write, with models loaded once and inference.prefetch_depth cadences in
                 # flight (see _run_streaming_csv_inference). Memory stays independent of
                 # catalog size.
-                results = _run_streaming_csv_inference(preprocessor, strategy, gallery_pool)
+                results = _run_streaming_csv_inference(
+                    preprocessor, strategy, gallery_pool, permanent_failures=permanent_failures
+                )
             else:
                 if not config.data.test_files:
                     logger.error(
@@ -1313,9 +1447,10 @@ def inference_command():
                         "nothing to load for inference"
                     )
                     sys.exit(1)
-                # Legacy --test-files path: load + infer in one shot, with stale rows from
-                # a dead attempt superseded first (see _run_legacy_test_files_inference)
-                results = _run_legacy_test_files_inference(preprocessor, strategy)
+                # Legacy --test-files path: load and infer each file, superseding stale rows.
+                results = _run_legacy_test_files_inference(
+                    preprocessor, strategy, permanent_failures=permanent_failures
+                )
             break  # success
 
         except KeyboardInterrupt:
@@ -1324,20 +1459,32 @@ def inference_command():
             raise
 
         except (NonRetryableInferenceError, DatabaseWriteError) as e:
-            # Permanent failure (empty/invalid catalog): retrying can't fix it, so fail
-            # fast instead of burning the remaining attempts
+            # No work remains, or a database failure makes further attempts unsafe.
             logger.error(f"Inference failed permanently: {e}")
             sys.exit(1)
 
+        except PermanentCadenceInferenceError as e:
+            final_error = _inference_failure_reason(e)
+            break
+
         except Exception as e:
+            if permanent_failures and not isinstance(e, InferencePassError):
+                e = InferencePassError(
+                    permanent_failures, {"Inference pass": _inference_failure_reason(e)}
+                )
+            results = e.totals if isinstance(e, InferencePassError) else None
+            if isinstance(e, InferencePassError) and not e.has_transient_failures:
+                final_error = str(e)
+                break
             logger.error(f"Inference attempt {attempt + 1} failed with error: {e}")
-            if attempt < max_retries - 1:
-                logger.info(f"Retrying in {retry_delay} seconds...")
-                gc.collect()
-                time.sleep(retry_delay)
-            else:
-                logger.error(f"Exceeded max retries ({max_retries}). Final error: {e}")
-                sys.exit(1)
+            if attempt == max_retries - 1:
+                final_error = f"Exceeded max retries ({max_retries}). Final error: {e}"
+                break
+            logger.info(f"Retrying in {retry_delay} seconds...")
+            gc.collect()
+            time.sleep(retry_delay)
+    else:
+        final_error = "No inference attempts were configured"
 
     # NOTE: come back to this later (should we create dedicated (tagged) directories inside output_path to store inference results (plots, configs, etc.)? note, data still written to db regardless)
     # Save inference configuration
@@ -1352,22 +1499,31 @@ def inference_command():
     logger.info(f"Inference configuration saved to {config_path}")
 
     logger.info("=" * 60)
-    logger.info("Inference completed successfully!")
+    if final_error is None:
+        logger.info("Inference completed successfully!")
+    else:
+        logger.info("Inference completed with failures.")
     logger.info("Summary:")
-    if "n_cadences" in results:
-        logger.info(f"  Total cadences: {results['n_cadences']}")
-    if results.get("n_skipped"):
-        logger.info(f"    Resumed from a previous attempt (skipped): {results['n_skipped']}")
-    if results.get("n_resumed_refusals"):
-        logger.info(f"  Resumed preprocessing refusals: {results['n_resumed_refusals']}")
-    logger.info(f"  Total cadence snippets: {results['n_cadence_snippets']}")
-    logger.info(f"    Processed: {results['n_processed']}")
-    logger.info(f"    Candidates found: {results['n_candidates']}")
+    if results is None:
+        logger.info("  Scoring totals unavailable")
+    else:
+        if "n_cadences" in results:
+            logger.info(f"  Total cadences: {results['n_cadences']}")
+        if results.get("n_skipped"):
+            logger.info(f"    Resumed from a previous attempt (skipped): {results['n_skipped']}")
+        if results.get("n_resumed_refusals"):
+            logger.info(f"  Resumed preprocessing refusals: {results['n_resumed_refusals']}")
+        logger.info(f"  Total cadence snippets: {results['n_cadence_snippets']}")
+        logger.info(f"    Processed: {results['n_processed']}")
+        logger.info(f"    Candidates found: {results['n_candidates']}")
     _log_report_exclusion_summary(config)
     logger.info("=" * 60)
 
     _post_benchmark_report(config.checkpoint.save_tag)
     _post_perband_report(config.checkpoint.save_tag)
+    if final_error is not None:
+        logger.error(f"{final_error}")
+        sys.exit(1)
 
 
 def main():

@@ -1264,6 +1264,24 @@ def group_observations_from_csv(
     return valid, flagged
 
 
+class NoInferenceDataError(ValueError):
+    """The requested stamp file could not be loaded. The caller may retry."""
+
+
+class InvalidInferenceDataError(NoInferenceDataError):
+    """The requested stamp file has invalid geometry or no rows to score."""
+
+
+@dataclass
+class LoadedInferenceData:
+    """Normalized snippets and their zero-based row indices in one stamp file."""
+
+    data: np.ndarray
+    snippet_indices: np.ndarray
+    n_file_rows: int
+    n_rejected: int
+
+
 class DataPreprocessor:
     """Data preprocessor"""
 
@@ -1506,24 +1524,18 @@ class DataPreprocessor:
 
     # NOTE: shared resources currently created & destroyed within function itself. think about abstractions once preprocessing.py is complete
     # NOTE: calculate intensity statistics to overlay with training distributions (C' vs C)?
-    def load_inference_data(
-        self, override_filepaths: list[str] | None = None, parallel: bool = True
-    ) -> np.ndarray:
+    def load_inference_data(self, filepath: str, parallel: bool = True) -> LoadedInferenceData:
         """
-        Load and preprocess inference data into an array of shape
-        (n, 6, 16, width_bin_downsampled). Uses a multiprocessing pool over shared memory to
-        process cadences in parallel.
+        Load one stamp file into an array of shape (n, 6, 16, width_bin_downsampled).
+        Each kept row carries its original index before subsetting or validity filtering.
+        The row count covers the full file, and the rejection count covers only rows tested
+        by the validity filter.
 
         Each file's stored width decides its path: files already at the downsampled width
         (written by _extract_stamps_worker with store_downsampled_stamps enabled) only need
         per-cadence log-normalization, which runs vectorized in the pool workers; legacy
         full-width files (width_bin, e.g. stamps preprocessed before downsample-at-extraction
         landed) keep the historical downsample-then-log-norm behavior.
-
-        override_filepaths, when given, supplies absolute paths to iterate directly instead of
-        resolving config.data.test_files via get_test_file_path — used by the inference command
-        to chain per-cadence .npy outputs from preprocessing into inference without
-        monkey-patching paths.
 
         parallel=False routes every chunk through the sequential in-process branch (no chunk
         pool, no shared memory) regardless of manager.n_processes. The streaming per-cadence
@@ -1536,7 +1548,7 @@ class DataPreprocessor:
         path is pure, and the legacy downsample path passes rows to _downsample_cadence
         directly (never via _GLOBAL_CHUNK_DATA, which stays a pool-worker-only mechanism).
         """
-        logger.info(f"Loading backgrounds from {self.config.data_path} for inference")
+        logger.info(f"Loading inference stamps from {filepath}")
 
         downsample_factor = self.config.data.downsample_factor
         width_bin = self.config.data.width_bin
@@ -1555,215 +1567,183 @@ class DataPreprocessor:
         # end (#298 I5) — replaces the per-cadence list whose final np.array() restack
         # re-copied every row through a Python loop.
         all_blocks: list[np.ndarray] = []
+        index_blocks: list[np.ndarray] = []
 
-        if override_filepaths is not None:
-            # Iterate absolute paths directly (e.g. per-cadence .npy outputs from find_hits)
-            file_iter = [(os.path.basename(p), p) for p in override_filepaths]
+        filename = os.path.basename(filepath)
+        if not os.path.exists(filepath):
+            raise NoInferenceDataError(f"Stamp file {filepath}: file not found")
+
+        logger.info(f"Processing {filename}...")
+
+        try:
+            # Use read-only memory mapping to avoid loading full file into memory
+            # That is, insted of loading the whole file from disk to memory synchronously
+            # The OS' virtual memory manager establishes a virtual address space pointer
+            # from the file's location on disk to the virtual memory of the Python process
+            # This allows us to lazy load the data on-demand page-by-page using page fault
+            # Benefits of this approach include: reduced startup latency,
+            # efficient memory usage (since the memory allocated for the mapped array does not
+            # count towards the Python process' heap memory usage, allowing us to raise the
+            # ceiling up to our OS' virtual memory limits, which is typically constrained by
+            # free disk space and our system's address space, rather than physical RAM),
+            # and optimized access patterns (spatial locality since data is loaded in pages,
+            # and shared memory for multiprocess/multithreaded programs)
+            raw_data = np.load(filepath, mmap_mode="r")
+
+        except Exception as e:
+            raise NoInferenceDataError(f"Could not load stamp file {filepath}: {e}") from e
+
+        if raw_data.ndim != 4:
+            raise InvalidInferenceDataError(
+                f"Stamp file {filepath} has ndim {raw_data.ndim} (shape {raw_data.shape}), "
+                "expected 4 (n, 6, time_bins, width)"
+            )
+
+        # Apply subset parameters while retaining original file offsets.
+        file_rows = raw_data.shape[0]
+        start, end = self.config.get_file_subset(filename)
+        row_offset = slice(start, end).indices(file_rows)[0]
+        if start is not None or end is not None:
+            raw_data = raw_data[start:end]
+
+        logger.info(f"  Raw data shape: {raw_data.shape}")
+
+        # Everything downstream casts to float32; a non-float input (e.g. integer power
+        # counts) was previously coerced silently. Surface the coercion loudly — the values
+        # are unchanged, but the dtype change is worth naming so a mis-typed catalog is
+        # visible rather than hidden.
+        if not np.issubdtype(raw_data.dtype, np.floating):
+            logger.warning(
+                f"  {filename} has non-float dtype {raw_data.dtype}; coercing to float32"
+            )
+
+        # Branch on the stored width: already-downsampled stamps (written by
+        # _extract_stamps_worker) only need log-norm; legacy full-width files keep the
+        # historical downsample-then-log-norm path.
+        stored_width = raw_data.shape[-1]
+        if stored_width == final_width:
+            already_downsampled = True
+            logger.info(f"  {filename} stored at final width {final_width}: log-norm only")
+        elif stored_width == width_bin:
+            already_downsampled = False
+            logger.info(f"  {filename} stored at full width {width_bin}: downsample + log-norm")
         else:
-            file_iter = [
-                (filename, self.config.get_test_file_path(filename))
-                for filename in self.config.data.test_files
-            ]
+            raise InvalidInferenceDataError(
+                f"Stamp file {filepath} has unsupported stored width {stored_width}; "
+                f"expected full width {width_bin} or downsampled width {final_width}"
+            )
 
-        for filename, filepath in file_iter:
-            if not os.path.exists(filepath):
-                logger.warning(f"File not found: {filepath}")
-                continue
+        # Divide background into equal chunks, then cutoff if exceeds max_chunks
+        n_cadences_total = raw_data.shape[0]
+        n_rejected = 0
+        rejected_examples: list[int] = []
+        # One chunk per already-downsampled file on the sequential path (#301): the
+        # chunking bounds the SHM block on the pooled path and RAM on legacy
+        # full-width loads, but here it only split one cadence's stamps into blocks
+        # that then paid a full-array np.concatenate re-copy at the end — peak
+        # transient is ~2x the array either way.
+        effective_chunk_size = chunk_size
+        if already_downsampled and not parallel:
+            effective_chunk_size = max(chunk_size, n_cadences_total)
+        n_chunks = (n_cadences_total + effective_chunk_size - 1) // effective_chunk_size
 
-            logger.info(f"Processing {filename}...")
+        for chunk_idx in range(n_chunks):
+            logger.info(f"Processing {filename}: chunk {chunk_idx + 1}/{n_chunks}")
 
-            try:
-                # Use read-only memory mapping to avoid loading full file into memory
-                # That is, insted of loading the whole file from disk to memory synchronously
-                # The OS' virtual memory manager establishes a virtual address space pointer
-                # from the file's location on disk to the virtual memory of the Python process
-                # This allows us to lazy load the data on-demand page-by-page using page fault
-                # Benefits of this approach include: reduced startup latency,
-                # efficient memory usage (since the memory allocated for the mapped array does not
-                # count towards the Python process' heap memory usage, allowing us to raise the
-                # ceiling up to our OS' virtual memory limits, which is typically constrained by
-                # free disk space and our system's address space, rather than physical RAM),
-                # and optimized access patterns (spatial locality since data is loaded in pages,
-                # and shared memory for multiprocess/multithreaded programs)
-                raw_data = np.load(filepath, mmap_mode="r")
+            chunk_start = chunk_idx * effective_chunk_size
+            chunk_end = min((chunk_idx + 1) * effective_chunk_size, n_cadences_total)
 
-            except Exception as e:
-                logger.error(f"Error loading {filename}: {e}")
-                continue
+            # Load chunk into memory
+            chunk_data = np.array(raw_data[chunk_start:chunk_end])
 
-            # Apply subset parameters if specified in config
-            start, end = self.config.get_file_subset(filename)
-            if start is not None or end is not None:
-                raw_data = raw_data[start:end]
-
-            logger.info(f"  Raw data shape: {raw_data.shape}")
-
-            # A cadence plate must be 4-D (n, 6, time_bins, width); only the trailing width was
-            # validated historically, so a wrong-rank array would flow into the pool workers and
-            # either fail cryptically or silently mis-index the 6 observations. Skip-and-warn,
-            # matching the unsupported-width skip below, so one malformed file can't sink the run.
-            if raw_data.ndim != 4:
-                logger.error(
-                    f"  {filename} has ndim {raw_data.ndim} (shape {raw_data.shape}), "
-                    f"expected 4 (n, 6, time_bins, width); skipping file"
-                )
-                del raw_data
-                continue
-
-            # Everything downstream casts to float32; a non-float input (e.g. integer power
-            # counts) was previously coerced silently. Surface the coercion loudly — the values
-            # are unchanged, but the dtype change is worth naming so a mis-typed catalog is
-            # visible rather than hidden.
-            if not np.issubdtype(raw_data.dtype, np.floating):
-                logger.warning(
-                    f"  {filename} has non-float dtype {raw_data.dtype}; coercing to float32"
-                )
-
-            # Branch on the stored width: already-downsampled stamps (written by
-            # _extract_stamps_worker) only need log-norm; legacy full-width files keep the
-            # historical downsample-then-log-norm path.
-            stored_width = raw_data.shape[-1]
-            if stored_width == final_width:
-                already_downsampled = True
-                logger.info(f"  {filename} stored at final width {final_width}: log-norm only")
-            elif stored_width == width_bin:
-                already_downsampled = False
-                logger.info(f"  {filename} stored at full width {width_bin}: downsample + log-norm")
+            # NOTE: is this access pattern the most efficient (least pickling)? see _downsample_worker()'s docstring on pulling the cadence from the shared-memory global to avoid per-cadence pickling
+            # NOTE: currently, loading the backgrounds takes WAY more time than processing the backgrounds
+            # Prepare arguments (just indices, not data - data is in global state).
+            # Downsampled files fold log-norm into the workers (resolving the old
+            # "downsample & log-norm simultaneously" TODO); legacy files downsample in
+            # the workers and log-norm in-process below, exactly as before.
+            n_cadences = chunk_data.shape[0]
+            if already_downsampled:
+                worker_fn = _lognorm_worker
+                args_list = [(i, normalization) for i in range(n_cadences)]
             else:
-                logger.error(
-                    f"  {filename} width {stored_width} matches neither width_bin "
-                    f"({width_bin}) nor width_bin // downsample_factor ({final_width}); "
-                    f"skipping file"
+                worker_fn = _downsample_worker
+                args_list = [(i, downsample_factor, final_width) for i in range(n_cadences)]
+
+            # NOTE: do we need to create & destroy the pool every chunk? or just the shared memory & pass new references in? is there a differenc?
+            if parallel and n_processes > 1:
+                # Create shared memory block for chunk data
+                chunk_shm = self.manager.create_shared_memory(
+                    size=chunk_data.nbytes,
+                    name=f"DataPreproc_{filename}_chunk_{chunk_idx}",  # NOTE: come back to this later
                 )
-                del raw_data
-                continue
 
-            # Divide background into equal chunks, then cutoff if exceeds max_chunks
-            n_cadences_total = raw_data.shape[0]
-            # One chunk per already-downsampled file on the sequential path (#301): the
-            # chunking bounds the SHM block on the pooled path and RAM on legacy
-            # full-width loads, but here it only split one cadence's stamps into blocks
-            # that then paid a full-array np.concatenate re-copy at the end — peak
-            # transient is ~2x the array either way.
-            effective_chunk_size = chunk_size
-            if already_downsampled and not parallel:
-                effective_chunk_size = max(chunk_size, n_cadences_total)
-            n_chunks = (n_cadences_total + effective_chunk_size - 1) // effective_chunk_size
+                # Copy chunk data into shared memory
+                shared_chunk = np.ndarray(
+                    chunk_data.shape,
+                    dtype=chunk_data.dtype,
+                    buffer=chunk_shm.buf,  # NOTE: what is self.shm.buf?
+                )
+                shared_chunk[:] = chunk_data[:]
 
-            for chunk_idx in range(n_chunks):
-                logger.info(f"Processing {filename}: chunk {chunk_idx + 1}/{n_chunks}")
+                # Create pool using shared memory reference
+                chunk_pool = self.manager.create_pool(
+                    n_processes=n_processes,
+                    name=f"DataPreproc_{filename}_chunk_{chunk_idx}",  # NOTE: come back to this later
+                    initializer=_init_worker,
+                    initargs=(chunk_shm.name, chunk_data.shape, chunk_data.dtype),
+                )
 
-                chunk_start = chunk_idx * effective_chunk_size
-                chunk_end = min((chunk_idx + 1) * effective_chunk_size, n_cadences_total)
+                # Calculate optimal chunksize for load balancing
+                try:
+                    n_workers = chunk_pool._processes
+                except AttributeError:
+                    n_workers = n_processes
+                # NOTE: should we use separate chunks_per_worker? how to benchmark?
+                chunksize = max(1, n_cadences // (n_workers * chunks_per_worker))
+                # TEST: does return order matter?
+                results = chunk_pool.map(worker_fn, args_list, chunksize=chunksize)
 
-                # Load chunk into memory
-                chunk_data = np.array(raw_data[chunk_start:chunk_end])
+            elif already_downsampled:
+                # Sequential + already-downsampled — the streaming per-cadence path:
+                # vectorized log-norm over the whole chunk (#298 I5), bit-identical per
+                # element to mapping _lognorm_worker (see _log_norm_chunk_vectorized),
+                # without the per-stamp Python loop and without staging the chunk in
+                # the module global at all.
+                logger.info(
+                    f"DataPreprocessor running vectorized sequential log-norm "
+                    f"(parallel={parallel}, n_processes={n_processes})"
+                )
 
-                # NOTE: is this access pattern the most efficient (least pickling)? see _downsample_worker()'s docstring on pulling the cadence from the shared-memory global to avoid per-cadence pickling
-                # NOTE: currently, loading the backgrounds takes WAY more time than processing the backgrounds
-                # Prepare arguments (just indices, not data - data is in global state).
-                # Downsampled files fold log-norm into the workers (resolving the old
-                # "downsample & log-norm simultaneously" TODO); legacy files downsample in
-                # the workers and log-norm in-process below, exactly as before.
-                n_cadences = chunk_data.shape[0]
-                if already_downsampled:
-                    worker_fn = _lognorm_worker
-                    args_list = [(i, normalization) for i in range(n_cadences)]
-                else:
-                    worker_fn = _downsample_worker
-                    args_list = [(i, downsample_factor, final_width) for i in range(n_cadences)]
+                chunk_shm = None
+                chunk_pool = None
+                shared_chunk = None
+                results = None
+                normalized, valid_mask = _log_norm_chunk_vectorized(chunk_data, normalization)
 
-                # NOTE: do we need to create & destroy the pool every chunk? or just the shared memory & pass new references in? is there a differenc?
-                if parallel and n_processes > 1:
-                    # Create shared memory block for chunk data
-                    chunk_shm = self.manager.create_shared_memory(
-                        size=chunk_data.nbytes,
-                        name=f"DataPreproc_{filename}_chunk_{chunk_idx}",  # NOTE: come back to this later
-                    )
+            else:
+                # Sequential processing (legacy full-width files). Rows are passed to
+                # the downsample core DIRECTLY — never via _GLOBAL_CHUNK_DATA: this
+                # branch runs on the caller's thread, and the streaming loop calls
+                # load_inference_data(parallel=False) from prefetch_depth concurrent
+                # threads, where a module-global staging slot would race (#298 review
+                # note). The global stays a pool-worker-only mechanism.
+                logger.info(
+                    f"DataPreprocessor running in sequential mode "
+                    f"(parallel={parallel}, n_processes={n_processes})"
+                )
 
-                    # Copy chunk data into shared memory
-                    shared_chunk = np.ndarray(
-                        chunk_data.shape,
-                        dtype=chunk_data.dtype,
-                        buffer=chunk_shm.buf,  # NOTE: what is self.shm.buf?
-                    )
-                    shared_chunk[:] = chunk_data[:]
+                chunk_shm = None
+                chunk_pool = None
+                shared_chunk = None
 
-                    # Create pool using shared memory reference
-                    chunk_pool = self.manager.create_pool(
-                        n_processes=n_processes,
-                        name=f"DataPreproc_{filename}_chunk_{chunk_idx}",  # NOTE: come back to this later
-                        initializer=_init_worker,
-                        initargs=(chunk_shm.name, chunk_data.shape, chunk_data.dtype),
-                    )
+                results = [
+                    _downsample_cadence(chunk_data[i], downsample_factor, final_width)
+                    for i, _, _ in args_list
+                ]
 
-                    # Calculate optimal chunksize for load balancing
-                    try:
-                        n_workers = chunk_pool._processes
-                    except AttributeError:
-                        n_workers = n_processes
-                    # NOTE: should we use separate chunks_per_worker? how to benchmark?
-                    chunksize = max(1, n_cadences // (n_workers * chunks_per_worker))
-                    # TEST: does return order matter?
-                    results = chunk_pool.map(worker_fn, args_list, chunksize=chunksize)
-
-                elif already_downsampled:
-                    # Sequential + already-downsampled — the streaming per-cadence path:
-                    # vectorized log-norm over the whole chunk (#298 I5), bit-identical per
-                    # element to mapping _lognorm_worker (see _log_norm_chunk_vectorized),
-                    # without the per-stamp Python loop and without staging the chunk in
-                    # the module global at all.
-                    logger.info(
-                        f"DataPreprocessor running vectorized sequential log-norm "
-                        f"(parallel={parallel}, n_processes={n_processes})"
-                    )
-
-                    chunk_shm = None
-                    chunk_pool = None
-                    shared_chunk = None
-                    results = []
-
-                    normalized, valid_mask = _log_norm_chunk_vectorized(chunk_data, normalization)
-                    n_rejected = int((~valid_mask).sum())
-                    if n_rejected:
-                        # The validity filter is now the ONLY guard between a bad row and
-                        # the encoder (#400 review note) — make the sensitivity loss
-                        # observable instead of inferable from the funnel figure
-                        logger.warning(
-                            f"Load-time validity filter rejected {n_rejected} of "
-                            f"{len(valid_mask)} snippet row(s) (NaN/Inf, non-positive "
-                            f"max, or negative values)"
-                        )
-                    del valid_mask
-                    if len(normalized):
-                        all_blocks.append(normalized)
-                    del normalized
-
-                else:
-                    # Sequential processing (legacy full-width files). Rows are passed to
-                    # the downsample core DIRECTLY — never via _GLOBAL_CHUNK_DATA: this
-                    # branch runs on the caller's thread, and the streaming loop calls
-                    # load_inference_data(parallel=False) from prefetch_depth concurrent
-                    # threads, where a module-global staging slot would race (#298 review
-                    # note). The global stays a pool-worker-only mechanism.
-                    logger.info(
-                        f"DataPreprocessor running in sequential mode "
-                        f"(parallel={parallel}, n_processes={n_processes})"
-                    )
-
-                    chunk_shm = None
-                    chunk_pool = None
-                    shared_chunk = None
-
-                    results = [
-                        _downsample_cadence(chunk_data[i], downsample_factor, final_width)
-                        for i, _, _ in args_list
-                    ]
-
-                # NOTE: is there a more efficient/elegant way to do this (e.g. with list comprehension/slicing)?
-                # Collect valid results (filter out None from invalid cadences) and stack
-                # them into one float32 block per chunk (the vectorized branch has already
-                # appended its block; its results list is empty)
+            if results is not None:
+                valid_mask = np.array([result is not None for result in results], dtype=bool)
                 chunk_cadences = [
                     result
                     if already_downsampled
@@ -1771,41 +1751,58 @@ class DataPreprocessor:
                     for result in results
                     if result is not None
                 ]
-                n_rejected = len(results) - len(chunk_cadences)
-                if n_rejected:
-                    # Same observability contract as the vectorized branch above (#400
-                    # review note): rejected rows must be counted, not silently dropped
-                    logger.warning(
-                        f"Load-time validity filter rejected {n_rejected} of "
-                        f"{len(results)} snippet row(s) (NaN/Inf, non-positive max, "
-                        f"or negative values)"
-                    )
-                if chunk_cadences:
-                    all_blocks.append(np.array(chunk_cadences, dtype=np.float32))
+                normalized = (
+                    np.array(chunk_cadences, dtype=np.float32)
+                    if chunk_cadences
+                    else np.empty((0, *chunk_data.shape[1:-1], final_width), dtype=np.float32)
+                )
                 del chunk_cadences
 
-                # Clear chunk data & shared resources. No gc.collect() here or below:
-                # everything freed on these paths is refcount-managed (ndarrays, SHM
-                # handles), and each full collection costs ~0.3 s with TF loaded — the
-                # streaming loop calls this once per cadence (#298 I7).
-                del chunk_data, shared_chunk
-                if chunk_shm:
-                    self.manager.close_shared_memory(chunk_shm)
-                    chunk_shm = None
-                if chunk_pool:
-                    self.manager.close_pool(chunk_pool)
-                    chunk_pool = None
-                del chunk_shm, chunk_pool
-                # Release the module-global staging reference (#298 rider): it otherwise
-                # pins the last chunk (~6-10 GB of stamps) in the main process for the
-                # whole encode/RF phase, until the next cadence's load overwrites it
-                _GLOBAL_CHUNK_DATA = None
+            first_row = row_offset + chunk_start
+            kept_rows = np.flatnonzero(valid_mask) + first_row
+            n_rejected += len(valid_mask) - len(kept_rows)
+            if len(kept_rows) < len(valid_mask) and len(rejected_examples) < 10:
+                examples = np.flatnonzero(~valid_mask)[: 10 - len(rejected_examples)]
+                rejected_examples.extend((examples + first_row).tolist())
+            all_blocks.append(normalized)
+            index_blocks.append(kept_rows)
+            del normalized, results
 
-            # Clear raw_data reference
-            del raw_data
+            # Clear chunk data & shared resources. No gc.collect() here or below:
+            # everything freed on these paths is refcount-managed (ndarrays, SHM
+            # handles), and each full collection costs ~0.3 s with TF loaded — the
+            # streaming loop calls this once per cadence (#298 I7).
+            del chunk_data, shared_chunk
+            if chunk_shm:
+                self.manager.close_shared_memory(chunk_shm)
+                chunk_shm = None
+            if chunk_pool:
+                self.manager.close_pool(chunk_pool)
+                chunk_pool = None
+            del chunk_shm, chunk_pool
+            # Release the module-global staging reference (#298 rider): it otherwise
+            # pins the last chunk (~6-10 GB of stamps) in the main process for the
+            # whole encode/RF phase, until the next cadence's load overwrites it
+            _GLOBAL_CHUNK_DATA = None
+
+        if n_rejected:
+            more = " (first 10 shown)" if n_rejected > len(rejected_examples) else ""
+            logger.warning(
+                f"Load-time validity filter rejected {n_rejected} of "
+                f"{n_cadences_total} loaded row(s) in {filepath} "
+                f"(file rows {row_offset}–{row_offset + n_cadences_total - 1}): "
+                f"original rows {rejected_examples}{more} "
+                f"(NaN/Inf, non-positive max, or negative values)"
+            )
+
+        # Clear raw_data reference
+        del raw_data
 
         if not all_blocks:
-            raise ValueError("No data loaded successfully")
+            raise InvalidInferenceDataError(
+                f"Stamp file {filepath} has no rows to score in the selected slice "
+                f"({file_rows} rows in the file)"
+            )
 
         # One contiguous float32 array (every cadence is downsampled + log-normalized by
         # now); the single-block case — the streaming loop's, always — is returned as-is
@@ -1817,28 +1814,18 @@ class DataPreprocessor:
 
         # Normalization spot-check on the first cadence only (#400): the old full-array
         # min/max/mean triple was 3 extra passes over up-to-65 GB arrays at peak allocation
-        # (~15-20% of the streaming load stage), guarding raises that are unreachable by
-        # construction — rows are validity-filtered upstream (_downsample_cadence,
-        # _lognorm_worker, _log_norm_chunk_vectorized reject NaN/Inf, non-positive max,
-        # AND negative values — the negative-value rule closes the one input class whose
-        # log would NaN-poison a normalized row past the old filters) and the
-        # normalization returns values in [0, 1]. This contract
-        # is pinned by tests/unit/test_preprocessing.py (TestLoadInferenceDataPaths). This
-        # row-0 check keeps the guard's raise semantics against a future normalization bug
-        # at microseconds instead of full passes; NaN rides the min reduction (NaN > 1.0
-        # and NaN < 0.0 are both False, so a NaN row reaches that branch).
-        spot = cadence_array[0]
-        spot_min = np.min(spot)
-        spot_max = np.max(spot)
-        if spot_max > 1.0:
-            logger.error(f"Cadence array values too large! Max: {spot_max}")
-            raise ValueError("Preprocessing normalization check failed")
-        elif spot_min < 0.0:
-            logger.error(f"Cadence array values too small! Min: {spot_min}")
-            raise ValueError("Preprocessing normalization check failed")
-        elif np.isnan(spot_min):
-            logger.error("Cadence array contains NaN values!")
-            raise ValueError("Preprocessing normalization check failed")
+        # (~15-20% of the streaming load stage). Validity filtering checks raw input power,
+        # and normalization should land in [0, 1]. A finite input can still overflow when
+        # cast to float32. NaN propagates through the reductions and fails the bounds check.
+        spot = cadence_array[:1]
+        if spot.size:
+            spot_min = np.min(spot)
+            spot_max = np.max(spot)
+            if not (spot_min >= 0.0 and spot_max <= 1.0):
+                raise InvalidInferenceDataError(
+                    f"Stamp file {filepath} failed the normalization check "
+                    f"(min {spot_min}, max {spot_max})"
+                )
 
         logger.info(f"Total cadences loaded: {cadence_array.shape[0]}")
         logger.info(f"Cadence array shape: {cadence_array.shape}")
@@ -1848,7 +1835,10 @@ class DataPreprocessor:
         logger.info(f"Cadence array size: {_format_array_size(cadence_array.nbytes)}")
         logger.info(f"Cadence data ready at {cadence_array.shape[3]} resolution")
 
-        return cadence_array
+        snippet_indices = (
+            index_blocks[0] if len(index_blocks) == 1 else np.concatenate(index_blocks)
+        )
+        return LoadedInferenceData(cadence_array, snippet_indices, file_rows, n_rejected)
 
     def start_energy_detection_pool(self) -> None:
         """

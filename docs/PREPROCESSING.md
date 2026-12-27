@@ -318,10 +318,14 @@ the whole run and shared with injection workers via shared memory.
 the stored width: files already at `width_bin // downsample_factor` (512 — written by
 downsample-at-extraction) need only normalisation, applied per stamp in pool workers
 (`_lognorm_worker`) or to a batch in the sequential loader. Legacy full-width files (4096)
-are downsampled before normalisation. Any other width is an error (skipped with a log). The loaded
-array must survive strict [0, 1] / NaN / Inf checks before inference proceeds (leaner since
-#301: NaN detection rides the min reduction — NaN propagates — with branch outcomes and
-messages unchanged for every input, and the two full-array boolean passes gone).
+are downsampled before normalisation. One call loads one file and raises for an unsupported
+width. The inference drivers record a failed input and decide whether to retry it. The loader
+rejects rows with non-finite or negative power or a non-positive maximum. It warns once
+per call with rejections, giving the total rejected, the loaded row count and file row
+range, and up to the first ten rejected original, zero-based row indices. The normalized
+array carries the original index for each kept row, including when a subset is loaded.
+Inference uses that index for both the stamp and its metadata. The loader spot-checks
+the first kept snippet for values outside [0, 1], NaN, and Inf.
 `parallel=False` forces the sequential in-process branch (no chunk pool / SHM) — the
 streaming per-cadence path uses it so the loader never competes with the persistent
 energy-detection pool for cores. On that branch an already-downsampled file loads as **one

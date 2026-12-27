@@ -14,12 +14,14 @@ import logging
 import math
 import os
 import re
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 from scipy import stats
 from skimage.transform import downscale_local_mean
 
+from aetherscan import preprocessing
 from aetherscan.config import LEGACY_NORMALIZATION, get_config
 from aetherscan.db import get_machine_name
 from aetherscan.display_tag import display_tag
@@ -28,6 +30,8 @@ from aetherscan.pfb import edge_mid_power_ratio, equalize_passband, gen_coarse_c
 from aetherscan.preprocessing import (
     ED_STAT_HIST_EDGES,
     DataPreprocessor,
+    InvalidInferenceDataError,
+    NoInferenceDataError,
     PendingCadence,
     _chunk_cache_kwargs,
     _decimate_for_plot,
@@ -1739,7 +1743,7 @@ class TestLoadInferenceDataPaths:
         path = tmp_path / "downsampled.npy"
         np.save(path, arr)
 
-        loaded = DataPreprocessor().load_inference_data(override_filepaths=[str(path)])
+        loaded = DataPreprocessor().load_inference_data(str(path)).data
 
         assert loaded.shape == (3, 6, 16, final_width)
         for i in range(3):
@@ -1756,7 +1760,7 @@ class TestLoadInferenceDataPaths:
         path = tmp_path / "legacy.npy"
         np.save(path, arr)
 
-        loaded = DataPreprocessor().load_inference_data(override_filepaths=[str(path)])
+        loaded = DataPreprocessor().load_inference_data(str(path)).data
 
         assert loaded.shape == (2, 6, 16, final_width)
         for i in range(2):
@@ -1768,36 +1772,74 @@ class TestLoadInferenceDataPaths:
             )
             np.testing.assert_allclose(loaded[i], log_norm(downsampled), rtol=1e-6)
 
-    def test_unrecognized_width_is_skipped(self, tmp_path, initialized_runtime):
-        self._configure()
-        arr = np.abs(np.random.default_rng(41).normal(1, 0.1, (2, 6, 16, 100))).astype(np.float32)
-        path = tmp_path / "weird.npy"
-        np.save(path, arr)
-
-        with pytest.raises(ValueError, match="No data loaded successfully"):
-            DataPreprocessor().load_inference_data(override_filepaths=[str(path)])
-
-    def test_unrecognized_width_skipped_but_valid_file_still_loads(
-        self, tmp_path, initialized_runtime
+    def test_normalization_spot_check_reports_permanent_failure(
+        self, tmp_path, initialized_runtime, monkeypatch, caplog
     ):
-        # A single .npy at an unsupported stored width is logged and skipped; a valid file in
-        # the same batch must still load, so one malformed file can't sink the whole run.
-        config = self._configure()
-        final_width = config.data.width_bin // config.data.downsample_factor
-        rng = np.random.default_rng(53)
-        bad = rng.chisquare(df=4, size=(2, 6, 16, final_width + 3)).astype(np.float32)
-        good = rng.chisquare(df=4, size=(2, 6, 16, final_width)).astype(np.float32)
-        bad_path = tmp_path / "bad_width.npy"
-        good_path = tmp_path / "good.npy"
-        np.save(bad_path, bad)
-        np.save(good_path, good)
-
-        loaded = DataPreprocessor().load_inference_data(
-            override_filepaths=[str(bad_path), str(good_path)]
+        self._configure()
+        path = tmp_path / "bad_normalization.npy"
+        stamps = np.ones((1, 6, 16, 64), dtype=np.float32)
+        np.save(path, stamps)
+        normalized = np.full_like(stamps, 1.25)
+        normalized[0, 0, 0, 0] = 1.5
+        monkeypatch.setattr(
+            preprocessing,
+            "_log_norm_chunk_vectorized",
+            lambda chunk: (normalized, np.array([True])),
         )
-        assert loaded.shape == (2, 6, 16, final_width)
-        for i in range(2):
-            np.testing.assert_allclose(loaded[i], log_norm(good[i]), rtol=1e-6)
+
+        with pytest.raises(InvalidInferenceDataError) as exc:
+            DataPreprocessor().load_inference_data(str(path), parallel=False)
+
+        assert str(path) in str(exc.value)
+        assert "normalization check" in str(exc.value)
+        assert "min 1.25" in str(exc.value) and "max 1.5" in str(exc.value)
+        assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
+
+    def test_unrecognized_width_is_rejected(self, tmp_path, initialized_runtime, caplog):
+        self._configure()
+        path = tmp_path / "weird.npy"
+        np.save(path, np.ones((2, 6, 16, 100), dtype=np.float32))
+
+        with pytest.raises(InvalidInferenceDataError) as exc:
+            DataPreprocessor().load_inference_data(str(path))
+
+        assert str(path) in str(exc.value)
+        assert "stored width 100" in str(exc.value)
+        assert "512" in str(exc.value) and "64" in str(exc.value)
+        # The cause travels in the exception; the loader must not also log it as a problem.
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+    @pytest.mark.parametrize("cause", ["missing", "unreadable", "empty"])
+    def test_load_failure_names_file_and_cause(
+        self, tmp_path, initialized_runtime, monkeypatch, caplog, cause
+    ):
+        self._configure()
+        path = tmp_path / "stamps.npy"
+        expected = {
+            "missing": "file not found",
+            "unreadable": "simulated read error",
+            "empty": "no rows to score",
+        }
+        if cause == "unreadable":
+            path.touch()
+
+            def fail_load(*args, **kwargs):
+                raise OSError(expected[cause])
+
+            monkeypatch.setattr(np, "load", fail_load)
+        elif cause == "empty":
+            np.save(path, np.ones((0, 6, 16, 64), dtype=np.float32))
+
+        error_type = InvalidInferenceDataError if cause == "empty" else NoInferenceDataError
+        with pytest.raises(error_type) as exc:
+            DataPreprocessor().load_inference_data(str(path))
+
+        assert type(exc.value) is error_type
+        assert str(path) in str(exc.value) and expected[cause] in str(exc.value)
+        if cause == "unreadable":
+            assert str(exc.value.__cause__) == expected[cause]
+        # The cause travels in the exception; the loader must not also log it as a problem.
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
     def test_non_float_dtype_coerced_with_warning(self, tmp_path, initialized_runtime, caplog):
         """A non-float cadence plate still loads (values preserved through log-norm) but the
@@ -1810,7 +1852,7 @@ class TestLoadInferenceDataPaths:
         np.save(path, arr)
 
         with caplog.at_level(logging.WARNING, logger="aetherscan.preprocessing"):
-            loaded = DataPreprocessor().load_inference_data(override_filepaths=[str(path)])
+            loaded = DataPreprocessor().load_inference_data(str(path)).data
 
         assert loaded.shape == (2, 6, 16, final_width)
         for i in range(2):
@@ -1823,25 +1865,20 @@ class TestLoadInferenceDataPaths:
         assert len(coercion_warnings) == 1
         assert "int32" in coercion_warnings[0].getMessage()
 
-    def test_wrong_ndim_is_skipped_but_valid_file_still_loads(self, tmp_path, initialized_runtime):
-        """A cadence plate with the wrong rank is logged and skipped (only the trailing width was
-        validated before); a valid file in the same batch still loads (skip-and-continue)."""
+    def test_wrong_ndim_is_rejected(self, tmp_path, initialized_runtime, caplog):
         config = self._configure()
         final_width = config.data.width_bin // config.data.downsample_factor
-        rng = np.random.default_rng(67)
-        bad = rng.chisquare(df=4, size=(6, 16, final_width)).astype(np.float32)  # 3-D, wrong rank
-        good = rng.chisquare(df=4, size=(2, 6, 16, final_width)).astype(np.float32)
         bad_path = tmp_path / "wrong_ndim.npy"
-        good_path = tmp_path / "good.npy"
-        np.save(bad_path, bad)
-        np.save(good_path, good)
+        np.save(bad_path, np.ones((6, 16, final_width), dtype=np.float32))
 
-        loaded = DataPreprocessor().load_inference_data(
-            override_filepaths=[str(bad_path), str(good_path)]
-        )
-        assert loaded.shape == (2, 6, 16, final_width)
-        for i in range(2):
-            np.testing.assert_allclose(loaded[i], log_norm(good[i]), rtol=1e-6)
+        with pytest.raises(InvalidInferenceDataError) as exc:
+            DataPreprocessor().load_inference_data(str(bad_path))
+
+        assert str(bad_path) in str(exc.value)
+        assert "ndim 3" in str(exc.value) and "(6, 16, 64)" in str(exc.value)
+        assert "expected 4" in str(exc.value)
+        # The cause travels in the exception; the loader must not also log it as a problem.
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
     def test_parallel_false_uses_no_pool_or_shared_memory(
         self, tmp_path, initialized_runtime, monkeypatch
@@ -1867,27 +1904,21 @@ class TestLoadInferenceDataPaths:
         monkeypatch.setattr(preprocessor.manager, "create_pool", _fail)
         monkeypatch.setattr(preprocessor.manager, "create_shared_memory", _fail)
 
-        loaded = preprocessor.load_inference_data(override_filepaths=[str(path)], parallel=False)
+        loaded = preprocessor.load_inference_data(str(path), parallel=False).data
 
         assert loaded.shape == (3, 6, 16, final_width)
         for i in range(3):
             np.testing.assert_allclose(loaded[i], log_norm(arr[i]), rtol=1e-6)
 
-    def test_mixed_legacy_and_downsampled_files(self, tmp_path, initialized_runtime):
+    def test_requires_explicit_file(self, tmp_path, initialized_runtime):
         config = self._configure()
         final_width = config.data.width_bin // config.data.downsample_factor
-        rng = np.random.default_rng(43)
-        legacy = rng.chisquare(df=4, size=(1, 6, 16, config.data.width_bin)).astype(np.float32)
-        modern = rng.chisquare(df=4, size=(2, 6, 16, final_width)).astype(np.float32)
-        legacy_path = tmp_path / "legacy.npy"
-        modern_path = tmp_path / "modern.npy"
-        np.save(legacy_path, legacy)
-        np.save(modern_path, modern)
+        path = tmp_path / "configured.npy"
+        np.save(path, np.ones((1, 6, 16, final_width), dtype=np.float32))
+        config.data.test_files = [str(path)]
 
-        loaded = DataPreprocessor().load_inference_data(
-            override_filepaths=[str(legacy_path), str(modern_path)]
-        )
-        assert loaded.shape == (3, 6, 16, final_width)
+        with pytest.raises(TypeError, match="filepath"):
+            DataPreprocessor().load_inference_data()
 
 
 class TestFitChannelBandpass:
@@ -2220,22 +2251,71 @@ class TestFormatArraySize:
 class TestValidityRejectionWarning:
     """#400 review nit: rejected rows must be counted in the log, not silently dropped."""
 
-    def test_streaming_load_warns_on_rejected_rows(self, initialized_runtime, tmp_path, caplog):
+    @pytest.mark.parametrize("parallel, width", [(False, 8), (True, 8), (False, 64)])
+    def test_load_preserves_original_rows_and_warns_on_rejections(
+        self, initialized_runtime, tmp_path, caplog, monkeypatch, parallel, width
+    ):
         config = get_config()
         config.data.downsample_factor = 8
         config.data.width_bin = 64
-        config.data.time_bins = 4
-        config.inference.store_downsampled_stamps = True
+        config.data.inference_background_load_chunk_size = 2
+        config.manager.n_processes = 2
+        monkeypatch.setattr(type(config), "get_file_subset", lambda self, filename: (-4, None))
 
         rng = np.random.default_rng(3)
-        stamps = rng.chisquare(df=4, size=(4, 6, 4, 8)).astype(np.float32)
-        stamps[1, 0, 0, 0] = np.nan  # rejected: NaN
-        stamps[2, 2, 1, 3] = -1.0  # rejected: negative (#400)
+        stamps = rng.chisquare(df=4, size=(5, 6, 16, width)).astype(np.float32)
+        stamps[2, 0, 0, 0] = np.nan  # rejected: NaN
+        stamps[3, 2, 1, 3] = -1.0  # rejected: negative (#400)
         npy_path = str(tmp_path / "cad.npy")
         np.save(npy_path, stamps)
 
         preprocessor = DataPreprocessor()
+        if parallel:
+            # Exercise the pooled collection branch and its worker without POSIX SHM.
+            shm = SimpleNamespace(name="test_chunk", buf=bytearray())
+
+            def create_shared_memory(size, name):
+                shm.buf = bytearray(size)
+                return shm
+
+            def create_pool(n_processes, name, initializer, initargs):
+                _, shape, dtype = initargs
+                monkeypatch.setattr(
+                    preprocessing, "_GLOBAL_CHUNK_DATA", np.ndarray(shape, dtype, buffer=shm.buf)
+                )
+                return SimpleNamespace(map=lambda fn, args, chunksize: list(map(fn, args)))
+
+            monkeypatch.setattr(preprocessor.manager, "create_shared_memory", create_shared_memory)
+            monkeypatch.setattr(preprocessor.manager, "create_pool", create_pool)
+            monkeypatch.setattr(preprocessor.manager, "close_shared_memory", lambda _: None)
+            monkeypatch.setattr(preprocessor.manager, "close_pool", lambda _: None)
+
         with caplog.at_level(logging.WARNING, logger="aetherscan.preprocessing"):
-            loaded = preprocessor.load_inference_data(override_filepaths=[npy_path], parallel=False)
-        assert loaded.shape[0] == 2  # the two clean rows survive
-        assert any("rejected 2 of 4 snippet row(s)" in record.message for record in caplog.records)
+            loaded = preprocessor.load_inference_data(npy_path, parallel=parallel)
+        assert loaded.data.shape[0] == 2
+        assert loaded.n_file_rows == 5
+        assert loaded.n_rejected == 2
+        np.testing.assert_array_equal(loaded.snippet_indices, [1, 4])
+        [warning] = [r.message for r in caplog.records if "Load-time validity filter" in r.message]
+        assert "rejected 2 of 4 loaded row(s)" in warning
+        assert "(file rows 1–4)" in warning
+        assert "original rows [2, 3]" in warning
+
+    def test_all_rejected_rows_keep_count_and_bound_warning(
+        self, initialized_runtime, tmp_path, caplog
+    ):
+        config = get_config()
+        config.data.downsample_factor = 8
+        config.data.width_bin = 64
+        npy_path = tmp_path / "all_invalid.npy"
+        np.save(npy_path, np.zeros((12, 6, 16, 8), dtype=np.float32))
+
+        loaded = DataPreprocessor().load_inference_data(str(npy_path), parallel=False)
+
+        assert loaded.data.shape == (0, 6, 16, 8)
+        assert loaded.snippet_indices.size == 0
+        assert loaded.n_rejected == 12
+        [warning] = [r.message for r in caplog.records if "Load-time validity filter" in r.message]
+        assert "rejected 12 of 12 loaded row(s)" in warning
+        assert "(file rows 0–11)" in warning
+        assert "original rows [0, 1, 2, 3, 4, 5, 6, 7, 8, 9] (first 10 shown)" in warning

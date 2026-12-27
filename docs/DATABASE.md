@@ -323,7 +323,7 @@ per-cadence aggregates that summaries need live in the manifest table instead.
 
 | Column | Type | Notes |
 | --- | --- | --- |
-| `npy_path`, `snippet_index` | TEXT, INTEGER | The stamp file and row — enough to reload the exact waterfall |
+| `npy_path`, `snippet_index` | TEXT, INTEGER | The stamp file and original zero-based row in that file and its metadata sidecar, before load-time validity filtering |
 | `prediction`, `confidence` | INTEGER, REAL | 1; probability of the predicted class (see [`MODELS.md`](MODELS.md)) |
 | `latent_vector` | TEXT | JSON, flattened `(6 · latent_dim,)` |
 | `target`, `session`, `cadence_id`, `band` | TEXT/INTEGER | From the CSV group key |
@@ -352,8 +352,8 @@ resume ([`INFERENCE_PIPELINE.md`](INFERENCE_PIPELINE.md)).
 | `csv_path`, `cadence_key` | TEXT | Source catalog; the group key as JSON |
 | `npy_path` | TEXT | The cadence's stamp file (the resume key, with `tag`) |
 | `status` | TEXT | `preprocessed`, `inferred`, `failed`, or `skipped_<reason>` |
-| `n_stamps`, `n_candidates` | INTEGER | Aggregates (candidates only on `inferred` rows) |
-| `confidence_summary` | TEXT | On inferred rows, JSON confidence aggregates from `inference.summarize_confidences`. On skipped rows, JSON `h5_paths` and `h5_file_stats` when the files could be stat'd before processing. |
+| `n_stamps`, `n_candidates` | INTEGER | `n_stamps` counts scored snippets on `inferred` rows and original stamp-file rows on `preprocessed` and inference-stage `failed` rows. `n_candidates` is populated on `inferred` rows. |
+| `confidence_summary` | TEXT | On inferred rows, JSON with the number scored, threshold, above-threshold count, mean/min/max, quantiles p01–p99, and `n_load_rejected` for rows discarded by the load-time validity filter (#461). Failed inference rows carry `failure_reason` and include `n_load_rejected` when the filter rejected rows. Skipped rows carry `h5_paths` and `h5_file_stats` when the files could be stat'd before preprocessing. |
 | `duration_s` | REAL | Stage wall time |
 | `config_fingerprint` | TEXT | Fingerprint of the inference-result-affecting config; the stage-aware resume reuses an `inferred` row only if its stored fingerprint matches the current run (guards a reused `--save-tag` with a changed inference config) |
 | `superseded` | INTEGER | Default 0 |

@@ -42,6 +42,57 @@ logger = logging.getLogger(__name__)
 _CONFIDENCE_QUANTILES = (0.01, 0.05, 0.25, 0.5, 0.75, 0.95, 0.99)
 
 
+class NonRetryableInferenceError(RuntimeError):
+    """End a run without retrying when there are no inputs to attempt.
+
+    The pass records permanent failures of individual inputs, continues scoring other
+    inputs, and skips the failed inputs if a transient error triggers another pass in
+    this invocation.
+    """
+
+
+class PermanentCadenceInferenceError(RuntimeError):
+    """An on-disk input failure that is deterministic within the current invocation."""
+
+
+class InferencePassError(RuntimeError):
+    """Report unresolved input failures alongside the totals scored so far."""
+
+    def __init__(
+        self,
+        permanent_failures: dict[str, str],
+        transient_failures: dict[str, str],
+        *,
+        totals: dict[str, int] | None = None,
+    ):
+        self.has_transient_failures = bool(transient_failures)
+        self.totals = totals
+        lines = [
+            f"Inference stage failed for {len(permanent_failures) + len(transient_failures)} cadence(s)."
+        ]
+        for label, failures in (
+            ("Permanent", permanent_failures),
+            ("Transient", transient_failures),
+        ):
+            if failures:
+                reasons = ", ".join(
+                    f"{path}: {reason}" for path, reason in sorted(failures.items())
+                )
+                lines.append(f"{label} failures: {reasons}")
+        super().__init__("\n".join(lines))
+
+
+def validate_stamp_frequency_count(
+    stamp_frequencies_mhz: list[float] | None, n_file_rows: int, npy_path: str
+) -> None:
+    """Validate sidecar frequencies against the stamp file's original row count."""
+    if stamp_frequencies_mhz is not None and len(stamp_frequencies_mhz) != n_file_rows:
+        raise PermanentCadenceInferenceError(
+            f"stamp_frequencies_mhz has {len(stamp_frequencies_mhz)} entries but "
+            f"stamp file {npy_path} has {n_file_rows} rows"
+        )
+
+
 def summarize_confidences(proba_true: np.ndarray, threshold: float) -> dict:
     """
     Aggregate a cadence's P(true) vector into the JSON-serializable confidence summary
@@ -472,13 +523,15 @@ class InferencePipeline:
         h5_path: str | None = None,
         seed_key: int | None = None,
         *,
+        snippet_indices: np.ndarray | None = None,
+        n_file_rows: int | None = None,
         write_buffer: list[tuple[str, tuple]] | None = None,
     ) -> dict:
         """
         Run inference on preprocessed cadence snippets (shape (n, 6, 16, 512)) sourced from
         npy_path, and return {n_cadence_snippets, n_processed, n_candidates, proba_true,
-        predictions, latents}. proba_true is the per-snippet P(true) vector, predictions the
-        thresholded 0/1 array, and latents the truncated per-observation latent array of shape
+        predictions, snippet_indices, latents}. proba_true is the per-snippet P(true) vector,
+        predictions the thresholded 0/1 array, and latents the per-observation array of shape
         (n * num_observations, latent_dim) — callers use them for the per-cadence manifest
         summary and the visualization suite, then drop them (they are per-cadence transients,
         never accumulated catalog-wide).
@@ -489,13 +542,15 @@ class InferencePipeline:
         latent vector and observational provenance: target, session,
         cadence_id, band, frequency, timestamp_observed, h5_path — typically derived by
         preprocessing.derive_cadence_provenance from the cadence's metadata JSON).
-        stamp_frequencies_mhz, when given, carries one center frequency per snippet row (the
-        metadata's stamp_frequencies_mhz) and takes precedence over the scalar frequency_mhz.
+        snippet_indices maps scoring positions to original .npy rows, and n_file_rows is the
+        full stamp file's row count. Both default to the identity mapping for unfiltered data.
+        stamp_frequencies_mhz, when given, is indexed by original row and takes precedence
+        over the scalar frequency_mhz.
 
         Safe to call repeatedly on one pipeline instance (the per-cadence streaming loop does):
         models stay loaded, and per-call dataset state is released in the finally block. The
-        caller owns tf.keras.backend.clear_session() — see run_inference_pipeline /
-        main.inference_command.
+        session is cleared by main._run_streaming_csv_inference or
+        main._run_legacy_test_files_inference when the pass ends.
         """
         # Sanity check
         if not self.encoder or not self.rf_model:
@@ -512,15 +567,28 @@ class InferencePipeline:
             n_samples = data.shape[0]
             # Sanity check: verify there's at least one sample to run inference on
             if n_samples == 0:
-                raise ValueError("Not enough samples (0) to run inference")
+                raise PermanentCadenceInferenceError(
+                    f"Not enough samples (0) to run inference for {npy_path}"
+                )
             logger.info(f"Running inference on {n_samples} cadence snippets from {npy_path}")
 
-            if stamp_frequencies_mhz is not None and len(stamp_frequencies_mhz) != n_samples:
-                logger.warning(
-                    f"stamp_frequencies_mhz has {len(stamp_frequencies_mhz)} entries but "
-                    f"{n_samples} snippets were loaded; ignoring per-stamp frequencies"
+            if snippet_indices is None:
+                snippet_indices = np.arange(n_samples)
+            if snippet_indices.shape != (n_samples,):
+                raise PermanentCadenceInferenceError(
+                    f"Expected one original stamp index per loaded snippet in {npy_path}"
                 )
-                stamp_frequencies_mhz = None
+            if n_file_rows is None:
+                n_file_rows = n_samples
+            if snippet_indices.min() < 0 or snippet_indices.max() >= n_file_rows:
+                raise PermanentCadenceInferenceError(
+                    f"Original stamp indices must be in [0, {n_file_rows}) for {npy_path}"
+                )
+            if np.unique(snippet_indices).size != n_samples:
+                raise PermanentCadenceInferenceError(
+                    f"Duplicate original stamp indices for {npy_path}"
+                )
+            validate_stamp_frequency_count(stamp_frequencies_mhz, n_file_rows, npy_path)
 
             # Encode directly from numpy slices (#298 I2+I4): no per-cadence tf.data
             # dataset build / distribute / iter() churn, no full-array pad copy — see
@@ -587,6 +655,8 @@ class InferencePipeline:
                         else (STREAM_INFERENCE_MC, seed_key)
                     )
                     mc_rng = derive_rng(self.config.reproducibility.seed, *mc_key)
+                    # NOTE: Draws follow scoring positions after validity filtering.
+                    # The original stamp rows are used for provenance. #449 re-keys by content.
                     draw_scores = _batched_mc_scores(
                         self.rf_model,
                         self.calibrator,
@@ -627,6 +697,8 @@ class InferencePipeline:
                 # never both admit). (S, 3) collides with nothing: no cadence stream has
                 # 3 in that slot. Both stay disjoint from the finalize-time MC stream
                 # (STREAM_REFERENCE_CLOUD, 1).
+                # NOTE: Reservoir keys follow scoring positions after validity filtering.
+                # The original stamp rows are used for provenance. #449 re-keys by content.
                 reject_idx = np.nonzero(~survivors)[0]
                 if len(reject_idx):
                     key_stream = (
@@ -652,6 +724,7 @@ class InferencePipeline:
             with stage_timer("db_write"):
                 n_candidates = self._write_inference_results(
                     npy_path=npy_path,
+                    snippet_indices=snippet_indices,
                     predictions=predictions,
                     confidence_scores=confidence_scores,
                     latents=latents,
@@ -687,6 +760,7 @@ class InferencePipeline:
             "n_candidates": n_candidates,
             "proba_true": proba_true,
             "predictions": predictions,
+            "snippet_indices": snippet_indices,
             "latents": latents,
             "screening_probas": screening_probas,
             "mc_mean": mc_mean,
@@ -860,15 +934,14 @@ class InferencePipeline:
         timestamp_observed: float | None = None,
         h5_path: str | None = None,
         *,
+        snippet_indices: np.ndarray,
         write_buffer: list[tuple[str, tuple]] | None = None,
     ) -> int:
         """Write inference results to database.
 
-        Predictions/confidences are indexed per snippet (dataset order is preserved end to end:
-        the .npy rows, the padded dataset, and the truncated latents all share snippet-major
-        ordering, so snippet_index == the row index in npy_path). stamp_frequencies_mhz, when
-        given, supplies the per-snippet center frequency (falling back to the scalar
-        frequency_mhz otherwise); latents rows are per observation, so snippet idx spans
+        Predictions, confidences and latents keep scoring order. snippet_indices maps that order
+        to row indices in npy_path and stamp_frequencies_mhz. If per-stamp frequencies are absent,
+        frequency_mhz is used instead. Latent rows are per observation, so snippet idx spans
         latents[idx * num_observations : (idx + 1) * num_observations], flattened to one
         (num_observations * latent_dim,) provenance vector.
         """
@@ -891,12 +964,13 @@ class InferencePipeline:
         n_candidates = len(positive_indices)
         for raw_idx in positive_indices:
             idx = int(raw_idx)
+            snippet_index = int(snippet_indices[idx])
             confidence = float(confidence_scores[idx])
             prediction = int(predictions[idx])
 
             snippet_frequency_mhz = frequency_mhz
             if stamp_frequencies_mhz is not None:
-                snippet_frequency_mhz = float(stamp_frequencies_mhz[idx])
+                snippet_frequency_mhz = float(stamp_frequencies_mhz[snippet_index])
 
             # One latent row per observation -> flatten the snippet's num_observations
             # rows into a single (num_observations * latent_dim,) vector
@@ -904,7 +978,7 @@ class InferencePipeline:
 
             self.db.write_inference_result(
                 npy_path=npy_path,
-                snippet_index=idx,
+                snippet_index=snippet_index,
                 prediction=prediction,
                 confidence=confidence,
                 latent_vector=latent_rows.reshape(-1),
@@ -1005,65 +1079,3 @@ class InferencePipeline:
     # NOTE: candidate plotting lives in aetherscan.inference_viz (plot_candidate /
     # plot_candidate_gallery), rendered at end of run from the inference_results rows +
     # stamp .npy files so it also covers cadences skipped by the stage-aware resume.
-
-
-# TODO: add try-except switch statements (see run_training_pipeline())
-def run_inference_pipeline(
-    cadence_data: np.ndarray,
-    npy_path: str,
-    strategy: tf.distribute.Strategy,
-    target: str | None = None,
-    session: str | None = None,
-    cadence_id: int | None = None,
-    band: str | None = None,
-    frequency_mhz: float | None = None,
-    stamp_frequencies_mhz: list[float] | None = None,
-    timestamp_observed: float | None = None,
-    h5_path: str | None = None,
-) -> dict:
-    """
-    Single-shot inference entry point: build an InferencePipeline under `strategy`, run it once
-    against `cadence_data` (shape (n, 6, 16, 512)) sourced from `npy_path`, and clear the TF
-    session. Used by the legacy --test-files path, which loads one preprocessed array up front;
-    the CSV streaming path in main.inference_command instead builds one InferencePipeline and
-    calls run_inference per cadence so models load once.
-
-    The optional provenance arguments (target/session/cadence_id/band/frequency_mhz/
-    stamp_frequencies_mhz/timestamp_observed/h5_path) are written to the inference_results
-    table for any positive candidates. Returns run_inference's results dict
-    ({n_cadence_snippets, n_processed, n_candidates, proba_true, predictions, latents}).
-    """
-    # Create pipeline
-    pipeline = InferencePipeline(strategy=strategy)
-
-    try:
-        # Run inference. The umbrella span makes run_inference's encode/rf/db_write
-        # sub-stages record as "inference.infer.*" on this legacy path (the streaming
-        # path opens a per-cadence "inference.infer_cadence_NNN" umbrella instead)
-        with stage_timer("inference.infer"):
-            results = pipeline.run_inference(
-                data=cadence_data,
-                npy_path=npy_path,
-                target=target,
-                session=session,
-                cadence_id=cadence_id,
-                band=band,
-                frequency_mhz=frequency_mhz,
-                stamp_frequencies_mhz=stamp_frequencies_mhz,
-                timestamp_observed=timestamp_observed,
-                h5_path=h5_path,
-            )
-        # Reference cloud (#282), best-effort — the legacy single-shot path builds a fresh
-        # pipeline per call, so the cloud covers this one cadence's rejects only
-        try:
-            pipeline.finalize_reference_cloud()
-        except Exception as e:
-            logger.error(f"Reference-cloud finalization failed ({e}); continuing")
-    finally:
-        # Force TensorFlow to release internal references to datasets/iterators. Runs once
-        # per pipeline lifetime (after the loaded models are no longer needed) rather than
-        # inside run_inference, which may be called repeatedly on live models.
-        tf.keras.backend.clear_session()
-        logger.info("Cleared TensorFlow session state")
-
-    return results

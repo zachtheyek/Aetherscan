@@ -1965,12 +1965,13 @@ class Database:
         One row per (cadence, stage transition): status='preprocessed' when the cadence's
         stamp .npy lands (n_stamps set, aggregates None), status='inferred' when inference
         completes (aggregates set and older rows superseded in the cadence transaction),
-        status='failed' when the cadence's inference stage died, and
-        status='skipped_<reason>' when preprocessing did not produce stamps.
-        cadence_key and confidence_summary are JSON-serialized. confidence_summary holds
-        confidence aggregates on inferred rows and may hold pre-read observation
-        provenance on skipped rows. duration_s is
-        the stage's wall-clock duration. Timestamp defaults to current wall time.
+        status='failed' when inference fails, and status='skipped_<reason>' when
+        preprocessing did not produce stamps. Recoverable failures can be retried.
+        cadence_key and confidence_summary are JSON-serialized. On inferred rows,
+        confidence_summary holds confidence aggregates and n_load_rejected. The inference
+        driver records failure_reason on failed rows and n_load_rejected when rows were
+        discarded. Skipped rows may carry the pre-read h5_paths and h5_file_stats.
+        duration_s is the stage's wall-clock duration. Timestamp defaults to current wall time.
         """
         cadence_key_json = None
         if cadence_key is not None:

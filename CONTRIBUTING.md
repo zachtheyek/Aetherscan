@@ -438,9 +438,7 @@ Every module starts with `from __future__ import annotations` so type expression
 ```python
 from __future__ import annotations
 
-def load_inference_data(
-    self, override_filepaths: list[str] | None = None
-) -> np.ndarray:
+def stage_timer(stage: str, tag: str | None = None, metadata: dict | None = None) -> _StageTimer:
     ...
 ```
 
