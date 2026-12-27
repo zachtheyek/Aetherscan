@@ -256,8 +256,9 @@ MC mean and spread when sampled, with per-location verdict lines, optional
 (scoring published turboSETI event locations; localizing the stage at which a non-recovered
 candidate from a prior search drops out) — see [#436](https://github.com/zachtheyek/Aetherscan/issues/436).
 
-Read-only by contract: no DB rows, manifests, or caches are touched (a missing/mismatched PFB
-response falls back to spline with a warning instead of being generated). To reproduce a
+Read-only by contract: no DB rows, manifests, or caches are touched. A missing or mismatched
+PFB response cache is neither written nor repaired: the probe computes the same response in
+memory, says so on stderr, and gives the numbers a run would give. To reproduce a
 stored candidate, pass its stamp center, the same ordered observation paths, model artifacts,
 and the run's scoring settings. This includes `--seed` and any `--per-replica-batch-size`
 override. Production stamps are centered on merged hits or their overlap offsets. At a band

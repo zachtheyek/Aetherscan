@@ -401,28 +401,55 @@ def test_cli_csv_reader_parity(synthetic_cadence, probe_cli, capsys):
         )
 
 
-def test_cli_prints_pfb_fallback_warning(synthetic_cadence, probe_cli, monkeypatch, capsys):
+@pytest.mark.parametrize("cache", ["missing", "wrong"])
+def test_cli_gives_the_runs_numbers_without_a_usable_pfb_cache(
+    synthetic_cadence, probe_cli, monkeypatch, capsys, cache
+):
+    # A run writes the PFB response it computes and reads it back. The read-only probe must
+    # not switch method when that file is absent or stale: same response, same numbers (#476).
+    from aetherscan.pfb import gen_coarse_channel_response  # noqa: PLC0415
+
     config, _, axis, _, _ = synthetic_cadence
     config.inference.bandpass_method = "pfb"
-    response_name = (
-        f"pfb_response_w{axis.coarse_channel_width}_c{axis.n_coarse_channels}"
-        f"_t{config.inference.pfb_taps_per_channel}.npy"
+    taps = config.inference.pfb_taps_per_channel
+    response_path = (
+        Path(config.data_path)
+        / "cache"
+        / "pfb"
+        / f"pfb_response_w{axis.coarse_channel_width}_c{axis.n_coarse_channels}_t{taps}.npy"
     )
-    response_path = Path(config.data_path) / "cache" / "pfb" / response_name
-    missing_response = FileNotFoundError(
-        errno.ENOENT, os.strerror(errno.ENOENT), str(response_path)
-    )
-    cli, command, _ = probe_cli
+    cli, command, output = probe_cli
     monkeypatch.setattr(sys, "argv", command)
 
-    assert cli["main"]() == 0
-    captured = capsys.readouterr()
-    # Exact wording from master's utils/probe_candidate_location.py.
-    assert captured.err == (
-        f"WARNING: PFB response is not usable at {response_path} ({missing_response}); "
-        "falling back to spline without writing the cache\n"
+    response_path.parent.mkdir(parents=True)
+    np.save(
+        response_path,
+        gen_coarse_channel_response(axis.coarse_channel_width, axis.n_coarse_channels, taps),
     )
-    assert "bandpass=spline (PFB fallback)" in captured.out
+    assert cli["main"]() == 0
+    with_cache = capsys.readouterr()
+    csv_with_cache = output.read_bytes()
+    assert with_cache.err == ""
+    assert "bandpass=pfb," in with_cache.out
+
+    if cache == "missing":
+        response_path.unlink()
+        reason = str(FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(response_path)))
+    else:
+        np.save(response_path, np.ones(axis.coarse_channel_width))
+        reason = "it differs from the configured response"
+    left_behind = response_path.read_bytes() if response_path.exists() else None
+
+    assert cli["main"]() == 0
+    without_cache = capsys.readouterr()
+    assert without_cache.err == (
+        f"WARNING: PFB response cache is not usable at {response_path} ({reason}); "
+        "using the same response computed in memory and leaving the cache as it is\n"
+    )
+    assert without_cache.out == with_cache.out
+    assert output.read_bytes() == csv_with_cache
+    # Read-only: the cache is neither created nor repaired.
+    assert (response_path.read_bytes() if response_path.exists() else None) == left_behind
 
 
 def test_cli_prints_stamp_traceback_and_keeps_other_rows(

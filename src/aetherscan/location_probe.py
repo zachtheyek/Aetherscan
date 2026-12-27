@@ -210,10 +210,16 @@ def resolve_data_dtypes(h5_paths: list[str]) -> dict[str, dtype[Any]]:
 def select_bandpass_flattener(
     config: Config, axis: CadenceGeometry
 ) -> tuple[Callable[[NDArray[Any]], NDArray[Any]], str, str]:
-    """Return the flattener, the method used, and any fallback warning."""
+    """Return the flattener, the method used, and a note when something needs saying.
+
+    With the PFB method the probe divides by the same passband response as a run. When the
+    response's cache file is missing or does not hold that response, the probe computes it in
+    memory instead of writing it: the numbers are a run's either way. Fewer than two complete
+    coarse channels fall back to the spline, as in a run.
+    """
     import numpy as np  # noqa: PLC0415
 
-    from aetherscan.pfb import gen_coarse_channel_response  # noqa: PLC0415
+    from aetherscan.pfb import equalize_passband, gen_coarse_channel_response  # noqa: PLC0415
     from aetherscan.preprocessing import (  # noqa: PLC0415
         _pfb_flatten_bandpass,
         _spline_flatten_bandpass,
@@ -231,26 +237,27 @@ def select_bandpass_flattener(
             "pfb",
             f"pfb_response_w{width}_c{n_coarse_channels}_t{taps}.npy",
         )
+        expected = gen_coarse_channel_response(width, n_coarse_channels, taps)
         try:
-            cached = np.load(response_path)
-            expected = gen_coarse_channel_response(width, n_coarse_channels, taps)
-            if not np.array_equal(cached, expected):
-                raise ValueError("cached response differs from the configured response")
+            usable = np.array_equal(np.load(response_path), expected)
+            reason = "it differs from the configured response"
+        except Exception as exc:
+            usable, reason = False, str(exc)
+        if usable:
             return (
                 functools.partial(_pfb_flatten_bandpass, response_path=response_path),
                 "pfb",
                 "",
             )
-        except Exception as exc:
-            return (
-                functools.partial(
-                    _spline_flatten_bandpass,
-                    spl_order=config.inference.spline_order,
-                ),
-                "spline (PFB fallback)",
-                f"PFB response is not usable at {response_path} ({exc}); "
-                "falling back to spline without writing the cache",
-            )
+        # A run would write the response it computes and read it back. The file holds
+        # exactly this array, so dividing by it from memory gives the run's numbers (#476).
+        expected.setflags(write=False)
+        return (
+            functools.partial(equalize_passband, response=expected),
+            "pfb",
+            f"PFB response cache is not usable at {response_path} ({reason}); "
+            "using the same response computed in memory and leaving the cache as it is",
+        )
     warning = ""
     if method == "pfb":
         warning = (
