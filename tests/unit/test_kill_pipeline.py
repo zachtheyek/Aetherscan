@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import contextlib
-import json
 import os
 import select
 import shutil
 import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -56,22 +56,27 @@ if "--producer-dir" in sys.argv:
         sys.executable, "-c", "import signal; spawn_main = signal.pause; spawn_main()",
         "--multiprocessing-fork",
     ])
-    child = producer.pid
+    children = [producer.pid]
 else:
-    child = os.fork()
-    if child == 0:
-        while True:
-            signal.pause()
+    children = []
+    for _ in range(int(sys.argv[sys.argv.index("--children") + 1])):
+        child = os.fork()
+        if child == 0:
+            while True:
+                signal.pause()
+        children.append(child)
 
 pidfile = None
 if "--producer-dir" in sys.argv:
     pidfile = Path(sys.argv[sys.argv.index("--producer-dir") + 1]) / "producer.pid"
     pidfile.parent.mkdir(parents=True, exist_ok=True)
-    pidfile.write_text(str(child))
+    pidfile.write_text(str(children[0]))
 
 def stop(signum, frame):
-    os.kill(child, signal.SIGTERM)
-    os.waitpid(child, 0)
+    for child in children:
+        os.kill(child, signal.SIGTERM)
+    for child in children:
+        os.waitpid(child, 0)
     if "--late-child" in sys.argv:
         late = os.fork()
         if late == 0:
@@ -84,9 +89,35 @@ def stop(signum, frame):
     sys.exit(143)
 
 signal.signal(signal.SIGTERM, signal.SIG_IGN if "--ignore-term" in sys.argv else stop)
-print(os.getpid(), child, flush=True)
+print(os.getpid(), *children, flush=True)
 while True:
     signal.pause()
+"""
+
+FIXTURE_PRODUCER = [
+    "-c",
+    "import os, signal; spawn_main = signal.pause; print(os.getpid(), flush=True); spawn_main()",
+    "--multiprocessing-fork",
+]
+
+PS_WRAPPER = """\
+#!/bin/sh
+if [ -n "$FIXTURE_PS_LOG" ]; then
+    printf '%s\\n' "$*" >> "$FIXTURE_PS_LOG"
+fi
+case "$FIXTURE_PS_MODE:$*" in
+    warning:*)
+        echo 'ERROR: ld.so: object fixture.so from LD_PRELOAD cannot be preloaded: ignored.' >&2
+        ;;
+    garbage-parent:*"comm="*|garbage-snapshot:"-e "*)
+        if [ ! -e "$FIXTURE_PS_ONCE" ]; then
+            : > "$FIXTURE_PS_ONCE"
+            echo 'garbage from ps'
+            exit 0
+        fi
+        ;;
+esac
+exec "$FIXTURE_PS" "$@"
 """
 
 FULL_A = "test_fixture_20261227_010000"
@@ -111,18 +142,42 @@ def processes(tmp_path):
     scoped_pgrep = fixture_bin / "pgrep"
     scoped_pgrep.write_text('#!/bin/sh\nexec "$FIXTURE_PGREP" -g "$FIXTURE_GROUPS" "$@"\n')
     scoped_pgrep.chmod(0o755)
+    ps_wrapper = fixture_bin / "ps"
+    ps_wrapper.write_text(PS_WRAPPER)
+    ps_wrapper.chmod(0o755)
+    # The pgrep wrapper is what keeps these tests away from every other process of this
+    # user. Bash passes over a file that it may not execute (a temporary directory mounted
+    # noexec, as on the cluster's /tmp) and silently runs the real tool, which sees them
+    # all: an automatic selection then picks, and signals, a real run. So the tests run only
+    # where the script is certain to get the wrappers.
+    search_path = f"{fixture_bin}{os.pathsep}{os.environ['PATH']}"
+    resolved = subprocess.run(
+        [BASH, "-c", "type -P pgrep; type -P ps"],
+        env={**os.environ, "PATH": search_path},
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.split()
+    if resolved != [str(scoped_pgrep), str(ps_wrapper)]:
+        pytest.skip(
+            "the process-scoping wrappers cannot be executed from this temporary directory "
+            "(mounted noexec?); pass --basetemp on a filesystem that allows execution"
+        )
 
-    def start(command, *, python_parent=False):
+    def start(command, *, python_parent=False, reparented=False):
         env = {**os.environ, "PYTHONPATH": str(tmp_path)}
         command = [sys.executable, *command]
         if python_parent:
+            # python_parent may name the interpreter to launch the driver with.
             launcher = [
-                sys.executable,
+                sys.executable if python_parent is True else str(python_parent),
                 "-c",
-                "import json, os, subprocess, sys; "
-                "sys.exit(subprocess.call(json.loads(os.environ['FIXTURE_COMMAND'])))",
+                "import subprocess, sys; sys.exit(subprocess.call(sys.argv[1:]))",
+                *command,
             ]
-            env["FIXTURE_COMMAND"] = json.dumps(command)
+        elif reparented:
+            # The shell exits at once: init or a subreaper takes the command over.
+            launcher = [BASH, "-c", '"$@" &', "fixture", *command]
         else:
             launcher = [BASH, "-c", '"$@" & wait "$!"', "fixture", *command]
         proc = subprocess.Popen(
@@ -149,8 +204,17 @@ def processes(tmp_path):
         ignore_term=False,
         python_parent=False,
         late_child=None,
+        children=1,
     ):
-        command = ["-m", "aetherscan.main", "inference", "--save-tag", save_tag]
+        command = [
+            "-m",
+            "aetherscan.main",
+            "inference",
+            "--save-tag",
+            save_tag,
+            "--children",
+            str(children),
+        ]
         if load_tag:
             command.extend(["--load-tag", load_tag])
         if full_tag:
@@ -161,34 +225,53 @@ def processes(tmp_path):
             command.extend(["--late-child", str(late_child)])
         return start(command, python_parent=python_parent)
 
-    def orphan(full_tag):
-        _, (pid,) = start(
-            [
-                "-c",
-                "import os, signal; spawn_main = signal.pause; print(os.getpid(), flush=True); spawn_main()",
-                "--multiprocessing-fork",
-            ]
-        )
+    def orphan(full_tag, *, reparented=False):
+        _, (pid,) = start(FIXTURE_PRODUCER, reparented=reparented)
         pidfile = root / full_tag / "producer.pid"
         pidfile.parent.mkdir(parents=True)
         pidfile.write_text(str(pid))
         return pid
 
-    def run(*args):
-        return subprocess.run(
-            [BASH, str(SCRIPT), "--round-data-root", str(root), "--timeout", "3", *args],
-            env={
-                **os.environ,
-                "PATH": f"{fixture_bin}{os.pathsep}{os.environ['PATH']}",
-                "FIXTURE_PGREP": pgrep,
-                "FIXTURE_GROUPS": ",".join(str(proc.pid) for proc, _ in started) or "0",
-            },
-            start_new_session=True,
-            capture_output=True,
-            text=True,
-            timeout=12,
-            check=False,
-        )
+    def run(*args, ps_mode="", ps_log=None):
+        once = tmp_path / "ps-once"
+        command = [BASH, str(SCRIPT), "--round-data-root", str(root), "--timeout", "3", *args]
+        env = {
+            **os.environ,
+            "PATH": search_path,
+            "FIXTURE_PGREP": pgrep,
+            "FIXTURE_PS": shutil.which("ps"),
+            "FIXTURE_PS_MODE": ps_mode,
+            "FIXTURE_PS_ONCE": str(once),
+            "FIXTURE_GROUPS": ",".join(str(proc.pid) for proc, _ in started) or "0",
+        }
+
+        def invoke(*extra, log=""):
+            return subprocess.run(
+                [*command, *extra],
+                env={**env, "FIXTURE_PS_LOG": log},
+                start_new_session=True,
+                capture_output=True,
+                text=True,
+                timeout=12,
+                check=False,
+            )
+
+        if not {"--pid", "--tag", "--dry-run"} & set(args):
+            # A second scope that does not depend on the wrappers: before an automatic
+            # selection may signal anything, a dry run must name a process of this fixture.
+            ours = {pid for proc, pids in started for pid in (proc.pid, *pids)}
+            for line in invoke("--dry-run").stdout.splitlines():
+                label, _, rest = line.partition(": ")
+                if (
+                    label in ("Main process", "Orphaned producer")
+                    and int(rest.split()[0]) not in ours
+                ):
+                    pytest.fail(
+                        f"automatic selection chose PID {rest.split()[0]}, which this test did "
+                        "not start; nothing was signalled"
+                    )
+        once.unlink(missing_ok=True)
+        return invoke(log=str(ps_log) if ps_log else "")
 
     try:
         yield root, tree, orphan, run, start
@@ -211,6 +294,13 @@ def _exited_pid():
     return child.pid
 
 
+def _parent(pid):
+    result = subprocess.run(
+        ["ps", "-o", "ppid=", "-p", str(pid)], capture_output=True, text=True, check=False
+    )
+    return int(result.stdout.strip() or 0)
+
+
 def alive(pid):
     result = subprocess.run(
         ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, check=False
@@ -221,6 +311,38 @@ def alive(pid):
 
 def assert_status(result, expected):
     assert result.returncode == expected, result.stdout + result.stderr
+
+
+def test_fixture_refuses_to_signal_a_process_it_did_not_start(processes, tmp_path):
+    # The guard behind every automatic selection in this module. The stand-in is started
+    # outside the fixture's records and the wrapper is pointed at its process group alone,
+    # so the script can select nothing else even if the guard were broken.
+    _, _, _, run, _ = processes
+    foreign = subprocess.Popen(
+        [sys.executable, "-m", "aetherscan.main", "inference", "--save-tag", "foreign"]
+        + ["--children", "0"],
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": str(tmp_path)},
+        stdout=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        assert select.select([foreign.stdout], [], [], 10)[0], "stand-in never became ready"
+        assert int(foreign.stdout.readline()) == foreign.pid
+        (tmp_path / "bin" / "pgrep").write_text(
+            f'#!/bin/sh\nexec "$FIXTURE_PGREP" -g {foreign.pid} "$@"\n'
+        )
+        preview = run("--dry-run")
+        assert_status(preview, 0)
+        assert f"Main process: {foreign.pid}" in preview.stdout
+        with pytest.raises(pytest.fail.Exception, match="did not start; nothing was signalled"):
+            run()
+        assert alive(foreign.pid)
+    finally:
+        foreign.kill()
+        foreign.wait(timeout=10)
+        foreign.stdout.close()
 
 
 @pytest.mark.parametrize("selector", ["--pid", "--tag", "--dry-run"])
@@ -296,6 +418,23 @@ def test_tag_selects_orphan(processes):
     assert not (root / FULL_A / "producer.pid").exists()
     assert (root / FULL_B / "producer.pid").exists()
     assert all(map(alive, b))
+
+
+@pytest.mark.parametrize("selector", ["--tag", None])
+def test_producer_handed_to_init_is_an_orphan(processes, selector):
+    # The real shape of an orphan: its parent is gone, so init (PID 1) or a subreaper owns
+    # it. The script decides by looking at that process, whatever its PID.
+    root, _, orphan, run, _ = processes
+    pid = orphan(FULL_A, reparented=True)
+    deadline = time.monotonic() + 10
+    while _parent(pid) == os.getpid() and time.monotonic() < deadline:  # pragma: no cover
+        time.sleep(0.05)
+    result = run(*(("--tag", FULL_A) if selector else ()))
+    assert_status(result, 0)
+    assert f"Orphaned producer: {pid}" in result.stdout
+    assert result.stdout.rstrip().endswith("Orphaned producer stopped gracefully.")
+    assert not alive(pid)
+    assert not (root / FULL_A / "producer.pid").exists()
 
 
 @pytest.mark.parametrize("stale", [False, True])
@@ -457,3 +596,92 @@ def test_child_started_during_shutdown_is_tracked(processes):
     assert_status(result, 0)
     assert result.stdout.rstrip().endswith("killed after the grace period.")
     assert not alive(int(late_child.read_text()))
+
+
+@pytest.mark.parametrize("selector", ["--tag", "--pid", None])
+def test_ps_stderr_warning_does_not_affect_selection(processes, selector):
+    _, tree, _, run, _ = processes
+    _, (main, producer) = tree("test", full_tag=FULL_A)
+    args = {"--tag": ("--tag", FULL_A), "--pid": ("--pid", str(main)), None: ()}[selector]
+    result = run(*args, ps_mode="warning")
+    assert_status(result, 0)
+    assert f"Main process: {main}" in result.stdout
+    assert "Orphaned producer" not in result.stdout
+    assert not alive(main) and not alive(producer)
+
+
+@pytest.mark.parametrize("mode", ["garbage-parent", "garbage-snapshot"])
+def test_malformed_ps_record_fails_closed(processes, mode):
+    root, tree, _, run, _ = processes
+    _, (main, producer) = tree("test", full_tag=FULL_A)
+    result = run("--tag", FULL_A, ps_mode=mode)
+    assert_status(result, 3)
+    assert "malformed ps record" in result.stderr
+    assert (root / FULL_A / "producer.pid").exists()
+    assert alive(main) and alive(producer)
+
+
+def test_driver_arguments_are_not_the_interpreter_invocation(processes):
+    _, tree, _, run, _ = processes
+    driver, (main, child) = tree("test", python_parent=True)
+    result = run("--dry-run")
+    assert_status(result, 0)
+    assert f"Main process: {main}" in result.stdout
+    assert f"Main process: {driver.pid}" not in result.stdout
+    assert_status(run("--pid", str(driver.pid), "--dry-run"), 3)
+    assert_status(run("--pid", str(main), "--dry-run"), 0)
+    assert all(map(alive, (driver.pid, main, child)))
+
+
+@pytest.mark.parametrize(
+    ("touched", "interpreter"), [(False, "python"), (True, "python"), (False, "Python")]
+)
+def test_producer_with_unrelated_python_parent_is_left_alone(
+    processes, tmp_path, touched, interpreter
+):
+    root, _, _, run, start = processes
+    python_parent = True
+    if interpreter != "python":
+        # The macOS framework interpreter is called "Python": a parent that is missed by
+        # name would make a live run's producer an orphan.
+        python_parent = tmp_path / "interpreters" / interpreter
+        python_parent.parent.mkdir()
+        python_parent.symlink_to(sys.executable)
+    driver, (producer,) = start(FIXTURE_PRODUCER, python_parent=python_parent)
+    pidfile = root / FULL_A / "producer.pid"
+    pidfile.parent.mkdir(parents=True)
+    pidfile.write_text(str(producer))
+    if touched:
+        now = time.time() + 5
+        os.utime(pidfile, (now, now))
+
+    selected = run("--tag", FULL_A)
+    assert_status(selected, 3)
+    automatic = run()
+    assert_status(automatic, 0)
+    assert automatic.stdout.strip() == "Nothing to stop."
+    for result in (selected, automatic):
+        assert f"Python parent (PID {driver.pid})" in result.stderr
+        assert "not this run's main" in result.stderr
+    assert pidfile.read_text() == str(producer)
+    assert alive(driver.pid) and alive(producer)
+
+
+def test_grace_period_uses_one_process_listing_per_iteration(processes):
+    root, tree, _, run, _ = processes
+    counts = []
+    for children in (1, 5):
+        _, pids = tree("test", ignore_term=True, children=children)
+        log = root.parent / f"ps-{children}.log"
+        started = time.monotonic()
+        result = run("--pid", str(pids[0]), "--timeout", "2", ps_log=log)
+        elapsed = time.monotonic() - started
+        assert_status(result, 0)
+        assert result.stdout.rstrip().endswith("killed after the grace period.")
+        assert 2 <= elapsed < 8
+        calls = log.read_text().splitlines()
+        assert 1 <= sum(call.startswith("-e ") for call in calls) <= 5
+        assert len(calls) <= 10
+        counts.append(len(calls))
+        assert not any(map(alive, pids))
+    assert counts[1] <= counts[0] + 1

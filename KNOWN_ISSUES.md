@@ -281,6 +281,9 @@ container or source mode. Use `--pid` for the live main process, including infer
 or `--tag` with the full training round-data directory name to select via its producer.
 The script recognizes a fork worker when both it and its parent are Python
 processes running `-m aetherscan.main`. A main launched by a Python driver remains selectable.
+Start the pipeline as `python -m aetherscan.main ...`. The interpreter path must
+have no spaces. Flags such as `-uB` are supported before `-m`. Flags with separate
+arguments, such as `-X faulthandler`, are unsupported.
 Without a selector, the script stops a sole main process. When it finds several, it
 lists them and exits without signalling. It tries SIGTERM first so the `ResourceManager`
 can close pools and shared memory. Use `--timeout` to allow a longer drain.
@@ -302,6 +305,9 @@ can close pools and shared memory. Use `--timeout` to allow a longer drain.
 With no selector and no live main process of yours, the script checks
 `{round_data_root}/*/producer.pid` for orphaned producers you own. It reaps a
 sole orphan or lists multiple orphans so you can choose with `--tag`.
+An orphan's parent is not a Python process: init or a subreaper took it over
+when its main died. A producer with another
+Python parent that fails main-process validation is left alone.
 It leaves stale pidfiles in place and removes only the pidfile of an orphan it
 reaps.
 It exits 0 after a successful stop or preview, or when automatic selection

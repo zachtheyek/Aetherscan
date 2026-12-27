@@ -190,7 +190,13 @@ and SIGUSR2 in both commands (#463):
   `--tag TAG` with a full round-data directory name to select a training run
   or orphan via its producer pidfile. A fork worker and its parent both run
   `-m aetherscan.main` in Python. A main launched by a Python driver remains
-  selectable. Without a selector it stops a sole main
+  selectable when started as `python -m aetherscan.main ...`. Use an
+  interpreter path without spaces and only flags such as `-uB` before `-m`.
+  Flags with separate arguments, such as `-X faulthandler`, are unsupported.
+  A producer is an orphan if its parent is not a Python process (init or a
+  subreaper took it over when its main died).
+  A producer with any other Python parent is skipped unless that parent
+  passes main-process validation. Without a selector the script stops a sole main
   or, if none exists, a sole orphan. It lists ambiguous targets without
   signalling. The script reports its own exit status: 0 for a stopped tree,
   a dry-run preview, or no target with automatic selection, 1 for survivors

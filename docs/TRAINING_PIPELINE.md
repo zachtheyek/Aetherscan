@@ -201,8 +201,13 @@ prefetch/callback threads used to make round-2+ generation far slower than round
   exit. Use `kill_pipeline.sh --tag TAG` with the full, machine-scoped
   round-data directory name. The script reads that directory's pidfile to
   select the producer's live main process or reap the producer if it is
-  orphaned. A live Python parent running `-m aetherscan.main` under your UID
-  makes the producer part of that run. The script checks that the producer's
+  orphaned. An orphan's parent is not a Python process: init or a subreaper took it
+  over when its main died. A Python
+  parent must pass live main-process validation under your UID for the script
+  to select the run. Start the pipeline as `python -m aetherscan.main ...` with
+  a space-free interpreter path. Flags such as `-uB` can precede `-m`. Flags
+  with separate arguments, such as `-X faulthandler`, are unsupported.
+  The script checks that the producer's
   start time is no later than the pidfile's modification time plus one second
   and verifies its Python spawn command line. It removes the pidfile of a
   reaped orphan and leaves other pidfiles in place for the pipeline's
