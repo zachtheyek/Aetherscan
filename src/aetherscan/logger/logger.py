@@ -119,14 +119,21 @@ def stop_listener_within(listener, timeout: float) -> bool:
 
     This is QueueListener.stop() with a timeout on its join, and it starts no thread of its
     own: it may run while the interpreter is shutting down, when a thread can no longer be
-    started.
+    started. The queue may still have to start its feeder thread for the sentinel (when
+    this process has never written to it, as with the producer's relay); if that fails the
+    listener cannot be told to stop, and the answer is False like for one that did not
+    stop in time. The timeout is on the wait for the listener: handing the sentinel to the
+    queue does not wait for the pipe.
     """
     with contextlib.suppress(Exception):
         listener.queue.cancel_join_thread()
     thread = listener._thread
     if thread is None:
         return True  # never started, or stopped already
-    listener.enqueue_sentinel()
+    try:
+        listener.enqueue_sentinel()
+    except Exception:
+        return False
     thread.join(timeout)
     if thread.is_alive():
         return False

@@ -3067,6 +3067,7 @@ def test_stopping_a_listener_starts_no_thread(monkeypatch):
     from logging.handlers import QueueListener  # noqa: PLC0415
 
     from aetherscan.logger.logger import stop_listener_within  # noqa: PLC0415
+    from aetherscan.round_data import _MP_CONTEXT  # noqa: PLC0415
 
     listener = QueueListener(thread_queue.Queue(), logging.NullHandler())
     listener.start()
@@ -3074,10 +3075,26 @@ def test_stopping_a_listener_starts_no_thread(monkeypatch):
     def _refuse(self):
         raise RuntimeError("can't create new thread at interpreter shutdown")
 
-    monkeypatch.setattr(threading.Thread, "start", _refuse)
-    assert stop_listener_within(listener, 10) is True
-    assert listener._thread is None
-    assert stop_listener_within(listener, 10) is True  # a second call is a no-op
+    # A queue of the kind the producer's relay has, to which this process has never written:
+    # the sentinel would be its first write, and the queue starts a feeder thread for it.
+    fresh = _MP_CONTEXT.Queue()
+    relay = QueueListener(fresh, logging.NullHandler())
+    relay.start()
+
+    with monkeypatch.context() as no_threads:
+        no_threads.setattr(threading.Thread, "start", _refuse)
+        assert stop_listener_within(listener, 10) is True
+        assert listener._thread is None
+        assert stop_listener_within(listener, 10) is True  # a second call is a no-op
+        # The sentinel cannot be sent: the answer is False, not an exception that would
+        # take shutdown()'s bookkeeping with it.
+        assert stop_listener_within(relay, 0.2) is False
+
+    # Threads can be started again: the same relay stops in the ordinary way.
+    fresh._thread = None  # 3.10 leaves the thread it could not start; 3.12 clears it itself
+    assert stop_listener_within(relay, 10) is True
+    fresh.close()
+    fresh.cancel_join_thread()
 
 
 def test_normalization_manifest_gates_reuse(tmp_path):
