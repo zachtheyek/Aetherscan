@@ -306,6 +306,10 @@ def _observation_reader(args, skip_error):
                 reader = None
                 if attempt == args["read_retries"]:
                     raise _ReadError(reason, detail, path)
+                logger.warning(
+                    f"HDF5 read attempt {attempt + 1}/{args['read_retries'] + 1} for {path} "
+                    f"failed ({reason}): {detail}; restarting the reader"
+                )
 
         yield read
 
@@ -1124,11 +1128,11 @@ def compile_backgrounds(
         raise ValueError("Hit threshold must be finite and nonnegative")
 
     config = get_config() or init_config()
-    inf = config.inference
-    if inf.cadence_expected_obs != _CADENCE_OBSERVATIONS:
+    inference = config.inference
+    if inference.cadence_expected_obs != _CADENCE_OBSERVATIONS:
         raise ValueError(
             f"The training shard format requires exactly {_CADENCE_OBSERVATIONS} observations "
-            f"per cadence. inference.cadence_expected_obs is {inf.cadence_expected_obs}."
+            f"per cadence. inference.cadence_expected_obs is {inference.cadence_expected_obs}."
         )
 
     catalog, out_dir = Path(catalog).resolve(), Path(out_dir).resolve()
@@ -1165,20 +1169,20 @@ def compile_backgrounds(
         Path(config.data_path) / "cache" / "pfb" if pfb_cache_dir is None else Path(pfb_cache_dir)
     )
     args["pfb_cache_dir"] = str(cache_dir.resolve())
-    if inf.bandpass_method not in {"pfb", "spline"}:
-        raise ValueError(f"Unknown bandpass method {inf.bandpass_method!r}")
+    if inference.bandpass_method not in {"pfb", "spline"}:
+        raise ValueError(f"Unknown bandpass method {inference.bandpass_method!r}")
     settings = {
-        "group_by_cols": list(inf.cadence_group_by_cols),
-        "h5_path_col": inf.cadence_h5_path_col,
+        "group_by_cols": list(inference.cadence_group_by_cols),
+        "h5_path_col": inference.cadence_h5_path_col,
         "time_bins": config.data.time_bins,
-        "stamp_width": inf.stamp_width,
-        "bandwidth_mhz": inf.coarse_channel_bandwidth_mhz,
-        "width_override": inf.coarse_channel_width,
-        "window": inf.detection_window_size,
-        "step": inf.detection_step_size,
-        "bandpass_method": inf.bandpass_method,
-        "pfb_taps": inf.pfb_taps_per_channel,
-        "spline_order": inf.spline_order,
+        "stamp_width": inference.stamp_width,
+        "bandwidth_mhz": inference.coarse_channel_bandwidth_mhz,
+        "width_override": inference.coarse_channel_width,
+        "window": inference.detection_window_size,
+        "step": inference.detection_step_size,
+        "bandpass_method": inference.bandpass_method,
+        "pfb_taps": inference.pfb_taps_per_channel,
+        "spline_order": inference.spline_order,
     }
     out_dir.mkdir(parents=True, exist_ok=True)
     with (out_dir / ".compile.lock").open("a") as lock:

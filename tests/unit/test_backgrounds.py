@@ -1298,7 +1298,7 @@ backgrounds._h5_reader(int(sys.argv[1]))
                     child.communicate(timeout=10)
 
 
-def test_reader_crash_before_ready_retried_then_skipped(catalog, tmp_path, monkeypatch):
+def test_reader_crash_before_ready_retried_then_skipped(catalog, tmp_path, monkeypatch, caplog):
     source = write_catalog(tmp_path / "crash.csv", [("A", "G", catalog[1]["Alpha"])])
     out = tmp_path / "crash"
     opened = []
@@ -1311,8 +1311,15 @@ def test_reader_crash_before_ready_retried_then_skipped(catalog, tmp_path, monke
         return base_popen(command, *args, **kwargs)
 
     monkeypatch.setattr(backgrounds.subprocess, "Popen", crash)
+    caplog.set_level("WARNING", logger="aetherscan.backgrounds")
     result = compile_fixture(source, out, read_retries=2)
     assert not result["shards"] and len(opened) == 3
+    # Every attempt but the last says that it failed and that another follows.
+    retries = [r.getMessage() for r in caplog.records if "HDF5 read attempt" in r.getMessage()]
+    assert [message.split(" for ")[0] for message in retries] == [
+        "HDF5 read attempt 1/3",
+        "HDF5 read attempt 2/3",
+    ]
     (skip,) = result["skipped"]
     assert skip["reason"] == "reader_crashed"
     assert skip["path"] == str(catalog[1]["Alpha"][0])
