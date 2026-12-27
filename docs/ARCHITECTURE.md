@@ -69,7 +69,7 @@ Physical constants ride along in `DataConfig`: `freq_resolution` ≈ 2.79 Hz/bin
 | [`db/db.py`](../src/aetherscan/db/db.py)                                                                                   | Thread-safe SQLite singleton with a single background writer thread, schema migrations, and supersede semantics. See [`DATABASE.md`](DATABASE.md).                                                                                   |
 | [`benchmark.py`](../src/aetherscan/benchmark.py)                                                                           | Always-on stage timing (`stage_timer` / `record_stage`) written to the `pipeline_stages` table. See [`BENCHMARKING.md`](BENCHMARKING.md).                                                                                            |
 | [`dashboard.py`](../src/aetherscan/dashboard.py)                                                                           | Standalone Streamlit live-monitoring dashboard read from the run's SQLite DB; ships in-package so any install method can auto-launch it.                                                                                             |
-| [`dashboard_launcher.py`](../src/aetherscan/dashboard_launcher.py)                                                         | `launch_dashboard()` spawns the headless Streamlit subprocess (guarded, detached, atexit / SIGTERM teardown).                                                                                                                        |
+| [`dashboard_launcher.py`](../src/aetherscan/dashboard_launcher.py)                                                         | `launch_dashboard()` spawns the detached Streamlit subprocess and registers its group with the ResourceManager for cleanup.                                                                                                        |
 | [`dashboard_cli.py`](../src/aetherscan/dashboard_cli.py)                                                                   | `aetherscan-dashboard` console script — re-execs `python -m streamlit run` on the packaged dashboard for manual DB inspection against a saved run.                                                                                    |
 | [`hf_hub.py`](../src/aetherscan/hf_hub.py)                                                                                 | HuggingFace Hub artifact upload/download with version-coupled revision resolution. See [`RELEASE.md`](RELEASE.md).                                                                                                                   |
 | [`tag_guards.py`](../src/aetherscan/tag_guards.py)                                                                         | Fail-early `--save-tag` dedup guards run before any expensive work.                                                                                                                                                                  |
@@ -118,9 +118,9 @@ worker processes; everything I/O-ish runs on background threads of the main proc
 - **Main process threads**: the TF runtime (its own thread pool), the DB writer thread
   ([`DATABASE.md`](DATABASE.md)), the `QueueListener` logging thread
   ([`RUNTIME_SERVICES.md`](RUNTIME_SERVICES.md)), the 1 Hz resource-monitor thread, the
-  round-data drainer thread (training), and the preprocessing prefetch pool (streaming
-  inference): a `ThreadPoolExecutor` of `inference.prefetch_depth` workers (default 4),
-  consumed in completion order (#401) — see the streaming-loop section of
+  round-data drainer thread (training), and the daemon preprocessing prefetch threads
+  (streaming inference), with up to `inference.prefetch_depth` futures in flight (default 4),
+  consumed in completion order (#401). See the streaming-loop section of
   [`INFERENCE_PIPELINE.md`](INFERENCE_PIPELINE.md).
 - **Worker pools** (fork-started, plain `multiprocessing.Pool`): background
   downsampling (training load), energy detection + stamp extraction (one persistent pool per
@@ -305,9 +305,9 @@ persistent state, not the loop:
   cadence never aborts the catalog. Details in
   [`INFERENCE_PIPELINE.md`](INFERENCE_PIPELINE.md).
 
-`KeyboardInterrupt` is never retried — it propagates so the ResourceManager's signal handling
-can run cleanup exactly once (double Ctrl-C force-quits;
-see [`RUNTIME_SERVICES.md`](RUNTIME_SERVICES.md)).
+SIGINT and SIGTERM raise `ShutdownRequested`, which bypasses the retry loops and unwinds
+to main-thread cleanup. A direct `KeyboardInterrupt` also propagates out of either retry
+loop. See [`RUNTIME_SERVICES.md`](RUNTIME_SERVICES.md#signal-handling).
 
 ## Where to go next
 

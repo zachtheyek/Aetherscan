@@ -44,6 +44,7 @@ from aetherscan.benchmark import record_stage, round_stage_name
 from aetherscan.config import LEGACY_NORMALIZATION
 from aetherscan.logger import init_worker_logging
 from aetherscan.manager import get_manager
+from aetherscan.manager.manager import block_shutdown_retry_for_children
 from aetherscan.normalization import TRANSFORM_VERSIONS
 
 logger = logging.getLogger(__name__)
@@ -520,6 +521,7 @@ def _producer_main(
 
     is_main_thread = threading.current_thread() is threading.main_thread()
     if is_main_thread:
+        signal.signal(signal.SIGUSR2, signal.SIG_IGN)
         # The log queue is a multiprocessing.Queue — safe to use from this process.
         init_worker_logging(log_queue)
 
@@ -727,9 +729,10 @@ class RoundDataProducer:
         # (mixing contexts raises "A SemLock created in a fork context is being shared with a
         # process in a spawn context" — which also rules out handing the child the Logger
         # singleton's fork-context queue directly; see the relay in start())
-        self._request_queue: multiprocessing.Queue = _MP_CONTEXT.Queue()
-        self._result_queue: multiprocessing.Queue = _MP_CONTEXT.Queue()
-        self._producer_log_queue: multiprocessing.Queue = _MP_CONTEXT.Queue()
+        with block_shutdown_retry_for_children():
+            self._request_queue: multiprocessing.Queue = _MP_CONTEXT.Queue()
+            self._result_queue: multiprocessing.Queue = _MP_CONTEXT.Queue()
+            self._producer_log_queue: multiprocessing.Queue = _MP_CONTEXT.Queue()
         self._log_relay: QueueListener | None = None
         self._process: multiprocessing.Process | None = None
         self._drainer: threading.Thread | None = None
@@ -781,7 +784,8 @@ class RoundDataProducer:
         original_cuda_visible = os.environ.get("CUDA_VISIBLE_DEVICES")
         os.environ["CUDA_VISIBLE_DEVICES"] = ""
         try:
-            self._process.start()
+            with block_shutdown_retry_for_children():
+                self._process.start()
         finally:
             if original_cuda_visible is None:
                 os.environ.pop("CUDA_VISIBLE_DEVICES", None)

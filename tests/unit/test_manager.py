@@ -13,18 +13,145 @@ import atexit
 import multiprocessing
 import signal
 import sys
+import threading
 import time
 from multiprocessing.shared_memory import SharedMemory
+from types import SimpleNamespace
 
 import pytest
 
 from aetherscan.manager import get_manager, init_manager
+from aetherscan.manager import manager as manager_module
 from aetherscan.manager.manager import ManagedProcess, ResourceManager
 
 
 @pytest.fixture
 def manager():
     return init_manager()
+
+
+def test_cleanup_budget_includes_all_managed_resources_and_service_timeouts(manager, monkeypatch):
+    config = manager.config
+    assert manager._signal_cleanup_budget() == 650.0
+
+    monkeypatch.setattr(config.manager, "pool_terminate_timeout", 4)
+    monkeypatch.setattr(config.monitor, "stop_monitor_timeout", 11)
+    monkeypatch.setattr(config.db, "stop_drain_timeout", 100)
+    monkeypatch.setattr(config.db, "stop_writer_timeout", 9)
+    monkeypatch.setattr(manager, "_pools", [None, None])
+    monkeypatch.setattr(manager, "_processes", [None])
+    assert manager._signal_cleanup_budget() == 174
+
+    monkeypatch.setattr(config.manager, "signal_cleanup_timeout", 12)
+    assert manager._signal_cleanup_budget() == 12
+
+
+def test_blocked_heartbeat_leaves_stderr_flags_and_watchdog_deadline_alone(manager, monkeypatch):
+    now = 100.0
+    monkeypatch.setattr(manager, "_cleanup_window", (now, 15.0))
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    forced = threading.Event()
+    writers = []
+    flag_changes = []
+    exits = []
+
+    def write(fd, message):
+        writers.append((threading.get_ident(), fd, message))
+        started.set()
+        release.wait()
+        finished.set()
+
+    def sleep(delay):
+        nonlocal now
+        if now >= 110:
+            # Let the writer enter its blocking call before advancing to the deadline.
+            started.wait(timeout=3)
+        now += delay
+
+    def force(status, reason):
+        exits.append((status, reason, now, finished.is_set()))
+        forced.set()
+
+    monkeypatch.setattr(manager_module, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep))
+    monkeypatch.setattr(
+        manager_module,
+        "os",
+        SimpleNamespace(
+            write=write,
+            get_blocking=lambda fd: True,
+            set_blocking=lambda *args: flag_changes.append(args),
+        ),
+    )
+    monkeypatch.setattr(manager, "_force_signal_exit", force)
+    watchdog = threading.Thread(target=manager._watch_signal_cleanup, args=(143, now), daemon=True)
+    watchdog.start()
+    try:
+        assert started.wait(timeout=3)
+        assert forced.wait(timeout=3), "blocked stderr prevented forced exit"
+        # Forced at the deadline while the heartbeat's write was still blocked.
+        assert exits == [(143, b"cleanup deadline", 115.0, False)]
+        [(writer, fd, message)] = writers
+        assert writer != watchdog.ident
+        assert fd == 2 and b"cleanup running for 10.0s (budget 15s)" in message
+        assert flag_changes == []
+    finally:
+        release.set()
+        watchdog.join(timeout=3)
+        assert finished.wait(timeout=3)
+
+
+def test_heartbeat_without_a_spare_thread_is_written_without_blocking(manager, monkeypatch):
+    now = 100.0
+    monkeypatch.setattr(manager, "_cleanup_window", (now, 15.0))
+    written = []
+    exits = []
+
+    def no_thread(*_):
+        raise RuntimeError("can't start new thread")
+
+    def sleep(delay):
+        nonlocal now
+        now += delay
+
+    monkeypatch.setattr(manager_module, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep))
+    monkeypatch.setattr(manager_module, "_thread", SimpleNamespace(start_new_thread=no_thread))
+    monkeypatch.setattr(manager, "_write_shutdown_stderr", written.append)
+    monkeypatch.setattr(
+        manager, "_force_signal_exit", lambda status, reason: exits.append((status, reason, now))
+    )
+
+    manager._watch_signal_cleanup(143, now)
+
+    [message] = written
+    assert b"cleanup running for 10.0s (budget 15s)" in message
+    assert exits == [(143, b"cleanup deadline", 115.0)]
+
+
+@pytest.mark.parametrize("tracker", [SimpleNamespace(_pid=1001), SimpleNamespace(_pid=None), None])
+def test_force_exit_spares_the_resource_tracker(manager, monkeypatch, tracker):
+    children = [SimpleNamespace(pid=1001), SimpleNamespace(pid=1002)]
+    monkeypatch.setattr(
+        manager_module.psutil, "Process", lambda: SimpleNamespace(children=lambda **_: children)
+    )
+    tracker_module = SimpleNamespace(_resource_tracker=tracker) if tracker else SimpleNamespace()
+    monkeypatch.setattr(manager_module, "resource_tracker", tracker_module)
+    killed = set()
+
+    def record_kill(pid, signum):
+        assert signum == signal.SIGKILL
+        killed.add(pid)
+
+    def stop(status):
+        raise SystemExit(status)
+
+    monkeypatch.setattr(manager_module.os, "kill", record_kill)
+    monkeypatch.setattr(manager_module.os, "_exit", stop)
+    with pytest.raises(SystemExit) as exc:
+        manager._force_signal_exit(143, b"test")
+    assert exc.value.code == 143
+    assert killed == ({1002} if getattr(tracker, "_pid", None) else {1001, 1002})
 
 
 class TestSingletonSemantics:
@@ -40,6 +167,95 @@ class TestSingletonSemantics:
             # The conftest teardown only unregisters the *current* instance's atexit hook;
             # drop the first instance's hook here so it can't fire at interpreter exit.
             atexit.unregister(manager.cleanup_all)
+
+    def test_boundary_preserves_early_initialization_error(self, monkeypatch):
+        def fail():
+            raise RuntimeError("config unavailable")
+
+        monkeypatch.setattr(manager_module, "get_config", fail)
+        try:
+            with (
+                pytest.raises(RuntimeError, match="config unavailable"),
+                manager_module.pipeline_shutdown(),
+            ):
+                init_manager()
+            manager_module.raise_if_shutdown_requested()
+        finally:
+            ResourceManager._reset()
+
+
+@pytest.mark.parametrize("forced", [False, True])
+def test_child_sweep_survives_snapshot_failure(manager, monkeypatch, forced):
+    def fail(*args):
+        raise RuntimeError("snapshot unavailable")
+
+    swept = []
+
+    def stop(status):
+        raise SystemExit(status)
+
+    with monkeypatch.context() as patch, pytest.raises(SystemExit) as error:
+        patch.setattr(manager, "_kill_run_children", swept.append)
+        if forced:
+
+            class BrokenSnapshot(list):
+                copy = fail
+                __iter__ = fail
+
+            patch.setattr(manager, "_pools", BrokenSnapshot())
+            patch.setattr(manager_module.os, "_exit", stop)
+            manager._force_signal_exit(143, b"test")
+        else:
+            patch.setattr(manager_module.multiprocessing, "active_children", fail)
+            patch.setattr(manager, "_exit_after_cleanup", stop)
+            patch.setattr(manager, "_signal_exit_status", 143)
+            manager._finish_run()
+    assert error.value.code == 143
+    assert swept == [set()]
+
+
+def test_cleanup_flushes_and_closes_local_handlers_after_logger_stop_error(manager, monkeypatch):
+    from aetherscan import logger as logger_package  # noqa: PLC0415
+
+    events = []
+    handler = SimpleNamespace(
+        flush=lambda: events.append("flush"), close=lambda: events.append("close")
+    )
+    manager.set_logger(
+        SimpleNamespace(log_listener=SimpleNamespace(handlers=[handler]), slack_handler=None)
+    )
+
+    def fail():
+        raise RuntimeError("listener could not stop")
+
+    monkeypatch.setattr(logger_package, "shutdown_logger", fail)
+    manager.cleanup_all()
+    assert events == ["flush", "close"]
+
+
+def test_cleanup_omits_memory_freed_without_measurement(manager, caplog):
+    with caplog.at_level("INFO", logger=manager_module.__name__):
+        manager.cleanup_all()
+    assert "ResourceManager cleanup complete" in caplog.text
+    assert "Memory freed" not in caplog.text
+
+
+def test_memory_measurement_propagates_unrelated_attribute_errors(manager, monkeypatch):
+    from aetherscan import monitor  # noqa: PLC0415
+
+    monkeypatch.setattr(manager, "_monitor", object())
+    monkeypatch.setattr(
+        manager_module.psutil,
+        "Process",
+        lambda pid: SimpleNamespace(memory_full_info=lambda: SimpleNamespace(pss=1)),
+    )
+
+    def fail(process):
+        raise AttributeError("unrelated process-tree bug")
+
+    monkeypatch.setattr(monitor, "get_process_tree_stats", fail)
+    with pytest.raises(AttributeError, match="unrelated process-tree bug"):
+        manager._get_memory_usage()
 
 
 class TestPoolTracking:

@@ -300,8 +300,8 @@ proportionally longer.)
    documented for the micro-benchmarks ([`BENCHMARKING.md`](BENCHMARKING.md)), applied
    here as the working band for whole-run wall-clock — the default rests on the sign
    agreeing across both grids. Historical context: the
-   #301 8-cadence A/B that set the old default 3 measured depth 2 → 3 at ~10–20%. A
-   `ThreadPoolExecutor` keeps that many `_prefetch_cadence` futures in flight — each
+   #301 8-cadence A/B that set the old default 3 measured depth 2 → 3 at ~10–20%.
+   The main loop keeps that many `_prefetch_cadence` futures in flight on daemon threads. Each
    preprocesses AND loads/normalises its cadence (`load_inference_data(path, parallel=False)`:
    the sequential vectorized branch, since the persistent energy-detection pool already
    owns the CPU) — consumed in **completion order** (#401): the main thread takes
@@ -415,9 +415,14 @@ proportionally longer.)
    reports before returning a non-zero status for permanent failures or exhausted retries.
 
 The retry loop wraps all of it: transient failures (I/O hiccups, GPU errors) retry up to
-`inference.max_retries` with `inference.retry_delay` between passes; `KeyboardInterrupt`
-propagates; state-based resume (stamp `.npy` for preprocessing, manifest rows for inference)
-lets the in-process retry loop pick up where the last pass died. A full relaunch mints a
+`inference.max_retries` with `inference.retry_delay` between passes. SIGINT and SIGTERM
+unwind to main-thread cleanup and exit with status 130 and 143, respectively. The watchdog
+separately bounds unwind and cleanup. Prefetch threads waiting on a terminated
+energy-detection pool cannot hold up interpreter exit. See
+[`RUNTIME_SERVICES.md`](RUNTIME_SERVICES.md#signal-handling).
+
+State-based resume (stamp `.npy` for preprocessing, manifest rows for inference) lets the
+in-process retry loop pick up where the last pass died. A full relaunch mints a
 fresh datetime tag and starts clean on the scoring side — its preprocessing reuses the
 fingerprint-scoped stamp cache automatically (see the output-directory paragraph above).
 

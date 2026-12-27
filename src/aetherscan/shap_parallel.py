@@ -32,11 +32,16 @@ Design notes:
 from __future__ import annotations
 
 import contextlib
-import multiprocessing as mp
 import os
 from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
+
+from aetherscan.manager.manager import (
+    block_shutdown_retry_for_children,
+    init_shutdown_neutral_worker,
+    plot_worker_context,
+)
 
 # Kinds of SHAP pass a worker can run.
 _RAW_KINDS = ("summary", "interaction")
@@ -191,13 +196,12 @@ def shap_pool(rf_path: str, n_workers: int, *, background: np.ndarray | None = N
 
     # forkserver with an EMPTY preload: the fork server is spawned clean and does NOT re-import the
     # parent's __main__ (aetherscan.main -> TF -> the whole training stack), so workers stay light.
-    ctx = mp.get_context("forkserver")
-    ctx.set_forkserver_preload([])
+    ctx = plot_worker_context()
     with ProcessPoolExecutor(
         max_workers=n_workers,
         mp_context=ctx,
-        initializer=_worker_init,
-        initargs=(rf_path, background),
+        initializer=init_shutdown_neutral_worker,
+        initargs=(_worker_init, rf_path, background),
     ) as pool:
 
         def run(kind: str, x: np.ndarray, y: np.ndarray | None = None) -> np.ndarray:
@@ -209,7 +213,10 @@ def shap_pool(rf_path: str, n_workers: int, *, background: np.ndarray | None = N
             n_chunks = min(len(x), n_workers * _CHUNKS_PER_WORKER)
             chunks = np.array_split(np.arange(len(x)), n_chunks)
             tasks = [(kind, x[c], (None if y is None else y[c])) for c in chunks if len(c)]
-            return np.concatenate(list(pool.map(_worker, tasks)), axis=0)
+            # On rf-shap-compute the mask protects child bootstrap; Python handles retries on main.
+            with block_shutdown_retry_for_children():
+                results = pool.map(_worker, tasks)
+            return np.concatenate(list(results), axis=0)
 
         yield run
 

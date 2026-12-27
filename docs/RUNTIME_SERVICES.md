@@ -116,7 +116,7 @@ resources — they go through the manager so cleanup is centralized and ordered.
 
 | Wrapper | Created via | Cleanup behavior |
 | --- | --- | --- |
-| `ManagedPool` | `create_pool(n_processes, name, initializer, initargs)` | `terminate()` → `join()` with `manager.pool_terminate_timeout`; workers still alive after the timeout are **SIGKILL-escalated** individually (`_force_kill_workers`). Termination sends SIGTERM first, which is what triggers the workers' cleanup handlers. |
+| `ManagedPool` | `create_pool(n_processes, name, initializer, initargs)` | `terminate()` → `join()` with `manager.pool_terminate_timeout`; workers still alive after the timeout are **SIGKILL-escalated** individually (`_force_kill_workers`). Termination sends SIGTERM first. |
 | `ManagedProcess` | `register_process(process, name)` (e.g. the RoundDataProducer) | `terminate()` → `join(timeout)` → `kill()` escalation (`close_process`). `_reap_process_subtree()` (best-effort recursive-children kill) now runs in **all three** `close()` paths — survived-SIGTERM, exception fallback, and dead-on-entry — not just the SIGKILL escalation. The dead-on-entry path is best-effort (children have already been reparented); on the producer side this is covered by the ppid watch. |
 | `ManagedSharedMemory` | `create_shared_memory(size, name)` | `close()` + `unlink()` in the creator, then a verification probe (`_check_unlinked`) that re-attaches by name to confirm the segment is really gone — leaked `/dev/shm` blocks survive process death and eat node RAM. |
 
@@ -129,16 +129,118 @@ process, via the manager, unlinks.
 
 ### Signal handling
 
-`_register_cleanup_handlers()` registers `cleanup_all` with `atexit` and installs a handler
-for SIGINT/SIGTERM:
+The ResourceManager registers `cleanup_all` with `atexit` and handles SIGINT, SIGTERM,
+and SIGUSR2 in both commands (#463):
 
-- **First signal**: run `cleanup_all()` once, then `sys.exit(0)`.
-- **Second signal** while cleanup is still running: reset both handlers to `SIG_IGN` and
-  `os._exit(130)` — a hard exit. Re-entering `cleanup_all` from the same (main) thread would
-  self-deadlock on the non-reentrant `_cleanup_lock`, so the force-quit is the only safe
-  response to an impatient double Ctrl-C.
-- Signals delivered to forked workers are ignored by the handler (PID check) — workers have
-  their own SIGINT-ignore + SIGTERM-cleanup handlers installed by their pool initializers.
+- **First SIGINT or SIGTERM**. The handler records the exit status and starts a
+  watchdog without logging. From the interrupted main-thread frame it decides
+  whether to raise `ShutdownRequested`. For the first 100 ms it defers in
+  `logging`, `threading`, `queue`, `concurrent.futures`, and `multiprocessing`
+  code. With Python signal delivery running normally, acknowledgement takes about
+  0.1 seconds in ordinary code and timed waits, and about a second when blocked in a
+  call protected anywhere on the stack. An innermost lock handoff stays protected
+  until it returns. If reacquiring the condition lock is contended, that can take as
+  long as the other thread holds it, up to the acknowledgement deadline. The main
+  thread unwinds to the command boundary, acknowledges the request, and runs the usual
+  cleanup once. An exception that replaces the shutdown during unwind is logged once
+  after acknowledgement, and the process still exits with the original signal status.
+- **SIGUSR2**. The watchdog sends this internal signal directly to the main thread
+  using `pthread_kill` until it acknowledges shutdown. A delivery the handler deferred
+  is retried after about 20 ms. While a delivery remains unhandled, or if a weakref
+  callback or finalizer discards the exception, the interval is about a second. Python
+  reports a discarded exception on stderr, so the log of an interrupted run can contain an
+  "Exception ignored in:" block whose traceback ends in `ShutdownRequested`; the shutdown
+  itself proceeds on the next retry. The same frame
+  checks apply to the first signal and each retry. While the handler is installed,
+  an external SIGUSR2 outside a pending shutdown has no effect and does not terminate
+  the process. Retries after acknowledgement also have no effect.
+  Cleanup drains the DB and logger and flushes stdout and stderr before
+  `os._exit(128 + signum)` using the original request (130 for SIGINT, 143 for SIGTERM).
+  It also sweeps surviving children, including a pool worker started before the pool
+  was registered. The multiprocessing resource tracker is spared.
+- **Deadlines**. `manager.signal_ack_timeout` defaults to 30 seconds from handler entry.
+  `manager.signal_cleanup_timeout` starts at acknowledgement. Its default (`None`) uses
+  `2 × manager.pool_terminate_timeout × (tracked pools + tracked processes)`, plus
+  `db.stop_drain_timeout`, `db.stop_writer_timeout`, `monitor.stop_monitor_timeout`, and
+  a 30-second margin for dashboard, logging, and service timeout rounding. With default
+  service settings the cleanup budget is 650 seconds plus 20 seconds per tracked pool
+  or process. A first signal during normal cleanup starts the cleanup deadline.
+  At acknowledgement, the main thread logs the signal and cleanup budget. The watchdog
+  writes elapsed time and the budget to stderr after 10 seconds and every 30 seconds
+  thereafter. Each heartbeat is written by a thread of its own so a stalled stderr consumer
+  cannot hold up the watchdog; if no thread can be started, the line is written without
+  blocking. Both messages explain how to force exit.
+  `utils/kill_pipeline.sh` waits 120 seconds by default before escalating to SIGKILL.
+- **Repeated signals and forced exit**. SIGINT and SIGTERM received within one second of the first
+  request are treated as the same request. This covers a terminal signal that reaches the pipeline
+  directly and is also forwarded by the container runtime. A SIGINT or SIGTERM after that grace
+  period forces exit with its own status, even when cleanup is running and making progress.
+  Queued DB writes and buffered log messages can be lost. An expired deadline uses the
+  first signal's status.
+  The process sends SIGKILL to its visible descendants and the detached
+  dashboard group, warns on stderr, and exits. The multiprocessing resource tracker stays
+  alive to unlink registered shared-memory segments and semaphores after its clients exit.
+  Queued writes can be lost. A native call holding the GIL on any thread can delay both
+  the Python signal handler and the watchdog. A NumPy call took 53 seconds in the review probe
+  and delayed both deadlines. Python cannot bound this delay while native code holds the GIL.
+- **Pool workers**. The main-process handler has a PID guard. Aetherscan blocks SIGUSR2
+  across multiprocessing startup so fork, spawn, and forkserver children inherit a
+  protected mask. A forkserver child inherits the server's mask, so every plot pool gets
+  its context from `plot_worker_context()`, which starts the server with SIGUSR2 blocked.
+  The mask on the SHAP compute thread protects child bootstrap. The watchdog still targets
+  the main thread. Worker initializers ignore SIGUSR2. Managed preprocessing and
+  data-generation worker initializers ignore SIGINT. Plain energy-detection and stamp-extraction
+  workers restore default SIGTERM. Workers attached to shared memory install a SIGTERM handler
+  to close their mapping. The forkserver plot-pool initializers leave SIGINT at its default.
+- **Group signals and plotting**. A process-group SIGTERM, such as a scheduler cancellation,
+  can kill idle pool workers holding the input queue lock. Pool termination and join can
+  then each wait for the full configured timeout (20 seconds total observed with the
+  10-second default), followed by a clean exit. A signal during a plot stage can wait on
+  running plot tasks while the executor unwinds and reach the forced path (#494).
+
+The table lists protections after the initial 100 ms. The handoff test cases are in
+`tests/unit/test_signal_shutdown.py`.
+
+The initial 100 ms grace also covers nested logging calls whose innermost frame is not a
+protected lock caller. After that grace, unwinding in such a call can leave the module
+lock held. The main thread's lock is reentrant, but other threads can block on it and
+stall the logging drain until the cleanup deadline. Unwinding between
+`Condition._waiters.append` and `_release_save` can leave a waiter behind, which is
+harmless at process exit.
+
+| Frame | Scope | Hazard | Regression |
+| --- | --- | --- | --- |
+| `Condition.__enter__` | Innermost until return | The lock can be acquired before the caller installs its `with` cleanup. | `cond-enter` |
+| `Condition.__exit__` | Innermost until return | An exception before release leaves the caller's lock held. | `cond-exit` |
+| `Condition._release_save` | Innermost until return | The lock can be released before the caller has arranged to restore it. | `cond-release` |
+| `Condition._acquire_restore` | Innermost until return | Unwinding while reacquiring a plain lock can release the other thread's lock. | `cond-restore`, `park-reacquire` |
+| `Condition._is_owned` | Innermost until return | The ownership check on a plain lock can temporarily acquire it. | `cond-owned` |
+| `Condition.wait` release and restore bytecode | Innermost during those instructions | After release and before the `try`, or during restore on either path through `finally`, the caller cannot unwind safely. The native RLock helpers also use this frame. The waiter acquire inside the `try` is interruptible. | `after-condition-release`, `after-saved-state`, `exception-restore`, parked waits |
+| `Handler.acquire` | Innermost until return | The handler lock can be acquired before the caller installs its `finally`. | `handler-acquire` |
+| `Handler.release` | Innermost until return | Interrupting the release can leave a held handler lock. | `handler-release` |
+| `Handler.handle` | Innermost until return | The handler acquires its lock before entering `try`. | `handler-handle` |
+| `StreamHandler.flush` | Innermost until return | The stream handler acquires its lock before entering `try`. | `stream-flush` |
+| `StreamHandler.setStream` | Innermost until return | Changing the stream acquires the handler lock before entering `try`. | `stream-set` |
+| `FileHandler.close` | Innermost until return | Closing the file acquires the handler lock before entering `try`. | `file-close` |
+| `logging._acquireLock` and logging package callers that reference it | Innermost until return | The module lock can be acquired before its caller installs `finally`, including in logger lookup, handler mutation and level-cache invalidation. The caller code objects are collected at import on Python versions that define the helper. | `logging-acquire`, `is-enabled`, `test_signal_keeps_logging_module_lock_balanced` |
+| `logging._releaseLock` | Innermost until return | Interrupting the release can leave the module lock held. | `logging-release` |
+| `Thread.start` | Anywhere on the stack for up to one second | Startup can be interrupted after adding a thread to `_limbo` or before it finishes registering itself. | `thread-start`, `park-start` |
+| `block_shutdown_retry_for_children` | Anywhere on the stack for up to one second | The mask can change before the restoration `finally` is installed, leaving retries blocked in the parent. | `child-mask` |
+
+An "until return" frame stays protected for as long as it is innermost. If the main
+thread stays blocked there before acknowledgement, retries keep deferring and the
+watchdog forces exit at `manager.signal_ack_timeout`. This scope is wider than the
+lock hazard in `Condition.__enter__`, `Handler.acquire`, `StreamHandler.flush`, and
+`FileHandler.close`: unwinding while still waiting to acquire the lock is safe, and
+the stream flush and close calls already have lock-release cleanup. The gap after
+acquisition and before cleanup is armed remains unsafe. The whole
+`Condition._acquire_restore` frame needs protection because unwinding before it
+reacquires a plain lock can make the caller release another thread's lock.
+The four broader guards have no `Condition.wait`-style bytecode windows. During ordinary
+pipeline logging, the main thread uses a queue handler that does not wait for queue space,
+the listener handles stream I/O, and condition locks are normally held briefly. Enqueue
+can still contend for a lock, and the main thread flushes and closes file handlers after
+acknowledgement, when the cleanup deadline already applies.
 
 ### Cleanup order
 
@@ -153,9 +255,9 @@ still need the ones after it:
 5. **Database** — final buffer flush; nothing writes after this.
 6. **Logger** — last, so every earlier stage could still log. Nothing can log after it stops.
 
-This is also why `main()` calls `manager.cleanup_all()` in its `finally` block explicitly:
-the DB writer, listener, and monitor threads are non-daemon, and without an explicit cleanup
-they would block interpreter exit before `atexit` ever ran.
+The dashboard group is stopped before managed processes and pools. The command boundary
+explicitly calls `cleanup_all()` before interpreter shutdown so the service threads finish
+before the interpreter waits on them.
 
 ## Resource monitor
 
@@ -265,8 +367,8 @@ plus a PNG gallery.
   publish to the host's loopback with `-p 127.0.0.1:8501:8501`.
 - **Fully guarded.** A missing `streamlit` (it lives in the optional `dashboard` extra) or any
   spawn failure only warns and never aborts the run — the dashboard is optional observability.
-  Teardown is registered via `atexit` and the `SIGTERM`/`SIGINT` handlers so the server is
-  reaped with the run.
+  The launcher registers the dashboard's detached process group with the command's
+  ResourceManager for normal cleanup and forced shutdown.
 - **Manual runs against a saved DB.** The `aetherscan-dashboard` console script
   ([`src/aetherscan/dashboard_cli.py`](../src/aetherscan/dashboard_cli.py), registered under
   `[project.scripts]`) forwards dashboard arguments to `dashboard.py`'s argparse:

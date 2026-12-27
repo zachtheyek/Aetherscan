@@ -561,7 +561,8 @@ normalisation module and saves the mode with the model; the released split stays
 index through the load-time filter and records inputs that cannot be loaded (#461).
 [PR #504](https://github.com/zachtheyek/Aetherscan/pull/504) names the decision rule, makes the
 forest's own probability the default and keys every random draw on stamp content (#447, #449).
-All of these are on master and unreleased.
+[PR #505](https://github.com/zachtheyek/Aetherscan/pull/505) ends a run on SIGINT or SIGTERM with
+status 130 or 143 after a bounded cleanup (#463). All of these are on master and unreleased.
 
 ## 8. Method and reproducibility
 

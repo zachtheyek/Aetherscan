@@ -14,8 +14,9 @@ import logging
 import os
 import socket
 import sys
+import threading
 import time
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, Future, wait
 from pathlib import Path
 
 import numpy as np
@@ -49,6 +50,12 @@ from aetherscan.inference import (
 from aetherscan.inference_viz import InferenceVizCollector, render_inference_visualizations
 from aetherscan.logger import get_logger, init_logger
 from aetherscan.manager import get_manager, init_manager, register_logger
+from aetherscan.manager.manager import (
+    ShutdownRequested,
+    block_shutdown_retry_for_children,
+    pipeline_shutdown,
+    raise_if_shutdown_requested,
+)
 from aetherscan.monitor import init_monitor
 from aetherscan.preprocessing import (
     CadenceResult,
@@ -330,10 +337,7 @@ def _post_benchmark_report(tag: str) -> None:
 
     except (Exception, SystemExit) as e:
         # SystemExit included: load_rows raises it on a pre-benchmarking-schema DB.
-        # Observability must never fail an otherwise-finished run. Runs at the very tail
-        # of the command (after all real work is done), so this also swallowing a
-        # KeyboardInterrupt-adjacent exit here has minimal blast radius — a Ctrl-C during
-        # report generation still leaves the run's actual results intact.
+        # Observability must never fail an otherwise-finished run.
         # TODO: if utils/benchmark_report.py's load_rows ever stops raising SystemExit for
         # a pre-benchmarking-schema DB, narrow this back to `except Exception`.
         logger.error(f"Benchmark report generation failed: {e}")
@@ -467,6 +471,7 @@ def train_command():
 
     for attempt in range(max_retries):
         try:
+            raise_if_shutdown_requested()
             logger.info(f"Training attempt: {attempt + 1}/{max_retries}")
 
             # Reinitialize the training pipeline on each attempt so no corrupted state is
@@ -480,8 +485,7 @@ def train_command():
             break  # If we get here, training succeeded
 
         except KeyboardInterrupt:
-            # Don't retry on user interruption
-            # Re-raise to propagate traceback
+            # A direct KeyboardInterrupt also bypasses the retry loop.
             logger.info("Training interrupted by user")
             raise
 
@@ -490,6 +494,7 @@ def train_command():
             sys.exit(1)
 
         except Exception as e:
+            raise_if_shutdown_requested(e)
             logger.error(f"Training attempt {attempt + 1} failed with error: {e}")
 
             if attempt < max_retries - 1:
@@ -500,6 +505,7 @@ def train_command():
 
                 # Collect garbage
                 gc.collect()
+                raise_if_shutdown_requested(e)
                 time.sleep(retry_delay)
 
             else:
@@ -638,12 +644,30 @@ def _prefetch_cadence(
     except (InvalidInferenceDataError, PermanentCadenceInferenceError) as e:
         return cadence_result, None, e.with_traceback(None)
     except Exception as e:
+        raise_if_shutdown_requested(e)
         logger.error(
             f"Cadence {cadence_result.key}: prefetch-side load failed ({e}); "
             f"the inference thread will retry the load"
         )
         cadence_data = None
     return cadence_result, cadence_data, None
+
+
+def _submit_cadence_prefetch(preprocessor: DataPreprocessor, unit: PendingCadence) -> Future:
+    future = Future()
+
+    def run():
+        try:
+            result = _prefetch_cadence(preprocessor, unit)
+        except BaseException as e:
+            future.set_exception(e)
+        else:
+            future.set_result(result)
+
+    # Pool.terminate() can strand result waiters. A daemon thread is never joined at
+    # interpreter exit when a shutdown unwinds the main thread.
+    threading.Thread(target=run, name="preproc_prefetch", daemon=True).start()
+    return future
 
 
 def _resolve_prune_stamps(config) -> bool:
@@ -684,6 +708,7 @@ def _prune_cadence_stamps(
             f"sidecarred)"
         )
     except Exception as e:
+        raise_if_shutdown_requested(e)
         logger.error(
             f"Stamp pruning failed for cadence {cadence_result.key} ({e}); stamps kept; "
             f"run continues"
@@ -961,6 +986,7 @@ def _run_streaming_csv_inference(
                     catalog_index=unit.index,
                 )
             except Exception as e:
+                raise_if_shutdown_requested(e)
                 logger.error(
                     f"Viz collection failed for skipped cadence {unit.group.key} ({e}); "
                     f"plots will be degraded; run continues"
@@ -1025,6 +1051,7 @@ def _run_streaming_csv_inference(
         # background thread exists (forking after threads spin up risks inheriting
         # mid-operation locks in the children)
         preprocessor.start_energy_detection_pool()
+        unwind_error = None
         try:
             # Prefetch depth (#298 N2) with completion-order consumption (#401): `depth`
             # cadences preprocess+load concurrently ahead of the GPU stage, and the main
@@ -1042,13 +1069,10 @@ def _run_streaming_csv_inference(
             # unchanged; resume/queries key on tag+npy_path, never order. Cost: up to
             # `depth` in-flight cadences of RAM.
             depth = max(1, config.inference.prefetch_depth)
-            with ThreadPoolExecutor(
-                max_workers=depth, thread_name_prefix="preproc_prefetch"
-            ) as prefetch:
-                in_flight = {
-                    prefetch.submit(_prefetch_cadence, preprocessor, unit): unit
-                    for unit in pending[:depth]
-                }
+            in_flight: dict[Future, PendingCadence] = {}
+            try:
+                for unit in pending[:depth]:
+                    in_flight[_submit_cadence_prefetch(preprocessor, unit)] = unit
                 next_submit = len(in_flight)
 
                 # Load models AFTER the first prefetch is in flight (#298 rider): the
@@ -1059,7 +1083,10 @@ def _run_streaming_csv_inference(
 
                 n_consumed = 0
                 while in_flight:
-                    done, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+                    # Poll as a backstop. SIGUSR2 can also interrupt the blocking wait.
+                    done, _ = wait(in_flight, timeout=0.1, return_when=FIRST_COMPLETED)
+                    if not done:
+                        continue
                     # NOTE: an exception inside a prefetched preprocessing task surfaces
                     # at .result() below, when its future completes — and then propagates
                     # to inference_command. Preprocessing handles cadence-local failures,
@@ -1078,9 +1105,7 @@ def _run_streaming_csv_inference(
                     # Keep `depth` cadences in flight while the main thread encodes this one
                     if next_submit < len(pending):
                         next_unit = pending[next_submit]
-                        in_flight[prefetch.submit(_prefetch_cadence, preprocessor, next_unit)] = (
-                            next_unit
-                        )
+                        in_flight[_submit_cadence_prefetch(preprocessor, next_unit)] = next_unit
                         next_submit += 1
 
                     if cadence_result is None:
@@ -1115,6 +1140,7 @@ def _run_streaming_csv_inference(
                     except DatabaseWriteError:
                         raise
                     except Exception as e:
+                        raise_if_shutdown_requested(e)
                         reason = _inference_failure_reason(e)
                         failure_details: dict[str, str | int] = {"failure_reason": reason}
                         if cadence_data is not None and cadence_data.n_rejected:
@@ -1167,6 +1193,7 @@ def _run_streaming_csv_inference(
                                 catalog_index=unit.index,
                             )
                         except Exception as e:
+                            raise_if_shutdown_requested(e)
                             logger.error(
                                 f"Viz collection failed for cadence {cadence_result.key} "
                                 f"({e}); plots will be degraded; run continues"
@@ -1185,11 +1212,25 @@ def _run_streaming_csv_inference(
                         f"{results['n_candidates']} candidate(s)"
                     )
                     del results
+            except Exception as error:
+                # Before an ordinary retry, finish this attempt's work on the still-live
+                # pool. Interrupts bypass this wait and go straight to pool teardown.
+                raise_if_shutdown_requested(error)
+                while in_flight:
+                    done, _ = wait(in_flight, timeout=0.1)
+                    for future in done:
+                        del in_flight[future]
+                raise
+        except BaseException as error:
+            unwind_error = error
+            raise
         finally:
-            preprocessor.stop_energy_detection_pool()
-            # Release TF dataset/iterator state once per run, after the loaded models are done
-            tf.keras.backend.clear_session()
-            logger.info("Cleared TensorFlow session state")
+            if not isinstance(unwind_error, ShutdownRequested):
+                raise_if_shutdown_requested(unwind_error)
+                preprocessor.stop_energy_detection_pool()
+                # Release TF dataset/iterator state after the loaded models are done.
+                tf.keras.backend.clear_session()
+                logger.info("Cleared TensorFlow session state")
 
         if transient_failures:
             raise InferencePassError(permanent_failures, transient_failures, totals=totals)
@@ -1294,12 +1335,14 @@ def _run_legacy_test_files_inference(
             except DatabaseWriteError:
                 raise
             except (PermanentCadenceInferenceError, InvalidInferenceDataError) as e:
+                raise_if_shutdown_requested(e)
                 reason = _inference_failure_reason(e)
                 permanent_failures[npy_path] = reason
                 logger.error(f"Test file {filepath}: permanent load failure ({reason})")
                 cadence_data = None
                 continue
             except Exception as e:
+                raise_if_shutdown_requested(e)
                 reason = _inference_failure_reason(e)
                 transient_failures[npy_path] = reason
                 logger.error(f"Test file {filepath}: transient load failure ({reason})")
@@ -1327,11 +1370,13 @@ def _run_legacy_test_files_inference(
             except DatabaseWriteError:
                 raise
             except PermanentCadenceInferenceError as e:
+                raise_if_shutdown_requested(e)
                 reason = _inference_failure_reason(e)
                 permanent_failures[npy_path] = reason
                 logger.error(f"Test file {filepath}: permanent scoring failure ({reason})")
                 continue
             except Exception as e:
+                raise_if_shutdown_requested(e)
                 reason = _inference_failure_reason(e)
                 transient_failures[npy_path] = reason
                 logger.error(f"Test file {filepath}: transient scoring failure ({reason})")
@@ -1460,6 +1505,7 @@ def inference_command():
 
     for attempt in range(max_retries):
         try:
+            raise_if_shutdown_requested()
             logger.info(f"Inference attempt: {attempt + 1}/{max_retries}")
 
             if config.data.inference_files is not None:
@@ -1484,20 +1530,23 @@ def inference_command():
             break  # success
 
         except KeyboardInterrupt:
-            # Don't retry on user interruption; re-raise to propagate traceback
+            # A direct KeyboardInterrupt also bypasses the retry loop.
             logger.info("Inference interrupted by user")
             raise
 
         except (NonRetryableInferenceError, DatabaseWriteError) as e:
+            raise_if_shutdown_requested(e)
             # No work remains, or a database failure makes further attempts unsafe.
             logger.error(f"Inference failed permanently: {e}")
             sys.exit(1)
 
         except (PermanentCadenceInferenceError, InvalidInferenceDataError) as e:
+            raise_if_shutdown_requested(e)
             final_error = _inference_failure_reason(e)
             break
 
         except Exception as e:
+            raise_if_shutdown_requested(e)
             if permanent_failures and not isinstance(e, InferencePassError):
                 e = InferencePassError(
                     permanent_failures, {"Inference pass": _inference_failure_reason(e)}
@@ -1512,6 +1561,7 @@ def inference_command():
                 break
             logger.info(f"Retrying in {retry_delay} seconds...")
             gc.collect()
+            raise_if_shutdown_requested(e)
             time.sleep(retry_delay)
     else:
         final_error = "No inference attempts were configured"
@@ -1558,6 +1608,11 @@ def inference_command():
 
 def main():
     """Main entry point to Aetherscan pipeline"""
+    with pipeline_shutdown():
+        _run_command()
+
+
+def _run_command():
     # Auto-load <repo>/.env (searched upward from CWD) into os.environ so
     # environment variables land in the process env before any aetherscan
     # module reads them — covers the Ampere conda workflow without needing
@@ -1617,7 +1672,8 @@ def main():
 
     # Initialize logger, naming the run's log file with the resolved save_tag.
     try:
-        init_logger(save_tag=config.checkpoint.save_tag)
+        with block_shutdown_retry_for_children():
+            init_logger(save_tag=config.checkpoint.save_tag)
         logger.info("Logger initialization successful, but not yet registered for cleanup.")
         logger.info("Awaiting resource manager initialization. Do not terminate the process!")
     except Exception as e:
@@ -1722,37 +1778,26 @@ def main():
     # a missing streamlit or a spawn failure only warns — the dashboard is optional observability
     # and must never abort the run.
     try:
-        launch_dashboard()
+        launch_dashboard(get_manager())
     except Exception as e:
         logger.warning(f"Dashboard launch skipped: {e}")
 
-    try:
-        # Fail-early save-tag dedup guards: hard-stop before any expensive work when an
-        # explicitly-provided --save-tag collides with a previous run's artifacts/DB rows
-        # (resumable-run manifests exempt same-tag retries), and check the HF repo for a
-        # tag collision when --hf-upload is set. --force-tag overrides.
-        enforce_tag_guards(args)
+    # Fail-early save-tag dedup guards: hard-stop before any expensive work when an
+    # explicitly-provided --save-tag collides with a previous run's artifacts/DB rows
+    # (resumable-run manifests exempt same-tag retries), and check the HF repo for a
+    # tag collision when --hf-upload is set. --force-tag overrides.
+    enforce_tag_guards(args)
 
-        # Execute command
-        if args.command == "train":
-            train_command()
-        elif args.command == "inference":
-            inference_command()
-        else:
-            # Print help message & exit if no valid command provided
-            parser.print_help()
-            logger.error("Invalid CLI command received")
-            logger.error("See usage")
-            sys.exit(1)
-
-    finally:
-        # Explicitly call cleanup_all() before exiting to avoid deadlock
-        # Without this, non-daemon threads block sys.exit() from running atexit handlers (race condition)
-        # NOTE: do the other sys.exit() calls in main.py get blocked by non-daemon threads as well?
-        # BUG: sys.exit() calls DO get blocked. directly call manager.cleanup_all() instead. actually sometimes it works? further testing required
-        manager = get_manager()  # NOTE: is this needed? since manager initialized in main?
-        if manager:
-            manager.cleanup_all()
+    if args.command == "train":
+        train_command()
+    elif args.command == "inference":
+        inference_command()
+    else:
+        # Print help message & exit if no valid command provided
+        parser.print_help()
+        logger.error("Invalid CLI command received")
+        logger.error("See usage")
+        sys.exit(1)
 
 
 if __name__ == "__main__":
