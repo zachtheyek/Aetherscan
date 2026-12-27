@@ -81,6 +81,7 @@ from aetherscan.round_data import (
     RoundDataProducer,
     load_round_arrays,
     prepare_round_data_dir,
+    reap_stale_producer,
     validate_done_manifest,
 )
 from aetherscan.run_state import (
@@ -1319,6 +1320,13 @@ class TrainingPipeline:
                 f"(derived training stream seed {applied_tf_seed})"
             )
 
+        # Before anything of this tag is touched (run manifest, superseded rows, archived
+        # checkpoints, round directories): stop a producer that an earlier run of the tag
+        # left behind, and refuse to go on while the tag's recorded producer belongs to a run
+        # that is still alive. prepare_round_data_dir() repeats the check before it deletes.
+        self._round_data_base_dir = self._resolve_round_data_base_dir()
+        reap_stale_producer(self._round_data_base_dir)
+
         # Load (or create) the persisted run manifest for this tag. This resolves
         # self.start_time (wall clock of attempt 1 — used by every DB query/plot, so retries
         # see the whole run), self._start_round (where the beta-VAE loop resumes), and marks
@@ -1661,6 +1669,15 @@ class TrainingPipeline:
 
         logger.info("Optimizer built successfully within strategy scope")
 
+    def _resolve_round_data_base_dir(self) -> str:
+        """This tag's round-data directory (machine-scoped, like the tag's other artifacts)."""
+        round_data_root = self.config.training.round_data_dir or self.config.get_training_file_path(
+            "round_data"
+        )
+        return os.path.join(
+            round_data_root, display_tag(self.config.checkpoint.save_tag, get_machine_name())
+        )
+
     def _setup_directories(self):
         """Create necessary directories"""
         logger.info("Setting up directories")
@@ -1676,12 +1693,7 @@ class TrainingPipeline:
         # Disk-backed round-data directory for this tag: delete round dirs >= start_round,
         # keep earlier ones only if their .done manifest validates (round-data mirror of the
         # checkpoint archiving above, minus the archiving — a round is ~295 GB)
-        round_data_root = self.config.training.round_data_dir or self.config.get_training_file_path(
-            "round_data"
-        )
-        self._round_data_base_dir = os.path.join(
-            round_data_root, display_tag(self.config.checkpoint.save_tag, get_machine_name())
-        )
+        self._round_data_base_dir = self._resolve_round_data_base_dir()
         prepare_round_data_dir(
             self._round_data_base_dir,
             start_round,

@@ -65,7 +65,7 @@ _MANIFEST_SAMPLE_COUNT = 8
 # Pidfile written next to a tag's round dirs by RoundDataProducer.start() (removed on graceful
 # shutdown). An ungraceful main-process death (SIGKILL/OOM) leaves the producer orphaned with
 # an argv of `... spawn_main ...` that no process-discovery pattern can attribute to Aetherscan
-# — this file is what lets utils/kill_pipeline.sh and _reap_stale_producer() find the tree.
+# — this file is what lets utils/kill_pipeline.sh and reap_stale_producer() find the tree.
 _PRODUCER_PIDFILE = "producer.pid"
 
 # How far a producer's start may lie after its pidfile's modification time and still be the
@@ -341,17 +341,14 @@ def _is_recorded_producer(proc: psutil.Process, pidfile: str) -> bool:
     PID-reuse guard for a pidfile's process, the conditions utils/kill_pipeline.sh puts on the
     process itself: it is this user's and not a zombie; it was already running when the
     pidfile was written (a process created later than that, beyond the allowance for two
-    clocks, cannot be the recorded producer); and its command line is a multiprocessing spawn
-    child's, which the producer's is (so is that of the workers forked from a producer).
+    clocks, cannot be the recorded producer; whole seconds, as the script compares them); and
+    its command line is a multiprocessing spawn child's, which the producer's is (so is that
+    of the workers forked from a producer).
     """
-    try:
-        if proc.uids().real != os.getuid():
-            return False
-    except psutil.AccessDenied:
-        return False  # a process whose owner this user may not read is not this user's
-    if proc.status() == psutil.STATUS_ZOMBIE:
+    if proc.uids().real != os.getuid() or proc.status() == psutil.STATUS_ZOMBIE:
         return False
-    if proc.create_time() > os.path.getmtime(pidfile) + _PIDFILE_CLOCK_SLACK_S:
+    started, written = math.floor(proc.create_time()), math.floor(os.path.getmtime(pidfile))
+    if started > written + _PIDFILE_CLOCK_SLACK_S:
         return False
     cmdline = proc.cmdline()
     return "--multiprocessing-fork" in cmdline and any("spawn_main(" in arg for arg in cmdline)
@@ -361,48 +358,85 @@ def _live_python_parent(proc: psutil.Process) -> psutil.Process | None:
     """
     The parent of a producer if that parent is a live Python process, else None. An orphan has
     been handed to init or a subreaper, which is not a Python process: the kill script's test,
-    by name and without regard to case (the macOS framework interpreter is "Python").
+    by name and without regard to case (the macOS framework interpreter is "Python"). A parent
+    that cannot be inspected is not decided here: the error reaches the caller, which refuses.
     """
+    parent = proc.parent()
+    if parent is None:
+        return None
     try:
-        parent = proc.parent()
-        if parent is None or parent.status() == psutil.STATUS_ZOMBIE:
+        if parent.status() == psutil.STATUS_ZOMBIE:
             return None
         name = parent.name()
-    except psutil.AccessDenied:
-        return None  # a parent this user may not inspect is not this user's main
-    except psutil.NoSuchProcess as e:
-        if e.pid == proc.pid:
-            raise  # the producer itself is gone
+    except psutil.NoSuchProcess:
         return None  # the parent went during the check: the producer is an orphan now
     return parent if os.path.basename(name).lower().startswith("python") else None
 
 
-def _reap_stale_producer(base_dir: str, term_timeout: float = 5.0) -> None:
+def _is_running(proc: psutil.Process) -> bool:
+    try:
+        return proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE
+    except psutil.NoSuchProcess:
+        return False
+
+
+def _stop_tree(proc: psutil.Process, term_timeout: float) -> list[int]:
+    """
+    Stop a producer and its workers: SIGTERM first, so the producer's handler reaps its own
+    pool, then SIGKILL for everything found. Returns the PIDs that are still running after
+    that (none, unless a kill did not take effect within the timeout).
+    """
+    # Snapshot the subtree while the producer is alive: once it dies, its children reparent
+    # and can no longer be found through its PID.
+    children = proc.children(recursive=True)
+    # Gone between the snapshot and the signal: its children still need stopping.
+    with contextlib.suppress(psutil.NoSuchProcess):
+        proc.terminate()
+    with contextlib.suppress(psutil.TimeoutExpired):
+        proc.wait(timeout=term_timeout)
+    # A producer that outlived the grace period may have started workers during it.
+    with contextlib.suppress(psutil.NoSuchProcess):
+        children += [child for child in proc.children(recursive=True) if child not in children]
+    tree = [*children, proc]
+    for member in tree:
+        with contextlib.suppress(psutil.NoSuchProcess):
+            member.kill()
+    deadline = time.monotonic() + term_timeout
+    while any(_is_running(member) for member in tree) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return [member.pid for member in tree if _is_running(member)]
+
+
+def reap_stale_producer(base_dir: str, term_timeout: float = 5.0) -> None:
     """
     Restart-race guard: a previous run's producer that survived an ungraceful main-process
     death (see the pidfile written by RoundDataProducer.start()) may still be writing into
     this tag's round_XX dirs — racing prepare_round_data_dir's rmtree against those live
     writes corrupts the very dirs this run is about to regenerate or reuse. Read the recorded
-    PID and terminate that tree (SIGTERM first, so the producer's handler reaps its own pool;
-    then SIGKILL any survivors) before any deletion happens, then remove the pidfile.
+    PID, stop that tree before any deletion happens, and remove the pidfile.
 
-    Raises RuntimeError, and leaves the pidfile where it is, when the directory must not be
-    cleared: the recorded producer runs under a live Python process other than this one (a
-    run with this tag is still alive), or the check or the reap could not be completed (the
-    producer may then still be there).
+    Raises RuntimeError, and leaves the pidfile where it is, whenever it is not established
+    that no producer is writing there: the recorded producer runs under a live Python process
+    other than this one (a run with this tag is still alive); the pidfile or the process could
+    not be inspected; or the tree could not be stopped.
     """
     pidfile = os.path.join(base_dir, _PRODUCER_PIDFILE)
-    if not os.path.exists(pidfile):
-        return
-
     try:
         with open(pidfile) as f:
-            pid = int(f.read().strip())
-    except (OSError, ValueError):
-        pid = None  # names no process to check
+            recorded = f.read().strip()
+    except FileNotFoundError:
+        return
+    except OSError as e:
+        raise RuntimeError(
+            f"Could not read {pidfile}: {e!r}. Not clearing {base_dir} under a producer that "
+            f"may be alive."
+        ) from e
 
-    if pid is not None:
+    # A positive 32-bit PID, as the kill script reads it; anything else names no process.
+    if re.fullmatch(r"[1-9][0-9]{0,9}", recorded) and int(recorded) <= 2**31 - 1:
+        pid = int(recorded)
         owner = None
+        survivors: list[int] = []
         try:
             proc = psutil.Process(pid)
             if _is_recorded_producer(proc, pidfile):
@@ -414,20 +448,7 @@ def _reap_stale_producer(base_dir: str, term_timeout: float = 5.0) -> None:
                     logger.warning(
                         f"Reaping orphaned RoundDataProducer (PID {pid}) recorded in {pidfile}"
                     )
-                    # Snapshot the subtree while the producer is alive: once it dies, its
-                    # children reparent and can no longer be found through its PID.
-                    children = proc.children(recursive=True)
-                    # Gone between the snapshot and the signal: its children still need
-                    # stopping.
-                    with contextlib.suppress(psutil.NoSuchProcess):
-                        proc.terminate()
-                    with contextlib.suppress(psutil.TimeoutExpired):
-                        proc.wait(timeout=term_timeout)
-                    for child in children:
-                        with contextlib.suppress(psutil.NoSuchProcess):
-                            child.kill()
-                    with contextlib.suppress(psutil.NoSuchProcess):
-                        proc.kill()
+                    survivors = _stop_tree(proc, term_timeout)
         except psutil.NoSuchProcess:
             pass  # already gone — the common case (producer exited via its own ppid watch)
         except Exception as e:
@@ -447,6 +468,13 @@ def _reap_stale_producer(base_dir: str, term_timeout: float = 5.0) -> None:
                 f"(utils/kill_pipeline.sh --tag {os.path.basename(base_dir)} "
                 f"--round-data-root {os.path.dirname(base_dir)}); if PID {pid} has nothing to "
                 f"do with this tag, remove the pidfile."
+            )
+        if survivors:
+            raise RuntimeError(
+                f"The producer recorded in {pidfile} (PID {pid}) was signalled, but "
+                f"{len(survivors)} process(es) of its tree are still running "
+                f"({', '.join(map(str, survivors))}). Not clearing {base_dir} under them. "
+                f"Once they are gone, remove the pidfile and start again."
             )
 
     with contextlib.suppress(OSError):
@@ -476,7 +504,7 @@ def prepare_round_data_dir(
     - any non-round entry (e.g. a stale RF dataset dir) is deleted.
     """
     os.makedirs(base_dir, exist_ok=True)
-    _reap_stale_producer(base_dir)
+    reap_stale_producer(base_dir)
 
     for entry in sorted(os.listdir(base_dir)):
         entry_path = os.path.join(base_dir, entry)
@@ -872,7 +900,7 @@ class RoundDataProducer:
         # Record the producer PID for post-mortem discovery: the orphan left by an ungraceful
         # main-process death has a bare spawn_main argv that utils/kill_pipeline.sh's pattern
         # can't attribute to Aetherscan, so the kill script (and the next run's
-        # _reap_stale_producer) read this file instead. Removed on graceful shutdown.
+        # reap_stale_producer) read this file instead. Removed on graceful shutdown.
         try:
             os.makedirs(self._params["base_dir"], exist_ok=True)
             with open(self._pidfile, "w") as f:
