@@ -1486,7 +1486,9 @@ downloaded and inference completed successfully.
 
 ### Status
 
-**Open.** Tracked in [#482](https://github.com/zachtheyek/Aetherscan/issues/482).
+**Closed.** Fixed by [#510](https://github.com/zachtheyek/Aetherscan/pull/510) (on master,
+unreleased): text written to standard error is logged at WARNING unless it is a traceback or
+a line Python itself marks as an error. v1.2.0 and earlier log the notice at ERROR.
 [Audit section 5](docs/audits/2026-12-pre-roadmap-audit.md#5-tests-ci-benchmarks-documentation).
 
 ---
