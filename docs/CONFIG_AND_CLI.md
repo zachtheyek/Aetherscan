@@ -398,6 +398,11 @@ Three things to know:
        # ... inference-mode checks ...
    ```
 
+   For inference inputs, startup validation checks file existence only for the active
+   mode. A configured catalog list (`--inference-files`) takes precedence over
+   `--test-files`. An empty catalog list is a validation error. With no catalog list
+   configured, validation checks the legacy test arrays.
+
 ## Runtime dispatch (main.py)
 
 After `validate_args` + `apply_args_to_config` succeed, `main()` branches on

@@ -1508,6 +1508,7 @@ def inference_command():
             raise_if_shutdown_requested()
             logger.info(f"Inference attempt: {attempt + 1}/{max_retries}")
 
+            # NOTE: Keep this input precedence in sync with collect_validation_errors in cli.py.
             if config.data.inference_files is not None:
                 # Streaming CSV path: per-cadence preprocess -> load -> encode -> RF ->
                 # write, with models loaded once and inference.prefetch_depth cadences in
