@@ -99,7 +99,7 @@ def test_sampling_stops_before_slow_final_plot(start_monitor, monkeypatch, caplo
     assert "did not stop cleanly" not in caplog.text
 
 
-@pytest.mark.parametrize("stall", ["flush", "render"])
+@pytest.mark.parametrize("stall", ["flush", "stage_query"])
 def test_final_plot_timeout_abandons_output(start_monitor, monkeypatch, tmp_path, caplog, stall):
     entered = threading.Event()
     release = threading.Event()
@@ -115,19 +115,16 @@ def test_final_plot_timeout_abandons_output(start_monitor, monkeypatch, tmp_path
             pause()
         return True
 
-    def subplots(self, *args, **kwargs):
-        # Stall where rendering starts: how long a figure takes to build (a cold font cache,
-        # a loaded machine) must not decide whether the worker got this far within the budget.
-        pause()
-        raise RuntimeError("released after the plot was abandoned")
-
-    if stall == "render":
-        monkeypatch.setattr(Figure, "subplots", subplots)
     monitor = start_monitor(plot_timeout=0.8, flush=flush)
     stage_query = threading.Event()
 
     def query_stages(**kwargs):
         stage_query.set()
+        if stall == "stage_query":
+            # Stall in the read that follows the flush. Anything later would make the test
+            # depend on the process: two full garbage collections precede the first drawing
+            # call, and in a full-suite run they take longer than this test's budget.
+            pause()
         return []
 
     monitor.db.query_pipeline_stages = query_stages
@@ -143,7 +140,7 @@ def test_final_plot_timeout_abandons_output(start_monitor, monkeypatch, tmp_path
             worker.join(timeout=5)
     [warning] = [r.message for r in caplog.records if r.levelno >= logging.WARNING]
     assert "abandoned" in warning and "sampling stopped normally" in warning
-    assert stage_query.is_set() is (stall == "render")
+    assert stage_query.is_set() is (stall == "stage_query")
     assert not list(tmp_path.rglob("resource_utilization_*.png"))
 
 
