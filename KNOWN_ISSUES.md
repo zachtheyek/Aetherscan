@@ -236,7 +236,9 @@ Python's `multiprocessing.Pool` has internal threads (feeder thread, result hand
 
 ### Impact
 
-**Moderate.** Can cause slow shutdowns or require manual process termination. Training state is checkpointed, so data loss is minimal.
+**Moderate.** Can cause slow shutdowns or require manual process termination. For a run
+interrupted by a signal, check its persisted output as described in
+[entry 29](#29-sigint-and-sigterm-can-leave-runs-alive).
 
 ### Workaround
 
@@ -247,11 +249,11 @@ The pipeline uses a timeout-based escalation strategy:
 3. `pool.join()` with timeout
 4. Log warning and continue if join times out
 
-If the pipeline hangs completely, run [`utils/kill_pipeline.sh`](utils/kill_pipeline.sh)
-from a separate shell on the same machine. It finds the main process and all its
-workers on its own (no PID needed), works for both the container and source run
-modes, and tries a graceful SIGTERM first (letting the `ResourceManager` close
-pools / shared memory) before escalating to SIGKILL:
+If the pipeline hangs completely, [`utils/kill_pipeline.sh`](utils/kill_pipeline.sh)
+can find the main process and its workers, then try SIGTERM before escalating to SIGKILL.
+The script selects by command line across the node. Use it only when no other Aetherscan
+run shares the node. On shared nodes, target the affected run by PID as described in
+[entry 29](#29-sigint-and-sigterm-can-leave-runs-alive).
 
 ```bash
 # Graceful stop, escalating to SIGKILL after a timeout (default 30s)
@@ -272,31 +274,24 @@ When no main process is found, `kill_pipeline.sh` sweeps
 trees left behind by an ungraceful main-process death, and reaps any that are
 still alive.
 
-A forced kill skips `ResourceManager` cleanup, so clean up any orphaned shared
-memory afterwards (the script prints a reminder):
+A forced kill skips `ResourceManager` cleanup. Leftovers in `/dev/shm` can include `psm_*`
+segments from the pipeline's shared memory, `sem.mp-*` semaphores from multiprocessing
+queues and locks, and `sem.loky-*` semaphores from joblib-backed stages that use loky.
 
-```bash
-# List shared memory segments, then remove stale ones (be careful!)
-ls /dev/shm/
-rm /dev/shm/psm_*
-```
+In one interrupted training run, producer workers respawned after shared memory had been
+unlinked, and the log contained 166 tracebacks. The audit also found `sem.loky-*` entries in
+`/dev/shm` after that run.
 
-To do it by hand instead: `ps aux | grep aetherscan`, then `kill -9 <pid>`.
-
-A separate, benign class of leftover can also appear: `/dev/shm/sem.loky-*` POSIX
-semaphores. These come from joblib's loky reusable-executor resource-tracker (pulled in
-transitively, e.g. via scikit-learn), not from the pipeline's own shared memory — Aetherscan's
-`SharedMemory` lifecycle is clean (creator-only `unlink()`, `ResourceManager`-registered, and
-verified). Like the blocks above they leak only on a non-clean teardown (SIGKILL / OOM /
-container exit); they are harmless and safe to remove:
-
-```bash
-rm -f /dev/shm/sem.loky-*
-```
+After the affected run and its workers have stopped, list the directory (`ls -l /dev/shm`)
+and remove only files you own and can attribute to that run. Other runs on the same node use
+the same prefixes, so never remove by pattern.
 
 ### Status
 
 **Open.** Investigating root cause. May be related to Slack logger connections in child processes.
+The two audit observations above are tracked in
+[#482](https://github.com/zachtheyek/Aetherscan/issues/482).
+[Audit section 4](docs/audits/2026-12-pre-roadmap-audit.md#4-operations-and-robustness).
 
 ### Related Code
 
@@ -425,28 +420,27 @@ Race condition or measurement timing issue when calculating memory before and af
 
 ### Symptom
 
-Calling `sys.exit()` in the main process may hang or not exit cleanly.
+After a signal, inference can hang even after the resource cleanup has finished.
 
 ### Cause
 
-Non-daemon threads (such as database writer threads, resource monitor threads, or Slack logger threads) prevent the process from exiting. `sys.exit()` waits for all non-daemon threads to complete before actually terminating.
+The signal handler calls `sys.exit(0)`. The exit path joins the Python prefetch pool,
+whose threads are still waiting on the terminated worker pool. This is the inference
+case of [entry 29](#29-sigint-and-sigterm-can-leave-runs-alive).
 
 ### Impact
 
-**Minor.** May require force-killing the process. Workaround exists by calling `manager.cleanup_all()` directly.
+**High.** The process can remain alive until it is forcibly stopped.
 
 ### Workaround
 
-Instead of relying on `sys.exit()`, explicitly call `manager.cleanup_all()` before exiting to ensure all threads and pools are properly terminated.
+Follow the process and output checks in [entry 29](#29-sigint-and-sigterm-can-leave-runs-alive).
 
 ### Status
 
-**Open.** Behavior is inconsistent and needs further testing.
-
-### Related Code
-
-- `src/aetherscan/main.py:491-493` (BUG comment)
-- `src/aetherscan/main.py:478`
+**Open.** The audit traced the hang to the prefetch join. The fix is tracked in
+[#463](https://github.com/zachtheyek/Aetherscan/issues/463).
+[Audit section 4](docs/audits/2026-12-pre-roadmap-audit.md#4-operations-and-robustness).
 
 ---
 
@@ -682,6 +676,908 @@ export TF_USE_LEGACY_KERAS=1
 ### Related Code
 
 `src/aetherscan/__init__.py` (the `setdefault`), `pyproject.toml` / `environment.yml` (the `tf_keras==2.17.*` pin), `requirements-container.txt` (intentionally omits it — the NGC base provides it), `aetherscan.def` / `Dockerfile` (the explicit exports), `src/aetherscan/models/vae.py` (the `Sampling` back-compat serialization comment).
+
+---
+
+## 20. The Production Decision Rule Rejects Clean ON-Only Signals
+
+### Symptom
+
+Clean ON-only signals can pass the deterministic screen and still fail the final candidate rule.
+
+### Cause
+
+The final rule averages 32 Monte-Carlo scores and requires the mean to exceed 0.99.
+
+### Impact
+
+**Critical.** The v1.2.0 rule rejected most clean ON-only injections that passed the
+deterministic cutoff in the audit.
+
+High deterministic screening scores also occurred at pure-noise locations in the
+quiet-location pilot. Five of 187 locations tried exceeded the 0.5 screen threshold.
+
+### Workaround
+
+Pass `--classification-threshold 0.90` to keep the Monte-Carlo rule and lower its final cutoff.
+In the audit, this passed 72.8% of clean synthetic signals. The estimated review queue was a
+few thousand for the full survey, an order-of-magnitude estimate. The deterministic rule
+requires the code change in #447. v1.2.0 has no injection-recovery tool and saves only candidates
+as per-snippet result rows.
+
+### Status
+
+**Open.** Tracked in [#447](https://github.com/zachtheyek/Aetherscan/issues/447), with the
+training-time check in [#448](https://github.com/zachtheyek/Aetherscan/issues/448).
+The pure-noise screening result is tracked separately in
+[#445](https://github.com/zachtheyek/Aetherscan/issues/445).
+[Audit section 1.1](docs/audits/2026-12-pre-roadmap-audit.md#11-the-final-decision-rule-rejects-clean-signals-f-36--critical).
+[Audit section 1.4](docs/audits/2026-12-pre-roadmap-audit.md#14-end-to-end-recovery-on-real-data).
+
+---
+
+## 21. The Default Energy Threshold Misses Fainter Signals
+
+### Symptom
+
+Faint signals can fail to produce a stamp for classification.
+
+### Cause
+
+The energy detector uses a default statistic threshold of 2048.
+
+### Impact
+
+**High.** The detector proposed no injection below harness SNR 50 (the injection tool's
+per-pixel signal-to-noise ratio at native resolution) at the quiet locations in the pilot.
+See the audit section linked below for the conversion to training SNR.
+In the main pilot, end-to-end recovery at the deployed settings was 2.6–10.6% at
+harness SNR 50–200 for ON-only signals in the tested training range.
+
+### Workaround
+
+For a controlled comparison, pass `--stat-threshold 512` and compare stamp volume and candidate
+review load on representative data. The final decision rule still applies.
+
+### Status
+
+**Open.** Tracked in [#451](https://github.com/zachtheyek/Aetherscan/issues/451), with the
+injection-recovery follow-up in [#452](https://github.com/zachtheyek/Aetherscan/issues/452).
+[Audit section 1.3](docs/audits/2026-12-pre-roadmap-audit.md#13-energy-detection-passes-few-signals-in-the-training-brightness-range-f-46--high).
+
+---
+
+## 22. Candidate Verdicts Can Change When a Catalog Is Reordered
+
+### Symptom
+
+Reordering or subsetting a catalog can change near-threshold candidate verdicts.
+
+### Cause
+
+The Monte-Carlo stream depends on each cadence's position in the catalog.
+
+### Impact
+
+**High.** The same stamp can appear as a candidate in one run and be absent from the candidate
+database in another.
+
+### Workaround
+
+Archive the ordered input catalog, configuration and weights, and reuse them for a rerun. When
+comparing runs, check which candidates appear in each and compare the stored screening scores
+for candidates present in both. The database has no corresponding score for a rejected snippet.
+See also [entry 39](#39-cadence-identifiers-can-be-missing-or-change-with-catalog-order)
+for the effect of catalog order on cadence identifiers.
+
+### Status
+
+**Open.** Tracked in [#449](https://github.com/zachtheyek/Aetherscan/issues/449).
+[Audit section 1.2](docs/audits/2026-12-pre-roadmap-audit.md#12-candidate-verdicts-near-the-threshold-are-not-reproducible-f-40--high).
+
+---
+
+## 23. Validation Shares Backgrounds With Training
+
+### Symptom
+
+The validation and test scores shown after training include data from backgrounds used to
+fit the model.
+
+### Cause
+
+The generator draws backgrounds with replacement and splits the generated data by row.
+
+### Impact
+
+**High.** The stored metrics cannot serve as independent checks of model performance.
+89.8% of the encoder's validation noise rows per round and 34.6% of the forest's are exact
+copies of training rows. The audit did not isolate how much this changed the metrics.
+
+### Workaround
+
+The user-side mitigation in v1.2.0 is to keep an entire target out of training and evaluate on
+it separately. A proper split requires #450.
+
+### Status
+
+**Open.** Tracked in [#450](https://github.com/zachtheyek/Aetherscan/issues/450), with
+related evaluation work in [#448](https://github.com/zachtheyek/Aetherscan/issues/448).
+[Audit section 1.6](docs/audits/2026-12-pre-roadmap-audit.md#16-validation-data-is-not-independent-of-training-data-f-07--high).
+
+---
+
+## 24. Generator Drift and Width Labels Use the Wrong Units
+
+### Symptom
+
+Recorded injection drift and width from the training pipeline are 8 times smaller than
+the rendered values.
+
+### Cause
+
+The generator uses the native frequency spacing when injecting into downsampled plates.
+
+### Impact
+
+**High.** The recorded labels give incorrect physical drift and width.
+
+### Workaround
+
+Check drift and width on the rendered track before using the metadata as physical ground truth.
+
+### Status
+
+**Open.** Tracked in [#454](https://github.com/zachtheyek/Aetherscan/issues/454), with
+related drift coverage in [#456](https://github.com/zachtheyek/Aetherscan/issues/456)
+and the signal-model follow-up in [#460](https://github.com/zachtheyek/Aetherscan/issues/460).
+[Audit section 2](docs/audits/2026-12-pre-roadmap-audit.md#2-training-data-generator).
+
+---
+
+## 25. The True-Double Gate Allows Crossing Tracks
+
+### Symptom
+
+Tracks crossed in an ON panel in 18–20% of true-double cadences accepted by the training
+generator in the audit sample.
+
+### Cause
+
+The gate checks different lines from the rendered tracks, and the recorded gate line can differ
+from the rendered track.
+
+### Impact
+
+**High.** Acceptance by the gate does not establish that the two rendered tracks stay separate.
+
+### Workaround
+
+Check both rendered tracks in every ON panel before using an accepted pair as a non-crossing
+example.
+
+### Status
+
+**Open.** Tracked in [#455](https://github.com/zachtheyek/Aetherscan/issues/455), with the
+signal-model follow-up in [#460](https://github.com/zachtheyek/Aetherscan/issues/460).
+[Audit section 2](docs/audits/2026-12-pre-roadmap-audit.md#2-training-data-generator).
+
+---
+
+## 26. Training Lacks Zero Drift and Has Poor Slow-Drift Coverage
+
+### Symptom
+
+Narrow, slowly drifting injections rarely passed the classifier screen in the audit pilot.
+
+### Cause
+
+The training pipeline's generator omits zero drift and provides little coverage of slow drifts.
+
+### Impact
+
+**High.** The audit did not establish sensitivity to near-stationary signals.
+
+### Workaround
+
+v1.2.0 has no workaround. Use a search validated for that drift range when near-stationary
+signals matter.
+
+### Status
+
+**Open.** Tracked in [#456](https://github.com/zachtheyek/Aetherscan/issues/456). Related
+work covers injection recovery ([#452](https://github.com/zachtheyek/Aetherscan/issues/452)),
+generator units ([#454](https://github.com/zachtheyek/Aetherscan/issues/454)), and the signal
+model ([#460](https://github.com/zachtheyek/Aetherscan/issues/460)).
+[Audit section 1.4](docs/audits/2026-12-pre-roadmap-audit.md#14-end-to-end-recovery-on-real-data).
+
+---
+
+## 27. Fixed Channelisation and Mixed Frequency Grids
+
+### Symptom
+
+In the published v1.2.0, the default configuration mis-tiles the 2016 files studied in the
+audit and can score a mixed-grid cadence as if its files were aligned.
+
+### Cause
+
+In v1.2.0, inference uses a fixed coarse-channel width and takes the frequency grid from the
+first ON file.
+
+### Impact
+
+**High.** Stamps can be placed incorrectly or drawn from differing frequencies across panels.
+
+### Workaround
+
+Check headers for all six files and exclude mixed-grid cadences unless separately realigned and
+validated. Process each channelisation separately. Use `--coarse-channel-width 1033216` for
+verified 2016 files with that width.
+
+### Status
+
+**Closed.** Fixed by [#498](https://github.com/zachtheyek/Aetherscan/pull/498) (on master,
+unreleased), closing [#458](https://github.com/zachtheyek/Aetherscan/issues/458). Master reads each
+file's coarse-channel width from its header, requires the six files' frequency grids to agree
+at both band ends within half a fine channel, and records a refusal
+(`skipped_unresolved_channelisation`, `skipped_grid_mismatch`) instead of scoring a cadence
+that does not. `--coarse-channel-width` remains as an explicit override. See
+[Cadence geometry and time rows](docs/PREPROCESSING.md#cadence-geometry-and-time-rows).
+The workaround above applies to the published v1.2.0.
+[Audit section 3](docs/audits/2026-12-pre-roadmap-audit.md#3-data-geometry-and-provenance).
+
+---
+
+## 28. Short Files Are Skipped and Longer Files Are Truncated
+
+### Symptom
+
+In the published v1.2.0, a file with 15 time rows drops its cadence without a record in the
+run manifest. For a file with 32 rows, inference reads only the first 16.
+
+### Cause
+
+In v1.2.0, inference expects 16 time rows per file and keeps no record when a file has fewer.
+Master keeps the first-16-rows window as a stated policy.
+
+### Impact
+
+**Moderate.** Short cadences are skipped and longer files receive partial coverage.
+
+### Workaround
+
+Check row counts up front and record exclusions and partial coverage. Process unsupported rows
+separately with a method validated for their geometry.
+
+### Status
+
+**Closed.** Addressed by [#498](https://github.com/zachtheyek/Aetherscan/pull/498) (on master,
+unreleased), closing [#459](https://github.com/zachtheyek/Aetherscan/issues/459). Master records a
+cadence with a file shorter than 16 rows as `skipped_short_observation` in the run manifest.
+A longer file is still read for its first 16 rows only: that is now a stated policy, logged
+once per cadence, and the stamp sidecar records the rows available in each file. Scoring the
+remaining rows is not supported. See
+[Cadence geometry and time rows](docs/PREPROCESSING.md#cadence-geometry-and-time-rows).
+The workaround above applies to the published v1.2.0.
+[Audit section 3](docs/audits/2026-12-pre-roadmap-audit.md#3-data-geometry-and-provenance).
+
+---
+
+## 29. SIGINT and SIGTERM Can Leave Runs Alive
+
+### Symptom
+
+Inference can hang after a signal and cleanup. Training can continue and checkpoint after
+SIGTERM. A clean exit after a signal reports status 0 in v1.2.0.
+
+### Cause
+
+The signal handler calls `sys.exit(0)`. In inference the resulting exit can block while joining
+prefetch threads as described in
+[entry 12](#12-sysexit-blocked-by-non-daemon-threads). In training CPython can ignore the exit
+inside a weakref callback.
+
+### Impact
+
+**High.** A stopped or apparently successful run can leave incomplete output. Training can mark
+a round complete after closing the database and logger, without saving that round's statistics.
+
+### Workaround
+
+Check the run's processes after signalling. If forced termination is needed on a shared
+node, target the affected processes by PID. The `utils/kill_pipeline.sh` script described
+under [Pool Cleanup Hangs](#7-pool-cleanup-hangs) selects processes by command line across
+the node. Use it only when no other run shares the node. Check manifests, statistics and
+checkpoints before reusing interrupted output.
+
+### Status
+
+**Open.** Signal handling is tracked in [#463](https://github.com/zachtheyek/Aetherscan/issues/463).
+Process selection in the kill script is tracked in
+[#473](https://github.com/zachtheyek/Aetherscan/issues/473).
+[Audit section 4](docs/audits/2026-12-pre-roadmap-audit.md#4-operations-and-robustness).
+
+---
+
+## 30. Database Write Failures Can Be Reported as Success
+
+### Symptom
+
+In the published v1.2.0, `flush()` or `mark_superseded()` can report success after a failed
+database transaction.
+
+### Cause
+
+In v1.2.0, the writer can log and swallow a database error, then clear the buffer.
+
+### Impact
+
+**High.** Lost rows can leave the manifest out of sync with persisted results.
+
+### Workaround
+
+Check logs for database errors or timeouts and reconcile persisted rows with the run manifest
+before trusting completion or deleting inputs. Check whether a `mark_superseded()` timeout
+left stale rows active. A score exactly at the float32 threshold can count toward the
+manifest's `n_above_threshold` without meeting the candidate rule (audit finding F-52). That count
+difference alone does not indicate a lost write. Rerun affected work if rows are missing.
+
+### Status
+
+**Closed** for write failures and timeouts: fixed by
+[#497](https://github.com/zachtheyek/Aetherscan/pull/497) (on master, unreleased), closing
+[#462](https://github.com/zachtheyek/Aetherscan/issues/462). On master a failed batch is retried row
+by row and rows that cannot be written are counted and reported, a cadence's results and its
+manifest row are committed in one transaction, `flush()` and `mark_superseded()` report failure
+to their callers, and a write whose outcome is unknown ends the run with a non-zero status. See
+[Flush protocol](docs/DATABASE.md#flush-protocol). The workaround above applies to the published
+v1.2.0. The threshold-count difference is still **open**, tracked in
+[#481](https://github.com/zachtheyek/Aetherscan/issues/481).
+[Audit section 4](docs/audits/2026-12-pre-roadmap-audit.md#4-operations-and-robustness).
+
+---
+
+## 31. A Rejected Stamp Row Can Shift Candidate Snippet Indices
+
+### Symptom
+
+In the published v1.2.0, candidate figures or sidecars can show the wrong stamp, and the
+candidate frequency can be missing.
+
+### Cause
+
+In v1.2.0, rejections during stamp loading compact the rows without preserving the original
+`snippet_index` mapping.
+
+### Impact
+
+**High.** A candidate's plotted stamp or saved coordinates can refer to a different stamp.
+
+### Workaround
+
+Check logs for load-time row rejections. For affected cadences, verify candidate plots, sidecars
+and frequencies against the original stamps and coordinates before using them.
+
+### Status
+
+**Closed.** Fixed by [#496](https://github.com/zachtheyek/Aetherscan/pull/496) (on master,
+unreleased), closing [#461](https://github.com/zachtheyek/Aetherscan/issues/461). On master the
+loader returns the original row index of every stamp it keeps, and inference uses that index for
+the stamp, its metadata and the candidate record. A load that rejects rows reports the count and
+the first rejected row indices, and a file that cannot be loaded is recorded as a failed input
+with its reason and retried only when the failure can be transient. See
+[Loading paths](docs/PREPROCESSING.md#loading-paths). The workaround above applies to the
+published v1.2.0.
+[Audit section 3](docs/audits/2026-12-pre-roadmap-audit.md#3-data-geometry-and-provenance).
+
+---
+
+## 32. The Dashboard Listens on All Interfaces
+
+### Symptom
+
+In the published v1.2.0, the auto-launched dashboard listens on all interfaces without
+authentication.
+
+### Cause
+
+The v1.2.0 launcher leaves Streamlit's bind address at its default. In that release, the
+`aetherscan-dashboard` shim passes arguments to `dashboard.py`, so it cannot set Streamlit's
+server flags.
+
+### Impact
+
+**Moderate.** Other hosts that can reach the dashboard port can view the run data.
+
+### Workaround
+
+On v1.2.0, pass `--no-dashboard` to disable automatic launch. To view the dashboard over SSH
+forwarding, run Streamlit directly with the packaged `aetherscan/dashboard.py` file and bind it
+to loopback.
+
+```sh
+python -m streamlit run /path/to/aetherscan/dashboard.py --server.address 127.0.0.1 \
+  --server.headless true -- --db-path /path/to/aetherscan.db --tag YOUR_RUN_TAG
+```
+
+Use the `dashboard.py` file alongside the installed `aetherscan` package's `__init__.py`. In a
+source checkout it is `src/aetherscan/dashboard.py`.
+
+### Status
+
+**Closed.** Fixed by [#468](https://github.com/zachtheyek/Aetherscan/pull/468) (on master,
+unreleased), closing [#465](https://github.com/zachtheyek/Aetherscan/issues/465). Master binds to
+loopback by default and adds `--dashboard-address`. See
+[Live dashboard access](SECURITY.md#live-dashboard-access).
+The workaround above applies to the published v1.2.0.
+[Audit section 4](docs/audits/2026-12-pre-roadmap-audit.md#4-operations-and-robustness).
+
+---
+
+## 33. Cluster Integration Tests Fail or Skip
+
+### Symptom
+
+At the v1.2.0 tag, the training smoke fails. The inference and model-behaviour smokes skip
+unless their model fixture is supplied.
+
+### Cause
+
+At that tag, the training test passes an unsupported save tag. The consumer tests expect an
+unavailable fixture, and the inference test also expects a config filename the pipeline no
+longer writes.
+
+### Impact
+
+**High.** The cluster suite does not verify end-to-end release behaviour as written.
+
+### Workaround
+
+At the v1.2.0 tag, run a small training job and then inference by hand in the release
+container using a valid tag (`test`, `train`, `inf` or `bench`) and the model from that
+training run. The environment and inputs described in
+[Running the cluster smokes](docs/TESTING.md#running-the-cluster-smokes) still apply. The
+audit's hand-run training smoke took 17 min 47 s and used 144 GB peak memory.
+
+### Status
+
+**Closed.** Fixed by [#495](https://github.com/zachtheyek/Aetherscan/pull/495) (on master,
+unreleased), closing [#464](https://github.com/zachtheyek/Aetherscan/issues/464). On master the
+cluster suite runs in order on an empty model directory: the training smoke uses a valid tag,
+and the inference and model-behaviour tests use the model that the same session's training
+smoke produced. See [Running the cluster smokes](docs/TESTING.md#running-the-cluster-smokes).
+[Audit section 5](docs/audits/2026-12-pre-roadmap-audit.md#5-tests-ci-benchmarks-documentation).
+
+---
+
+## 34. Training and Inference Use Different Normalisation Scopes
+
+### Symptom
+
+With `legacy_split` (the default, and the mode the released weights were trained under), the
+same inputs can produce different scores under the training and inference preprocessing paths.
+
+### Cause
+
+Under `legacy_split`, training log-normalises each observation separately. Inference
+log-normalises the entire cadence together.
+
+### Impact
+
+**Moderate–high (secondary).** In the section 1.5 test on held-out backgrounds, applying
+training's per-observation normalisation in place of inference's per-cadence normalisation
+raised clean-signal recall through the production rule from 0.97% to 9.0% and the screen's
+false-positive rate from 1.8% to 6.5%.
+
+### Workaround
+
+v1.2.0 has no workaround to make the two paths use the same normalisation scope. Use
+inference-mode results when assessing how the released pipeline behaves.
+
+### Status
+
+**Closed** for the mechanism: fixed by
+[#499](https://github.com/zachtheyek/Aetherscan/pull/499) (on master, unreleased), closing
+[#453](https://github.com/zachtheyek/Aetherscan/issues/453). On master training and inference
+take the transform from one module, a model's `data.normalization` mode and its version are saved
+in its config, and inference applies the saved mode and refuses a version it does not implement.
+Three shared modes exist (`observation_minmax_log`, `cadence_minmax_log`,
+`observation_robust_log`). The difference itself is still **open** for the released weights and
+for any model trained with the default: the released weights were trained under the split, which
+stays the default (`legacy_split`) so that they reproduce. The difference ends with the first
+model trained in a shared mode; the native-resolution generator planned in
+[#460](https://github.com/zachtheyek/Aetherscan/issues/460) requires one. See
+[Normalisation](docs/PREPROCESSING.md#normalisation).
+[Audit section 1.5](docs/audits/2026-12-pre-roadmap-audit.md#15-training-and-inference-normalise-differently-f-03--mediumhigh-secondary).
+
+---
+
+## 35. Catalog Inference Skips Multi-Node Cadence Groups
+
+### Symptom
+
+The run logs flag cadence groups with the wrong observation count and skip them. This can
+happen even when the catalog contains a complete set of observations for each node.
+
+### Cause
+
+The default grouping columns omit the observing node. Rows for multiple nodes can land in
+one group, which the pipeline rejects because it expects six observations.
+
+### Impact
+
+**High.** The audit found 704 unique multi-node groups skipped in the galaxy catalog,
+representing 1,680 valid streams.
+
+### Workaround
+
+Add a `Node` column to the catalog and populate it with the node for each observation. Add
+it to the existing `--cadence-group-by-cols` list. For the default grouping, pass
+`--cadence-group-by-cols Target Session Band 'Cadence ID' Frequency Node`. Keep the
+observations in cadence order, and check that each node group is a complete six-observation
+cadence.
+
+### Status
+
+**Open.** Tracked in [#434](https://github.com/zachtheyek/Aetherscan/issues/434), with related
+catalog-compiler work in [#484](https://github.com/zachtheyek/Aetherscan/issues/484).
+[Audit section 3](docs/audits/2026-12-pre-roadmap-audit.md#3-data-geometry-and-provenance).
+
+---
+
+## 36. Catalog Inference Can Fail on a Missing Test Array
+
+### Symptom
+
+An inference run with `--inference-files` can fail validation with a missing `--test-files`
+array, even when the CSV and all its observations are available.
+
+### Cause
+
+The CLI checks that the test-array path exists before dispatching to the catalog loader.
+The catalog loader gets its inputs from the CSV.
+
+### Impact
+
+**Moderate.** A fresh install without the default test array can fail before processing
+any catalog data.
+
+### Workaround
+
+Keep `--inference-files` and pass `--test-files /path/to/existing.npy` with an absolute path
+to any existing `.npy` file. In catalog mode, v1.2.0 checks that the test file exists and
+does not read its contents.
+
+### Status
+
+**Open.** Tracked in [#475](https://github.com/zachtheyek/Aetherscan/issues/475).
+[Audit section 4](docs/audits/2026-12-pre-roadmap-audit.md#4-operations-and-robustness).
+
+---
+
+## 37. Interrupted Inference Can Leave Large Temporary Stamp Files
+
+### Symptom
+
+After an interrupted inference run, multi-gigabyte `*.tmp.npy` files can remain in
+`{data_path}/cache/stamps/ed_<hash12>/` or the directory set by `--preprocess-output-dir`.
+Smaller `<stem>.*.tmp` siblings can also remain, including temporary metadata and candidate
+sidecars.
+
+### Cause
+
+Workers write a temporary stamp array next to its final path. The pipeline publishes the
+finished array by renaming it after extraction completes. An interruption before the rename
+can leave the temporary array behind.
+
+### Impact
+
+**Moderate.** Abandoned arrays can consume disk space after the run ends. A later extraction
+of the same cadence for the same cache entry sweeps those files once they are older than
+24 hours.
+
+### Workaround
+
+Delete only `*.tmp.npy` files and their `<stem>.*.tmp` siblings confirmed to be abandoned
+after the creating run and its extraction workers have stopped. If the cache is shared,
+check for writers on other nodes before removing anything. Leave completed stamp arrays
+and sidecars in place.
+
+### Status
+
+**Open.** Tracked in [#472](https://github.com/zachtheyek/Aetherscan/issues/472).
+[Audit section 4](docs/audits/2026-12-pre-roadmap-audit.md#4-operations-and-robustness).
+
+---
+
+## 38. Older Checkouts Can Use Older Weights by Default
+
+### Symptom
+
+Inference on a checkout behind the latest release can resolve the previous release's
+weights without warning that a newer release is available.
+
+### Cause
+
+Without explicit paths or a revision pin, an installed release uses its own Hugging Face
+tag. A source checkout with a detectable version selects the newest release tag allowed
+by that local version.
+
+### Impact
+
+**Moderate.** In the section 1.1 comparison on 30,000 matched clean ON-only cadences, the
+production rule passed 79.8% with v1.1.0 weights and 0.84% with v1.2.0 weights. It produced
+11 synthetic false positives out of 60,000 with v1.1.0 weights and 0 with v1.2.0 weights.
+On these data, v1.2.0 performed better at the deterministic operating point.
+
+### Workaround
+
+Use the pipeline release that matches the intended weights. For newer weights, upgrade the
+pipeline first. To select an older compatible release from a newer checkout, use
+`--hf-revision`, for example `--hf-revision v1.2.0` to reproduce the September runs. Pinning
+above the checkout's version bypasses the compatibility ceiling (#424) and can load newer
+weights under older code. Check the startup message for the Hugging Face repository and
+revision. For local artifacts, pass `--encoder-path`, `--rf-path`, and `--config-path` from
+the same model release or training run.
+
+### Status
+
+**Open.** Weight selection is tracked in
+[#474](https://github.com/zachtheyek/Aetherscan/issues/474).
+The measured decision-rule change is tracked in
+[#447](https://github.com/zachtheyek/Aetherscan/issues/447) and the training-time check in
+[#448](https://github.com/zachtheyek/Aetherscan/issues/448).
+[Audit section 3](docs/audits/2026-12-pre-roadmap-audit.md#3-data-geometry-and-provenance).
+
+---
+
+## 39. Cadence Identifiers Can Be Missing or Change With Catalog Order
+
+### Symptom
+
+A candidate's `cadence_id` can be NULL in the database. The manifest's `cadence_key` can
+also change when the same ordered observation files are listed under multiple `Frequency`
+values and a different listing appears first.
+
+### Cause
+
+Candidate provenance converts the catalog `Cadence ID` to an integer and stores NULL
+with a warning when parsing fails. If the grouping columns omit `Cadence ID`, it stores
+NULL without a warning. Catalog planning keeps the first group for each ordered file list,
+so that group's `Frequency` value becomes part of the stored key with default grouping.
+
+### Impact
+
+**Moderate.** The September runs had 1,409 parse warnings and one candidate row with a
+NULL ID from this issue. In the catalog-order comparison, 51 of 332 cadences had different
+keys.
+
+### Workaround
+
+Use consistent integer values in `Cadence ID` and keep any node label in its own grouping
+column, as in [entry 35](#35-catalog-inference-skips-multi-node-cadence-groups). Archive
+and reuse the same ordered catalog for reruns. When comparing reordered catalogs, match
+cadences by their ordered observation files.
+
+### Status
+
+**Open.** Tracked in [#470](https://github.com/zachtheyek/Aetherscan/issues/470), with related
+multi-node grouping work in [#434](https://github.com/zachtheyek/Aetherscan/issues/434).
+[Audit section 3](docs/audits/2026-12-pre-roadmap-audit.md#3-data-geometry-and-provenance).
+
+---
+
+## 40. The Per-Band Plot Can Be Missing After Inference
+
+### Symptom
+
+The run completes but logs `Per-band inference plot skipped`. The audit observed this on
+full-catalog and warm-cache runs.
+
+### Cause
+
+The plot joins recorded preprocessing timings to catalog cadences by plan index. It
+skips rendering when preprocessing spans are missing or cannot be matched to the
+catalog.
+
+### Impact
+
+**Moderate.** The run can produce inference results without a per-band timing breakdown.
+
+### Workaround
+
+v1.2.0 has no workaround to recover the plot for an affected run. Running
+`utils/perband_report.py` manually on the same run and catalog applies the same checks.
+
+### Status
+
+**Open.** Tracked in [#481](https://github.com/zachtheyek/Aetherscan/issues/481).
+[Audit section 4](docs/audits/2026-12-pre-roadmap-audit.md#4-operations-and-robustness).
+
+---
+
+## 41. A Benign Hugging Face Notice Can Be Logged at ERROR
+
+### Symptom
+
+On a fresh install without a Hugging Face token, the notice about unauthenticated
+requests can appear at ERROR during a public model download.
+
+### Cause
+
+Aetherscan captures all standard error output at ERROR, including informational
+notices from third-party libraries.
+
+### Impact
+
+**Minor.** The message can look like a failed download even when inference completes.
+
+### Workaround
+
+No action is needed for this notice if the log confirms that the model artifacts were
+downloaded and inference completed successfully.
+
+### Status
+
+**Open.** Tracked in [#482](https://github.com/zachtheyek/Aetherscan/issues/482).
+[Audit section 5](docs/audits/2026-12-pre-roadmap-audit.md#5-tests-ci-benchmarks-documentation).
+
+---
+
+## 42. Energy Detection Leaves a Gap at Each Coarse-Channel Edge
+
+### Symptom
+
+With the default coarse-channel width and window settings, energy detection never tests
+the last 128 fine channels of each coarse channel.
+
+### Cause
+
+The sliding-window loop excludes the last start position where a window fits.
+
+### Impact
+
+**Minor.** Signals confined to those bins can be missed by energy detection. The audit
+pilot sampled locations away from channel edges.
+
+### Workaround
+
+The released detector has no setting that covers the final bin. Account for the gap when
+interpreting a non-detection, or check those frequencies with a detector that covers the
+channel edge.
+
+### Status
+
+**Open.** Tracked in [#481](https://github.com/zachtheyek/Aetherscan/issues/481).
+[Audit section 1.3](docs/audits/2026-12-pre-roadmap-audit.md#13-energy-detection-passes-few-signals-in-the-training-brightness-range-f-46--high).
+
+---
+
+## 43. Duplicate Stamp Starts Get Separate Monte-Carlo Draws
+
+### Symptom
+
+The same stamp start can appear more than once in a cadence. In the audit's one-cadence
+physical-injection test, 26 of 1,312 distinct starts were emitted twice. The baseline
+without injections duplicated 1 of 98 distinct starts.
+
+### Cause
+
+Overlap offsets can give different detection hits the same stamp start. The pipeline keeps
+both rows and draws Monte-Carlo samples separately for each row that passes the screen.
+
+### Impact
+
+**Minor to moderate.** The same start can get another chance to pass the final threshold
+and appear more than once in the candidate list. See
+[entry 22](#22-candidate-verdicts-can-change-when-a-catalog-is-reordered) for the separate
+effect of catalog order on the random draws.
+
+### Workaround
+
+For review, group candidates by cadence and stamp start using `stamp_starts` in the
+cadence's metadata sidecar. If loading rejected any stamp rows, verify the row mapping as
+described in
+[entry 31](#31-a-rejected-stamp-row-can-shift-candidate-snippet-indices).
+Grouping the results leaves the extra scoring trials in the original run.
+
+### Status
+
+**Open.** Tracked in [#481](https://github.com/zachtheyek/Aetherscan/issues/481).
+[Audit section 1.3](docs/audits/2026-12-pre-roadmap-audit.md#13-energy-detection-passes-few-signals-in-the-training-brightness-range-f-46--high).
+
+---
+
+## 44. Local Model Artifacts Can Come From Different Runs
+
+### Symptom
+
+Inference can accept an encoder, forest, and config from different training runs when
+their feature shapes are compatible.
+
+### Cause
+
+Inference checks the supplied paths and model compatibility, but has no manifest binding
+the artifacts to one training run.
+
+### Impact
+
+**Moderate.** Scores can come from a combination of artifacts that was never trained or
+validated together.
+
+### Workaround
+
+Use the encoder, forest, and config from one training run or one model release. If the
+config requires calibration, keep its matching calibrator beside the forest.
+
+### Status
+
+**Open.** Tracked in [#457](https://github.com/zachtheyek/Aetherscan/issues/457).
+[Audit section 3](docs/audits/2026-12-pre-roadmap-audit.md#3-data-geometry-and-provenance).
+
+---
+
+## 45. Inference Cannot Resume Its Tag From a New Process
+
+### Symptom
+
+Relaunching an interrupted inference command starts a fresh run tag.
+
+### Cause
+
+`--load-tag` is a training option. An inference relaunch cannot adopt the previous
+process's manifest as its own.
+
+### Impact
+
+**Moderate.** A relaunch can reuse matching, retained stamps, but it scores them again as
+part of a new run.
+
+### Workaround
+
+Relaunch with the same inputs and preprocessing settings to reuse retained, compatible
+stamps. Use the new run tag when checking completion or collecting results.
+
+### Status
+
+**Open.** Tracked in [#471](https://github.com/zachtheyek/Aetherscan/issues/471).
+[Audit section 4](docs/audits/2026-12-pre-roadmap-audit.md#4-operations-and-robustness).
+
+---
+
+## 46. An Unreadable Archive File Can Leave a Gap in Catalog Coverage
+
+### Symptom
+
+A cadence fails preprocessing if one of its archive files cannot be read. The run can
+continue and finish successfully without that cadence. The log records an ERROR in the
+form `Failed to process cadence <key>: <error>`.
+
+### Cause
+
+The preprocessing handler catches the read error and skips the cadence before writing a
+row to the cadence manifest.
+
+### Impact
+
+**Not rated.** The audit treated corrupt archive files as an input defect. A successful
+run can still leave part of the catalog unprocessed.
+
+### Workaround
+
+Compare the number of cadences in the catalog with the number of distinct cadences that
+have a live `inferred` row in the manifest for the run's tag (`status = 'inferred'` and
+`superseded = 0`, counted by distinct `npy_path`). Do not count all live rows: the manifest
+holds one row per stage transition, and a cadence whose scoring failed keeps its
+`preprocessed` row and one `failed` row per attempt, so a row count can hide a missing
+cadence. Search for `Failed to process cadence` in the log to identify failed reads. Other
+skips, such as cadences with no stamps, can also leave no manifest row.
+
+### Status
+
+**Open.** Tracked in [#484](https://github.com/zachtheyek/Aetherscan/issues/484).
+[Audit section 4](docs/audits/2026-12-pre-roadmap-audit.md#4-operations-and-robustness).
 
 ---
 
