@@ -1418,20 +1418,21 @@ class TestReapRecordedProducer:
 
         def _before_kill(pid):
             with open(path) as f:
-                on_disk.append((pid, [entry[0] for entry in json.load(f)["stopping"]]))
+                on_disk.append(([pid, table.live[pid].start], json.load(f)["stopping"]))
 
         table.before_kill = _before_kill
         reap_stale_producer(str(tmp_path), term_timeout=0.1)
-        assert [pid for pid, _ in on_disk] == [_PRODUCER, 1001, 1002]
-        assert all(pid in recorded for pid, recorded in on_disk)
+        assert [identity for identity, _ in on_disk] == [
+            [_PRODUCER, 7000],
+            [1001, 7100],
+            [1002, 7900],
+        ]
+        assert all(identity in recorded for identity, recorded in on_disk)
 
-    @pytest.mark.parametrize("failing", ["the-look", "its-record"])
-    def test_a_second_look_that_fails_ends_the_attempt_without_a_kill(
-        self, tmp_path, monkeypatch, failing
-    ):
-        # After the SIGTERM the tree is not known in full, or what was found could not be
-        # written down. Killing the producer now would orphan workers that nothing has seen:
-        # it is left, with its record, for the next attempt.
+    def test_a_second_look_that_fails_ends_the_attempt_without_a_kill(self, tmp_path, monkeypatch):
+        # After the SIGTERM the tree is not known in full. Killing the producer now would
+        # orphan workers that nothing has seen: it has been asked to stop, and is left, with
+        # its record, for the next attempt.
         table = _FakeProcessTable(monkeypatch)
         _write_record(tmp_path)
         producer = table.add(
@@ -1440,39 +1441,57 @@ class TestReapRecordedProducer:
             children=[table.add(1001, 7100)],
             late_children=[table.add(1002, 7900)],
         )
-        if failing == "the-look":
-            looks = []
-            real_children = producer.children
+        looks = []
+        real_children = producer.children
 
-            def _children(recursive=False):
-                looks.append(len(looks))
-                if len(looks) == 2:
-                    raise psutil.AccessDenied(_PRODUCER)
-                return real_children(recursive)
+        def _children(recursive=False):
+            looks.append(len(looks))
+            if len(looks) == 2:
+                raise psutil.AccessDenied(_PRODUCER)
+            return real_children(recursive)
 
-            producer.children = _children
-        else:
-            saves = []
-            real_replace = os.replace
-
-            def _replace(src, dst):
-                saves.append(dst)
-                if len(saves) == 2:
-                    raise OSError(5, "Input/output error")
-                real_replace(src, dst)
-
-            monkeypatch.setattr("aetherscan.round_data.os.replace", _replace)
+        producer.children = _children
         with pytest.raises(RuntimeError, match="Could not establish whether the producer"):
             reap_stale_producer(str(tmp_path), term_timeout=0.1)
         assert table.signals == [("TERM", _PRODUCER)]
         assert _producer_files(tmp_path)[:1] == ["producer.json"]
 
-        if failing == "the-look":
-            producer.children = real_children
-        else:
-            monkeypatch.setattr("aetherscan.round_data.os.replace", real_replace)
+        producer.children = real_children
         reap_stale_producer(str(tmp_path), term_timeout=0.1)
         assert table.live == {}
+        assert _producer_files(tmp_path) == []
+
+    def test_workers_found_but_not_written_down_are_killed_all_the_same(
+        self, tmp_path, monkeypatch
+    ):
+        # The second look found a worker and the record of it cannot be written. The tree is
+        # known in full: leaving it would let that worker outlive a producer that has been
+        # told to stop. Everything is killed, and the failure is reported.
+        table = _FakeProcessTable(monkeypatch)
+        _write_record(tmp_path)
+        table.add(
+            _PRODUCER,
+            7000,
+            children=[table.add(1001, 7100)],
+            late_children=[table.add(1002, 7900)],
+        )
+        saves = []
+        real_replace = os.replace
+
+        def _replace(src, dst):
+            saves.append(dst)
+            if len(saves) == 2:
+                raise OSError(5, "Input/output error")
+            real_replace(src, dst)
+
+        monkeypatch.setattr("aetherscan.round_data.os.replace", _replace)
+        with pytest.raises(RuntimeError, match="Could not establish whether the producer"):
+            reap_stale_producer(str(tmp_path), term_timeout=0.1)
+        assert table.kills == [_PRODUCER, 1001, 1002] and table.live == {}
+        assert _producer_files(tmp_path) == ["producer.json", "producer.pid"]  # no temporary
+
+        monkeypatch.setattr("aetherscan.round_data.os.replace", real_replace)
+        reap_stale_producer(str(tmp_path), term_timeout=0.1)
         assert _producer_files(tmp_path) == []
 
     def test_workers_listed_just_before_the_producer_exits_are_still_stopped(
@@ -1820,6 +1839,15 @@ class TestReapRecordedProducer:
             reap_stale_producer(str(tmp_path))
         assert table.kills == []
         assert (tmp_path / "producer.pid").exists()
+
+    def test_a_temporary_left_by_an_interrupted_save_is_removed_with_the_record(
+        self, tmp_path, monkeypatch
+    ):
+        _FakeProcessTable(monkeypatch)
+        _write_record(tmp_path)
+        (tmp_path / "producer.json.tmp").write_text("{")
+        reap_stale_producer(str(tmp_path))
+        assert _producer_files(tmp_path) == []
 
     def test_a_file_that_is_no_record_and_has_no_pidfile_is_removed_unread(
         self, tmp_path, monkeypatch

@@ -238,15 +238,14 @@ prefetch/callback threads used to make round-2+ generation far slower than round
     `RuntimeError` that names both PIDs and the kill-script command. If that
     main is this very process, the producer is left from an earlier attempt
     and is stopped like an orphan.
-  - It is running without that main: an orphan. One rule orders the stop:
-    nothing is killed unless it is already in the record. The producer and
-    its workers, each with its start time, are written into the record before
-    the first signal. The producer gets SIGTERM and a grace period; workers it
+  - It is running without that main: an orphan. The producer and its
+    workers, each with its start time, are written into the record before the
+    first signal. The producer gets SIGTERM and a grace period; workers it
     started meanwhile are looked for and recorded too; then SIGKILL goes to
     the producer first (so that its pool cannot replace a worker that is
-    killed) and to every recorded worker. If that second look or its record
-    fails, nothing more is signalled in this attempt, so the producer, through
-    which its workers can be found, is still there for the next one. The
+    killed) and to every worker found. If that second look fails, the tree is
+    not known in full and nothing more is signalled in this attempt (the
+    producer has been asked to stop and reaps its own pool when it does). The
     files are removed once none of the recorded processes is running; a
     zombie counts as stopped.
   - The record is from another host, PID namespace or boot: its PIDs name
@@ -285,9 +284,11 @@ prefetch/callback threads used to make round-2+ generation far slower than round
   while its run is alive, so a second run of the same tag is not refused in
   the stages without a producer, and two starts racing each other can still
   interleave (the second check is there for a record that appears between the
-  two); a worker that a producer starts after the second look is not found,
-  nor one left behind when the manager had to kill the producer during
-  shutdown; a PID that changes hands within one of `psutil`'s own scans of
+  two); workers are only found through a producer that is still there, so
+  those of a producer that has already gone (before the guard runs, between
+  its looks, or when the manager had to kill it during shutdown) are not
+  stopped: a pool worker without its parent finishes the task in hand and
+  exits when it cannot report it; a PID that changes hands within one of `psutil`'s own scans of
   the process table, or between its identity check and the signal, is beyond
   what a signal by PID can rule out; and an orphan in another container's PID
   namespace cannot be seen from here.
