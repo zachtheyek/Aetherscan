@@ -175,6 +175,7 @@ Aetherscan/
 │   ├── round_data.py           # Disk-backed (memmap) round datasets + producer process
 │   ├── run_state.py            # Persisted training-run manifest (stage-aware resume)
 │   ├── inference.py            # Inference orchestration
+│   ├── location_probe.py       # Preprocessing and scoring at one cadence frequency
 │   ├── inference_viz.py        # Inference visualization suite
 │   ├── candidate_figures.py    # Per-candidate figure renderer (TF-free; forkserver pool; called by inference_viz.py)
 │   ├── candidate_triage.py     # Report-time frequency exclusion + OOD review ordering (TF-free)
@@ -269,6 +270,7 @@ Aetherscan/
 | `round_data.py`           | Disk-backed round datasets, `.done` manifests, background producer     |
 | `run_state.py`            | Persisted training-run manifest driving stage-aware resume             |
 | `inference.py`            | Model inference, candidate detection                                   |
+| `location_probe.py`       | Preprocessing and scoring at one cadence frequency. `utils/probe_candidate_location.py` is its command line. |
 | `inference_viz.py`        | End-of-run inference visualization suite                               |
 | `candidate_figures.py`    | Per-candidate figure rendering (TF-free; forkserver + empty preload; called by `inference_viz.py`) |
 | `candidate_triage.py`     | Report-time candidate triage: frequency-exclusion partitioning for tallies/Slack surfaces and Mahalanobis OOD scores for review ordering (TF-free; stdlib-only at import so `cli.py` can import its validator) |

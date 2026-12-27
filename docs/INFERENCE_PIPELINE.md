@@ -720,6 +720,13 @@ python utils/candidate_rfi_report.py --save-tag <tag> \
     --db-path outputs/data/db/aetherscan.db --csv flagged.csv    # off-cluster, fetched DB
 ```
 
+## The cascade location probe (`utils/probe_candidate_location.py`)
+
+[`utils/probe_candidate_location.py`](../utils/probe_candidate_location.py) is the command line
+for [`aetherscan.location_probe`](../src/aetherscan/location_probe.py), which traces a requested
+frequency through one cadence's preprocessing and scoring cascade. See
+[the probe's inputs and output fields](BENCHMARKING.md#the-cascade-location-probe-utilsprobe_candidate_locationpy).
+
 ## Legacy `--test-files` path
 
 With no catalog list configured, startup validation checks the legacy test files.

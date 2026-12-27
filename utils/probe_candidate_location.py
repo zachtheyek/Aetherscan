@@ -19,71 +19,15 @@ from __future__ import annotations
 
 import argparse
 import csv
-import functools
 import math
-import os
 import sys
-from collections.abc import Callable
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from aetherscan.config import Config
+    from aetherscan.location_probe import LocationReader, ProbeContext, ProbeResult
     from aetherscan.preprocessing import CadenceGeometry
-
-
-@dataclass
-class ProbeResult:
-    """All preprocessing and scoring results for one requested frequency."""
-
-    requested_frequency_mhz: float
-    resolved_frequency_mhz: float
-    frequency_offset_hz: float
-    absolute_bin: int
-    coarse_channel: int
-    bin_in_coarse: int
-    stamp_start_bin: int
-    stamp_end_bin: int
-    stamp_clamped: bool
-    on_max_k2: list[float]
-    ed_max_k2: float
-    ed_would_propose: bool
-    normalized_stamp: Any
-    proposal_max_k2: float = float("nan")
-    proposal_scan_lo_exclusive: int = -1
-    proposal_scan_hi_inclusive: int = -1
-    status: str = "ok"
-    error: str = ""
-    raw_rf_probability: float = float("nan")
-    screening_probability: float = float("nan")
-    screen_pass: bool = False
-    mc_mean: float = float("nan")
-    mc_std: float = float("nan")
-    mc_pass: bool = False
-    decision_probability: float = float("nan")
-    is_candidate: bool = False
-    plot_path: str = ""
-
-
-@dataclass
-class ScoringAssets:
-    """Loaded encoder, forest wrapper, and optional probability calibrator."""
-
-    encoder_runner: Any
-    rf_model: Any
-    calibrator: dict | None
-
-
-@dataclass
-class ProbeContext:
-    """Read-only cadence/config state shared across requested frequencies."""
-
-    h5_paths: list[str]
-    axis: CadenceGeometry
-    config: Any
-    bandpass_flatten: Callable[[Any], Any]
-    bandpass_method: str
-    energy_cache: dict[tuple[str, int], Any] = field(default_factory=dict)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -199,10 +143,11 @@ def _make_src_importable() -> None:
     sys.path.insert(0, str(repo_root / "src"))
 
 
-def _load_config(args: argparse.Namespace) -> Any:
+def _load_config(args: argparse.Namespace) -> Config:
     # Local imports are deliberate: argparse --help must not require TensorFlow or scipy.
     from aetherscan.cli import apply_saved_config  # noqa: PLC0415
     from aetherscan.config import init_config  # noqa: PLC0415
+    from aetherscan.location_probe import validate_config  # noqa: PLC0415
 
     config = init_config()
     apply_saved_config(args.config_path, decision_score_override=args.decision_score)
@@ -215,42 +160,7 @@ def _load_config(args: argparse.Namespace) -> Any:
     if args.seed is not None:
         config.reproducibility.seed = args.seed
 
-    if config.data.num_observations != 6 or config.data.time_bins != 16:
-        raise ValueError(
-            "This probe requires the production six-observation, 16-time-bin model geometry; "
-            f"saved config declares ({config.data.num_observations}, {config.data.time_bins})"
-        )
-    if config.inference.stamp_width != config.data.width_bin:
-        raise ValueError(
-            f"Saved config mismatch: inference.stamp_width={config.inference.stamp_width} "
-            f"but data.width_bin={config.data.width_bin}"
-        )
-    if config.inference.stamp_width % config.data.downsample_factor:
-        raise ValueError(
-            f"stamp_width={config.inference.stamp_width} is not divisible by "
-            f"downsample_factor={config.data.downsample_factor}"
-        )
-    final_width = config.data.width_bin // config.data.downsample_factor
-    if final_width != 512:
-        raise ValueError(
-            f"Saved config produces {final_width} frequency bins, but the deployed encoder "
-            "contract requires 512"
-        )
-    settings = config.inference
-    if settings.decision_score not in ("deterministic", "mc_mean"):
-        raise ValueError(f"Unknown decision score {settings.decision_score!r}")
-    if not isinstance(settings.mc_draws, int) or settings.mc_draws < int(
-        settings.decision_score == "mc_mean"
-    ):
-        raise ValueError(f"Invalid mc_draws={settings.mc_draws} for {settings.decision_score}")
-    if (
-        settings.decision_score == "mc_mean"
-        and settings.screening_threshold > settings.classification_threshold
-    ):
-        raise ValueError(
-            f"screening_threshold={config.inference.screening_threshold} exceeds "
-            f"classification_threshold={config.inference.classification_threshold}"
-        )
+    validate_config(config)
     return config
 
 
@@ -307,539 +217,6 @@ def _resolve_catalog(args: argparse.Namespace, config: Any) -> list[str]:
             f"{_format_catalog_match(match)}"
         )
     return list(match.h5_paths)
-
-
-def _resolve_geometry(h5_paths: list[str], config: Any) -> CadenceGeometry:
-    missing_paths = [path for path in h5_paths if not os.path.isfile(path)]
-    if missing_paths:
-        raise FileNotFoundError(f"Observation file(s) not found: {missing_paths}")
-
-    from aetherscan.preprocessing import (  # noqa: PLC0415
-        log_cadence_geometry,
-        read_observation_geometry,
-        resolve_cadence_geometry,
-    )
-
-    geometry = resolve_cadence_geometry(
-        [read_observation_geometry(path) for path in h5_paths],
-        time_bins=config.data.time_bins,
-        bandwidth_mhz=config.inference.coarse_channel_bandwidth_mhz,
-        width_override=config.inference.coarse_channel_width,
-        detection_window_size=config.inference.detection_window_size,
-    )
-    log_cadence_geometry("Probe cadence", geometry, h5_paths, config.data.time_bins)
-    return geometry
-
-
-def _select_bandpass_flattener(config: Any, axis: CadenceGeometry) -> tuple[Callable, str]:
-    import numpy as np  # noqa: PLC0415
-
-    from aetherscan.pfb import gen_coarse_channel_response  # noqa: PLC0415
-    from aetherscan.preprocessing import (  # noqa: PLC0415
-        _pfb_flatten_bandpass,
-        _spline_flatten_bandpass,
-    )
-
-    method = config.inference.bandpass_method
-    # The read-only probe never creates or repairs the PFB cache.
-    n_coarse_channels = axis.n_coarse_channels
-    if method == "pfb" and n_coarse_channels >= 2:
-        width = axis.coarse_channel_width
-        taps = config.inference.pfb_taps_per_channel
-        response_path = os.path.join(
-            config.data_path,
-            "cache",
-            "pfb",
-            f"pfb_response_w{width}_c{n_coarse_channels}_t{taps}.npy",
-        )
-        try:
-            cached = np.load(response_path)
-            expected = gen_coarse_channel_response(width, n_coarse_channels, taps)
-            if not np.array_equal(cached, expected):
-                raise ValueError("cached response differs from the configured response")
-            return (
-                functools.partial(_pfb_flatten_bandpass, response_path=response_path),
-                "pfb",
-            )
-        except Exception as exc:
-            print(
-                f"WARNING: PFB response is not usable at {response_path} ({exc}); "
-                "falling back to spline without writing the cache",
-                file=sys.stderr,
-            )
-            return (
-                functools.partial(
-                    _spline_flatten_bandpass,
-                    spl_order=config.inference.spline_order,
-                ),
-                "spline (PFB fallback)",
-            )
-    if method == "pfb":
-        print(
-            "WARNING: PFB flattening needs at least two complete coarse channels; "
-            "falling back to spline",
-            file=sys.stderr,
-        )
-    elif method != "spline":
-        raise ValueError(f"Unknown bandpass_method {method!r}; expected 'pfb' or 'spline'")
-    return (
-        functools.partial(
-            _spline_flatten_bandpass,
-            spl_order=config.inference.spline_order,
-        ),
-        "spline",
-    )
-
-
-def _frequency_bin(axis: CadenceGeometry, frequency_mhz: float) -> tuple[int, float, float]:
-    fractional_bin = (frequency_mhz - axis.fch1) / axis.foff
-    absolute_bin = int(math.floor(fractional_bin + 0.5))
-    if not 0 <= absolute_bin < axis.nchans:
-        low = min(axis.fch1, axis.fch1 + axis.foff * (axis.nchans - 1))
-        high = max(axis.fch1, axis.fch1 + axis.foff * (axis.nchans - 1))
-        raise ValueError(
-            f"Frequency {frequency_mhz:.9f} MHz lies outside the h5 bin-center range "
-            f"[{low:.9f}, {high:.9f}] MHz"
-        )
-    resolved = axis.fch1 + axis.foff * absolute_bin
-    return absolute_bin, resolved, (resolved - frequency_mhz) * 1e6
-
-
-def _stamp_bounds(center_bin: int, stamp_width: int, nchans: int) -> tuple[int, int, bool]:
-    if nchans < stamp_width:
-        raise ValueError(f"nchans={nchans} is smaller than configured stamp_width={stamp_width}")
-    requested_start = center_bin - stamp_width // 2
-    start = min(max(requested_start, 0), nchans - stamp_width)
-    return start, start + stamp_width, start != requested_start
-
-
-def _energy_k2(context: ProbeContext, h5_path: str, coarse_channel: int) -> Any:
-    import h5py  # noqa: PLC0415
-
-    from aetherscan.preprocessing import (  # noqa: PLC0415
-        _remove_dc_spike,
-        _sliding_normality_k2,
-    )
-
-    cache_key = (h5_path, coarse_channel)
-    if cache_key in context.energy_cache:
-        return context.energy_cache[cache_key]
-
-    config = context.config
-    width = context.axis.coarse_channel_width
-    start = coarse_channel * width
-    end = start + width
-    with h5py.File(h5_path, "r") as handle:
-        channel = handle["data"][: config.data.time_bins, 0, start:end]
-    if channel.shape != (config.data.time_bins, width):
-        raise ValueError(
-            f"{h5_path} coarse channel {coarse_channel} yielded shape {channel.shape}; "
-            f"expected ({config.data.time_bins}, {width})"
-        )
-
-    # NOTE: mirrors preprocessing.py:732-754: read, in-place DC removal, configured
-    # bandpass flattening, then the vectorized sliding normality statistic.
-    _remove_dc_spike(channel, width, 1)
-    flattened = context.bandpass_flatten(channel)
-    k2 = _sliding_normality_k2(
-        flattened,
-        config.inference.detection_window_size,
-        config.inference.detection_step_size,
-    )
-    context.energy_cache[cache_key] = k2
-    return k2
-
-
-def _max_k2_in_stamp(
-    k2: Any,
-    coarse_channel: int,
-    coarse_width: int,
-    step_size: int,
-    stamp_start: int,
-    stamp_end: int,
-) -> float:
-    import numpy as np  # noqa: PLC0415
-
-    window_starts = coarse_channel * coarse_width + np.arange(len(k2)) * step_size
-    in_stamp = (window_starts >= stamp_start) & (window_starts < stamp_end) & np.isfinite(k2)
-    if not np.any(in_stamp):
-        return float("nan")
-    return float(np.max(k2[in_stamp]))
-
-
-def _proposal_scan_bounds(
-    absolute_bin: int, stamp_width: int, overlap_bins: int
-) -> tuple[int, int]:
-    """The scan ENVELOPE: hit positions that could place a covering stamp, bounds ignored.
-
-    A stamp placed for hit ``h`` at offset ``o`` covers ``[h + o - half, h + o - half +
-    stamp_width)``; the union over ``o ∈ {-overlap, 0, +overlap}`` puts every candidate hit in
-    ``(L + half - stamp_width - overlap, L + half + overlap]`` (exclusive low, inclusive high;
-    the low edge matches the extraction width, one bin wider than ``L - half`` at odd widths).
-    A hit in the envelope is NECESSARY but not sufficient — the per-offset mask in
-    _max_k2_for_proposal additionally applies production's in-bounds placement test. These
-    bounds are what the CSV reports as ed_proposal_scan_{lo_exclusive,hi_inclusive}.
-    """
-    half = stamp_width // 2
-    return (
-        absolute_bin + half - stamp_width - overlap_bins,
-        absolute_bin + half + overlap_bins,
-    )
-
-
-def _max_k2_for_proposal(
-    k2: Any,
-    coarse_channel: int,
-    coarse_width: int,
-    step_size: int,
-    absolute_bin: int,
-    stamp_width: int,
-    offsets: list[int],
-    nchans: int,
-) -> float:
-    """Max k² over hit positions with at least one IN-BOUNDS production placement covering L.
-
-    Production places a stamp per offset o at ``[h + o - half, h + o + half)`` and drops any
-    placement failing ``start >= 0 and end <= nchans`` (mirrors preprocessing's placement +
-    bounds test). A hit proposes the location iff SOME offset both covers L and stays in
-    bounds — modelling the bounds here removes the out-of-bounds term from the YES caveat at
-    every config, and can only strengthen the NO.
-    """
-    import numpy as np  # noqa: PLC0415
-
-    half = stamp_width // 2
-    window_starts = coarse_channel * coarse_width + np.arange(len(k2)) * step_size
-    covering = np.zeros(len(k2), dtype=bool)
-    for offset in offsets:
-        # Production extracts [start, start + stamp_width) with start = h + o - half, so
-        # coverage of L is h in (L + half - stamp_width - o, L + half - o] — identical to
-        # (L - half - o, L + half - o] at even widths, one bin wider at odd ones.
-        covers = (window_starts > absolute_bin + half - stamp_width - offset) & (
-            window_starts <= absolute_bin + half - offset
-        )
-        in_bounds = (window_starts >= half - offset) & (window_starts <= nchans - half - offset)
-        covering |= covers & in_bounds
-    covering &= np.isfinite(k2)
-    if not np.any(covering):
-        return float("nan")
-    return float(np.max(k2[covering]))
-
-
-def _extract_stamp(context: ProbeContext, start: int, end: int) -> Any:
-    import h5py  # noqa: PLC0415
-    import numpy as np  # noqa: PLC0415
-    from skimage.transform import downscale_local_mean  # noqa: PLC0415
-
-    config = context.config
-    factor = config.data.downsample_factor if config.inference.store_downsampled_stamps else 1
-    raw = np.empty(
-        (config.data.num_observations, config.data.time_bins, (end - start) // factor),
-        dtype=np.float32,
-    )
-    # Match cache extraction: average in the HDF5 dtype before storing as float32.
-    for observation, h5_path in enumerate(context.h5_paths):
-        with h5py.File(h5_path, "r") as handle:
-            stamp = handle["data"][: config.data.time_bins, 0, start:end]
-        if stamp.shape != (config.data.time_bins, end - start):
-            raise ValueError(f"{h5_path} yielded a short stamp with shape {stamp.shape}")
-        if factor > 1:
-            stamp = downscale_local_mean(stamp, (1, factor))
-        raw[observation] = stamp
-    return raw
-
-
-def _normalize_stamp(raw_stamp: Any, config: Any) -> Any:
-    import numpy as np  # noqa: PLC0415
-
-    from aetherscan.preprocessing import (  # noqa: PLC0415
-        _downsample_cadence,
-        _log_norm_chunk_vectorized,
-    )
-
-    downsampled = raw_stamp
-    if not config.inference.store_downsampled_stamps:
-        factor = config.data.downsample_factor
-        downsampled = _downsample_cadence(raw_stamp, factor, config.data.width_bin // factor)
-        if downsampled is None:
-            raise ValueError("Stamp failed the production validity filter")
-    # Apply the saved model's transform, as the inference loader does.
-    normalized, valid = _log_norm_chunk_vectorized(
-        downsampled[np.newaxis, ...], config.data.normalization
-    )
-    if len(normalized) != 1 or not bool(valid[0]):
-        raise ValueError("Stamp failed production log-normalization validation")
-    return normalized[0]
-
-
-def _prepare_location(
-    context: ProbeContext, frequency_mhz: float, show_traceback: bool = False
-) -> ProbeResult:
-    import numpy as np  # noqa: PLC0415
-
-    config = context.config
-    absolute_bin, resolved_frequency, offset_hz = _frequency_bin(context.axis, frequency_mhz)
-    coarse_width = context.axis.coarse_channel_width
-    coarse_channel, bin_in_coarse = divmod(absolute_bin, coarse_width)
-    complete_coarse_channels = context.axis.n_coarse_channels
-    if coarse_channel >= complete_coarse_channels:
-        raise ValueError(
-            f"Frequency {frequency_mhz:.9f} MHz falls in incomplete trailing coarse channel "
-            f"{coarse_channel}; production processes only {complete_coarse_channels} complete channels"
-        )
-
-    stamp_start, stamp_end, stamp_clamped = _stamp_bounds(
-        absolute_bin,
-        config.inference.stamp_width,
-        context.axis.nchans,
-    )
-    # The PROPOSAL question scans every hit position whose production stamp — center or
-    # ±overlap offset when overlap_search is on — would cover the requested location:
-    # "no" is sound given the same bandpass method (any covering, in-bounds center must beat
-    # the threshold — the mask models production's placement bounds test); "yes" remains an
-    # upper bound w.r.t. dedup absorption alone, which is not replayed.
-    # ed_max_k2 (the displayed number) stays the IN-STAMP max — that is what the waterfall
-    # panel shows.
-    overlap_bins = (
-        int(config.inference.overlap_fraction * config.inference.stamp_width)
-        if config.inference.overlap_search
-        else 0
-    )
-    placement_offsets = [-overlap_bins, 0, overlap_bins] if overlap_bins else [0]
-    # The envelope interval is what the CSV reports; the per-offset mask above is finer
-    # (it also applies production's in-bounds placement test).
-    scan_lo, scan_hi = _proposal_scan_bounds(
-        absolute_bin, config.inference.stamp_width, overlap_bins
-    )
-    # The channel list serves BOTH scans (the proposal mask over (scan_lo, scan_hi] and the
-    # in-stamp max over [stamp_start, stamp_end)), so its range is the union of the two —
-    # structural rather than leaning on overlap_bins >= 1 to keep the stamp inside the
-    # envelope; at every default-config run it is the identical list.
-    scan_channels = [
-        channel
-        for channel in range(
-            max(min(scan_lo + 1, stamp_start), 0) // coarse_width,
-            max(scan_hi, stamp_end - 1) // coarse_width + 1,
-        )
-        if 0 <= channel < complete_coarse_channels
-    ]
-    on_max_k2 = []
-    proposal_maxima = []
-    for observation in (0, 2, 4):
-        stamp_maxima, cover_maxima = [], []
-        for channel in scan_channels:
-            k2 = _energy_k2(context, context.h5_paths[observation], channel)
-            stamp_maxima.append(
-                _max_k2_in_stamp(
-                    k2,
-                    channel,
-                    coarse_width,
-                    config.inference.detection_step_size,
-                    stamp_start,
-                    stamp_end,
-                )
-            )
-            cover_maxima.append(
-                _max_k2_for_proposal(
-                    k2,
-                    channel,
-                    coarse_width,
-                    config.inference.detection_step_size,
-                    absolute_bin,
-                    config.inference.stamp_width,
-                    placement_offsets,
-                    context.axis.nchans,
-                )
-            )
-        finite = [value for value in stamp_maxima if math.isfinite(value)]
-        on_max_k2.append(max(finite, default=float("nan")))
-        finite_cover = [value for value in cover_maxima if math.isfinite(value)]
-        proposal_maxima.append(max(finite_cover, default=float("nan")))
-    finite_maxima = [value for value in on_max_k2 if math.isfinite(value)]
-    ed_max_k2 = max(finite_maxima, default=float("nan"))
-    finite_proposal = [value for value in proposal_maxima if math.isfinite(value)]
-    proposal_max_k2 = max(finite_proposal, default=float("nan"))
-    ed_would_propose = bool(
-        math.isfinite(proposal_max_k2) and proposal_max_k2 > config.inference.stat_threshold
-    )
-
-    # Stamp extraction/normalization failures keep the bin + ED diagnostics already
-    # computed above — exactly the row shape the where-did-it-drop-out use case needs.
-    status, error, normalized_stamp = "ok", "", None
-    try:
-        raw_stamp = _extract_stamp(context, stamp_start, stamp_end)
-        normalized_stamp = _normalize_stamp(raw_stamp, config)
-        if not np.isfinite(normalized_stamp).all():
-            raise ValueError("Normalized stamp contains non-finite values")
-    except Exception as exc:
-        if show_traceback:
-            import traceback  # noqa: PLC0415
-
-            traceback.print_exc()
-        status, error, normalized_stamp = "error", f"{type(exc).__name__}: {exc}", None
-    return ProbeResult(
-        status=status,
-        error=error,
-        requested_frequency_mhz=frequency_mhz,
-        resolved_frequency_mhz=resolved_frequency,
-        frequency_offset_hz=offset_hz,
-        absolute_bin=absolute_bin,
-        coarse_channel=coarse_channel,
-        bin_in_coarse=bin_in_coarse,
-        stamp_start_bin=stamp_start,
-        stamp_end_bin=stamp_end,
-        stamp_clamped=stamp_clamped,
-        on_max_k2=on_max_k2,
-        ed_max_k2=ed_max_k2,
-        ed_would_propose=ed_would_propose,
-        proposal_max_k2=proposal_max_k2,
-        proposal_scan_lo_exclusive=scan_lo,
-        proposal_scan_hi_inclusive=scan_hi,
-        normalized_stamp=normalized_stamp,
-    )
-
-
-def _validate_rf_layout(rf_model: Any, config: Any) -> None:
-    from aetherscan.latent_variants import variant_feature_count  # noqa: PLC0415
-
-    declared_variant = config.rf.latent_variant
-    expected_features = variant_feature_count(
-        declared_variant,
-        config.data.num_observations,
-        config.beta_vae.latent_dim,
-        config.rf.active_dims,
-    )
-    forest = rf_model.model
-    actual_features = getattr(forest, "n_features_in_", None)
-    if actual_features is not None and actual_features != expected_features:
-        raise ValueError(
-            f"RF feature-count mismatch: forest expects {actual_features}, but config variant "
-            f"{declared_variant!r} with active_dims={config.rf.active_dims} builds "
-            f"{expected_features}"
-        )
-
-    # NOTE: mirrors inference.py:413-458, including the persisted variant/active-dim stamps
-    # that catch same-width config/forest mismatches which sklearn cannot detect.
-    recorded_variant = getattr(forest, "aetherscan_latent_variant_", None)
-    if recorded_variant is not None and recorded_variant != declared_variant:
-        raise ValueError(
-            f"RF latent-variant mismatch: forest stamp is {recorded_variant!r}, but saved "
-            f"config declares {declared_variant!r}"
-        )
-    recorded_active_dims = getattr(forest, "aetherscan_active_dims_", None)
-    if (
-        recorded_active_dims is not None
-        and declared_variant == "z_mean_logvar_active"
-        and sorted(recorded_active_dims) != sorted(config.rf.active_dims or [])
-    ):
-        raise ValueError(
-            f"RF active-dims mismatch: forest stamp is {list(recorded_active_dims)}, but "
-            f"saved config declares {list(config.rf.active_dims or [])}"
-        )
-
-
-def _load_scoring_assets(args: argparse.Namespace, config: Any) -> ScoringAssets:
-    import joblib  # noqa: PLC0415
-    import tensorflow as tf  # noqa: PLC0415
-
-    # Importing the models package registers the serialized Sampling layer before keras load.
-    from aetherscan import models as aetherscan_models  # noqa: PLC0415
-    from aetherscan.inference import (  # noqa: PLC0415
-        InferencePipeline,
-        _derive_encode_model,
-    )
-
-    missing = [
-        path
-        for path in (args.encoder_path, args.rf_path, args.config_path)
-        if not os.path.isfile(path)
-    ]
-    if missing:
-        raise FileNotFoundError(f"Artifact file(s) not found: {missing}")
-
-    from aetherscan.seeding import seed_tensorflow  # noqa: PLC0415
-
-    seed_tensorflow(config.reproducibility.seed, config.reproducibility.tf_deterministic_ops, 1)
-    strategy = tf.distribute.get_strategy()
-    with strategy.scope():
-        encoder = tf.keras.models.load_model(args.encoder_path)
-        encode_model = _derive_encode_model(encoder)
-
-    # Build only the attributes used by _distributed_encode. Calling InferencePipeline's
-    # constructor would initialize the DB and reference-cloud state, which this read-only
-    # utility deliberately excludes. The unmodified production encoder method still owns
-    # bucketing, replica distribution, padding, and output ordering.
-    encoder_runner = InferencePipeline.__new__(InferencePipeline)
-    encoder_runner.config = config
-    encoder_runner.strategy = strategy
-    encoder_runner.num_replicas = strategy.num_replicas_in_sync
-    encoder_runner.encoder = encoder
-    encoder_runner._encode_model = encode_model
-    encoder_runner.latent_dim = config.beta_vae.latent_dim
-    encoder_runner.num_observations = config.data.num_observations
-    encoder_runner.per_replica_inf_batch_size = config.inference.per_replica_batch_size
-    encoder_runner._encode_step = None
-
-    rf_model = aetherscan_models.RandomForestModel()
-    rf_model.load(args.rf_path)
-    _validate_rf_layout(rf_model, config)
-
-    calibrator = None
-    if config.rf.calibration_active:
-        calibrator_path = os.path.join(
-            os.path.dirname(args.rf_path),
-            os.path.basename(args.rf_path).replace("random_forest", "rf_calibrator"),
-        )
-        if not os.path.isfile(calibrator_path):
-            raise FileNotFoundError(
-                f"Saved config requires {config.rf.calibration_method!r} calibration, but "
-                f"{calibrator_path} does not exist"
-            )
-        calibrator = joblib.load(calibrator_path)
-    return ScoringAssets(
-        encoder_runner=encoder_runner,
-        rf_model=rf_model,
-        calibrator=calibrator,
-    )
-
-
-def _score_locations(
-    results: list[ProbeResult], assets: ScoringAssets, config: Any, h5_paths: list[str]
-) -> None:
-    """Score a location identically alone or with other locations in the same probe."""
-    import numpy as np  # noqa: PLC0415
-
-    from aetherscan.inference import _above_threshold, score_stamps  # noqa: PLC0415
-    from aetherscan.models import prepare_latent_features  # noqa: PLC0415
-    from aetherscan.seeding import cadence_content_key, seed_tensorflow  # noqa: PLC0415
-
-    num_observations = config.data.num_observations
-    cadence_key = cadence_content_key(h5_paths)
-    seed_tensorflow(config.reproducibility.seed, False, 1, cadence_key)
-    z_mean, z_log_var = assets.encoder_runner._distributed_encode(
-        np.stack([result.normalized_stamp for result in results])
-    )
-    identities = np.asarray(
-        [(cadence_key, result.stamp_start_bin) for result in results], dtype=np.uint64
-    )
-    scores = score_stamps(
-        config,
-        assets.rf_model,
-        assets.calibrator,
-        prepare_latent_features(z_mean, num_observations, dtype=np.float32),
-        prepare_latent_features(z_log_var, num_observations, dtype=np.float32),
-        identities,
-        force_mc=True,
-    )
-    mc_pass = _above_threshold(scores.mc_mean, config.inference.classification_threshold)
-    for index, result in enumerate(results):
-        result.raw_rf_probability = float(scores.raw[index])
-        result.screening_probability = float(scores.screening[index])
-        result.screen_pass = bool(scores.screened[index])
-        result.mc_mean = float(scores.mc_mean[index])
-        result.mc_std = float(scores.mc_std[index])
-        result.mc_pass = bool(mc_pass[index])
-        result.decision_probability = float(scores.decision[index])
-        result.is_candidate = bool(scores.candidates[index])
 
 
 def _write_plot(
@@ -1089,33 +466,47 @@ def _write_csv(path: str, results: list[ProbeResult], context: ProbeContext) -> 
         writer.writerows(rows)
 
 
-def _run(args: argparse.Namespace) -> None:
+def _run(args: argparse.Namespace, *, reader: LocationReader | None = None) -> None:
+    from aetherscan import location_probe  # noqa: PLC0415
+
     config = _load_config(args)
     h5_paths = list(args.h5_files) if args.h5_files else _resolve_catalog(args, config)
     if len(h5_paths) != 6:
         raise ValueError(f"Expected exactly six observation paths, got {len(h5_paths)}")
-    axis = _resolve_geometry(h5_paths, config)
-    bandpass_flatten, bandpass_method = _select_bandpass_flattener(config, axis)
-    context = ProbeContext(
+    axis = location_probe.resolve_geometry(h5_paths, config)
+    data_dtypes = location_probe.resolve_data_dtypes(h5_paths)
+    bandpass_flatten, bandpass_method, warning = location_probe.select_bandpass_flattener(
+        config, axis
+    )
+    if warning:
+        print(f"WARNING: {warning}", file=sys.stderr)
+    context = location_probe.ProbeContext(
         h5_paths=h5_paths,
         axis=axis,
         config=config,
         bandpass_flatten=bandpass_flatten,
         bandpass_method=bandpass_method,
+        data_dtypes=data_dtypes,
+        reader=reader if reader is not None else location_probe.HDF5LocationReader(),
     )
     # One bad location must not abort a batch over a published event table — capture the
     # failure per frequency and keep going; error rows carry the reason in table and CSV.
     results = []
     for frequency in args.frequency_mhz:
         try:
-            results.append(_prepare_location(context, frequency, show_traceback=args.traceback))
+            result = location_probe.prepare_location(
+                context, frequency, capture_traceback=args.traceback
+            )
+            if result.error_traceback:
+                print(result.error_traceback, end="", file=sys.stderr)
+            results.append(result)
         except Exception as exc:
             if args.traceback:
                 import traceback  # noqa: PLC0415
 
                 traceback.print_exc()
             results.append(
-                ProbeResult(
+                location_probe.ProbeResult(
                     requested_frequency_mhz=frequency,
                     resolved_frequency_mhz=float("nan"),
                     frequency_offset_hz=float("nan"),
@@ -1135,8 +526,10 @@ def _run(args: argparse.Namespace) -> None:
             )
     scorable = [result for result in results if result.status == "ok"]
     if scorable:
-        assets = _load_scoring_assets(args, config)
-        _score_locations(scorable, assets, config, h5_paths)
+        assets = location_probe.load_scoring_assets(
+            args.encoder_path, args.rf_path, args.config_path, config
+        )
+        location_probe.score_locations(scorable, assets, config, h5_paths)
     if args.plot_dir and scorable:
         for index, result in enumerate(results, start=1):
             if result.status == "ok":
