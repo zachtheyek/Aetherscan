@@ -2550,6 +2550,13 @@ def collect_validation_errors(
                 )
             )
 
+        elif decision_score == "deterministic" and st is not None and ct is not None and st > ct:
+            logger.warning(
+                f"Screening threshold ({st}) exceeds the classification threshold ({ct}). "
+                "Candidates above the classification threshold and at or below the screen "
+                "are kept and carry no Monte-Carlo spread."
+            )
+
         mc_draws = _resolve(args, "mc_draws", config.inference.mc_draws)
         min_draws = int(decision_score == "mc_mean")
         if not isinstance(mc_draws, int) or mc_draws < min_draws:

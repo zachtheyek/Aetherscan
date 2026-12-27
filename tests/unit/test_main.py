@@ -51,7 +51,7 @@ from aetherscan.run_state import (
     inference_config_fingerprint,
     load_run_state,
 )
-from aetherscan.seeding import test_file_content_key as legacy_content_key
+from aetherscan.seeding import legacy_file_content_key
 
 
 @pytest.mark.parametrize(("cli_width", "resolved_width"), [(None, 1033216), (516608, 516608)])
@@ -580,7 +580,14 @@ class _StubPreprocessor:
         np.save(unit.npy_path, stamps)
         metadata_path = DataPreprocessor.cadence_metadata_path(unit.npy_path)
         with open(metadata_path, "w") as f:
-            json.dump({"h5_paths": unit.group.h5_paths, "key": list(unit.group.key)}, f)
+            json.dump(
+                {
+                    "h5_paths": unit.group.h5_paths,
+                    "key": list(unit.group.key),
+                    "stamp_starts": list(range(self.n_stamps)),
+                },
+                f,
+            )
         return CadenceResult(
             npy_path=unit.npy_path,
             h5_paths=unit.group.h5_paths,
@@ -806,18 +813,18 @@ class TestStreamingResumeStateMachine:
 
         subset = make_preprocessor(keys=[("A", "1")])
         with pytest.raises(
-            PermanentCadenceInferenceError, match="4 cadence.*outside the current catalog"
+            NonRetryableInferenceError, match="4 cadence.*outside the current catalog"
         ) as exc:
             _run_streaming_csv_inference(subset, strategy=None)
 
         message = str(exc.value)
         assert all(unit.npy_path in message for unit in first.units[1:4])
         assert first.units[4].npy_path not in message
-        assert "--save-tag" in message and "same configuration" in message
+        assert "--save-tag" in message and "original settings" in message
         assert subset.processed_keys == []
         assert len(db.query_inference_cadences(tag="test_v1", status="inferred")) == 5
 
-    @pytest.mark.parametrize("sidecar", [None, "{", "[]"])
+    @pytest.mark.parametrize("sidecar", [None, "{", "[]", "{}", '{"stamp_starts": [1]}'])
     def test_unreadable_stamp_metadata_fails_one_cadence(
         self, stubbed_streaming, monkeypatch, caplog, sidecar
     ):
@@ -863,6 +870,10 @@ class TestStreamingResumeStateMachine:
         reason = json.loads(failed["confidence_summary"])["failure_reason"]
         assert reason.startswith("PermanentCadenceInferenceError")
         assert DataPreprocessor.cadence_metadata_path(bad.npy_path) in reason
+        if sidecar == "{}":
+            assert "missing stamp_starts" in reason
+        elif sidecar == '{"stamp_starts": [1]}':
+            assert "stamp_starts has 1 entries for 4 stamp rows" in reason
         [inferred] = db.query_inference_cadences(tag="test_v1", status="inferred")
         assert inferred["npy_path"] == good.npy_path
 
@@ -1432,7 +1443,7 @@ class TestLegacyTestFilesSupersede:
         results = main._run_legacy_test_files_inference(stub, strategy=None)
         assert results["n_candidates"] == n_files
         [pipeline] = _StubPipeline.instances
-        assert pipeline.cadence_keys == [legacy_content_key(u.npy_path) for u in stub.units]
+        assert pipeline.cadence_keys == [legacy_file_content_key(u.npy_path) for u in stub.units]
         assert pipeline.stamp_starts == [None, [10, 20, 30, 40]][:n_files]
         assert pipeline.finalized_paths == [[test_unit.npy_path for test_unit in stub.units]]
 
@@ -1994,3 +2005,19 @@ def test_startup_cli_decision_score_overrides_saved_rule(
     assert settings.mc_draws == draws
     assert "Saved config loaded" in caplog.text
     assert "Pass --decision-score mc_mean" not in caplog.text
+
+
+@pytest.mark.parametrize("has_sidecar", [False, True])
+def test_legacy_warns_once_when_stamp_keys_are_row_positions(tmp_path, caplog, has_sidecar):
+    path = str(tmp_path / "legacy.npy")
+    if has_sidecar:
+        Path(DataPreprocessor.cadence_metadata_path(path)).write_text("{}")
+    with caplog.at_level(logging.WARNING, logger="aetherscan.main"):
+        assert main._legacy_test_file_stamp_starts(path, 4) is None
+    assert (
+        sum(
+            path in r.message and "Stamp keys are row positions" in r.message
+            for r in caplog.records
+        )
+        == 1
+    )

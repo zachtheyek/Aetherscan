@@ -31,14 +31,14 @@ from aetherscan.latent_variants import (
     variant_feature_count,
 )
 from aetherscan.models import RandomForestModel, prepare_latent_features
-from aetherscan.run_state import INFERENCE_SEED_VERSION
 from aetherscan.seeding import (
+    INFERENCE_SEED_VERSION,
     STREAM_INFERENCE_MC,
     STREAM_REFERENCE_CLOUD,
+    legacy_file_content_key,
     reference_cloud_priorities,
     seed_tensorflow,
     stamp_mc_noise,
-    test_file_content_key,
 )
 
 logger = logging.getLogger(__name__)
@@ -48,7 +48,7 @@ _CONFIDENCE_QUANTILES = (0.01, 0.05, 0.25, 0.5, 0.75, 0.95, 0.99)
 
 
 class NonRetryableInferenceError(RuntimeError):
-    """End a run without retrying when there are no inputs to attempt.
+    """End a run without retrying when no inputs can safely be attempted.
 
     The pass records permanent failures of individual inputs, continues scoring other
     inputs, and skips the failed inputs if a transient error triggers another pass in
@@ -125,8 +125,8 @@ def summarize_confidences(
     Aggregate a cadence's P(true) vector into the JSON-serializable confidence summary
     stored on its inference_cadences manifest row.
 
-    Returns {n, threshold, decision_score, n_above_threshold, mean, min, max, quantiles} where quantiles maps
-    'p01'/'p05'/.../'p99' to the corresponding quantile of proba_true. Keeping the summary in
+    Returns n, threshold, decision_score, n_above_threshold, mean, min, max, and quantiles.
+    The quantiles map 'p01'/'p05'/.../'p99' to values of proba_true. Keeping the summary in
     the manifest means run-level artifacts don't depend on the positives-only
     inference_results table. Raises ValueError on an empty vector (a cadence with zero
     snippets never reaches inference).
@@ -173,6 +173,8 @@ def _predict_forest_proba(model, features: np.ndarray) -> np.ndarray:
     # NOTE: This private method is covered by our scikit-learn pin (<1.6).
     # Re-check the method and the tree prediction contract on any scikit-learn bump.
     features = model._validate_X_predict(np.ascontiguousarray(features, dtype=np.float32))
+    if model.n_outputs_ != 1:
+        raise TypeError("Inference does not support a multi-output forest.")
     trees = model.estimators_
     n_trees = len(trees)
     n_groups = min(n_trees, _FOREST_PREDICTION_TREE_GROUPS)
@@ -249,8 +251,13 @@ def score_stamps(
     mean_flat: np.ndarray,
     logvar_flat: np.ndarray,
     identities: np.ndarray,
+    *,
+    force_mc: bool = False,
 ) -> StampScores:
-    """Score the same posterior and stamp identity identically in inference and the probe."""
+    """Score posteriors with the same stamp keys in inference and the probe.
+
+    Forced MC adds diagnostics for screen rejects while preserving their decision scores.
+    """
     settings = config.inference
     variant = config.rf.latent_variant
     geometry = config.data.num_observations, config.beta_vae.latent_dim, config.rf.active_dims
@@ -260,20 +267,21 @@ def score_stamps(
     screened = _above_threshold(screening, settings.screening_threshold)
     mc_mean = np.full(len(screening), np.nan, dtype=np.float32)
     mc_std = np.full_like(mc_mean, np.nan)
-    if settings.mc_draws and screened.any():
+    sampled = np.ones_like(screened) if force_mc else screened
+    if settings.mc_draws and sampled.any():
         draws = _batched_mc_scores(
             rf_model,
             calibrator,
             variant,
-            mean_flat[screened],
-            logvar_flat[screened],
+            mean_flat[sampled],
+            logvar_flat[sampled],
             *geometry,
             settings.mc_draws,
             config.reproducibility.seed,
-            identities[screened],
+            identities[sampled],
         )
-        mc_mean[screened] = draws.mean(axis=1)
-        mc_std[screened] = draws.std(axis=1)
+        mc_mean[sampled] = draws.mean(axis=1)
+        mc_std[sampled] = draws.std(axis=1)
     scores, candidates = decide_candidates(
         settings.decision_score, screening, screened, mc_mean, settings.classification_threshold
     )
@@ -304,9 +312,9 @@ class ReferenceCloudReservoir:
         screening_probas: np.ndarray,
         identities: np.ndarray,
     ) -> None:
-        if self.capacity <= 0:
-            return
         n_rows = len(mean_flat)
+        if self.capacity <= 0 or n_rows == 0:
+            return
         self.seen += n_rows
         self._contributing_cadences.add(int(identities[0, 0]))
 
@@ -674,7 +682,7 @@ class InferencePipeline:
             validate_stamp_frequency_count(stamp_frequencies_mhz, n_file_rows, npy_path)
 
             if cadence_key is None:
-                cadence_key = test_file_content_key(npy_path)
+                cadence_key = legacy_file_content_key(npy_path)
             stamp_keys = snippet_indices
             if stamp_starts is not None:
                 try:
@@ -802,8 +810,9 @@ class InferencePipeline:
         5-GPU distributed dataset), no per-element generator crossings, and no full-array
         pad copy. Every step uses the same per-replica shape, including the partial tail:
         changing the shape can change cuDNN's arithmetic for an otherwise identical stamp.
-        The tail is padded by cycling rows from the cadence start and only real rows are returned. Per-replica results are gathered via experimental_local_results +
-        np.concatenate (cheaper than an NCCL gather for the small latent payload).
+        Tail padding cycles through the cadence start. Each replica gathers its own rows,
+        and the encoder returns only real rows. Per-replica results are gathered via
+        experimental_local_results and np.concatenate for the small latent payload.
         """
         n_samples = len(data)
         num_replicas = self.num_replicas
@@ -870,21 +879,22 @@ class InferencePipeline:
         start = 0
         while start < n_samples:
             remaining = n_samples - start
-            if remaining >= global_rows:
-                step_slice = data[start : start + global_rows]
-                real_rows = global_rows
+            real_rows = min(remaining, global_rows)
+            if real_rows == global_rows:
+                step_data = data[start : start + global_rows]
+                row_indices = None
             else:
-                # Pad the final step with duplicate rows cycled from the cadence start
-                # (deterministic, same semantics as the retired dataset padding); their
-                # encoded outputs are sliced off in _harvest and never leave this method
-                pad_indices = np.arange(global_rows - remaining) % n_samples
-                step_slice = np.concatenate([data[start:], data[pad_indices]], axis=0)
-                real_rows = remaining
+                # Build the padded row order once. Each replica gathers only its own batch.
+                step_data = data
+                row_indices = np.concatenate(
+                    [np.arange(start, n_samples), np.arange(global_rows - real_rows) % n_samples]
+                )
 
-            def value_fn(ctx, step_slice=step_slice):
+            def value_fn(ctx, step_data=step_data, row_indices=row_indices):
                 replica = ctx.replica_id_in_sync_group
+                rows = slice(replica * per_replica, (replica + 1) * per_replica)
                 return tf.convert_to_tensor(
-                    step_slice[replica * per_replica : (replica + 1) * per_replica]
+                    step_data[rows] if row_indices is None else step_data[row_indices[rows]]
                 )
 
             per_replica_batch = self.strategy.experimental_distribute_values_from_function(value_fn)

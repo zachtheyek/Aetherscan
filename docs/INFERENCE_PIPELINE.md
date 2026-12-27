@@ -276,9 +276,12 @@ proportionally longer.)
    (`n_stamps`, `n_candidates`, confidence summary) fold into the run totals and the viz
    collector; on a mismatch the cadence is re-inferred instead of reused, so a reused
    `--save-tag` with a changed inference config (threshold / model / geometry) never serves
-   stale results. If a changed setting leaves old rows outside the current stamp paths,
-   use a new `--save-tag` or rerun with the original settings. The supersede step retires
-   each old row when its cadence is rescored.
+   stale results. Before scheduling work, the run refuses a tag that has any live
+   `inferred` row outside the planned stamp paths with a different fingerprint. This
+   includes a subset rerun with changed scoring settings and a rerun whose new
+   preprocessing settings move stamps to a different cache path. Use a new `--save-tag`
+   or the original settings. The supersede step retires each old row when its cadence
+   is rescored.
 2. **Persistent worker pool first.** `preprocessor.start_energy_detection_pool()` starts the
    single pool that serves energy detection *and* stamp extraction for the whole run —
    started from the main thread before any background thread exists (forking after threads
@@ -429,8 +432,17 @@ For one cadence's snippet array `(n, 6, 16, 512)`:
    latents independent of how many other stamps the cadence contains. The location probe
    uses the same shape to reproduce the pipeline bit for bit. The previous tail buckets
    already preserved catalog-order independence. A small cadence pays for one full
-   encoder step. On one replica, 10 real stamps and the default batch size require 246
-   padded slots. The output contains only the real rows in input order. The loop is a
+   encoder step. With 5 GPUs and 256 stamps per replica, a 10-stamp cadence uses
+   1,270 padded slots. On blpc3 with released weights, after tracing in one process
+   with ten 10-stamp files, the median encode time over 8 files was 0.13 s on master
+   (0.12–0.14 s) and 0.49 s here (0.48–0.51 s) under either decision rule.
+   These timings precede the per-replica host gather. A 1,290-stamp cadence,
+   with one full step and 10 tail stamps, took 0.56–1.2 s
+   on master and 0.80–1.06 s here. The small-tail cost is about 0.36 s per cadence,
+   or roughly half an hour over the full survey’s 4,841 cadences. Each replica
+   gathers its own padded input on the host (48 MiB of stamp data per replica at
+   this geometry). The device transfer and forward still cover the full padded
+   step. The output contains only real rows in input order. The loop is a
    **one-step-deep software pipeline** (#301). Step k+1 is dispatched (eager TF enqueues
    its h2d + kernels asynchronously) *before* step k's
    results are harvested, so the host-side d2h + numpy writes overlap the next step's
@@ -525,13 +537,15 @@ Inference re-seeds TensorFlow for each cadence using the root seed and the stamp
 digest of its ordered observation paths. Legacy `--test-files` inputs use a digest of
 the file's basename and size. Monte-Carlo draws and reference-cloud priorities use
 separate streams keyed by root seed, cadence digest, and each stamp's start fine-channel.
-The original stamp-file row index supplies the stamp key when metadata has no start
-channel or a legacy test file has no sidecar. The stamp cache re-extracts when a
-catalog sidecar is missing or unreadable. If the sidecar disappears or becomes unreadable
-between preprocessing and scoring, that cadence fails and the catalog continues. The
+Legacy test files without start channels use their original row positions and emit a
+warning. Catalog stamp files require a readable sidecar with one `stamp_starts` entry
+per original row. The stamp cache re-extracts when this check fails. If scoring encounters
+this defect after preprocessing, that cadence fails and the catalog continues. The
 reference cloud uses the same MC draws for each stamp and orders selected rows by their
 content-keyed priorities. The probe uses the same scorer and keys when given the same
-observation paths and stamp center. Use the same encoder batch shape, artifacts, and runtime settings for comparisons.
+observation paths and stamp center. When draws are enabled, the probe also reports
+diagnostic MC statistics below the screen. These draws use the same stamp keys.
+Use the same encoder batch shape, artifacts, and runtime settings for comparisons.
 
 TensorFlow deterministic ops are on by default. The flags `--seed` and
 `--no-tf-deterministic-ops` apply at runtime, and `--unseeded` opts out of seeded

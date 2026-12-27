@@ -599,3 +599,22 @@ def test_forest_scorer_rejects_sparse_features():
 
     with pytest.raises(TypeError, match="requires dense features"):
         _predict_forest_proba(RandomForestClassifier(), csr_matrix([[0, 1]]))
+
+
+def test_empty_reference_cloud_offer_is_a_noop():
+    reservoir = ReferenceCloudReservoir(capacity=4)
+    empty = np.empty((0, 2))
+    reservoir.offer(np.empty(0), empty, empty, np.empty(0), empty.astype(np.uint64))
+    assert reservoir.seen == reservoir.cadences_offered == 0
+    assert all(len(values) == 0 for values in reservoir.arrays())
+
+
+def test_forest_scorer_rejects_multi_output():
+    from sklearn.ensemble import RandomForestClassifier  # noqa: PLC0415
+
+    from aetherscan.inference import _predict_forest_proba  # noqa: PLC0415
+
+    features = np.array([[0, 0], [1, 1]], dtype=np.float32)
+    forest = RandomForestClassifier(n_estimators=2).fit(features, features)
+    with pytest.raises(TypeError, match="multi-output forest"):
+        _predict_forest_proba(forest, features)

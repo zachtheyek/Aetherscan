@@ -496,7 +496,7 @@ def test_probe_matches_pipeline_for_same_stamp(tmp_path, rule):
         return np.column_stack([1 - p, p])
 
     pipeline.rf_model = SimpleNamespace(model=SimpleNamespace(predict_proba=predict))
-    x = np.repeat(np.array([[-0.8], [0.6], [0.9]], dtype=np.float32), 6, axis=1)
+    x = np.repeat(np.array([[-8.0], [0.6], [0.9]], dtype=np.float32), 6, axis=1)
     paths = [f"obs{i}.h5" for i in range(6)]
     results = pipeline.run_inference(
         x,
@@ -512,3 +512,41 @@ def test_probe_matches_pipeline_for_same_stamp(tmp_path, rule):
     assert location.mc_mean == results["mc_mean"][1]
     assert location.mc_std == results["mc_std"][1]
     assert location.is_candidate == bool(results["predictions"][1])
+    below = TestPrintTable._result(normalized_stamp=x[0], stamp_start_bin=23)
+    together = TestPrintTable._result(normalized_stamp=x[1], stamp_start_bin=71, absolute_bin=99)
+    probe._score_locations([below, together], assets, config, paths)
+    for field in (
+        "raw_rf_probability",
+        "screening_probability",
+        "mc_mean",
+        "mc_std",
+        "decision_probability",
+        "is_candidate",
+    ):
+        assert getattr(together, field) == getattr(location, field)
+    assert not below.screen_pass and not below.is_candidate
+    assert np.isnan(results["mc_mean"][0]) and np.isnan(results["mc_std"][0])
+    assert np.isfinite(below.mc_mean) and np.isfinite(below.mc_std)
+    ctx = SimpleNamespace(config=config, bandpass_method="spline")
+    assert probe._csv_row(below, ctx)["mc_scoring_mode"] == "forced below screen"
+    config.inference.screening_threshold = 0.0
+    sampled = pipeline.run_inference(
+        x,
+        str(tmp_path / "stamps.npy"),
+        cadence_key=cadence_content_key(paths),
+        stamp_starts=[23, 71, 120],
+    )
+    assert below.mc_mean == sampled["mc_mean"][0]
+    assert below.mc_std == sampled["mc_std"][0]
+
+
+@pytest.mark.parametrize("power", [0.0, -1.0])
+def test_probe_rejects_invalid_stored_downsampled_power(power):
+    config = get_config()
+    config.inference.store_downsampled_stamps = True
+    stamp = np.zeros((6, 16, 512), dtype=np.float32)
+    if power < 0:
+        stamp.fill(1)
+        stamp[0, 0, 0] = power
+    with pytest.raises(ValueError, match="production log-normalization validation"):
+        probe._normalize_stamp(stamp, config)

@@ -805,6 +805,7 @@ def _load_scoring_assets(args: argparse.Namespace, config: Any) -> ScoringAssets
 def _score_locations(
     results: list[ProbeResult], assets: ScoringAssets, config: Any, h5_paths: list[str]
 ) -> None:
+    """Score a location identically alone or with other locations in the same probe."""
     import numpy as np  # noqa: PLC0415
 
     from aetherscan.inference import _above_threshold, score_stamps  # noqa: PLC0415
@@ -827,6 +828,7 @@ def _score_locations(
         prepare_latent_features(z_mean, num_observations, dtype=np.float32),
         prepare_latent_features(z_log_var, num_observations, dtype=np.float32),
         identities,
+        force_mc=True,
     )
     mc_pass = _above_threshold(scores.mc_mean, config.inference.classification_threshold)
     for index, result in enumerate(results):
@@ -1019,6 +1021,11 @@ def _print_table(results: list[ProbeResult], config: Any) -> None:
 
 def _csv_row(result: ProbeResult, context: ProbeContext) -> dict[str, Any]:
     config = context.config
+    mc_scoring_mode = ""
+    if result.status == "ok":
+        mc_scoring_mode = "skipped"
+        if config.inference.mc_draws:
+            mc_scoring_mode = "production pass-2" if result.screen_pass else "forced below screen"
     row = {
         "status": result.status,
         "error": result.error,
@@ -1049,15 +1056,7 @@ def _csv_row(result: ProbeResult, context: ProbeContext) -> dict[str, Any]:
         "mc_mean": result.mc_mean,
         "mc_std": result.mc_std,
         "mc_draws": config.inference.mc_draws,
-        "mc_scoring_mode": (
-            ""
-            if result.status != "ok"
-            else (
-                "production pass-2"
-                if result.screen_pass and config.inference.mc_draws
-                else "skipped"
-            )
-        ),
+        "mc_scoring_mode": mc_scoring_mode,
         "classification_threshold": config.inference.classification_threshold,
         "decision_score": config.inference.decision_score,
         "decision_probability": result.decision_probability,

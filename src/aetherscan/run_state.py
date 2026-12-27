@@ -30,9 +30,6 @@ from aetherscan.config import LEGACY_NORMALIZATION
 
 logger = logging.getLogger(__name__)
 
-# Bump when the seeds or stream layout of persisted inference results change.
-INFERENCE_SEED_VERSION = 1
-
 # Ordered stage names for run_training_pipeline's stage machine.
 STAGE_VAE_ROUNDS = "vae_rounds"
 STAGE_VAE_PLOTS = "vae_plots"
@@ -207,6 +204,9 @@ def inference_config_fingerprint(config_dict: dict) -> str:
     data-section geometry and model input normalization, the runtime
     reproducibility settings, and the inference seeding scheme version.
     """
+    # NOTE: Keep the CLI help path free of NumPy imports.
+    from aetherscan.seeding import INFERENCE_SEED_VERSION  # noqa: PLC0415
+
     inference = config_dict.get("inference") or {}
     data = config_dict.get("data") or {}
     reproducibility = config_dict.get("reproducibility") or {}

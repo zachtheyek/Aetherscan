@@ -33,6 +33,9 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 
+# Bump when the seeds or stream layout of persisted inference results change.
+INFERENCE_SEED_VERSION = 1
+
 # Stream ids: the leading component of every derived stream key. Each consumer of the root seed
 # owns one id (extra key components — e.g. the round index — subdivide it further), so no two
 # consumers can ever end up sharing a stream. Add a new id here for any new consumer.
@@ -59,7 +62,7 @@ def cadence_content_key(h5_paths: list[str]) -> int:
     return int(os.path.splitext(DataPreprocessor._cadence_npy_filename(h5_paths))[0], 16)
 
 
-def test_file_content_key(path: str) -> int:
+def legacy_file_content_key(path: str) -> int:
     """Key a legacy stamp file on its basename and size, or hash an in-memory input's path."""
     identity = (
         [os.path.basename(path), os.path.getsize(path)] if os.path.isfile(path) else str(path)

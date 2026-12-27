@@ -56,11 +56,12 @@ from aetherscan.preprocessing import (
     InvalidInferenceDataError,
     LoadedInferenceData,
     PendingCadence,
+    catalog_stamp_starts,
     derive_cadence_provenance,
     refusal_provenance_matches,
 )
 from aetherscan.run_state import inference_config_fingerprint
-from aetherscan.seeding import cadence_content_key, test_file_content_key
+from aetherscan.seeding import cadence_content_key, legacy_file_content_key
 from aetherscan.tag_guards import enforce_tag_guards
 from aetherscan.train import run_training_pipeline
 
@@ -734,6 +735,7 @@ def _infer_cadence(
             metadata = json.load(f)
         if not isinstance(metadata, dict):
             raise ValueError("expected a JSON object")
+        stamp_starts = catalog_stamp_starts(metadata, cadence_data.n_file_rows)
     except (OSError, ValueError) as e:
         raise PermanentCadenceInferenceError(
             f"Cadence {cadence_result.key}: could not read stamp sidecar "
@@ -757,7 +759,7 @@ def _infer_cadence(
             snippet_indices=cadence_data.snippet_indices,
             n_file_rows=cadence_data.n_file_rows,
             cadence_key=cadence_content_key(cadence_result.h5_paths),
-            stamp_starts=metadata.get("stamp_starts"),
+            stamp_starts=stamp_starts,
             write_buffer=write_buffer,
             **provenance,
         )
@@ -905,10 +907,10 @@ def _run_streaming_csv_inference(
     )
     if stale_outside_catalog:
         examples = ", ".join(repr(path) for path in stale_outside_catalog[:3])
-        raise PermanentCadenceInferenceError(
+        raise NonRetryableInferenceError(
             f"Tag {tag} has {len(stale_outside_catalog)} cadence(s) outside the current catalog "
             f"scored under a different inference config. Example stamp paths are {examples}. "
-            "Use a new --save-tag with the changed settings or rerun with the same configuration."
+            "Use a new --save-tag with the changed settings or rerun with the original settings."
         )
 
     pending = []
@@ -1232,7 +1234,7 @@ def _legacy_test_file_stamp_starts(filepath: str, n_file_rows: int) -> list[int]
         if not isinstance(metadata, dict):
             raise ValueError("expected a JSON object")
     except FileNotFoundError:
-        return None
+        metadata = {}
     except (OSError, ValueError) as e:
         raise PermanentCadenceInferenceError(
             f"Could not read test file stamp sidecar {metadata_path} ({e})"
@@ -1243,7 +1245,12 @@ def _legacy_test_file_stamp_starts(filepath: str, n_file_rows: int) -> list[int]
             validate_stamp_frequency_count(frequencies, n_file_rows, filepath)
         except PermanentCadenceInferenceError as e:
             logger.warning(f"Ignoring legacy test file sidecar frequencies at {metadata_path}: {e}")
-    return metadata.get("stamp_starts")
+    starts = metadata.get("stamp_starts")
+    if starts is None:
+        logger.warning(
+            f"Legacy test file {filepath} has no stamp_starts. Stamp keys are row positions."
+        )
+    return starts
 
 
 def _run_legacy_test_files_inference(
@@ -1314,7 +1321,7 @@ def _run_legacy_test_files_inference(
                         npy_path=npy_path,
                         snippet_indices=cadence_data.snippet_indices,
                         n_file_rows=cadence_data.n_file_rows,
-                        cadence_key=test_file_content_key(filepath),
+                        cadence_key=legacy_file_content_key(filepath),
                         stamp_starts=stamp_starts,
                     )
             except DatabaseWriteError:
