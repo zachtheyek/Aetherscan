@@ -401,6 +401,31 @@ def test_cli_csv_reader_parity(synthetic_cadence, probe_cli, capsys):
         )
 
 
+def test_scoring_seeds_tensorflow_for_the_cadence_before_it_encodes(
+    synthetic_cadence, probe_cli, monkeypatch
+):
+    # #476: two identical probe runs differed in the third decimal while TensorFlow was left
+    # unseeded. The seed is the run's root seed and the cadence's own key, as in a run.
+    from aetherscan import seeding  # noqa: PLC0415
+
+    _, paths, _, _, _ = synthetic_cadence
+    cli, command, _ = probe_cli
+    events = []
+    assets = location_probe.load_scoring_assets()
+    encode = assets.encoder_runner._distributed_encode
+
+    def recording_encode(stamps):
+        events.append("encode")
+        return encode(stamps)
+
+    assets.encoder_runner._distributed_encode = recording_encode
+    monkeypatch.setattr(seeding, "seed_tensorflow", lambda *args: events.append(args))
+    monkeypatch.setattr(sys, "argv", command)
+
+    assert cli["main"]() == 0
+    assert events == [(11, False, 1, seeding.cadence_content_key(paths)), "encode"]
+
+
 @pytest.mark.parametrize("cache", ["missing", "wrong"])
 def test_cli_gives_the_runs_numbers_without_a_usable_pfb_cache(
     synthetic_cadence, probe_cli, monkeypatch, capsys, cache
