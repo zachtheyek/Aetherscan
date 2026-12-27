@@ -619,8 +619,7 @@ class ResourceMonitor:
             try:
                 logger_instance.upload_image_to_slack(output_path, title=title)
             except Exception as error:
-                if time.monotonic() <= deadline:
-                    upload_failure = error
+                upload_failure = error
 
         uploader = threading.Thread(target=upload, daemon=True)
         uploader.start()
@@ -746,6 +745,7 @@ class ResourceMonitor:
 
         spans = []
         annotation_message = None
+        flush_note = ""
         if self.config.monitor.annotate_stages:
             try:
                 # The writer owns the flush and is drained by the caller after monitor stop.
@@ -753,7 +753,9 @@ class ResourceMonitor:
                 if abandoned.is_set():
                     return None
                 if not flushed:
-                    raise RuntimeError("database flush did not complete")
+                    flush_note = (
+                        ". The database flush did not complete, so the newest spans may be missing"
+                    )
                 spans = select_annotation_spans(
                     self.db.query_pipeline_stages(
                         tag=self.tag, start_time=self.start_time, end_time=current_time
@@ -762,7 +764,7 @@ class ResourceMonitor:
                 if not spans:
                     annotation_message = (
                         logging.INFO,
-                        "No top-level pipeline stage spans to annotate",
+                        f"No top-level pipeline stage spans to annotate{flush_note}",
                     )
             except Exception as error:
                 message = " ".join(str(error).splitlines())
@@ -998,7 +1000,8 @@ class ResourceMonitor:
                 )
                 annotation_message = (
                     logging.INFO,
-                    f"Annotated {len(spans)} pipeline stage boundary line(s) across {len(axes)} panel(s)",
+                    f"Annotated {len(spans)} pipeline stage boundary line(s) across "
+                    f"{len(axes)} panel(s){flush_note}",
                 )
             except Exception as error:
                 for artist in [*fig.artists[artist_count:], *ax_cpu.texts[label_count:]]:

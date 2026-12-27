@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import builtins
 import contextlib
 import io
 import logging
@@ -69,10 +70,10 @@ class TestStreamToLogger:
             "Traceback (most recent call last):\n"
             '  File "example.py", line 1, in <module>\n'
             "    fail()\n"
-            "CustomFailure: failed\n\n"
-            "Another notice\n"
-            "SyntaxError: invalid syntax\n"
+            "CustomFailure: failed\n"
         )
+        stream.write("Another notice\n")
+        stream.write("SyntaxError: invalid syntax\n")
         assert [r.levelno for r in handler.records] == [
             logging.WARNING,
             logging.ERROR,
@@ -130,35 +131,132 @@ class TestStreamToLogger:
         assert all(r.levelno == logging.ERROR for r in records[traceback_start:])
         assert records[-1].getMessage() == "RuntimeError: broken"
 
+    @pytest.mark.parametrize("kind", ["plain", "explicit-chain", "implicit-chain", "multiline"])
+    def test_stderr_real_traceback_ends_before_next_write(self, capture_logger, kind):
+        log, handler = capture_logger
+        stream = StreamToLogger(log, logging.ERROR)
+        try:
+            if kind == "plain":
+                raise ValueError("boom")
+            if kind == "multiline":
+                raise ValueError("first\nsecond")
+            try:
+                raise KeyError("inner")
+            except KeyError as error:
+                if kind == "explicit-chain":
+                    raise ValueError("outer") from error
+                raise ValueError("outer")  # noqa: B904 - exercise implicit chaining
+        except ValueError:
+            expected = traceback.format_exc().splitlines()
+            traceback.print_exc(file=stream)
+
+        stream.write("Notice: requests are unauthenticated\n")
+
+        assert [(record.levelno, record.getMessage()) for record in handler.records] == [
+            *((logging.ERROR, line.rstrip()) for line in expected if line.strip()),
+            (logging.WARNING, "Notice: requests are unauthenticated"),
+        ]
+
+    def test_stderr_continuation_within_same_write(self, capture_logger):
+        log, handler = capture_logger
+        stream = StreamToLogger(log, logging.ERROR)
+        try:
+            raise ValueError("boom")
+        except ValueError:
+            stream.write(traceback.format_exc() + "tail of the same write\n")
+
+        stream.write("Separate notice\n")
+
+        assert len(handler.records) > 2
+        assert all(r.levelno == logging.ERROR and r.getMessage() for r in handler.records[:-1])
+        assert handler.records[-2].getMessage() == "tail of the same write"
+        assert (handler.records[-1].levelno, handler.records[-1].getMessage()) == (
+            logging.WARNING,
+            "Separate notice",
+        )
+
+    @pytest.mark.skipif(sys.version_info < (3, 11), reason="ExceptionGroup needs Python 3.11")
+    def test_stderr_real_exception_group_ends_before_next_write(self, capture_logger):
+        log, handler = capture_logger
+        stream = StreamToLogger(log, logging.ERROR)
+        try:
+            raise builtins.ExceptionGroup("group", [ValueError("first"), KeyError("second")])
+        except builtins.ExceptionGroup as error:
+            expected = "".join(traceback.format_exception(error)).splitlines()
+            traceback.print_exception(error, file=stream)
+
+        stream.write("Notice after group\n")
+
+        assert [(record.levelno, record.getMessage()) for record in handler.records] == [
+            *((logging.ERROR, line.rstrip()) for line in expected if line.strip()),
+            (logging.WARNING, "Notice after group"),
+        ]
+
+    def test_stderr_logging_handler_error(self, capture_logger, monkeypatch):
+        log, handler = capture_logger
+        stream = StreamToLogger(log, logging.ERROR)
+        monkeypatch.setattr(sys, "stderr", stream)
+        monkeypatch.setattr(logging, "raiseExceptions", True)
+
+        class BrokenHandler(logging.Handler):
+            def emit(self, record):
+                try:
+                    raise OSError("emit failed")
+                except OSError:
+                    self.handleError(record)
+
+        record = logging.LogRecord("broken", logging.INFO, __file__, 1, "message", (), None)
+        BrokenHandler().handle(record)
+
+        lines = [(record.levelno, record.getMessage()) for record in handler.records]
+        summary = lines.index((logging.ERROR, "OSError: emit failed"))
+        assert lines[:2] == [
+            (logging.ERROR, "--- Logging error ---"),
+            (logging.ERROR, "Traceback (most recent call last):"),
+        ]
+        assert all(level == logging.ERROR for level, _ in lines[:summary])
+        assert (logging.WARNING, "Call stack:") in lines[summary + 1 :]
+        assert (logging.WARNING, "Message: 'message'") in lines[summary + 1 :]
+        assert (logging.WARNING, "Arguments: ()") in lines[summary + 1 :]
+        assert all(message for _, message in lines)
+
     @pytest.mark.parametrize(
-        "fixture",
+        ("fixture", "separate_warning"),
         [
-            pytest.param("ValueError: first line\nsecond line\n", id="multiline-message"),
-            pytest.param("ValueError: with note\nnote line\n", id="exception-note"),
-            pytest.param("keyerr_custom.<locals>.Boom\n", id="custom-exception"),
+            pytest.param(
+                "ValueError: first line\nsecond line\n", "second line", id="multiline-message"
+            ),
+            pytest.param("ValueError: with note\nnote line\n", "note line", id="exception-note"),
+            pytest.param("keyerr_custom.<locals>.Boom\n", None, id="custom-exception"),
             pytest.param(
                 "ZeroDivisionError: division by zero\n\n"
                 "During handling of the above exception, another exception occurred:\n\n"
                 "Traceback (most recent call last):\n  frame\nValueError: inner\n",
+                None,
                 id="implicit-chain",
             ),
             pytest.param(
                 "ZeroDivisionError: division by zero\n\n"
                 "The above exception was the direct cause of the following exception:\n\n"
                 "Traceback (most recent call last):\n  frame\nRuntimeError: outer\n",
+                None,
                 id="explicit-cause",
             ),
         ],
     )
-    def test_stderr_review_traceback_fixtures(self, capture_logger, fixture):
+    def test_stderr_review_traceback_fixtures(self, capture_logger, fixture, separate_warning):
         log, handler = capture_logger
         stream = StreamToLogger(log, logging.ERROR)
         lines = f"Traceback (most recent call last):\n  frame\n{fixture}".splitlines()
         for line in lines:
             stream.write(f"{line}\n")
-        stream.write("\nNext notice\n")
+        stream.write("Next notice\n")
         assert [(r.levelno, r.getMessage()) for r in handler.records] == [
-            *((logging.ERROR, line) for line in lines),
+            *(
+                (logging.WARNING if line == separate_warning else logging.ERROR, line)
+                for line in lines
+                if line
+            ),
             (logging.WARNING, "Next notice"),
         ]
 
@@ -195,20 +293,47 @@ class TestStreamToLogger:
     )
     def test_stderr_review_group_thread_and_warning(self, capture_logger, fixture, level):
         log, handler = capture_logger
-        StreamToLogger(log, logging.ERROR).write(fixture)
+        stream = StreamToLogger(log, logging.ERROR)
+        stream.write(fixture)
+        stream.write("Next notice\n")
         assert [(record.levelno, record.getMessage()) for record in handler.records] == [
-            (level, line) for line in fixture.splitlines()
+            *((level, line) for line in fixture.splitlines()),
+            (logging.WARNING, "Next notice"),
         ]
 
     def test_stderr_blank_ends_truncated_traceback(self, capture_logger):
         log, handler = capture_logger
         stream = StreamToLogger(log, logging.ERROR)
         stream.write('Traceback (most recent call last):\n  File "x", line 1\r')
-        stream.write("\n\n  a later indented notice\n")
+        stream.write("\n  missing()\n\n  a later indented notice\n")
+        stream.write("  Traceback (most recent call last):\nValueError: boom\n")
+        stream.write("Another notice\n")
         assert [(r.levelno, r.getMessage()) for r in handler.records] == [
             (logging.ERROR, "Traceback (most recent call last):"),
             (logging.ERROR, '  File "x", line 1'),
+            (logging.ERROR, "  missing()"),
             (logging.WARNING, "  a later indented notice"),
+            (logging.ERROR, "  Traceback (most recent call last):"),
+            (logging.ERROR, "ValueError: boom"),
+            (logging.WARNING, "Another notice"),
+        ]
+
+    def test_stderr_capped_pieces_keep_their_line_level(self, capture_logger):
+        log, handler = capture_logger
+        stream = StreamToLogger(log, logging.ERROR)
+        stack_start = "  " + "x" * 8190
+        notice_start = "n" * 8192
+        stream.write(f"Traceback (most recent call last):\n{stack_start}stack tail")
+        stream.write("\nCustomFailure: boom\n")
+        stream.write(f"{notice_start}ValueError: part of notice\n")
+
+        assert [(record.levelno, record.getMessage()) for record in handler.records] == [
+            (logging.ERROR, "Traceback (most recent call last):"),
+            (logging.ERROR, stack_start),
+            (logging.ERROR, "stack tail"),
+            (logging.ERROR, "CustomFailure: boom"),
+            (logging.WARNING, notice_start),
+            (logging.WARNING, "ValueError: part of notice"),
         ]
 
     def test_stderr_caps_fragments_and_runs_in_linear_time(self, capture_logger):

@@ -246,7 +246,17 @@ def test_stalled_daemon_sampler_cannot_write_after_stop(start_monitor):
 
 
 @pytest.mark.parametrize(
-    "annotation", ["none", "spans", "flush-false", "flush-error", "query-error", "draw-error"]
+    "annotation",
+    [
+        "none",
+        "spans",
+        "flush-false",
+        "flush-error",
+        "query-error",
+        "draw-error",
+        "flush-false-query-error",
+        "flush-false-draw-error",
+    ],
 )
 def test_final_plot_reports_annotations_from_caller(
     start_monitor, monkeypatch, caplog, tmp_path, annotation
@@ -255,14 +265,14 @@ def test_final_plot_reports_annotations_from_caller(
         if annotation == "flush-error":
             logging.getLogger("aetherscan.db.db").warning("worker flush failure")
             raise ValueError("flush failed")
-        return annotation != "flush-false"
+        return not annotation.startswith("flush-false")
 
     monitor = start_monitor(flush=flush)
 
     def query(**kwargs):
-        if annotation == "query-error":
+        if annotation.endswith("query-error"):
             raise ValueError("query failed")
-        if annotation in {"spans", "draw-error"}:
+        if annotation in {"spans", "flush-false"} or annotation.endswith("draw-error"):
             return [
                 {
                     "stage": "train",
@@ -273,12 +283,12 @@ def test_final_plot_reports_annotations_from_caller(
         return []
 
     def save(figure, destination, **kwargs):
-        assert len(figure.artists) == (annotation == "spans")
+        assert len(figure.artists) == (annotation in {"spans", "flush-false"})
         destination.write(b"plot")
 
     monitor.db.query_pipeline_stages = query
     monkeypatch.setattr(Figure, "savefig", save)
-    if annotation == "draw-error":
+    if annotation.endswith("draw-error"):
         draw = monitor_module._draw_stage_boundaries
 
         def fail_to_draw(*args):
@@ -292,10 +302,19 @@ def test_final_plot_reports_annotations_from_caller(
     message = {
         "none": "No top-level pipeline stage spans",
         "spans": "Annotated 1 pipeline stage boundary line(s) across 3 panel(s)",
+        "flush-false": "Annotated 1 pipeline stage boundary line(s) across 3 panel(s)",
     }.get(annotation, "Failed to annotate")
     [record] = [r for r in caplog.records if message in r.getMessage()]
     assert record.thread == threading.get_ident()
-    assert record.levelno == (logging.INFO if annotation in {"none", "spans"} else logging.WARNING)
+    if annotation in {"none", "spans", "flush-false"}:
+        assert record.levelno == logging.INFO
+    else:
+        assert [r for r in caplog.records if r.levelno >= logging.WARNING] == [record]
+    if annotation == "flush-false":
+        assert "database flush did not complete" in record.getMessage()
+        assert "newest spans may be missing" in record.getMessage()
+    elif annotation.startswith("flush-false"):
+        assert "query failed" in record.getMessage() or "draw failed" in record.getMessage()
     assert record.exc_info is None
     assert "worker flush failure" not in caplog.text
 

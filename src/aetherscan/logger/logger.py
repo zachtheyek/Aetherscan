@@ -25,7 +25,7 @@ from aetherscan.logger.slack_handler import SlackHandler
 logger = logging.getLogger(__name__)
 
 _TRACEBACK_HEADER = "Traceback (most recent call last):"
-_GROUP_TRACEBACK_HEADER = f"Exception Group {_TRACEBACK_HEADER}"
+_GROUP_TRACEBACK_HEADER = f"+ Exception Group {_TRACEBACK_HEADER}"
 _EXCEPTION_CHAIN = {
     "During handling of the above exception, another exception occurred:",
     "The above exception was the direct cause of the following exception:",
@@ -89,9 +89,10 @@ class _StreamState(threading.local):
         self.fragments: list[bytes] = []
         self.pending_size = 0
         self.trailing_cr = False
-        self.traceback = False
-        self.traceback_gap = 0
-        self.after_chain = False
+        self.stderr_mode = "normal"
+        self.summary_in_write = False
+        self.line_level: int | None = None
+        self.line_has_whitespace_prefix = False
 
 
 class StreamToLogger:
@@ -125,6 +126,7 @@ class StreamToLogger:
         if not text:
             return
         state = self._state
+        state.summary_in_write = False
         # A CR is a complete progress update. Swallow the LF of a split CRLF delimiter.
         start = int(state.trailing_cr and text.startswith("\n"))
         for delimiter in _STDERR_LINE_END.finditer(text, start):
@@ -148,45 +150,63 @@ class StreamToLogger:
                 state.pending_size += end - start
                 start = end
             if end < len(data):
-                self._emit_stderr_line()
+                self._emit_stderr_line(complete=False)
 
-    def _emit_stderr_line(self):
+    def _emit_stderr_line(self, *, complete: bool = True):
         state = self._state
         line = b"".join(state.fragments).decode("utf-8", errors="surrogatepass").rstrip()
         state.fragments.clear()
         state.pending_size = 0
-        self._log_stderr(line)
+        if line:
+            if state.line_level is None:
+                # A cap can consume an entire indentation prefix before any text arrives.
+                prefix = " " if state.line_has_whitespace_prefix else ""
+                state.line_level = self._stderr_level(prefix + line)
+            self.logger.log(state.line_level, line)
+        if complete:
+            if state.line_level is None and state.stderr_mode == "traceback":
+                state.stderr_mode = "normal"
+            state.line_level = None
+            state.line_has_whitespace_prefix = False
+        elif state.line_level is None:
+            state.line_has_whitespace_prefix = True
 
-    def _log_stderr(self, line: str):
+    def _stderr_level(self, line: str) -> int:
         state = self._state
-        if not line:
-            if state.after_chain:
-                self.logger.error("")
-            elif state.traceback or state.traceback_gap:
-                # The blank ends the traceback unless a Python chaining line follows it.
-                state.traceback_gap += 1
-            state.traceback = False
-            return
-        normalized = line.lstrip(" \t|+")
-        state.after_chain = normalized in _EXCEPTION_CHAIN
-        if state.after_chain:
-            for _ in range(state.traceback_gap):
-                self.logger.error("")
-        state.traceback_gap = 0
-        if normalized in {_TRACEBACK_HEADER, _GROUP_TRACEBACK_HEADER}:
-            state.traceback = True
+        stripped = line.lstrip(" \t")
+        if state.stderr_mode == "group":
+            if stripped.startswith(("|", "+")):
+                return logging.ERROR
+            state.stderr_mode = "normal"
+
+        if stripped.removeprefix("| ").lstrip(" \t") == _GROUP_TRACEBACK_HEADER:
+            state.stderr_mode = "group"
+            return logging.ERROR
+        if stripped == _TRACEBACK_HEADER:
+            state.stderr_mode = "traceback"
+            return logging.ERROR
+
+        if state.stderr_mode == "traceback":
+            if not line[0].isspace():
+                state.stderr_mode = "normal"
+                state.summary_in_write = True
+            return logging.ERROR
 
         if (
-            state.traceback
-            or state.after_chain
+            state.summary_in_write
+            or line in _EXCEPTION_CHAIN
             or _PYTHON_EXCEPTION.match(line)
             or line.startswith(
-                ("Fatal Python error:", "Exception in thread ", "Exception ignored in:")
+                (
+                    "Fatal Python error:",
+                    "Exception in thread ",
+                    "Exception ignored in:",
+                    "--- Logging error ---",
+                )
             )
         ):
-            self.logger.error(line)
-        else:
-            self.logger.warning(line)
+            return logging.ERROR
+        return logging.WARNING
 
     def flush(self):
         if self._state.writing:
