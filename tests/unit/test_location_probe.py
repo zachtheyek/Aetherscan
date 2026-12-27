@@ -401,28 +401,147 @@ def test_cli_csv_reader_parity(synthetic_cadence, probe_cli, capsys):
         )
 
 
-def test_cli_prints_pfb_fallback_warning(synthetic_cadence, probe_cli, monkeypatch, capsys):
+@pytest.mark.parametrize("cache", ["present", "missing"])
+def test_pfb_flattener_gives_what_the_runs_flattener_gives(synthetic_cadence, cache):
+    # The probe divides by the response in memory, a run by its cache file. This compares the
+    # probe's flattener with the function a run uses, on the file a run writes: a difference
+    # in either, or a probe that stopped flattening, shows here bit for bit.
+    from aetherscan.pfb import ensure_pfb_response  # noqa: PLC0415
+    from aetherscan.preprocessing import _pfb_flatten_bandpass  # noqa: PLC0415
+
     config, _, axis, _, _ = synthetic_cadence
     config.inference.bandpass_method = "pfb"
-    response_name = (
-        f"pfb_response_w{axis.coarse_channel_width}_c{axis.n_coarse_channels}"
-        f"_t{config.inference.pfb_taps_per_channel}.npy"
+    cache_dir = Path(config.data_path) / "cache" / "pfb"
+    geometry = (
+        axis.coarse_channel_width,
+        axis.n_coarse_channels,
+        config.inference.pfb_taps_per_channel,
     )
-    response_path = Path(config.data_path) / "cache" / "pfb" / response_name
-    missing_response = FileNotFoundError(
-        errno.ENOENT, os.strerror(errno.ENOENT), str(response_path)
+    if cache == "present":
+        ensure_pfb_response(cache_dir, *geometry)
+    untouched = {path: path.read_bytes() for path in cache_dir.glob("*.npy")}
+    flatten, method, note = location_probe.select_bandpass_flattener(config, axis)
+    assert method == "pfb"
+    assert bool(note) == (cache == "missing")
+    assert cache_dir.exists() == (cache == "present")
+    # Read-only: a usable cache is left exactly as it was found.
+    assert {path: path.read_bytes() for path in cache_dir.glob("*.npy")} == untouched
+
+    # The file a run reads, in its own directory so the next step cannot disturb it.
+    run_path, _ = ensure_pfb_response(Path(config.data_path) / "cache" / "pfb_run", *geometry)
+    if cache == "present":
+        # Once the cache has been checked the flattener must not depend on the file; a version
+        # that still hands the path to _pfb_flatten_bandpass reads these ones and fails below.
+        for path in untouched:
+            np.save(path, np.ones(axis.coarse_channel_width))
+    rng = np.random.default_rng(476)
+    for dtype in (np.float32, np.float64):
+        channel = rng.normal(1000.0, 30.0, size=(16, axis.coarse_channel_width)).astype(dtype)
+        expected = _pfb_flatten_bandpass(channel, response_path=run_path)
+        flattened = flatten(channel)
+        assert flattened.dtype == expected.dtype
+        np.testing.assert_array_equal(flattened, expected)
+        assert not np.array_equal(flattened, channel)
+
+
+def test_pfb_with_one_coarse_channel_falls_back_to_the_spline_as_a_run_does(synthetic_cadence):
+    config, _, axis, _, _ = synthetic_cadence
+    config.inference.bandpass_method = "pfb"
+    one_channel = replace(axis, n_coarse_channels=1)
+
+    flatten, method, warning = location_probe.select_bandpass_flattener(config, one_channel)
+
+    assert method == "spline"
+    assert warning == (
+        "PFB flattening needs at least two complete coarse channels; falling back to spline"
     )
+    assert flatten.func.__name__ == "_spline_flatten_bandpass"
+    assert flatten.keywords == {"spl_order": config.inference.spline_order}
+
+
+def test_unknown_bandpass_method_is_refused(synthetic_cadence):
+    # Reachable only through a hand-edited saved configuration; a run refuses it too.
+    config, _, axis, _, _ = synthetic_cadence
+    config.inference.bandpass_method = "median"
+    with pytest.raises(ValueError, match="Unknown bandpass_method 'median'"):
+        location_probe.select_bandpass_flattener(config, axis)
+
+
+def test_scoring_seeds_tensorflow_for_the_cadence_before_it_encodes(
+    synthetic_cadence, probe_cli, monkeypatch
+):
+    # #476: two identical probe runs differed in the third decimal while TensorFlow was left
+    # unseeded. The call must stay identical to a run's per-cadence seeding in inference.py,
+    # seed_tensorflow(root_seed, False, 1, cadence_key); nothing else pins the two together.
+    from aetherscan import seeding  # noqa: PLC0415
+
+    _, paths, _, _, _ = synthetic_cadence
     cli, command, _ = probe_cli
+    events = []
+    assets = location_probe.load_scoring_assets()
+    encode = assets.encoder_runner._distributed_encode
+
+    def recording_encode(stamps):
+        events.append("encode")
+        return encode(stamps)
+
+    assets.encoder_runner._distributed_encode = recording_encode
+    monkeypatch.setattr(seeding, "seed_tensorflow", lambda *args: events.append(args))
     monkeypatch.setattr(sys, "argv", command)
 
     assert cli["main"]() == 0
-    captured = capsys.readouterr()
-    # Exact wording from master's utils/probe_candidate_location.py.
-    assert captured.err == (
-        f"WARNING: PFB response is not usable at {response_path} ({missing_response}); "
-        "falling back to spline without writing the cache\n"
+    assert events == [(11, False, 1, seeding.cadence_content_key(paths)), "encode"]
+
+
+@pytest.mark.parametrize("cache", ["missing", "wrong"])
+def test_cli_gives_the_runs_numbers_without_a_usable_pfb_cache(
+    synthetic_cadence, probe_cli, monkeypatch, capsys, cache
+):
+    # A run writes the PFB response it computes and reads it back. The read-only probe must
+    # not switch method when that file is absent or stale: same response, same numbers (#476).
+    from aetherscan.pfb import gen_coarse_channel_response  # noqa: PLC0415
+
+    config, _, axis, _, _ = synthetic_cadence
+    config.inference.bandpass_method = "pfb"
+    taps = config.inference.pfb_taps_per_channel
+    response_path = (
+        Path(config.data_path)
+        / "cache"
+        / "pfb"
+        / f"pfb_response_w{axis.coarse_channel_width}_c{axis.n_coarse_channels}_t{taps}.npy"
     )
-    assert "bandpass=spline (PFB fallback)" in captured.out
+    cli, command, output = probe_cli
+    monkeypatch.setattr(sys, "argv", command)
+
+    response_path.parent.mkdir(parents=True)
+    np.save(
+        response_path,
+        gen_coarse_channel_response(axis.coarse_channel_width, axis.n_coarse_channels, taps),
+    )
+    assert cli["main"]() == 0
+    with_cache = capsys.readouterr()
+    csv_with_cache = output.read_bytes()
+    assert with_cache.err == ""
+    assert "bandpass=pfb," in with_cache.out
+
+    if cache == "missing":
+        response_path.unlink()
+        reason = str(FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(response_path)))
+    else:
+        np.save(response_path, np.ones(axis.coarse_channel_width))
+        reason = "it differs from the configured response"
+    left_behind = response_path.read_bytes() if response_path.exists() else None
+
+    assert cli["main"]() == 0
+    without_cache = capsys.readouterr()
+    assert without_cache.err == (
+        f"WARNING: PFB response cache is not usable at {response_path} ({reason}); "
+        "using the same response computed in memory and leaving the cache as it is\n"
+    )
+    assert without_cache.out == with_cache.out
+    assert output.read_bytes() == csv_with_cache
+    # Read-only: the cache is neither created nor repaired.
+    assert (response_path.read_bytes() if response_path.exists() else None) == left_behind
 
 
 def test_cli_prints_stamp_traceback_and_keeps_other_rows(
