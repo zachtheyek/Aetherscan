@@ -70,6 +70,7 @@ class MonitorConfig:
 
     get_gpu_timeout: float = 5.0  # seconds
     stop_monitor_timeout: float = 10.0  # seconds
+    final_plot_timeout: float = 60.0  # seconds
     monitor_interval: float = 1.0  # seconds
     monitor_retry_delay: float = 1.0  # seconds
     # Overlay top-level pipeline_stages spans (depth <= 2 dot-names, e.g. "train.round_03")
@@ -833,6 +834,7 @@ class Config:
             "monitor": {
                 "get_gpu_timeout": self.monitor.get_gpu_timeout,
                 "stop_monitor_timeout": self.monitor.stop_monitor_timeout,
+                "final_plot_timeout": self.monitor.final_plot_timeout,
                 "monitor_interval": self.monitor.monitor_interval,
                 "monitor_retry_delay": self.monitor.monitor_retry_delay,
                 "annotate_stages": self.monitor.annotate_stages,

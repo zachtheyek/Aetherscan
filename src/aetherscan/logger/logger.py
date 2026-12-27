@@ -11,6 +11,7 @@ import contextlib
 import io
 import logging
 import os
+import re
 import sys
 import threading
 from logging.handlers import QueueHandler, QueueListener
@@ -22,6 +23,20 @@ from aetherscan.config import get_config
 from aetherscan.logger.slack_handler import SlackHandler
 
 logger = logging.getLogger(__name__)
+
+_TRACEBACK_HEADER = "Traceback (most recent call last):"
+_GROUP_TRACEBACK_HEADER = f"Exception Group {_TRACEBACK_HEADER}"
+_EXCEPTION_CHAIN = {
+    "During handling of the above exception, another exception occurred:",
+    "The above exception was the direct cause of the following exception:",
+}
+_STDERR_LINE_END = re.compile(r"\r\n|[\r\n]")
+_STDERR_PENDING_LIMIT = 8192
+_PYTHON_EXCEPTION = re.compile(
+    r"^(?:[a-zA-Z_]\w*\.)*"
+    r"(?:\w*(?:Error|Exception)|KeyboardInterrupt|SystemExit|GeneratorExit|Stop(?:Async)?Iteration)"
+    r"(?::|$)"
+)
 
 
 def _parse_level(level_str: str) -> int:
@@ -68,38 +83,122 @@ def log_path_for_tag(output_path: str, tag: str) -> str:
     return os.path.join(output_path, "logs", f"aetherscan_{tag}.log")
 
 
+class _StreamState(threading.local):
+    def __init__(self):
+        self.writing = False
+        self.fragments: list[bytes] = []
+        self.pending_size = 0
+        self.trailing_cr = False
+        self.traceback = False
+        self.traceback_gap = 0
+        self.after_chain = False
+
+
 class StreamToLogger:
-    """Redirect stream (stdout/stderr) to main logging system"""
+    """Redirect stdout, or classify stderr when configured with logging.ERROR."""
 
     def __init__(self, logger, level):
         self.logger = logger
         self.level = level
-        self.linebuf = ""
         # Re-entrancy guard (#281): if anything downstream of logger.log ever writes back to
         # this stream (e.g. logging's handleError printing to a redirected stderr), the
         # second entry is dropped instead of recursing without bound. Thread-local so
         # concurrent writers on other threads are unaffected.
-        self._reentrancy = threading.local()
+        self._state = _StreamState()
 
     def write(self, buf):
-        if getattr(self._reentrancy, "writing", False):
+        if self._state.writing:
             return
-        self._reentrancy.writing = True
+        self._state.writing = True
         try:
-            for line in buf.rstrip().splitlines():
-                self.logger.log(self.level, line.rstrip())
+            if isinstance(buf, bytes):
+                buf = buf.decode(errors="replace")
+            if self.level == logging.ERROR:
+                self._write_stderr(buf)
+            else:
+                for line in buf.rstrip().splitlines():
+                    self.logger.log(self.level, line.rstrip())
         finally:
-            self._reentrancy.writing = False
+            self._state.writing = False
+
+    def _write_stderr(self, text: str):
+        if not text:
+            return
+        state = self._state
+        # A CR is a complete progress update. Swallow the LF of a split CRLF delimiter.
+        start = int(state.trailing_cr and text.startswith("\n"))
+        for delimiter in _STDERR_LINE_END.finditer(text, start):
+            self._buffer_stderr(text[start : delimiter.start()])
+            self._emit_stderr_line()
+            start = delimiter.end()
+        self._buffer_stderr(text[start:])
+        state.trailing_cr = text.endswith("\r")
+
+    def _buffer_stderr(self, text: str):
+        state = self._state
+        data = text.encode("utf-8", errors="surrogatepass")
+        start = 0
+        while start < len(data):
+            end = min(len(data), start + _STDERR_PENDING_LIMIT - state.pending_size)
+            # Keep UTF-8 characters intact when a single write crosses the byte limit.
+            while end < len(data) and data[end] & 0xC0 == 0x80:
+                end -= 1
+            if end > start:
+                state.fragments.append(data[start:end])
+                state.pending_size += end - start
+                start = end
+            if end < len(data):
+                self._emit_stderr_line()
+
+    def _emit_stderr_line(self):
+        state = self._state
+        line = b"".join(state.fragments).decode("utf-8", errors="surrogatepass").rstrip()
+        state.fragments.clear()
+        state.pending_size = 0
+        self._log_stderr(line)
+
+    def _log_stderr(self, line: str):
+        state = self._state
+        if not line:
+            if state.after_chain:
+                self.logger.error("")
+            elif state.traceback or state.traceback_gap:
+                # The blank ends the traceback unless a Python chaining line follows it.
+                state.traceback_gap += 1
+            state.traceback = False
+            return
+        normalized = line.lstrip(" \t|+")
+        state.after_chain = normalized in _EXCEPTION_CHAIN
+        if state.after_chain:
+            for _ in range(state.traceback_gap):
+                self.logger.error("")
+        state.traceback_gap = 0
+        if normalized in {_TRACEBACK_HEADER, _GROUP_TRACEBACK_HEADER}:
+            state.traceback = True
+
+        if (
+            state.traceback
+            or state.after_chain
+            or _PYTHON_EXCEPTION.match(line)
+            or line.startswith(
+                ("Fatal Python error:", "Exception in thread ", "Exception ignored in:")
+            )
+        ):
+            self.logger.error(line)
+        else:
+            self.logger.warning(line)
 
     def flush(self):
-        # Flush any remaining content in linebuf if needed
-        if self.linebuf:
-            self.logger.log(self.level, self.linebuf.rstrip())
-            self.linebuf = ""
-
-        # Flush all handlers attached to the logger
-        for handler in self.logger.handlers:
-            handler.flush()
+        if self._state.writing:
+            return
+        self._state.writing = True
+        try:
+            if self._state.fragments:
+                self._emit_stderr_line()
+            for handler in self.logger.handlers:
+                handler.flush()
+        finally:
+            self._state.writing = False
 
     # File-protocol probes: libraries that write to sys.stdout/sys.stderr (tqdm progress
     # bars via huggingface_hub, click, rich, ...) probe the stream for interactivity and
@@ -298,7 +397,7 @@ class Logger:
         warnings_logger.setLevel(logging.WARNING)
 
         # Redirect stdout and stderr to logging
-        # This captures print statements and C library output
+        # This captures writes to Python's streams.
         # Note that workers will reset these with init_worker_logging to avoid inheritance issues
         sys.stdout = StreamToLogger(logging.getLogger("STDOUT"), logging.INFO)
         sys.stderr = StreamToLogger(logging.getLogger("STDERR"), logging.ERROR)
@@ -342,7 +441,9 @@ class Logger:
         if isinstance(sys.stdout, StreamToLogger):
             sys.stdout = sys.__stdout__
         if isinstance(sys.stderr, StreamToLogger):
+            stderr = sys.stderr
             sys.stderr = sys.__stderr__
+            stderr.flush()
 
         # Flush and close Slack handler first (while listener is still running)
         if self.slack_handler is not None:

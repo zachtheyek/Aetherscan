@@ -114,6 +114,12 @@ subcommand uses it:
 | `HFConfig`           | HuggingFace Hub integration — target repo id, opt-in post-training upload, inference revision pin                                  |
 | `CheckpointConfig`   | Load/save tags, start round, tag-collision-guard override                                                                          |
 
+`monitor.stop_monitor_timeout` (10 s) is the wait for sampling to stop during cleanup.
+`monitor.final_plot_timeout` (60 s) is the separate budget for the final plot's database
+queries, flush wait, rendering, and Slack upload. The monitor checks that the plot timeout is
+a positive, finite number at startup. Both timeouts are recorded in the saved run config and settable
+through the Python runtime config.
+
 For energy detection, `inference.coarse_channel_width` defaults to `None` and preprocessing
 resolves the width from each cadence's observation files. Released weights therefore use
 1 033 216 fine channels per coarse channel on the affected 2016 files by default, whether

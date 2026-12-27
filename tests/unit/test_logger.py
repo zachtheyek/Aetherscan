@@ -12,6 +12,10 @@ import io
 import logging
 import os
 import sys
+import threading
+import time
+import traceback
+import warnings
 from unittest.mock import patch
 
 import pytest
@@ -56,6 +60,220 @@ class TestStreamToLogger:
     def test_flush_is_safe(self, capture_logger):
         log, _handler = capture_logger
         StreamToLogger(log, logging.INFO).flush()  # must not raise
+
+    def test_stderr_levels_for_multiline_write(self, capture_logger):
+        log, handler = capture_logger
+        stream = StreamToLogger(log, logging.ERROR)
+        stream.write(
+            "Notice: requests are unauthenticated\n"
+            "Traceback (most recent call last):\n"
+            '  File "example.py", line 1, in <module>\n'
+            "    fail()\n"
+            "CustomFailure: failed\n\n"
+            "Another notice\n"
+            "SyntaxError: invalid syntax\n"
+        )
+        assert [r.levelno for r in handler.records] == [
+            logging.WARNING,
+            logging.ERROR,
+            logging.ERROR,
+            logging.ERROR,
+            logging.ERROR,
+            logging.WARNING,
+            logging.ERROR,
+        ]
+
+    def test_stderr_buffers_split_writes_per_thread_through_flush(self, capture_logger):
+        log, handler = capture_logger
+        stream = StreamToLogger(log, logging.ERROR)
+        stream.write("Traceback (most re")
+        assert handler.records == []
+        thread = threading.Thread(target=stream.write, args=("Independent notice\n",))
+        thread.start()
+        thread.join()
+        stream.write("cent call last):\n  frame\nValueErr")
+        stream.write("or: broken")
+        stream.flush()
+        stream.write("\nAfterwards\n")
+        assert [(r.getMessage(), r.levelno) for r in handler.records] == [
+            ("Independent notice", logging.WARNING),
+            ("Traceback (most recent call last):", logging.ERROR),
+            ("  frame", logging.ERROR),
+            ("ValueError: broken", logging.ERROR),
+            ("Afterwards", logging.WARNING),
+        ]
+
+    def test_stderr_traceback_and_python_warning(self, capture_logger, monkeypatch):
+        log, handler = capture_logger
+        stream = StreamToLogger(log, logging.ERROR)
+        monkeypatch.setattr(sys, "stderr", stream)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            warnings.warn("ordinary warning", stacklevel=1)
+        [warning] = caught
+        stream.write(
+            warnings.formatwarning(
+                warning.message, warning.category, warning.filename, warning.lineno
+            )
+        )
+        try:
+            raise RuntimeError("broken")
+        except RuntimeError:
+            traceback.print_exc()
+
+        records = handler.records
+        assert "UserWarning: ordinary warning" in records[0].getMessage()
+        traceback_start = next(
+            i for i, record in enumerate(records) if record.msg.startswith("Traceback")
+        )
+        assert all(r.levelno == logging.WARNING for r in records[:traceback_start])
+        assert all(r.levelno == logging.ERROR for r in records[traceback_start:])
+        assert records[-1].getMessage() == "RuntimeError: broken"
+
+    @pytest.mark.parametrize(
+        "fixture",
+        [
+            pytest.param("ValueError: first line\nsecond line\n", id="multiline-message"),
+            pytest.param("ValueError: with note\nnote line\n", id="exception-note"),
+            pytest.param("keyerr_custom.<locals>.Boom\n", id="custom-exception"),
+            pytest.param(
+                "ZeroDivisionError: division by zero\n\n"
+                "During handling of the above exception, another exception occurred:\n\n"
+                "Traceback (most recent call last):\n  frame\nValueError: inner\n",
+                id="implicit-chain",
+            ),
+            pytest.param(
+                "ZeroDivisionError: division by zero\n\n"
+                "The above exception was the direct cause of the following exception:\n\n"
+                "Traceback (most recent call last):\n  frame\nRuntimeError: outer\n",
+                id="explicit-cause",
+            ),
+        ],
+    )
+    def test_stderr_review_traceback_fixtures(self, capture_logger, fixture):
+        log, handler = capture_logger
+        stream = StreamToLogger(log, logging.ERROR)
+        lines = f"Traceback (most recent call last):\n  frame\n{fixture}".splitlines()
+        for line in lines:
+            stream.write(f"{line}\n")
+        stream.write("\nNext notice\n")
+        assert [(r.levelno, r.getMessage()) for r in handler.records] == [
+            *((logging.ERROR, line) for line in lines),
+            (logging.WARNING, "Next notice"),
+        ]
+
+    @pytest.mark.parametrize(
+        ("fixture", "level"),
+        [
+            pytest.param(
+                "  + Exception Group Traceback (most recent call last):\n"
+                '  |   File "example.py", line 19, in group\n'
+                "  |     raise ExceptionGroup(...)\n"
+                "  | ExceptionGroup: grp (2 sub-exceptions)\n"
+                "  +-+---------------- 1 ----------------\n"
+                "    | ValueError: a\n"
+                "    +---------------- 2 ----------------\n"
+                "    | TypeError: b\n"
+                "    +------------------------------------\n",
+                logging.ERROR,
+                id="exception-group",
+            ),
+            pytest.param(
+                "Exception in thread worker:\nTraceback (most recent call last):\n"
+                '  File "threading.py", line 1075, in _bootstrap_inner\n'
+                "    self.run()\nZeroDivisionError: division by zero\n",
+                logging.ERROR,
+                id="thread-exception",
+            ),
+            pytest.param(
+                "example.py:33: DeprecationWarning: deprecated thing\n"
+                '  warnings.warn("deprecated thing", DeprecationWarning)\n',
+                logging.WARNING,
+                id="deprecation-warning",
+            ),
+        ],
+    )
+    def test_stderr_review_group_thread_and_warning(self, capture_logger, fixture, level):
+        log, handler = capture_logger
+        StreamToLogger(log, logging.ERROR).write(fixture)
+        assert [(record.levelno, record.getMessage()) for record in handler.records] == [
+            (level, line) for line in fixture.splitlines()
+        ]
+
+    def test_stderr_blank_ends_truncated_traceback(self, capture_logger):
+        log, handler = capture_logger
+        stream = StreamToLogger(log, logging.ERROR)
+        stream.write('Traceback (most recent call last):\n  File "x", line 1\r')
+        stream.write("\n\n  a later indented notice\n")
+        assert [(r.levelno, r.getMessage()) for r in handler.records] == [
+            (logging.ERROR, "Traceback (most recent call last):"),
+            (logging.ERROR, '  File "x", line 1'),
+            (logging.WARNING, "  a later indented notice"),
+        ]
+
+    def test_stderr_caps_fragments_and_runs_in_linear_time(self, capture_logger):
+        log, handler = capture_logger
+        stream = StreamToLogger(log, logging.ERROR)
+        started = time.perf_counter()
+        for _ in range(20_000):
+            stream.write("x" * 100)
+        elapsed = time.perf_counter() - started
+        assert elapsed < 5, f"20,000 writes took {elapsed:.3f}s"
+        assert len(handler.records) == 2_000_000 // 8192
+        stream.flush()
+        assert sum(len(r.getMessage()) for r in handler.records) == 2_000_000
+        assert all(len(r.getMessage()) <= 8192 for r in handler.records)
+        assert all(r.levelno == logging.WARNING for r in handler.records)
+
+    def test_stderr_caps_utf8_without_splitting_characters(self, capture_logger):
+        log, handler = capture_logger
+        stream = StreamToLogger(log, logging.ERROR)
+        line = "x" + "🌈" * 5000
+        stream.write(line + "\n")
+        assert "".join(r.getMessage() for r in handler.records) == line
+        assert all(len(r.getMessage().encode()) <= 8192 for r in handler.records)
+
+    def test_stderr_carriage_return_emits_progress(self, capture_logger):
+        log, handler = capture_logger
+        stream = StreamToLogger(log, logging.ERROR)
+        for update in ("\r 10%|#", "\r 20%|##", "\r100%|###"):
+            stream.write(update)
+        assert [(r.levelno, r.getMessage()) for r in handler.records] == [
+            (logging.WARNING, " 10%|#"),
+            (logging.WARNING, " 20%|##"),
+        ]
+        stream.flush()
+        assert handler.records[-1].getMessage() == "100%|###"
+
+    @pytest.mark.parametrize("level", [logging.INFO, logging.ERROR])
+    def test_stream_decodes_bytes_with_replacement(self, capture_logger, level):
+        log, handler = capture_logger
+        StreamToLogger(log, level).write(b"bytes line \xff\n")
+        assert [r.getMessage() for r in handler.records] == ["bytes line \ufffd"]
+
+    def test_stderr_flush_only_emits_callers_unfinished_line(self, capture_logger):
+        log, handler = capture_logger
+        stream = StreamToLogger(log, logging.ERROR)
+        waiting = threading.Event()
+        release = threading.Event()
+
+        def worker():
+            stream.write("worker tail")
+            waiting.set()
+            release.wait(5)
+            stream.flush()
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        try:
+            assert waiting.wait(2)
+            stream.write("caller tail")
+            stream.flush()
+            assert [r.getMessage() for r in handler.records] == ["caller tail"]
+        finally:
+            release.set()
+            thread.join()
+        assert [r.getMessage() for r in handler.records] == ["caller tail", "worker tail"]
 
     def test_isatty_is_false(self, capture_logger):
         # The exact probe that killed the hf_upload stage: huggingface_hub's tqdm progress
@@ -189,6 +407,13 @@ class TestTeardownRecursionFix:
             assert sys.stderr is sys.__stderr__
         finally:
             Logger._reset()
+
+    def test_shutdown_logger_flushes_caller_stderr_to_run_log(self):
+        instance = self._build_logger()
+        sys.stderr.write("unfinished stderr notice")
+        shutdown_logger()
+        with open(instance.log_path) as log_file:
+            assert "| STDERR | WARNING | unfinished stderr notice\n" in log_file.read()
 
     def test_stop_leaves_foreign_redirect_alone(self):
         instance = self._build_logger()

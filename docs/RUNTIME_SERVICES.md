@@ -45,20 +45,24 @@ thread that drains it into the real handlers, each with its own configured level
 - TF's logger is stripped of its handlers and set to propagate into the root; Python
   warnings are captured (`logging.captureWarnings(True)`).
 
-### The stderr-redirect gotcha
+### Python stream redirection
 
-`Logger.__init__` replaces `sys.stdout` with a `StreamToLogger` at INFO and `sys.stderr` with
-one at **ERROR**. That means:
+`Logger.__init__` redirects Python's `sys.stdout` to INFO. On `sys.stderr`, ordinary text
+and Python warnings are WARNING. Tracebacks, including exception groups, chained exceptions,
+and message or note continuations, and recognizable Python exception diagnostics are ERROR.
+A blank line ends a traceback unless it separates chained exceptions. Newlines and carriage
+returns end stderr lines, and the logger emits any pending text at the 8 KiB limit. Split writes
+are buffered per thread. A flush logs only the calling thread's unfinished line.
 
-1. Bare `print()` and C-library stdout end up in the log (which is why `print()` is banned
-   outside `utils/` — it's not lost, but it's unformatted).
-2. **Anything writing to stderr becomes an ERROR record** — and ERROR-level records are
-   broadcast to the main Slack channel (below). Progress bars are the classic trap: SHAP's
-   tqdm writes its refreshes to stderr, so every refresh would spam Slack as a separate
-   ERROR and eventually trip the webhook. `train.py:_silence_stderr()` exists precisely for
-   this — it redirects stderr to `/dev/null` around SHAP's explainer calls (exceptions still
-   propagate; they don't travel through the stream). Wrap any new dependency that draws
-   progress bars the same way, or configure the bar off.
+Native writes to file descriptor 2, including TensorFlow startup output written there,
+bypass Python stream redirection. Child processes keep their existing stderr handling,
+including the original streams restored by `init_worker_logging()`. A library that prints
+a real error as plain text produces a WARNING.
+
+Progress bars such as SHAP's tqdm write each refresh to stderr. Each refresh still becomes
+a WARNING record and reaches the Slack run thread. Disable the progress bar or wrap a new
+dependency that draws one the same way `train.py:_silence_stderr()` wraps SHAP's explainer
+calls. Python exceptions still propagate out of the wrapped block.
 
 ### Shutdown safety (#281)
 
@@ -285,7 +289,27 @@ core count, so 100 % means "all cores busy".
 
 ### The shutdown plot
 
-When the monitor stops (during cleanup), `_save_plot()` queries the run's samples —
+The package defaults `MPLBACKEND` to `Agg` for headless plotting, including training plots.
+An explicit `MPLBACKEND` takes precedence. The monitor renders its own figure with an Agg canvas.
+
+Cleanup stops sampling first, within `monitor.stop_monitor_timeout` (default 10 s), then
+logs its outcome separately from the final plot. The plot has its own budget because it can
+take longer than sampling takes to stop: in a local SQLite probe with 300,000 rows, the
+resource query took 1.4 s and rendering took 2.0 s, and with a busy writer `db.flush()`
+alone took 9 s.
+
+`monitor.final_plot_timeout` (default 60 s) gives one budget to the database queries, flush
+wait, Agg rendering, and Slack upload. If rendering times out, the cleanup caller logs one
+WARNING that it abandoned the plot and that sampling stopped normally. Sampling stops
+queuing writes before the caller joins the sampler. The plot worker renders to memory and
+the database writer owns the flush under its normal shutdown rules. The cleanup caller
+publishes the completed PNG and waits for the Slack upload only for the remaining budget.
+If the upload overruns, cleanup logs one WARNING and continues. An upload that outlives
+the budget keeps running on a daemon thread until it finishes or the process exits, and
+the Slack handler's own diagnostics can still reach the original stderr. The sampler and
+plot worker also run as daemons.
+
+`_save_plot()` queries the run's samples —
 decimated per series since #301 (`db.query_system_resource_decimated`, ≤ 4,096
 uniformly-strided points per `(resource_type, resource_name)` line: a multi-week run holds
 tens of millions of rows while the plot renders ~2 k px wide, and materializing them all
@@ -306,7 +330,7 @@ Missing stretches in the panels are a known symptom
 ### Stage annotations
 
 When `monitor.annotate_stages` is enabled (config default `True`), `_save_plot()` overlays the
-run's pipeline-stage spans via `_annotate_stage_spans`: **one** dashed, semi-transparent
+run's pipeline-stage spans with **one** dashed, semi-transparent
 `dimgray` vertical line per span end (a figure-level `ConnectionPatch`, #280) spanning
 continuously from the top of the CPU panel to the bottom of the GPU panel — crossing the
 inter-panel gaps instead of rendering as three clipped per-panel segments (the panels share
@@ -328,11 +352,12 @@ Two details keep it readable and correct:
   encode/rf sub-stages stay report-tool-only so the panels don't drown in divider lines. Every
   line uses the same `dimgray` color (`_ANNOTATION_COLOR`) and is labeled (once, on the CPU
   panel) with the leaf component (`round_03`).
-- **Flush first.** The method calls `db.flush()` before querying, so spans recorded moments
+- **Flush before the span query.** The method calls `db.flush()` so spans recorded moments
   before shutdown (`final_save`, `inference.viz`) make it onto the plot. This is safe because
   the writer thread outlives the monitor in the cleanup order (monitor stops before db); a
-  flush timeout just means the very newest spans are missing, never an error. Annotation
-  failures are caught and logged — a benchmarking overlay must never break the resource plot.
+  failed flush or annotation leaves the resource plot without stage lines. After rendering
+  completes, cleanup logs the number of annotated spans at INFO, reports that there were no
+  spans, or logs one WARNING for an annotation failure.
 
 ## Live monitoring dashboard
 
