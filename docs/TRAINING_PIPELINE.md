@@ -287,22 +287,30 @@ prefetch/callback threads used to make round-2+ generation far slower than round
     a worker that lost its signal.
   - Every worker watches its producer: it holds the read end of a pipe whose only write end
     the producer keeps and never uses, and a thread that waits on it. When the producer dies,
-    whatever kills it, the pipe closes and the worker ends itself, on every platform and
-    whatever its main thread is doing. A worker asleep on the task queue's lock, which a dead
-    producer held, would otherwise sleep for good.
-  - The producer's SIGTERM handler removes the v2 spool, sends SIGKILL straight to its pool
-    workers (for one that cannot run its watch) and dies. It never calls `Pool.terminate()`,
-    which takes the task queue's lock, signals the workers and joins each one without a
-    timeout.
+    whatever kills it, the pipe closes and the worker ends itself, on every platform. A worker
+    asleep on the task queue's lock, which a dead producer held, would otherwise sleep for
+    good. The watch needs the worker to be running: a worker that is stopped (SIGSTOP) ends
+    when it is continued, and one in a long native call when that call returns.
+  - The producer's SIGTERM handler sends SIGKILL straight to its pool workers (which also
+    ends one that cannot run its watch), removes the v2 spool and dies. It never calls
+    `Pool.terminate()`, which takes the task queue's lock, signals the workers and joins each
+    one without a timeout.
   - On a graceful exit the pool's own teardown gets five seconds. After that the producer
-    ends its workers and itself without it, so it does not depend on anyone being left to
-    signal it.
-  - `shutdown()` ends with a kill with or without a manager, and kills the children of a
-    producer that does not react before the producer itself. It stops waiting for the log
-    relay after its timeout: a process killed while it held the log queue's write lock would
-    otherwise hold the main process there, with the producer's files still in place.
+    kills its workers and leaves without it, so it does not depend on anyone being left to
+    signal it. A teardown that is merely slow is treated the same way.
+  - `shutdown()` ends with a kill with or without a manager. Without one it first kills the
+    children of a producer that does not react, found through the producer's PID and start
+    time, so that a PID in other hands yields nothing.
+  - `shutdown()` stops waiting for the log relay after its timeout, and the main process does
+    not wait at exit for its own write to that queue: a process killed while it held the log
+    queue's write lock would otherwise hold the main process in either place.
+  - `await_round()` gives up ten seconds after the producer has died if the drainer has not
+    finished by then: a producer that died in the middle of writing a message leaves the
+    drainer in a read that never completes
+    ([#537](https://github.com/zachtheyek/Aetherscan/issues/537)).
   - What is left to the restart-race guard below and to the kill script: a producer that is
-    stopped (SIGSTOP) when its main dies. It can run nothing, and its workers stay with it.
+    stopped when its main dies (it can run nothing, and its workers stay with it), and a
+    worker that is stopped when its producer is killed outright with SIGKILL.
 - **Pidfile (`producer.pid`) and producer record (`producer.json`).**
   `start()` writes both into `{round_data_root}/{tag}/`; `shutdown()` removes
   them on graceful exit, and leaves them if the producer did not stop. The

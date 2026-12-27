@@ -977,9 +977,8 @@ class TestProducerPidfile:
             "aetherscan.round_data._MP_CONTEXT", SimpleNamespace(Process=_Unkillable)
         )
         monkeypatch.setattr("aetherscan.round_data.get_manager", lambda: None)
-        # The stand-in's PID is made up: the real helper would look for a process with it.
         monkeypatch.setattr(
-            "aetherscan.round_data._reap_process_subtree", lambda pid: signals.append(("reap", pid))
+            RoundDataProducer, "_kill_children", lambda self: signals.append("children")
         )
         identities = {31337: ("node-ns1-b0000000", 7000), os.getpid(): ("node-ns1-b0000000", 6000)}
         monkeypatch.setattr("aetherscan.round_data.process_identity", identities.get)
@@ -988,7 +987,7 @@ class TestProducerPidfile:
             producer.shutdown(timeout=0.1)
         # Without a manager the escalation is shutdown()'s own: the producer's children go
         # while it still identifies them, then the producer.
-        assert signals == ["terminate", ("reap", 31337), "kill"]
+        assert signals == ["terminate", "children", "kill"]
         # The next start still has to know of it.
         assert _producer_files(tmp_path) == ["producer.json", "producer.pid"]
         assert "did not stop" in caplog.text
@@ -2172,6 +2171,23 @@ class TestReapStaleProducerWithRealProcesses:
         assert producer.ppid() != owner.pid
         assert _running(producer)
 
+    def test_shutdown_kills_only_the_children_of_the_process_it_started(self, run):
+        """shutdown()'s sweep before a kill goes by the PID with its start time: a PID in
+        other hands yields nothing, the recorded process's children are killed."""
+        owner, child, _ = run
+        scope, start = process_identity(owner.pid)
+        stand_in = SimpleNamespace(_process=SimpleNamespace(pid=owner.pid))
+        stand_in._identity = (scope, start + 1)  # another process held this PID
+        RoundDataProducer._kill_children(stand_in)
+        # A kill takes a moment to show: look for a second, not once.
+        assert not _gone([child], 1), "the children of a PID in other hands were killed"
+        stand_in._identity = None  # the identity could not be read at start
+        RoundDataProducer._kill_children(stand_in)
+        assert not _gone([child], 1)
+        stand_in._identity = (scope, start)
+        RoundDataProducer._kill_children(stand_in)
+        assert _gone([child], 10)
+
     def test_a_live_owner_refuses(self, run):
         owner, producer, tag_dir = run
         with pytest.raises(RuntimeError, match="is in use") as refused:
@@ -2324,6 +2340,45 @@ class TestRoundDataProducerDrainer:
         producer._result_queue.put(("error", 2, "Traceback: boom"))
         with pytest.raises(RuntimeError, match="boom"):
             producer.await_round(2)
+
+    def test_a_dead_producer_cannot_strand_the_wait(self, tmp_path, monkeypatch):
+        """#537: a producer that died in the middle of writing a message leaves the drainer in
+        a read that never completes, so it never reports that it is done. The wait looks at
+        the producer itself."""
+        producer = RoundDataProducer(
+            base_dir=str(tmp_path),
+            n_samples=8,
+            shm_name="unused",
+            background_shape=(1, 6, 4, 16),
+            background_dtype="float32",
+            n_processes=1,
+            width_bin=16,
+            num_observations=6,
+            time_bins=4,
+            chunk_size=4,
+            task_size=2,
+            freq_resolution=_FREQ_RES,
+            time_resolution=_TIME_RES,
+            db=_FakeDB(),
+            tag="test_v1",
+            normalization=LEGACY_NORMALIZATION,
+        )
+        producer._process = _FakeProcess()
+        producer._process.alive = False  # and no drainer runs: as if it were stuck in a read
+        monkeypatch.setattr("aetherscan.round_data._DEAD_PRODUCER_GRACE_S", 0.5)
+        outcome = []
+
+        def _wait():
+            try:
+                producer.await_round(3)
+            except RuntimeError as error:
+                outcome.append(str(error))
+
+        waiter = threading.Thread(target=_wait, daemon=True)
+        waiter.start()
+        waiter.join(15)
+        assert not waiter.is_alive(), "await_round() kept waiting for a dead producer"
+        assert outcome == ["RoundDataProducer died before producing round 3 data"]
 
     def test_stats_are_written_to_db_from_main_process(self, producer):
         producer._result_queue.put(("stats", 1, _minimal_segment()))
@@ -2500,11 +2555,15 @@ def _gone(procs, timeout):
         time.sleep(0.1)
 
 
-_POOL_OWNER = """
+_POOL_HELPER = """
+import contextlib
+import multiprocessing
 import os
+import signal
 import sys
 import time
 
+from aetherscan import round_data
 from aetherscan.round_data import _MP_CONTEXT, _init_producer_worker
 
 
@@ -2518,14 +2577,57 @@ def wait_for_the_lock(_):
     LOCK.acquire()
 
 
+def ignore_sigterm(ready_dir):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    open(os.path.join(ready_dir, f"worker_{os.getpid()}"), "w").close()
+
+
+class NeverCloses:
+    def close(self):
+        time.sleep(600)
+
+
+def refuse(*_):
+    raise RuntimeError("terminate() failed")
+
+
 if __name__ == "__main__":
-    lock = _MP_CONTEXT.Lock()
-    lock.acquire()
-    reader, writer = _MP_CONTEXT.Pipe(duplex=False)
-    pool = _MP_CONTEXT.Pool(2, initializer=_init_producer_worker, initargs=(reader, hold, lock, sys.argv[1]))
-    pool.map_async(wait_for_the_lock, range(2), chunksize=1)
-    time.sleep(600)
+    mode, ready = sys.argv[1], sys.argv[2]
+    if mode == "owner":
+        # Workers asleep on a lock that this process holds; then this process is killed.
+        lock = _MP_CONTEXT.Lock()
+        lock.acquire()
+        reader, writer = _MP_CONTEXT.Pipe(duplex=False)
+        pool = _MP_CONTEXT.Pool(
+            2, initializer=_init_producer_worker, initargs=(reader, hold, lock, ready)
+        )
+        pool.map_async(wait_for_the_lock, range(2), chunksize=1)
+        time.sleep(600)
+    pool = _MP_CONTEXT.Pool(2, initializer=ignore_sigterm, initargs=(ready,))
+    while len(os.listdir(ready)) < 2:
+        time.sleep(0.05)
+    if mode == "deadline":
+        # The deadline's own path, with a spool whose removal never returns.
+        round_data._abandon_pool_teardown(NeverCloses())
+    if mode == "raises":
+        # A teardown that raises from inside the pool's own finalizer, before any worker was
+        # signalled: no worker may be left for the interpreter's exit to join.
+        pool._change_notifier.put = refuse
+        round_data._tear_down_pool(pool, contextlib.ExitStack())
+        patience = time.monotonic() + 10  # a killed child is reaped a moment later
+        while multiprocessing.active_children() and time.monotonic() < patience:
+            time.sleep(0.05)
+        print("left:", len(multiprocessing.active_children()), flush=True)
 """
+
+
+def _wait_until(condition, timeout):
+    deadline = time.monotonic() + timeout
+    while not condition():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.1)
+    return True
 
 
 class TestProducerAndWorkersStopTogether:
@@ -2541,36 +2643,94 @@ class TestProducerAndWorkersStopTogether:
     and cannot run its own watch).
     """
 
+    @contextlib.contextmanager
+    def _helper(self, tmp_path, mode):
+        """Run _POOL_HELPER in `mode`; yields (process, children by handle, marker directory).
+        Every child that was ever seen is killed on the way out, whatever the test found."""
+        script = tmp_path / "pool_helper.py"
+        script.write_text(_POOL_HELPER)
+        ready = tmp_path / "ready"
+        ready.mkdir()
+        environment = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
+        owner = subprocess.Popen(
+            [sys.executable, str(script), mode, str(ready)],
+            env=environment,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        children = []
+
+        def look():
+            with contextlib.suppress(psutil.Error):
+                for child in psutil.Process(owner.pid).children(recursive=True):
+                    if child not in children:
+                        children.append(child)
+
+        try:
+            yield owner, children, ready, look
+        finally:
+            look()
+            for proc in children:
+                with contextlib.suppress(psutil.Error):
+                    proc.kill()
+            if owner.poll() is None:
+                owner.kill()
+            owner.wait()
+            owner.stdout.close()
+
+    @staticmethod
+    def _marked(ready):
+        return {int(path.name.split("_")[1]) for path in ready.iterdir()}
+
     def test_workers_asleep_on_their_parents_lock_die_with_it(self, tmp_path):
         """The orphan's own state, made on purpose: both workers sleep in a semaphore wait
         on a lock that their parent holds, and the parent is killed. Nothing signals them
         and the lock is never released; only their watch on the parent ends them."""
-        script = tmp_path / "pool_owner.py"
-        script.write_text(_POOL_OWNER)
-        ready = tmp_path / "ready"
-        ready.mkdir()
-        environment = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
-        owner = subprocess.Popen([sys.executable, str(script), str(ready)], env=environment)
-        workers = []
-        try:
-            deadline = time.time() + 120
-            while len(list(ready.iterdir())) < 2 and time.time() < deadline:
+        with self._helper(tmp_path, "owner") as (owner, children, ready, look):
+
+            def both_wait():
+                look()
                 assert owner.poll() is None, "the pool's owner ended early"
-                time.sleep(0.1)
-            pids = [int(path.name.split("_")[1]) for path in ready.iterdir()]
-            workers = [psutil.Process(pid) for pid in pids]
+                return len(self._marked(ready)) == 2
+
+            assert _wait_until(both_wait, 120), "the workers did not reach the lock"
+            workers = [child for child in children if child.pid in self._marked(ready)]
             assert len(workers) == 2
             time.sleep(0.5)  # from the marker file into the semaphore wait
             owner.kill()
             owner.wait()
             assert _gone(workers, 15), "a worker asleep on its dead parent's lock stayed"
-        finally:
-            for proc in workers:
-                with contextlib.suppress(psutil.Error):
-                    proc.kill()
-            if owner.poll() is None:
-                owner.kill()
-                owner.wait()
+
+    def test_the_deadline_ends_the_workers_before_it_touches_the_spool(self, tmp_path):
+        """Workers that ignore SIGTERM and a spool whose removal never returns: the deadline
+        still kills the workers and ends the process."""
+        with self._helper(tmp_path, "deadline") as (owner, children, ready, look):
+
+            def started():
+                look()
+                return len(self._marked(ready)) == 2
+
+            assert _wait_until(started, 120)
+            workers = [child for child in children if child.pid in self._marked(ready)]
+            assert _wait_until(lambda: owner.poll() is not None, 30), "the deadline did not exit"
+            assert owner.returncode == 1
+            assert _gone(workers, 10)
+
+    def test_a_teardown_that_raises_leaves_no_worker(self, tmp_path):
+        """Pool.terminate() raises, so nothing has signalled the workers, and these ignore
+        SIGTERM: left alone, the interpreter's exit would join them for good."""
+        with self._helper(tmp_path, "raises") as (owner, children, ready, look):
+
+            def started():
+                look()
+                return len(self._marked(ready)) == 2
+
+            assert _wait_until(started, 120)
+            workers = [child for child in children if child.pid in self._marked(ready)]
+            assert _wait_until(lambda: owner.poll() is not None, 30), "the helper did not exit"
+            assert owner.returncode == 0
+            assert owner.stdout.read().strip() == "left: 0"
+            assert _gone(workers, 10)
 
     @contextlib.contextmanager
     def _producer(self, tmp_path):
@@ -2603,20 +2763,21 @@ class TestProducerAndWorkersStopTogether:
             process = psutil.Process(producer._process.pid)
             tree.append(process)
             producer.request_generation(1, 10, 5)
+
             # Bounded, and with the handles already kept for the cleanup below: the round
             # is done, and both workers have finished starting and wait for work.
-            workers = []
-            deadline = time.time() + 180
-            while time.time() < deadline:
+            def ready():
                 for worker in process.children():
                     if worker not in tree:
                         tree.append(worker)
-                workers = tree[1:]
-                idle = [w for w in workers if _running(w) and w.cpu_percent(0.2) < 5]
-                if 1 in producer._results and len(workers) == 2 and len(idle) == 2:
-                    break
-            assert 1 in producer._results, "the producer did not generate its first round"
-            assert len(workers) == 2, f"expected the pool's two workers, found {workers}"
+                idle = [w for w in tree[1:] if _running(w) and w.cpu_percent(0.2) < 5]
+                return 1 in producer._results and len(tree) == 3 and len(idle) == 2
+
+            assert _wait_until(ready, 180), (
+                f"not ready: results {dict(producer._results)}, processes {tree}"
+            )
+            assert producer._results[1][0] == "done", producer._results[1]
+            workers = tree[1:]
             yield producer, process, workers
         finally:
             # Whatever the test left: by handle, and SIGKILL because a stopped process acts
@@ -2714,6 +2875,41 @@ class TestProducerAndWorkersStopTogether:
         finally:
             never.set()
             real_relay.stop()
+
+
+_RELAY_AT_EXIT = """
+import logging
+from logging.handlers import QueueListener
+
+from aetherscan.round_data import _MP_CONTEXT, _stop_log_relay
+
+if __name__ == "__main__":
+    queue = _MP_CONTEXT.Queue()
+    relay = QueueListener(queue, logging.NullHandler())
+    relay.start()
+    queue._wlock.acquire()  # what a process killed in the middle of a write leaves behind
+    print("stopped:", _stop_log_relay(relay, 0.5), flush=True)
+"""
+
+
+def test_a_log_queue_that_a_killed_writer_left_locked_does_not_hold_the_exit(tmp_path):
+    """The real queue and a real interpreter exit: the relay's stop is abandoned after its
+    timeout, and the exit does not join this process's feeder thread, which waits on the
+    same lock as the relay's sentinel."""
+    script = tmp_path / "relay_at_exit.py"
+    script.write_text(_RELAY_AT_EXIT)
+    environment = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
+    process = subprocess.Popen(
+        [sys.executable, str(script)], env=environment, stdout=subprocess.PIPE, text=True
+    )
+    try:
+        output, _ = process.communicate(timeout=60)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.communicate()
+        pytest.fail("the interpreter did not exit: it joined a feeder thread that cannot finish")
+    assert output.strip() == "stopped: False"
+    assert process.returncode == 0
 
 
 def test_normalization_manifest_gates_reuse(tmp_path):
