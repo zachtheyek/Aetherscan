@@ -26,7 +26,7 @@ from aetherscan.candidate_figures import (
     candidate_sidecar_path,
     load_display_cadence,
 )
-from aetherscan.config import get_config
+from aetherscan.config import LEGACY_NORMALIZATION, get_config
 from aetherscan.data_generation import log_norm
 from aetherscan.db import get_db
 from aetherscan.inference import (
@@ -305,7 +305,8 @@ def test_candidates_keep_stamp_rows_after_validity_filter(tmp_path, initialized_
     assert candidate_frequency_range_mhz(rows[-1]) == (1350.0, 1318.5)
     for row, pixels in zip(rows, expected, strict=True):
         np.testing.assert_allclose(
-            load_display_cadence(unit.npy_path, row["snippet_index"]), pixels
+            load_display_cadence(unit.npy_path, row["snippet_index"], LEGACY_NORMALIZATION),
+            pixels,
         )
 
     main._prune_cadence_stamps(cadence, results, collector=None)
@@ -315,7 +316,8 @@ def test_candidates_keep_stamp_rows_after_validity_filter(tmp_path, initialized_
         np.testing.assert_array_equal(sidecar["stamps"], stamps[kept_rows])
     for row, pixels in zip(rows, expected, strict=True):
         np.testing.assert_allclose(
-            load_display_cadence(unit.npy_path, row["snippet_index"]), pixels
+            load_display_cadence(unit.npy_path, row["snippet_index"], LEGACY_NORMALIZATION),
+            pixels,
         )
 
 

@@ -1784,7 +1784,7 @@ class TestLoadInferenceDataPaths:
         monkeypatch.setattr(
             preprocessing,
             "_log_norm_chunk_vectorized",
-            lambda chunk: (normalized, np.array([True])),
+            lambda chunk, normalization: (normalized, np.array([True])),
         )
 
         with pytest.raises(InvalidInferenceDataError) as exc:

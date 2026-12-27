@@ -250,7 +250,7 @@ def test_generator_and_all_inference_paths(mode, tmp_path, monkeypatch, adversar
     np.save(full_width, np.repeat(batch, 2, axis=-1))
     # The one-worker parallel route takes the configured chunks (3 + 3 + 2).
     for parallel, path in ((True, downsampled), (False, downsampled), (False, full_width)):
-        loaded = preprocessor.load_inference_data(parallel=parallel, override_filepaths=[str(path)])
+        loaded = preprocessor.load_inference_data(str(path), parallel=parallel).data
         assert loaded.dtype == workers.dtype == np.float32
         np.testing.assert_array_equal(loaded.view(np.uint32), workers.view(np.uint32))
 
