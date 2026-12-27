@@ -741,6 +741,9 @@ class DataGeneratorV2:
         from aetherscan.manager import get_manager  # noqa: PLC0415
 
         manager = get_manager()
+        if manager is None:
+            raise ValueError("get_manager() returned None")
+
         pool = None
         with ExitStack() as stack:
             if self.settings.workers > 1:

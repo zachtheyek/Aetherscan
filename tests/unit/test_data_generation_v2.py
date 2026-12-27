@@ -23,6 +23,7 @@ from aetherscan.config import get_config
 from aetherscan.data_generation_v2 import (
     PARTITIONS,
     BackgroundPool,
+    DataGeneratorV2,
     GenerationV2,
     _PlateReader,
     generate_round_v2,
@@ -964,6 +965,14 @@ runpy.run_path(sys.argv[0], run_name='__main__')
     )
     assert result.returncode == 0, result.stderr
     assert "usage: train" in result.stdout
+
+
+def test_generate_round_reports_uninitialized_manager(monkeypatch):
+    """get_manager() only warns on a missing instance, so the call site owns the hard failure."""
+    monkeypatch.setattr("aetherscan.manager.get_manager", lambda: None)
+    generator = DataGeneratorV2(None, None, "tag")
+    with pytest.raises(ValueError, match="get_manager\\(\\) returned None"):
+        generator.generate_round(None, 1, 10.0, 5.0, 0)
 
 
 def test_v2_module_import_without_tensorflow():
