@@ -44,6 +44,7 @@ def _reset_all_singletons():
     Imports are deferred so integration runs (which skip the isolation fixture entirely)
     never pull TensorFlow into the pytest parent process.
     """
+    from aetherscan import owned_tmp  # noqa: PLC0415
     from aetherscan.config import Config  # noqa: PLC0415
     from aetherscan.db.db import Database  # noqa: PLC0415
     from aetherscan.logger.logger import Logger  # noqa: PLC0415
@@ -52,6 +53,7 @@ def _reset_all_singletons():
 
     for cls in (Config, Database, Logger, ResourceManager, ResourceMonitor):
         cls._reset()
+    owned_tmp._reset()
 
 
 def _teardown_singletons():

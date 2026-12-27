@@ -35,9 +35,10 @@ import functools
 import logging
 import os
 import threading
-import uuid
 
 import numpy as np
+
+from aetherscan.owned_tmp import owned_tmp_path
 
 logger = logging.getLogger(__name__)
 _CACHE_LOCK = threading.Lock()
@@ -177,11 +178,12 @@ def ensure_pfb_response(
             )
 
         os.makedirs(cache_dir, exist_ok=True)
-        # A unique temporary file also protects independent cache writers.
-        tmp_path = f"{path}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
-        with open(tmp_path, "wb") as stream:
-            np.save(stream, expected)
-        os.replace(tmp_path, path)
+        # A temporary file of its own also protects independent cache writers, and it is
+        # removed when the write does not finish (#472).
+        with owned_tmp_path(path) as tmp_path:
+            with open(tmp_path, "wb") as stream:
+                np.save(stream, expected)
+            os.replace(tmp_path, path)
         logger.info(f"Wrote PFB response cache: {path}")
         return path, expected
 

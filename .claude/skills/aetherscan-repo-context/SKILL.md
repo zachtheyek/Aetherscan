@@ -123,6 +123,7 @@ src/aetherscan/
 ├── normalization.py        # Shared model input transforms and display inversion
 ├── preprocessing.py     # Loading / downsampling / log-normalization + energy detection
 ├── backgrounds.py       # Compile raw background shards and split by session
+├── owned_tmp.py         # Owner-tagged cache temporaries and abandoned-file cleanup
 ├── pfb.py               # PFB static passband equalization (bandpass flattening)
 ├── data_generation.py   # Synthetic signal injection — batched memmap workers + background producer
 ├── signal_model.py      # Physical narrowband model and native-resolution renderer

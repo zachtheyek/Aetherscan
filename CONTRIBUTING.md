@@ -182,6 +182,7 @@ Aetherscan/
 │   ├── normalization.py        # Shared model input transforms and display inversion
 │   ├── preprocessing.py        # Data preprocessing + energy detection
 │   ├── backgrounds.py          # Compile raw background shards and split by session
+│   ├── owned_tmp.py            # Owner-tagged cache temporaries and abandoned-file cleanup
 │   ├── pfb.py                  # PFB static passband equalization
 │   ├── data_generation.py      # Synthetic signal injection
 │   ├── signal_model.py         # Physical narrowband model and native-resolution renderer

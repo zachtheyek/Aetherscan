@@ -284,6 +284,7 @@ still need the ones after it:
 1. **Processes** — before shared memory: the producer's workers hold attachments to the
    background-plate block.
 2. **Pools** — same reasoning.
+   After the pools stop, remove the process's registered cache temporaries.
 3. **Shared memory** — nothing is attached anymore; unlink + verify.
 4. **Monitor** — stopping it triggers the final resource plot, which *queries the DB*.
 5. **Database** — final buffer flush; nothing writes after this.

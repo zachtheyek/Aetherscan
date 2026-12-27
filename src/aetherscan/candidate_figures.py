@@ -24,7 +24,6 @@ import functools
 import json
 import logging
 import os
-import uuid
 from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
@@ -36,6 +35,7 @@ from aetherscan.manager.manager import (
     plot_worker_context,
 )
 from aetherscan.normalization import normalize_for_inference
+from aetherscan.owned_tmp import owned_tmp_path
 
 logger = logging.getLogger(__name__)
 
@@ -66,10 +66,10 @@ def write_candidate_snippet_sidecar(npy_path: str, snippet_indices) -> str:
     rows = np.array(stamps[indices], dtype=np.float32)
     del stamps
     path = candidate_sidecar_path(npy_path)
-    tmp_path = f"{path}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
-    with open(tmp_path, "wb") as f:
-        np.savez(f, snippet_indices=indices, stamps=rows)
-    os.replace(tmp_path, path)
+    with owned_tmp_path(path) as tmp_path:
+        with open(tmp_path, "wb") as f:
+            np.savez(f, snippet_indices=indices, stamps=rows)
+        os.replace(tmp_path, path)
     return path
 
 

@@ -96,6 +96,31 @@ symlink alias or a different mount prefix for the same files misses the cache; k
 path spellings stable across regenerations. Pass `--preprocess-output-dir` explicitly to
 pin a different directory (reuse is still guarded).
 
+Every write into the cache goes to a temporary of its own, published with `os.replace`. A
+writer removes its own temporary when a write fails on that thread. When a run ends through
+its cleanup (a stop request, an error, or normal completion), the resource manager removes the
+temporaries the process still has open, after stopping its pools. A kill or forced exit can
+leave temporaries for the next sweep. The sweep runs once per preprocessor (one per run today)
+over the stamp cache directory, including beside completed cadences, and over the PFB
+response cache. It also runs for a cadence's own temporaries before writing its stamps.
+
+- A file from a writer in the same machine, boot, PID namespace, and user account is
+  reclaimed immediately if the process has gone or its PID has been reused.
+- A file is kept when the writer can be identified as alive.
+- A file whose writer cannot be judged from here is reclaimed after 24 hours. This includes
+  other boots, machines, or PID namespaces, owners hidden from the lookup, and untagged
+  legacy names. A process that reports an access error is treated as alive.
+
+The sweep matches `<target>.<scope>.<pid>.<start>.<hex>.tmp` and the legacy
+`<target>.<pid>.<hex>.tmp`, with `.tmp.npy` for stamp arrays in both forms and a 32-digit
+hex string. The scope includes the host name, PID namespace, and the first eight hex digits
+of the boot ID where available. The start token uses ticks since boot on Linux and
+centiseconds on systems without procfs.
+
+A writer in its own PID namespace, as with Docker by default, cannot be judged from another
+container, so its leftovers wait 24 hours. The Apptainer launch used here shares the host's
+PID namespace.
+
 > **Migrating from the pre-#412 layout.** The old trees —
 > `{data_path}/inference/preprocessed/<csv_stem>_ed<hash12>/` and `{output_path}/cache/pfb/`
 > — are orphaned by the re-keying (nothing reads or deletes them): delete them by hand after

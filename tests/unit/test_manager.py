@@ -16,10 +16,12 @@ import sys
 import threading
 import time
 from multiprocessing.shared_memory import SharedMemory
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from aetherscan import owned_tmp
 from aetherscan.manager import get_manager, init_manager
 from aetherscan.manager import manager as manager_module
 from aetherscan.manager.manager import ManagedProcess, ResourceManager
@@ -239,6 +241,44 @@ def test_cleanup_omits_memory_freed_without_measurement(manager, caplog):
         manager.cleanup_all()
     assert "ResourceManager cleanup complete" in caplog.text
     assert "Memory freed" not in caplog.text
+
+
+def test_cleanup_removes_open_temp_after_closing_pools(manager, monkeypatch, tmp_path):
+    manager.create_pool(n_processes=1, name="stamp-pool")
+    events = []
+    close_pool = manager._close_managed_pool
+    remove_tmps = owned_tmp.remove_live_tmps
+
+    with owned_tmp.owned_tmp_path(str(tmp_path / "cadence.npy"), npy_suffix=True) as path:
+        temporary = Path(path)
+        temporary.write_bytes(b"stamps")
+
+        def record_close_pool(managed):
+            close_pool(managed)
+            assert temporary.exists()
+            events.append("pool closed")
+
+        def record_remove_tmps():
+            assert not manager._pools
+            assert remove_tmps() == 1
+            events.append("temporary removed")
+
+        monkeypatch.setattr(manager, "_close_managed_pool", record_close_pool)
+        monkeypatch.setattr(owned_tmp, "remove_live_tmps", record_remove_tmps)
+        manager.cleanup_all()
+        assert not temporary.exists()
+    assert events == ["pool closed", "temporary removed"]
+
+
+def test_cleanup_goes_on_when_removing_open_temps_fails(manager, monkeypatch):
+    def fail():
+        raise RuntimeError("cannot remove")
+
+    monkeypatch.setattr(owned_tmp, "remove_live_tmps", fail)
+    manager.create_shared_memory(size=1024, name="after-the-temporaries")
+    manager.cleanup_all()
+    # Shared memory is released after this step: the cleanup did not end at the failure.
+    assert manager.stats.shared_memories_cleaned == 1
 
 
 def test_memory_measurement_propagates_unrelated_attribute_errors(manager, monkeypatch):
