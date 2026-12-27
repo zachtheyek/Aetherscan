@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import json
 import multiprocessing
+import pickle
 import subprocess
 import sys
 from dataclasses import replace
@@ -23,6 +24,7 @@ from aetherscan.data_generation_v2 import (
     init_v2_worker,
     open_background_pool,
     partition_rows,
+    spooled_background_pool,
 )
 from aetherscan.normalization import invert, normalize
 from aetherscan.round_data import (
@@ -155,9 +157,12 @@ def test_round_bytes_invariant_to_workers_and_regeneration(prepared, tmp_path):
     other = RoundDataPaths.for_round(str(rounds), 2)
     generate_round_v2(settings, first, 80, 30, 270, 1)
     original = _file_bytes(first)
-    with multiprocessing.get_context("spawn").Pool(
-        4, initializer=init_v2_worker, initargs=(settings.background,)
-    ) as pool:
+    with (
+        spooled_background_pool(settings.background) as spool,
+        multiprocessing.get_context("spawn").Pool(
+            4, initializer=init_v2_worker, initargs=(spool,)
+        ) as pool,
+    ):
         generate_round_v2(replace(settings, task_size=11), first, 80, 30, 270, 1, pool=pool)
     assert _file_bytes(first) == original
     generate_round_v2(replace(settings, seed=42), other, 80, 30, 270, 1)
@@ -180,6 +185,22 @@ def test_round_bytes_invariant_to_workers_and_regeneration(prepared, tmp_path):
     assert not Path(first.round_dir).exists()
     generate_round_v2(settings, first, 80, 30, 270, 1)
     assert _file_bytes(first) == original
+
+
+def test_workers_get_the_pool_by_path(prepared):
+    # Initializer arguments larger than a pipe buffer (64 KiB on Linux) make a spawn-started
+    # pool start its workers one at a time, each waiting for the previous one's imports. A
+    # real pool is far larger, so workers are given a path instead of the object.
+    _, settings = prepared
+    plate = next(iter(settings.background.indices.values()))[0]
+    plates = [replace(plate, index=i, plate_id=f"plate-{i}") for i in range(3000)]
+    background = replace(settings.background, indices={(0, "random"): plates})
+    assert len(pickle.dumps(background)) > 65536
+    with spooled_background_pool(background) as spool:
+        assert len(pickle.dumps((spool, None))) < 4096
+        with open(spool, "rb") as stream:
+            assert pickle.load(stream) == background
+    assert not Path(spool).exists()
 
 
 def test_injection_replay_and_calibration(prepared, tmp_path):

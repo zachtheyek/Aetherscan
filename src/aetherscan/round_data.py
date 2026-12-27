@@ -584,6 +584,10 @@ def _producer_main(
     if parent_pid is None:
         parent_pid = os.getppid()
 
+    # Files the worker pool reads at start-up; they must outlive the pool (a replaced worker
+    # reads them again) and are removed when it is torn down.
+    pool_files = contextlib.ExitStack()
+
     is_main_thread = threading.current_thread() is threading.main_thread()
     if is_main_thread:
         # The log queue is a multiprocessing.Queue — safe to use from this process.
@@ -602,6 +606,8 @@ def _producer_main(
                     # Forward termination to the pool's children so they don't outlive us
                     # (SIGKILL on this process would otherwise orphan them).
                     _PRODUCER_POOL.terminate()
+            with contextlib.suppress(Exception):
+                pool_files.close()
             signal.signal(signal.SIGTERM, signal.SIG_DFL)
             os.kill(os.getpid(), signal.SIGTERM)
 
@@ -626,13 +632,19 @@ def _producer_main(
     if generate_fn is None:
         generate_fn = _default_generate
         if (v2 := params.get("v2")) is not None:
-            from aetherscan.data_generation_v2 import init_v2_worker  # noqa: PLC0415
+            from aetherscan.data_generation_v2 import (  # noqa: PLC0415
+                init_v2_worker,
+                spooled_background_pool,
+            )
 
             if v2.workers > 1:
+                # A path, not the pool: large initializer arguments make a spawn-started
+                # pool start its workers one at a time (see spooled_background_pool).
+                spool = pool_files.enter_context(spooled_background_pool(v2.background))
                 pool = multiprocessing.Pool(
                     processes=v2.workers,
                     initializer=init_v2_worker,
-                    initargs=(v2.background, log_queue),
+                    initargs=(spool, log_queue),
                 )
         else:
             from aetherscan.data_generation import _init_worker  # noqa: PLC0415
@@ -742,6 +754,7 @@ def _producer_main(
             with contextlib.suppress(Exception):
                 pool.terminate()
                 pool.join()
+        pool_files.close()
 
 
 class RoundDataProducer:

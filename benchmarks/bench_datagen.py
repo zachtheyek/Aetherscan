@@ -198,7 +198,7 @@ def main() -> None:
 
 
 def _benchmark_v2(args) -> None:
-    from contextlib import nullcontext  # noqa: PLC0415
+    from contextlib import ExitStack  # noqa: PLC0415
     from multiprocessing import get_context  # noqa: PLC0415
 
     from aetherscan.config import init_config  # noqa: PLC0415
@@ -206,6 +206,7 @@ def _benchmark_v2(args) -> None:
         GenerationV2,
         generate_round_v2,
         init_v2_worker,
+        spooled_background_pool,
     )
     from aetherscan.signal_model import InjectionSpec  # noqa: PLC0415
 
@@ -230,14 +231,17 @@ def _benchmark_v2(args) -> None:
         nonlocal stats_samples
         stats_samples += len(segment["stats_list"])
 
-    pool_context = (
-        get_context("spawn").Pool(
-            args.workers, initializer=init_v2_worker, initargs=(settings.background,)
-        )
-        if args.workers > 1
-        else nullcontext()
-    )
-    with pool_context as pool:
+    with ExitStack() as stack:
+        pool = None
+        if args.workers > 1:
+            spool = stack.enter_context(spooled_background_pool(settings.background))
+            pool_start = time.monotonic()
+            pool = stack.enter_context(
+                get_context("spawn").Pool(
+                    args.workers, initializer=init_v2_worker, initargs=(spool,)
+                )
+            )
+            print(f"Pool start: {time.monotonic() - pool_start:.2f} s")
         start = time.monotonic()
         generate_round_v2(
             settings,

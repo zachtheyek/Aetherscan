@@ -6,9 +6,13 @@ import csv
 import json
 import logging
 import math
+import os
+import pickle
 import shutil
+import tempfile
 import time
 from collections import Counter, defaultdict
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
@@ -417,10 +421,33 @@ class _PlateReader:
 _reader = None
 
 
-def init_v2_worker(background: BackgroundPool, log_queue=None) -> None:
+@contextmanager
+def spooled_background_pool(background: BackgroundPool):
+    """Yield the path of a temporary file holding the pool, for a worker pool's initializer.
+
+    A spawn-started pool pipes each worker its initializer arguments, and once they exceed
+    the pipe buffer (64 KiB on Linux) that write blocks until the worker has finished
+    importing the main module. The pool object is far larger, so passing it directly starts
+    the workers one at a time: 32 workers took 5.5 minutes where the legacy generator's pool
+    takes 11 seconds. The file is removed on exit; a process killed before that leaves it in
+    the system temporary directory.
+    """
+    descriptor, path = tempfile.mkstemp(prefix="aetherscan_background_pool_", suffix=".pkl")
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            pickle.dump(background, stream, protocol=pickle.HIGHEST_PROTOCOL)
+        yield path
+    finally:
+        with suppress(FileNotFoundError):
+            os.unlink(path)
+
+
+def init_v2_worker(background_path: str, log_queue=None) -> None:
+    """Load the pool that `spooled_background_pool` wrote."""
     global _reader
     init_worker_logging(log_queue)
-    _reader = _PlateReader(background)
+    with open(background_path, "rb") as stream:
+        _reader = _PlateReader(pickle.load(stream))
 
 
 def _average(stamp: np.ndarray, factor: int) -> np.ndarray:
@@ -671,14 +698,17 @@ class DataGeneratorV2:
 
         manager = get_manager()
         pool = None
-        if self.settings.workers > 1:
-            pool = manager.create_pool(
-                self.settings.workers,
-                name="data-generation-v2",
-                initializer=init_v2_worker,
-                initargs=(self.settings.background,),
-            )
-        try:
+        with ExitStack() as stack:
+            if self.settings.workers > 1:
+                # Exit order: the pool closes before its file is removed.
+                spool = stack.enter_context(spooled_background_pool(self.settings.background))
+                pool = manager.create_pool(
+                    self.settings.workers,
+                    name="data-generation-v2",
+                    initializer=init_v2_worker,
+                    initargs=(spool,),
+                )
+                stack.callback(manager.close_pool, pool)
             return generate_round_v2(
                 self.settings,
                 paths,
@@ -689,9 +719,6 @@ class DataGeneratorV2:
                 pool=pool,
                 stats_cb=lambda segment: write_segment_stats(self.db, self.tag, segment),
             )
-        finally:
-            if pool is not None:
-                manager.close_pool(pool)
 
     def reset_managed_pool(self):
         """The synchronous generator closes its pool at the end of each call."""
