@@ -319,6 +319,14 @@ training run's producer can outlive its main: in the run measured here it was
 still generating, with its eight workers, ten seconds after the main was
 killed ([#524](https://github.com/zachtheyek/Aetherscan/issues/524)). It is
 the orphan that the sweep, or `--tag`, reaps.
+A training start with the same tag stops such an orphan itself before it
+clears the tag's round directories. It refuses to start, and deletes nothing,
+while the recorded producer runs under a live Python process (a run with that
+tag is still alive) or when it cannot tell whether the producer is gone; the
+error names the PIDs and the command to use. The pidfile identifies the
+producer by PID and a one-minute window, not exactly, and nothing holds a tag
+in the stages without a producer
+([#528](https://github.com/zachtheyek/Aetherscan/issues/528)).
 It exits 0 after a successful stop or preview, or when automatic selection
 finds nothing. It exits 1 if any selected processes survive or it cannot
 refresh the process tree after signalling, 2 for usage errors, and 3 when

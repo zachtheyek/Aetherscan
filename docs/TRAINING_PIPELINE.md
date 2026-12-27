@@ -214,14 +214,37 @@ prefetch/callback threads used to make round-2+ generation far slower than round
   reaped orphan and leaves other pidfiles in place for the pipeline's
   `_reap_stale_producer()`. Use `--pid` for a live run without a producer.
 - **Restart-race guard.** `prepare_round_data_dir()` calls
-  `_reap_stale_producer()` before any `rmtree`, terminating a live orphan
-  recorded in the pidfile so a new run cannot race an orphan's live writes.
-  The PID-reuse guard puts the kill script's conditions on the process: it is
-  this user's and not a zombie, it started no later than a minute after the
-  pidfile's modification time (two clocks), and it is a multiprocessing spawn
-  child. (The kill script also looks at the producer's parent before it
-  signals.) When the check or the reap fails, the pidfile is kept for the kill
-  script; otherwise it is removed.
+  `_reap_stale_producer()` before any `rmtree`, so a new run cannot race an
+  orphan's live writes. The process that holds the recorded PID counts as the
+  producer under the kill script's conditions: it is this user's and not a
+  zombie, it started no later than a minute after the pidfile's modification
+  time (two clocks), and it is a multiprocessing spawn child. What follows
+  depends on its parent, by the kill script's test (a live Python process, by
+  name):
+  - no such parent: it is an orphan. Its tree is terminated (SIGTERM, then
+    SIGKILL for whatever is left) and the pidfile removed. A producer left
+    behind by an earlier attempt of the same process is stopped the same way.
+  - a live Python parent that is another process: a run with this tag is still
+    alive. Nothing is signalled and the start is refused with a `RuntimeError`
+    that names both PIDs and the kill-script command; the pidfile and every
+    round directory stay as they are.
+
+  A process that fails the conditions has taken the PID of a producer that is
+  gone: the stale pidfile is removed and the start goes on, as it does for a
+  pidfile that cannot be read or holds no PID. If a condition cannot be
+  evaluated or the reap fails (a `psutil` error on a process of this user, a
+  failed `stat` of the pidfile), the start is refused in the same way, since
+  the producer may still be there. The training retry loop repeats the check
+  on each attempt.
+
+  The two readers differ in what they do with a pidfile they reject (the
+  script leaves it, the pipeline removes it) and in two details that do not
+  change which real process matches (the script compares whole seconds and
+  wants `spawn_main(` at a word boundary). Both match by PID and a time
+  window, not by identity: an orphaned spawn child of this user that took the
+  PID within that minute would be stopped in the producer's place, and in the
+  stages without a producer nothing refuses a second run of the same tag
+  ([#528](https://github.com/zachtheyek/Aetherscan/issues/528)).
 
 `--no-overlap-data-generation` falls back to sequential in-process generation (the debugging
 path, also used automatically when `manager.n_processes == 1`).

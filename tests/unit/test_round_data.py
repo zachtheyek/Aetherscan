@@ -3,9 +3,12 @@ protocol) and the batched memmap generation in aetherscan.data_generation."""
 
 from __future__ import annotations
 
+import contextlib
 import os
 import queue
 import random
+import subprocess
+import sys
 import threading
 import time
 from multiprocessing.shared_memory import SharedMemory
@@ -25,6 +28,7 @@ from aetherscan.round_data import (
     RoundDataPaths,
     RoundDataProducer,
     _default_generate,
+    _is_recorded_producer,
     _producer_main,
     _reap_stale_producer,
     build_manifest,
@@ -940,9 +944,34 @@ _SPAWN_CHILD = [
 ]
 
 
+class _FakeReapParent:
+    """Stands in for the producer's parent; by default init, which is no Python process."""
+
+    def __init__(self, pid=1, name="systemd", status="sleeping"):
+        self.pid = pid
+        self._name = name
+        self._status = status
+
+    def status(self):
+        if isinstance(self._status, Exception):
+            raise self._status
+        return self._status
+
+    def name(self):
+        return self._name
+
+
 class _FakeReapProc:
     def __init__(
-        self, pid, create_time, children=(), cmdline=_SPAWN_CHILD, uid=None, status="sleeping"
+        self,
+        pid,
+        create_time,
+        children=(),
+        cmdline=_SPAWN_CHILD,
+        uid=None,
+        status="sleeping",
+        parent=None,
+        terminate=None,
     ):
         self.pid = pid
         self._create_time = create_time
@@ -950,6 +979,8 @@ class _FakeReapProc:
         self._cmdline = cmdline
         self._uid = os.getuid() if uid is None else uid
         self._status = status
+        self._parent = _FakeReapParent() if parent is None else parent
+        self._terminate = terminate
         self.terminated = False
         self.killed = False
 
@@ -962,15 +993,24 @@ class _FakeReapProc:
         return list(self._cmdline)
 
     def uids(self):
+        if isinstance(self._uid, Exception):
+            raise self._uid
         return SimpleNamespace(real=self._uid, effective=self._uid, saved=self._uid)
 
     def status(self):
+        if isinstance(self._status, Exception):
+            raise self._status
         return self._status
+
+    def parent(self):
+        return None if self._parent == "none" else self._parent
 
     def children(self, recursive=False):
         return self._children
 
     def terminate(self):
+        if self._terminate is not None:
+            raise self._terminate
         self.terminated = True
 
     def wait(self, timeout=None):
@@ -1047,12 +1087,21 @@ class TestReapStaleProducer:
         proc = _FakeReapProc(424242, os.path.getmtime(path) + skew_s, children=children)
         self._patch_psutil(monkeypatch, lambda pid: proc)
         _reap_stale_producer(str(tmp_path), term_timeout=0.1)
-        assert (proc.terminated and proc.killed) == reaped
-        assert all(child.killed for child in children) == reaped
+        assert (proc.terminated, proc.killed) == (reaped, reaped)
+        assert [child.killed for child in children] == [reaped]
         assert not os.path.exists(path)
 
     @pytest.mark.parametrize(
-        "other", [{"uid": os.getuid() + 1}, {"status": psutil.STATUS_ZOMBIE}], ids=["uid", "zombie"]
+        "other",
+        [
+            {"uid": os.getuid() + 1},
+            # hidepid=1: another user's process is there, but its owner cannot be read
+            {"uid": psutil.AccessDenied(424242)},
+            {"status": psutil.STATUS_ZOMBIE},
+            # psutil can also report a zombie by raising (a NoSuchProcess subclass)
+            {"status": psutil.ZombieProcess(424242)},
+        ],
+        ids=["uid", "unreadable-owner", "zombie", "zombie-raised"],
     )
     def test_another_users_process_or_a_zombie_is_ruled_out(self, tmp_path, monkeypatch, other):
         path = self._write_pidfile(str(tmp_path))
@@ -1062,19 +1111,108 @@ class TestReapStaleProducer:
         assert not proc.terminated and not proc.killed
         assert not os.path.exists(path)  # ruled out: the pidfile is stale
 
-    def test_a_check_that_cannot_decide_keeps_the_pidfile(self, tmp_path, monkeypatch, caplog):
-        # Neither confirmed nor ruled out: the producer may still be there, and the pidfile is
-        # what lets utils/kill_pipeline.sh find it.
+    @pytest.mark.parametrize(
+        "broken",
+        [
+            {"cmdline": psutil.AccessDenied(424242)},
+            {"terminate": psutil.AccessDenied(424242)},
+        ],
+        ids=["check", "reap"],
+    )
+    def test_a_check_or_a_reap_that_fails_refuses_and_keeps_the_pidfile(
+        self, tmp_path, monkeypatch, broken
+    ):
+        # Neither confirmed gone nor ruled out: the producer may still be there. Nothing may
+        # be cleared under it, and the pidfile is what lets utils/kill_pipeline.sh find it.
         path = self._write_pidfile(str(tmp_path))
-        proc = _FakeReapProc(
-            424242, os.path.getmtime(path) - 60.0, cmdline=psutil.AccessDenied(424242)
-        )
+        proc = _FakeReapProc(424242, os.path.getmtime(path) - 60.0, **broken)
         self._patch_psutil(monkeypatch, lambda pid: proc)
-        with caplog.at_level("WARNING", logger="aetherscan.round_data"):
+        with pytest.raises(RuntimeError, match="Could not establish whether the producer"):
+            _reap_stale_producer(str(tmp_path), term_timeout=0.1)
+        assert not proc.killed
+        assert os.path.exists(path)
+
+    def test_a_pidfile_whose_time_cannot_be_read_refuses(self, tmp_path, monkeypatch):
+        # The file system that holds the directory fails the stat (ESTALE, EIO): the process
+        # is alive and ours, and nothing says it is not the producer.
+        path = self._write_pidfile(str(tmp_path))
+        proc = _FakeReapProc(424242, 0.0)
+        self._patch_psutil(monkeypatch, lambda pid: proc)
+
+        def _stale(_path):
+            raise OSError(116, "Stale file handle")
+
+        monkeypatch.setattr("aetherscan.round_data.os.path.getmtime", _stale)
+        with pytest.raises(RuntimeError, match="Could not establish whether the producer"):
             _reap_stale_producer(str(tmp_path))
         assert not proc.terminated and not proc.killed
         assert os.path.exists(path)
-        assert "Failed to reap producer" in caplog.text
+
+    @pytest.mark.parametrize("name", ["python3.12", "python", "Python", "/usr/bin/python3"])
+    def test_a_live_runs_producer_is_not_reaped_and_refuses(self, tmp_path, monkeypatch, name):
+        # The producer's parent is a live Python process that is not this one: the run that
+        # owns this tag is still alive (the kill script's test for "not an orphan"). Stopping
+        # its producer and clearing its directories is what a second start must not do.
+        path = self._write_pidfile(str(tmp_path))
+        children = [_FakeReapChild()]
+        parent = _FakeReapParent(pid=os.getpid() + 1, name=name)
+        proc = _FakeReapProc(
+            424242, os.path.getmtime(path) - 60.0, children=children, parent=parent
+        )
+        self._patch_psutil(monkeypatch, lambda pid: proc)
+        with pytest.raises(RuntimeError, match="appears to be in use") as refused:
+            _reap_stale_producer(str(tmp_path))
+        assert f"PID {parent.pid}" in str(refused.value)
+        assert f"--tag {tmp_path.name} --round-data-root {tmp_path.parent}" in str(refused.value)
+        assert not proc.terminated and not proc.killed
+        assert not children[0].killed
+        assert os.path.exists(path)
+
+    @pytest.mark.parametrize(
+        "parent",
+        [
+            "none",
+            _FakeReapParent(name="sinit"),
+            _FakeReapParent(pid=4242, name="tmux: server"),
+            # A Python parent that is a zombie, went during the check, or is not this user's
+            # to inspect is no live main of this user's: the producer is an orphan.
+            _FakeReapParent(pid=4242, name="python", status=psutil.STATUS_ZOMBIE),
+            _FakeReapParent(pid=4242, name="python", status=psutil.NoSuchProcess(4242)),
+            _FakeReapParent(pid=4242, name="python", status=psutil.AccessDenied(4242)),
+            # A producer left by an earlier attempt of this very process is ours to stop.
+            _FakeReapParent(pid=os.getpid(), name="python3.12"),
+        ],
+        ids=["no-parent", "sinit", "tmux", "zombie", "went", "unreadable", "this-process"],
+    )
+    def test_an_orphan_or_our_own_leftover_is_reaped(self, tmp_path, monkeypatch, parent):
+        path = self._write_pidfile(str(tmp_path))
+        children = [_FakeReapChild()]
+        proc = _FakeReapProc(
+            424242, os.path.getmtime(path) - 60.0, children=children, parent=parent
+        )
+        self._patch_psutil(monkeypatch, lambda pid: proc)
+        _reap_stale_producer(str(tmp_path), term_timeout=0.1)
+        assert proc.terminated and proc.killed
+        assert children[0].killed
+        assert not os.path.exists(path)
+
+    def test_a_producer_that_goes_before_the_signal_still_has_its_workers_stopped(
+        self, tmp_path, monkeypatch
+    ):
+        # The workers were found while the producer was alive; if it exits before the
+        # SIGTERM, they have been handed to init and nothing else will find them.
+        path = self._write_pidfile(str(tmp_path))
+        children = [_FakeReapChild(), _FakeReapChild()]
+        proc = _FakeReapProc(
+            424242,
+            os.path.getmtime(path) - 60.0,
+            children=children,
+            terminate=psutil.NoSuchProcess(424242),
+        )
+        self._patch_psutil(monkeypatch, lambda pid: proc)
+        _reap_stale_producer(str(tmp_path), term_timeout=0.1)
+        assert all(child.killed for child in children)
+        assert not os.path.exists(path)
 
     @pytest.mark.parametrize(
         "cmdline",
@@ -1093,6 +1231,98 @@ class TestReapStaleProducer:
         _reap_stale_producer(str(tmp_path))
         assert not proc.terminated and not proc.killed
         assert not os.path.exists(path)
+
+    @pytest.mark.parametrize("refusal", ["live-run", "undecided"])
+    def test_nothing_is_deleted_when_the_recorded_producer_cannot_be_reaped(
+        self, tmp_path, monkeypatch, refusal
+    ):
+        # The round directories of a producer that belongs to a live run, or that could not
+        # be ruled out, stay exactly as they are: the refusal comes before any rmtree.
+        base = str(tmp_path)
+        _write_small_round(RoundDataPaths.for_round(base, 1))
+        os.makedirs(os.path.join(base, "rf"))
+        pidfile = self._write_pidfile(base)
+        if refusal == "live-run":
+            proc = _FakeReapProc(
+                424242,
+                os.path.getmtime(pidfile) - 60.0,
+                parent=_FakeReapParent(pid=os.getpid() + 1, name="python3.12"),
+            )
+        else:
+            proc = _FakeReapProc(
+                424242, os.path.getmtime(pidfile) - 60.0, cmdline=psutil.AccessDenied(424242)
+            )
+        self._patch_psutil(monkeypatch, lambda pid: proc)
+        before = sorted(os.listdir(os.path.join(base, "round_01")))
+
+        with pytest.raises(RuntimeError):
+            prepare_round_data_dir(base, start_round=1, expected_normalization=LEGACY_NORMALIZATION)
+
+        assert sorted(os.listdir(os.path.join(base, "round_01"))) == before
+        assert os.path.isdir(os.path.join(base, "rf"))
+        assert os.path.exists(pidfile)
+        assert not proc.terminated and not proc.killed
+
+
+_REAL_OWNER = """
+import multiprocessing
+import time
+
+if __name__ == "__main__":
+    child = multiprocessing.get_context("spawn").Process(target=time.sleep, args=(600,))
+    child.start()
+    print(child.pid, flush=True)
+    time.sleep(600)
+"""
+
+
+class TestReapStaleProducerWithRealProcesses:
+    """The same guard against real processes and the real psutil: a Python process that
+    starts a spawn child, as a run starts its producer. Every signal goes to a process this
+    test started."""
+
+    def test_a_live_owner_refuses_and_its_orphan_is_reaped(self, tmp_path):
+        owner = subprocess.Popen(
+            [sys.executable, "-c", _REAL_OWNER], stdout=subprocess.PIPE, text=True
+        )
+        producer = None
+        try:
+            producer = psutil.Process(int(owner.stdout.readline()))
+            pidfile = tmp_path / "producer.pid"
+            pidfile.write_text(str(producer.pid))
+            assert _is_recorded_producer(producer, str(pidfile))
+
+            # Its owner is alive: nothing is signalled, nothing may be cleared.
+            with pytest.raises(RuntimeError, match="appears to be in use"):
+                _reap_stale_producer(str(tmp_path))
+            assert producer.is_running() and producer.status() != psutil.STATUS_ZOMBIE
+            assert pidfile.exists()
+
+            # The owner dies ungracefully; init or a subreaper takes the producer over.
+            owner.kill()
+            owner.wait()
+            deadline = time.monotonic() + 10
+            while producer.ppid() == owner.pid and time.monotonic() < deadline:
+                time.sleep(0.05)
+            parent = producer.parent()
+            if (
+                parent is not None
+                and parent.pid != os.getpid()
+                and os.path.basename(parent.name()).lower().startswith("python")
+            ):
+                pytest.skip("orphans are handed to another Python process here")
+
+            assert producer.is_running()  # it is the reap below that ends it
+            _reap_stale_producer(str(tmp_path))
+            producer.wait(timeout=10)
+            assert not pidfile.exists()
+        finally:
+            if producer is not None:
+                with contextlib.suppress(psutil.Error):
+                    producer.kill()
+            owner.kill()
+            owner.wait()
+            owner.stdout.close()
 
 
 class _FakeProcess:
