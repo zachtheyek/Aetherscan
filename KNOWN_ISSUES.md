@@ -452,11 +452,12 @@ Race condition or measurement timing issue when calculating memory before and af
 
 ### Symptom
 
-After a signal, inference can hang even after the resource cleanup has finished.
+In the published v1.2.0, inference can hang after a signal even after the resource cleanup has
+finished.
 
 ### Cause
 
-The signal handler calls `sys.exit(0)`. The exit path joins the Python prefetch pool,
+In v1.2.0, the signal handler calls `sys.exit(0)`. The exit path joins the Python prefetch pool,
 whose threads are still waiting on the terminated worker pool. This is the inference
 case of [entry 29](#29-sigint-and-sigterm-can-leave-runs-alive).
 
@@ -470,8 +471,12 @@ Follow the process and output checks in [entry 29](#29-sigint-and-sigterm-can-le
 
 ### Status
 
-**Open.** The audit traced the hang to the prefetch join. The fix is tracked in
-[#463](https://github.com/zachtheyek/Aetherscan/issues/463).
+**Closed.** Fixed by [#505](https://github.com/zachtheyek/Aetherscan/pull/505) (on master,
+unreleased), closing [#463](https://github.com/zachtheyek/Aetherscan/issues/463). On master the
+handler raises a shutdown exception on the main thread, prefetch work runs on daemon threads, and
+the process leaves through `os._exit` after cleanup, so no thread join can hold it. See
+[Signal handling](docs/RUNTIME_SERVICES.md#signal-handling). The workaround above applies to the
+published v1.2.0.
 [Audit section 4](docs/audits/2026-12-pre-roadmap-audit.md#4-operations-and-robustness).
 
 ---
@@ -1016,13 +1021,13 @@ The workaround above applies to the published v1.2.0.
 
 ### Symptom
 
-Inference can hang after a signal and cleanup. Training can continue and checkpoint after
-SIGTERM. A clean exit after a signal reports status 0 in v1.2.0.
+In the published v1.2.0, inference can hang after a signal and cleanup, training can continue
+and checkpoint after SIGTERM, and a clean exit after a signal reports status 0.
 
 ### Cause
 
-The signal handler calls `sys.exit(0)`. In inference the resulting exit can block while joining
-prefetch threads as described in
+In v1.2.0, the signal handler calls `sys.exit(0)`. In inference the resulting exit can block
+while joining prefetch threads as described in
 [entry 12](#12-sysexit-blocked-by-non-daemon-threads). In training CPython can ignore the exit
 inside a weakref callback.
 
@@ -1041,9 +1046,19 @@ checkpoints before reusing interrupted output.
 
 ### Status
 
-**Open.** Signal handling is tracked in [#463](https://github.com/zachtheyek/Aetherscan/issues/463).
-Process selection in the kill script is tracked in
-[#473](https://github.com/zachtheyek/Aetherscan/issues/473).
+**Closed** for signal handling: fixed by
+[#505](https://github.com/zachtheyek/Aetherscan/pull/505) (on master, unreleased), closing
+[#463](https://github.com/zachtheyek/Aetherscan/issues/463). On master a SIGINT or SIGTERM ends
+either command with status 130 or 143 after one cleanup that is bounded by deadlines, a signal
+that an exception handler or a finaliser swallows is delivered again, a second signal later than
+one second forces the exit, and an interrupted cadence or file is not recorded as failed. See
+[Signal handling](docs/RUNTIME_SERVICES.md#signal-handling). The workaround above applies to the
+published v1.2.0. Still **open**: process selection in the kill script
+([#473](https://github.com/zachtheyek/Aetherscan/issues/473)), a signal during a plot stage,
+which can reach the forced exit ([#494](https://github.com/zachtheyek/Aetherscan/issues/494)), a
+training round interrupted during its plots, which is lost
+([#503](https://github.com/zachtheyek/Aetherscan/issues/503)), and the temporary stamp files of
+[entry 37](#37-interrupted-inference-can-leave-large-temporary-stamp-files).
 [Audit section 4](docs/audits/2026-12-pre-roadmap-audit.md#4-operations-and-robustness).
 
 ---
