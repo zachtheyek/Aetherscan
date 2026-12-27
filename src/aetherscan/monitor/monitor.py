@@ -362,17 +362,24 @@ class ResourceMonitor:
             raise ValueError("get_config() returned None")
 
         self.tag = self.config.checkpoint.save_tag
+        # A bad value here would not fail later, it would misbehave for the whole run: a NaN
+        # interval makes the sampling loop log an error every second, a zero one makes it spin,
+        # and a zero GPU timeout kills every nvidia-smi query before it answers.
+        for kind, names in (
+            ("timeout", ("stop_monitor_timeout", "final_plot_timeout", "get_gpu_timeout")),
+            ("interval", ("monitor_interval", "monitor_retry_delay")),
+        ):
+            for name in names:
+                value = getattr(self.config.monitor, name)
+                if (
+                    isinstance(value, bool)
+                    or not isinstance(value, Real)
+                    or not 0 < value < math.inf
+                ):
+                    raise ValueError(
+                        f"monitor.{name} must be a positive finite {kind}, got {value!r}"
+                    )
         self.get_gpu_timeout = self.config.monitor.get_gpu_timeout
-        for name in ("stop_monitor_timeout", "final_plot_timeout"):
-            timeout = getattr(self.config.monitor, name)
-            if (
-                isinstance(timeout, bool)
-                or not isinstance(timeout, Real)
-                or not 0 < timeout < math.inf
-            ):
-                raise ValueError(
-                    f"monitor.{name} must be a positive finite timeout, got {timeout!r}"
-                )
         self.stop_monitor_timeout = self.config.monitor.stop_monitor_timeout
         self.final_plot_timeout = self.config.monitor.final_plot_timeout
         self.monitor_interval = self.config.monitor.monitor_interval

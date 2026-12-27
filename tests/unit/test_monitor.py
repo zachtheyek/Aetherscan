@@ -10,6 +10,7 @@ fake Process objects; no monitor instance, GPU, or cluster data involved.
 from __future__ import annotations
 
 import logging
+import re
 import subprocess
 import sys
 import threading
@@ -400,11 +401,21 @@ def test_sampling_stop_interrupts_gpu_poll(start_monitor, monkeypatch):
     assert queries[0].returncode is not None
 
 
-@pytest.mark.parametrize("name", ["stop_monitor_timeout", "final_plot_timeout"])
+@pytest.mark.parametrize(
+    ("name", "kind"),
+    [
+        ("stop_monitor_timeout", "timeout"),
+        ("final_plot_timeout", "timeout"),
+        ("get_gpu_timeout", "timeout"),
+        ("monitor_interval", "interval"),
+        ("monitor_retry_delay", "interval"),
+    ],
+)
 @pytest.mark.parametrize("value", [0, -1, float("inf"), float("nan"), "60", True])
-def test_monitor_timeouts_reject_invalid_values(monkeypatch, name, value):
+def test_monitor_timeouts_and_intervals_reject_invalid_values(monkeypatch, name, kind, value):
     monkeypatch.setattr(get_config().monitor, name, value)
-    with pytest.raises(ValueError, match=rf"monitor\.{name}.*{value!r}"):
+    message = rf"monitor\.{name} must be a positive finite {kind}, got {re.escape(repr(value))}"
+    with pytest.raises(ValueError, match=message):
         ResourceMonitor()
 
 
