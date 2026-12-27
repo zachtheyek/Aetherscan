@@ -364,7 +364,9 @@ class ResourceMonitor:
         self.tag = self.config.checkpoint.save_tag
         # A bad value here would not fail later, it would misbehave for the whole run: a NaN
         # interval makes the sampling loop log an error every second, a zero one makes it spin,
-        # and a zero GPU timeout kills every nvidia-smi query before it answers.
+        # and a zero GPU timeout kills every nvidia-smi query before it answers. The upper
+        # bound is the largest wait the threading module accepts: Event.wait and Thread.join
+        # raise OverflowError above it.
         for kind, names in (
             ("timeout", ("stop_monitor_timeout", "final_plot_timeout", "get_gpu_timeout")),
             ("interval", ("monitor_interval", "monitor_retry_delay")),
@@ -374,7 +376,7 @@ class ResourceMonitor:
                 if (
                     isinstance(value, bool)
                     or not isinstance(value, Real)
-                    or not 0 < value < math.inf
+                    or not 0 < value <= threading.TIMEOUT_MAX
                 ):
                     raise ValueError(
                         f"monitor.{name} must be a positive finite {kind}, got {value!r}"

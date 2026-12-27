@@ -411,7 +411,9 @@ def test_sampling_stop_interrupts_gpu_poll(start_monitor, monkeypatch):
         ("monitor_retry_delay", "interval"),
     ],
 )
-@pytest.mark.parametrize("value", [0, -1, float("inf"), float("nan"), "60", True])
+@pytest.mark.parametrize(
+    "value", [0, -1, float("inf"), float("nan"), "60", True, threading.TIMEOUT_MAX * 2]
+)
 def test_monitor_timeouts_and_intervals_reject_invalid_values(monkeypatch, name, kind, value):
     monkeypatch.setattr(get_config().monitor, name, value)
     message = rf"monitor\.{name} must be a positive finite {kind}, got {re.escape(repr(value))}"
