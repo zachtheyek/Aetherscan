@@ -19,6 +19,9 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from aetherscan.config import get_config
+from aetherscan.normalization import normalize
+
 # utils/ is not a package — load the tool straight from its file (same pattern as
 # tests/unit/test_perband_report.py). sys.modules registration precedes exec_module for
 # PEP 563 dataclass annotation resolution.
@@ -74,6 +77,21 @@ def test_probe_reports_all_missing_paths_before_reading(tmp_path):
     with pytest.raises(FileNotFoundError, match=r"Observation file\(s\) not found") as exc:
         probe._resolve_geometry([str(existing), *missing], None)
     assert all(path in str(exc.value) for path in missing)
+
+
+def test_probe_scores_with_the_selected_normalization():
+    config = get_config()
+    config.data.normalization = "observation_robust_log"
+    config.data.width_bin = 128
+    config.data.downsample_factor = 2
+    power = np.random.default_rng(53).uniform(1, 5, (6, 16, 64)).astype(np.float32)
+    power *= np.array([1, 20, 3, 70, 5, 100], dtype=np.float32)[:, None, None]
+    power[0, :, 7] += 1e5
+    expected, _ = normalize(config.data.normalization, power)
+
+    actual = probe._normalize_stamp(np.repeat(power, 2, axis=-1), config)
+
+    np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
 
 
 class TestFrequencyBin:

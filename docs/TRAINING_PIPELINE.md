@@ -105,10 +105,17 @@ on disk under `{round_data_dir}/{save_tag}/round_{k:02d}/` (default root
 ```
 round_02/
 ├── main.npy  true.npy  false.npy        # (n, 6, 16, 512) round_array_dtype memmaps
-├── main_lognorm.npy  true_lognorm.npy  false_lognorm.npy   # (n, 6, 2) log-norm params
+├── main_lognorm.npy  true_lognorm.npy  false_lognorm.npy   # (n, 6, 2) normalisation params
 ├── labels.npy                            # (n,) signal-type strings
 └── round_02.done                         # atomic JSON manifest
 ```
+
+Generation applies the selected [normalisation](PREPROCESSING.md#normalisation) after
+injection. The default `legacy_split` normalises each observation using the original
+training arithmetic. The other modes normalise each assembled cadence in float32 before
+round storage. The sidecars record the transform's parameters and the `.done` manifest
+records its name and version. Reuse requires both to match the current training config.
+The model's saved config carries the selection into inference.
 
 Key properties (all in [`round_data.py`](../src/aetherscan/round_data.py) /
 [`data_generation.py`](../src/aetherscan/data_generation.py)):
@@ -696,9 +703,11 @@ What to look for: each row should vary one interpretable property (signal bright
 width, position...) — that's the disentanglement `beta` buys. Rows that do nothing are dead
 dimensions (latent capacity to spare); rows that change everything at once suggest an
 entangled space. Display inversion is an honest approximation (stated on the figure):
-downsampling is undone by ×8 nearest-neighbor repetition, and intensities are un-log-normed
-only where per-observation parameters were recorded at generation time (the `*_lognorm.npy`
-sidecars). Runs once at end of training (`vae_plots` stage); `--latent-traversal-every-round`
+downsampling is undone by ×8 nearest-neighbor repetition, and the selected transform is inverted
+where usable per-observation parameters were recorded at generation time (the `*_lognorm.npy`
+sidecars). Under `observation_robust_log` a saturated decode is clamped to its row's brightest
+unsaturated power, so a flat row can be a saturated decode and not a dead dimension (the
+figure says so). Runs once at end of training (`vae_plots` stage); `--latent-traversal-every-round`
 adds per-round copies. On a resumed run whose rounds all completed before the resume, the
 in-memory viz batch never existed, so the plot skips with a warning.
 

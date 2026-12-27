@@ -8,9 +8,10 @@ import os
 
 import numpy as np
 import pytest
+from matplotlib import pyplot as plt
 
-from aetherscan.config import get_config
-from aetherscan.data_generation import log_norm
+from aetherscan.config import LEGACY_NORMALIZATION, get_config
+from aetherscan.normalization import log_norm
 from aetherscan.train import (
     TrainingPipeline,
     build_traversal_latents,
@@ -137,25 +138,27 @@ class TestUnpreprocessTraversalPanels:
         rng = np.random.default_rng(0)
         panels = rng.random((2, 3, 4, 8))
         min_log, range_log = -2.0, 3.0
-        out, inverted = unpreprocess_traversal_panels(panels, (min_log, range_log), 1)
+        out, inverted = unpreprocess_traversal_panels(
+            panels, (min_log, range_log), 1, LEGACY_NORMALIZATION
+        )
         assert inverted is True
         np.testing.assert_allclose(out, np.exp(panels * range_log + min_log))
 
     def test_no_params_stays_in_normalized_space(self):
         panels = np.random.default_rng(1).random((2, 3, 4, 8))
-        out, inverted = unpreprocess_traversal_panels(panels, None, 1)
+        out, inverted = unpreprocess_traversal_panels(panels, None, 1, LEGACY_NORMALIZATION)
         assert inverted is False
         np.testing.assert_array_equal(out, panels)
 
     def test_degenerate_range_skips_inversion(self):
         panels = np.random.default_rng(2).random((2, 3, 4, 8))
-        out, inverted = unpreprocess_traversal_panels(panels, (0.5, 0.0), 1)
+        out, inverted = unpreprocess_traversal_panels(panels, (0.5, 0.0), 1, LEGACY_NORMALIZATION)
         assert inverted is False
         np.testing.assert_array_equal(out, panels)
 
     def test_downsample_undone_by_nearest_neighbor_repeat(self):
         panels = np.arange(2 * 3 * 4 * 8, dtype=float).reshape(2, 3, 4, 8)
-        out, _ = unpreprocess_traversal_panels(panels, None, 8)
+        out, _ = unpreprocess_traversal_panels(panels, None, 8, LEGACY_NORMALIZATION)
         assert out.shape == (2, 3, 4, 64)
         np.testing.assert_array_equal(out, np.repeat(panels, 8, axis=-1))
         # Nearest-neighbor: each source bin becomes a constant run of 8.
@@ -167,7 +170,9 @@ class TestUnpreprocessTraversalPanels:
         rng = np.random.default_rng(3)
         data = rng.chisquare(df=4, size=(16, 32))
         normalized, params = log_norm(data, return_params=True)
-        out, inverted = unpreprocess_traversal_panels(normalized[None, None], params, 1)
+        out, inverted = unpreprocess_traversal_panels(
+            normalized[None, None], params, 1, LEGACY_NORMALIZATION
+        )
         assert inverted is True
         np.testing.assert_allclose(out[0, 0], data + 1e-10, rtol=1e-6)
 
@@ -228,3 +233,43 @@ class TestPlotLatentTraversalGuards:
         pipeline.plot_latent_traversal()
 
         assert self._no_traversal_figures(get_config())
+
+
+def test_traversal_inverts_robust_parameters():
+    from aetherscan.normalization import normalize  # noqa: PLC0415
+
+    mode = "observation_robust_log"
+    power = np.random.default_rng(53).uniform(3, 8, size=(1, 4, 32)).astype(np.float32)
+    normalized, params = normalize(mode, power)
+    output, inverted = unpreprocess_traversal_panels(normalized[None], tuple(params[0]), 2, mode)
+    assert inverted
+    np.testing.assert_allclose(output[0], np.repeat(power, 2, axis=-1), rtol=2e-6)
+
+
+def test_saturated_robust_traversal_keeps_a_finite_colour_range(monkeypatch):
+    mode = "observation_robust_log"
+    near_one = np.nextafter(np.float32(1), np.float32(0))
+    decoded = np.array(
+        [[[[0, 0.35, 0.5, 1, near_one, np.nan]]], [[[1, 1, 1, 1, 1, 1]]]], dtype=np.float32
+    )
+    pipeline = TrainingPipeline.__new__(TrainingPipeline)
+    colour_ranges = []
+
+    def capture_figure(fig, *_args, **_kwargs):
+        colour_ranges.extend(ax.images[0].get_clim() for ax in fig.axes)
+        plt.close(fig)
+
+    monkeypatch.setattr(pipeline, "_save_traversal_figure", capture_figure)
+    with np.errstate(all="raise"):
+        panels, inverted = unpreprocess_traversal_panels(decoded, (1.0, 4.0), 1, mode)
+        pipeline._render_traversal_waterfalls(
+            panels, [0], [1, 1], "Synthetic", "test", "", "test_v1", None, "test"
+        )
+
+    assert inverted and np.isfinite(panels).all()
+    assert panels[0, 0, 0, 3] == panels[0, 0, 0, 4] == panels[0, 0, 0, 2] > panels[0, 0, 0, 1]
+    assert panels[0, 0, 0, 5] == 0
+    assert len(colour_ranges) == 2
+    for lower, upper in colour_ranges:
+        assert np.isfinite([lower, upper]).all()
+        assert lower < upper

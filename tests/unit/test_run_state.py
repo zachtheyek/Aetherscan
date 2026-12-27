@@ -10,6 +10,7 @@ from unittest import mock
 
 import pytest
 
+from aetherscan.config import NORMALIZATION_CHOICES, get_config
 from aetherscan.run_state import (
     STAGE_FINAL_SAVE,
     STAGE_HF_UPLOAD,
@@ -27,6 +28,30 @@ from aetherscan.run_state import (
     run_state_path,
     save_run_state,
 )
+
+
+def test_normalization_fingerprints_match_master_by_default():
+    payload = get_config().to_dict()
+    bare = copy.deepcopy(payload)
+    bare["data"].pop("normalization")
+    bare["data"].pop("normalization_version")
+    fingerprints = (config_fingerprint, inference_config_fingerprint)
+    hashes = [{fingerprint(bare)} for fingerprint in fingerprints]
+    for fingerprint in (*fingerprints, preprocessing_config_fingerprint):
+        assert fingerprint(payload) == fingerprint(bare)
+
+    for mode in NORMALIZATION_CHOICES[1:]:
+        payload["data"]["normalization"] = mode
+        for fingerprint, seen in zip(fingerprints, hashes, strict=True):
+            explicit = fingerprint(payload)
+            assert explicit not in seen
+            seen.add(explicit)
+            without_version = copy.deepcopy(payload)
+            without_version["data"].pop("normalization_version")
+            assert fingerprint(without_version) == explicit
+            without_version["data"]["normalization_version"] = 2
+            assert fingerprint(without_version) != explicit
+        assert preprocessing_config_fingerprint(payload) == preprocessing_config_fingerprint(bare)
 
 
 class TestRunStatePath:

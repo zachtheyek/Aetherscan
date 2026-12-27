@@ -5,10 +5,12 @@ apply_saved_config precedence (defaults < saved config < CLI args)."""
 
 from __future__ import annotations
 
+import argparse
 import collections
 import json
 import logging
 
+import numpy as np
 import pytest
 
 from aetherscan import cli
@@ -24,7 +26,8 @@ from aetherscan.cli import (
     resolve_save_tag,
     setup_argument_parser,
 )
-from aetherscan.config import get_config
+from aetherscan.config import TRANSFORM_VERSIONS, get_config
+from aetherscan.normalization import normalize_for_inference, normalize_for_training
 
 # The blpc3 smoke config from the repo's known-good runbook: divisible for exactly 5 replicas.
 # Mirrored by _SMOKE_FLAGS in tests/integration/test_train_smoke.py (which runs it for real on
@@ -759,16 +762,15 @@ class TestApplySavedConfigPrecedence:
         assert config.rf.n_jobs == default_n_jobs
         assert config.rf.seed == default_seed
 
-    def test_allowlist_derived_from_fingerprint_key_sets(self):
-        """Check the data/inference allowlists against the fingerprint fields minus an
-        explicit exception list. This catches drift between the lists. It does not
-        determine which fields should be fingerprinted or exempt from model restore."""
+    def test_inference_and_data_allowlists(self):
+        """Pin the scored inference settings and the restored data contract. This catches
+        drift between the lists. It does not determine which fields should be fingerprinted
+        or exempt from model restore."""
         from dataclasses import fields as dc_fields  # noqa: PLC0415
 
         from aetherscan.cli import _SAVED_CONFIG_FIELD_ALLOWLIST  # noqa: PLC0415
         from aetherscan.config import InferenceConfig  # noqa: PLC0415
         from aetherscan.run_state import (  # noqa: PLC0415
-            _INFERENCE_FINGERPRINT_DATA_KEYS,
             _INFERENCE_FINGERPRINT_EXCLUDE_INFERENCE_KEYS,
         )
 
@@ -785,10 +787,17 @@ class TestApplySavedConfigPrecedence:
             }
             == _SAVED_CONFIG_FIELD_ALLOWLIST["inference"]
         )
-        assert _SAVED_CONFIG_FIELD_ALLOWLIST["data"] == frozenset(_INFERENCE_FINGERPRINT_DATA_KEYS)
+        assert _SAVED_CONFIG_FIELD_ALLOWLIST["data"] == {
+            "downsample_factor",
+            "width_bin",
+            "num_observations",
+            "time_bins",
+            "normalization",
+            "normalization_version",
+        }
 
     def test_rf_and_beta_vae_allowlists_pinned_to_literals(self):
-        """#305 note: the inference/data sub-allowlists are derived-and-drift-pinned above,
+        """#305 note: the inference/data sub-allowlists are pinned above,
         but the rf field allowlist and the beta_vae SECTION allowlist are hardcoded literals
         (rf is not in any fingerprint), so nothing else pins them. Freeze them here: a change
         to the deployed-representation contract must be a deliberate test edit, not silent."""
@@ -1248,3 +1257,67 @@ class TestReportExcludeFrequencyRangeValidation:
             _parse(["inference", self.FLAG, "1616", "1626.5", self.FLAG, "10", "5"]), None
         )
         assert any(e.field == "inference.report_exclude_frequency_ranges" for e in errors)
+
+
+def test_normalization_is_train_only_and_follows_saved_model(tmp_path):
+    config = get_config()
+    choice = "observation_robust_log"
+    assert config.data.normalization == "legacy_split"
+    apply_args_to_config(_parse(["train", "--normalization", choice]))
+    assert config.to_dict()["data"]["normalization"] == choice
+    assert config.to_dict()["data"]["normalization_version"] == 1
+    with pytest.raises(SystemExit):
+        _parse(["inference", "--normalization", choice])
+
+    model = tmp_path / "model.json"
+    model.write_text(json.dumps({"data": {"normalization": choice}}))
+    apply_saved_config(str(model))
+    apply_args_to_config(_parse(["inference"]))
+    assert config.data.normalization == choice
+    assert config.data.normalization_version == 1
+    model.write_text(json.dumps({"data": {}}))
+    apply_saved_config(str(model))
+    assert config.data.normalization == "legacy_split"
+    model.write_text(json.dumps({"data": {"normalization": "unknown"}}))
+    with pytest.raises(ValueError, match="normalization"):
+        apply_saved_config(str(model))
+
+
+def test_all_normalization_flag_choices_can_be_dispatched():
+    parser = setup_argument_parser()
+    subparsers = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
+    flag = next(
+        a for a in subparsers.choices["train"]._actions if "--normalization" in a.option_strings
+    )
+    cadence = np.arange(1, 25, dtype=np.float32).reshape(6, 2, 2)
+    for choice in flag.choices:
+        mode = parser.parse_args(["train", "--normalization", choice]).normalization
+        trained, _ = normalize_for_training(mode, cadence)
+        inferred = normalize_for_inference(mode, cadence)
+        assert trained.shape == inferred.shape == cadence.shape
+
+
+@pytest.mark.parametrize("mode", ["legacy_split", "observation_robust_log"])
+def test_saved_model_rejects_incompatible_normalization_version(tmp_path, mode):
+    model = tmp_path / "model.json"
+    model.write_text(json.dumps({"data": {"normalization": mode, "normalization_version": 9}}))
+    with pytest.raises(ValueError, match=rf"{mode}.*saved version 9.*code version 1"):
+        apply_saved_config(str(model))
+
+
+def test_training_saves_the_current_version_and_older_configs_mean_v1(tmp_path, monkeypatch):
+    mode = "observation_robust_log"
+    monkeypatch.setitem(TRANSFORM_VERSIONS, mode, 2)
+    apply_args_to_config(_parse(["train", "--normalization", mode]))
+    data = get_config().to_dict()["data"]
+    assert data["normalization_version"] == 2
+
+    model = tmp_path / "model.json"
+    model.write_text(json.dumps({"data": data}))
+    apply_saved_config(str(model))
+    assert get_config().data.normalization_version == 2
+
+    data.pop("normalization_version")
+    model.write_text(json.dumps({"data": data}))
+    with pytest.raises(ValueError, match="saved version 1, code version 2"):
+        apply_saved_config(str(model))

@@ -23,7 +23,7 @@ inference_command() (main.py)
                                                     # encoder + RF load once, hidden under
                                                     # the first cadence's energy detection
         for each pending cadence (prefetch depth = inference.prefetch_depth):
-            [prefetch thread(s)] preprocess + load/log-norm upcoming cadences
+            [prefetch thread(s)] preprocess + load/normalise upcoming cadences
                                  (energy detection → stamp .npy → snippet array)
             [main thread]        encode cadence i on GPUs → RF → write
                                  inference_results (positives) + inference_cadences row
@@ -217,16 +217,21 @@ paths:
   was trained with. Layering is **allowlist-only** (#303): exactly the
   model-contract / result-affecting fields layer — the whole `beta_vae` section, the RF's
   deployed-representation contract (`latent_variant` / `active_dims` / `calibration_active`
-  / `calibration_method`), the data geometry keys, and precisely the inference fields the
-  resume fingerprints hash (thresholds, `mc_draws`, ED params) minus the artifact paths.
+  / `calibration_method`), the data fields `downsample_factor`, `width_bin`,
+  `num_observations`, `time_bins`, `normalization`, and `normalization_version`, and the
+  fingerprinted inference settings (such as thresholds, `mc_draws`, and ED parameters)
+  except `encoder_path` and `rf_path`, which are resolved for the current host.
   Everything else — paths, `gpu`, `manager`, `db`/`logger`/`monitor`, `hf`, `training`,
   `reproducibility`, and `checkpoint` (most damagingly `save_tag`: layering it would make an
   inference run masquerade under the training run's tag, corrupting DB provenance and
   output paths) — never layers, so a config saved on a bigger host can no longer import its
   pool sizing or batching; every ignored saved field whose value differs from the resolved
-  one is logged as a startup diff line. The allowlist is derived from `run_state.py`'s
-  fingerprint key sets and test-pinned, so `cli.py` and `run_state.py` can never silently
-  disagree about what is result-affecting (see [`CONFIG_AND_CLI.md`](CONFIG_AND_CLI.md)).
+  one is logged as a startup diff line. Both inference fingerprints include the four data
+  geometry fields. Inference always restores the normalisation mode and version, using
+  `legacy_split` and version 1 for omitted keys. The scoring fingerprint includes those
+  two fields only for non-legacy modes, so existing legacy runs retain their resume
+  fingerprints. The preprocessing fingerprint covers raw power stamps, which can be
+  reused across normalisation modes (see [`CONFIG_AND_CLI.md`](CONFIG_AND_CLI.md)).
   This run's resolved save_tag (the `{command}_{datetime}` tag set once in `main()`) stays
   authoritative.
 
@@ -291,7 +296,7 @@ proportionally longer.)
    agreeing across both grids. Historical context: the
    #301 8-cadence A/B that set the old default 3 measured depth 2 → 3 at ~10–20%. A
    `ThreadPoolExecutor` keeps that many `_prefetch_cadence` futures in flight — each
-   preprocesses AND loads/log-norms its cadence (`load_inference_data(parallel=False)`:
+   preprocesses AND loads/normalises its cadence (`load_inference_data(parallel=False)`:
    the sequential vectorized branch, since the persistent energy-detection pool already
    owns the CPU) — consumed in **completion order** (#401): the main thread takes
    whichever future finishes first and submits a replacement immediately, so one
@@ -308,7 +313,11 @@ proportionally longer.)
    content is unchanged, and resume/queries key on `(tag, npy_path)`, never on order. Each unit of depth overlaps disk-bound energy
    detection with decompression-bound extraction and the serial per-cadence sections, at
    the cost of one in-flight cadence of RAM (up to ~65 GB for RFI-dense C-band
-   cadences). A catalog-derived RAM preflight (#408) runs at startup: it estimates
+   cadences). Each in-flight `observation_robust_log` transform uses a reusable float32
+   scratch buffer of up to 256 MiB (or one cadence if larger) plus small block-local
+   reductions, independent of the chunk or file size. The input, normalised stamps,
+   and returned parameter pairs still scale with the number of stamps loaded.
+   A catalog-derived RAM preflight (#408) runs at startup: it estimates
    (depth + 1) in-flight cadences of the largest per-band worst-case footprint among the
    bands actually present in the pending catalog (C ~65 GB / L ~15 / S ~12 / X ~8,
    observed tails from the subset benchmark; unknown bands assume the C figure) and logs
@@ -320,8 +329,9 @@ proportionally longer.)
    - provenance derived from the group key + metadata JSON
      (`preprocessing.derive_cadence_provenance`): target, session, band, cadence id, header
      `tstart`, first `.h5` path, and the per-stamp center frequencies;
-   - the prefetched snippet array is consumed directly (see step 4; log-norm details in
-     [`PREPROCESSING.md`](PREPROCESSING.md));
+   - the prefetched snippet array is consumed directly (see step 4). The [model's
+     normalisation](PREPROCESSING.md#normalisation) enters the scoring fingerprint for
+     non-legacy modes. The stamp cache stores linear power and can be reused across modes;
    - `run_inference()` (below) stages candidate rows, and the streaming loop stages the
      `status='inferred'` manifest row with the aggregate stats;
    - the database writer supersedes the previous results and manifest and inserts the fresh

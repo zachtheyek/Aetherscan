@@ -54,6 +54,7 @@ def test_snr_confidence_monotonicity(cluster_paths, smoke_model, report_smoke):
     import joblib  # noqa: PLC0415
     import tensorflow as tf  # noqa: PLC0415
 
+    from aetherscan.config import LEGACY_NORMALIZATION  # noqa: PLC0415
     from aetherscan.data_generation import create_true_single  # noqa: PLC0415
     from aetherscan.latent_variants import build_variant_features  # noqa: PLC0415
     from aetherscan.models import prepare_latent_features  # noqa: PLC0415
@@ -110,6 +111,7 @@ def test_snr_confidence_monotonicity(cluster_paths, smoke_model, report_smoke):
                     width_bin=width_bin,
                     freq_resolution=data_config["freq_resolution"],
                     time_resolution=data_config["time_resolution"],
+                    normalization=data_config.get("normalization", LEGACY_NORMALIZATION),
                 )[0]
                 for _ in range(_CADENCES_PER_SNR)
             ]

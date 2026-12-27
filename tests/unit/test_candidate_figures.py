@@ -20,6 +20,8 @@ from aetherscan.candidate_figures import (
     stamp_frequency_range_mhz,
     write_candidate_snippet_sidecar,
 )
+from aetherscan.config import LEGACY_NORMALIZATION
+from aetherscan.normalization import normalize
 
 
 @pytest.fixture
@@ -91,6 +93,15 @@ class TestCandidateSnippetSidecar:
     """#302: stamp-cache pruning deletes the .npy after scoring; candidate snippets are
     snapshotted into a .candidates.npz sidecar and load_display_cadence falls back to it."""
 
+    def test_saved_normalization_applies_before_and_after_pruning(self, candidate_rows):
+        path = candidate_rows(0)["npy_path"]
+        mode = "observation_robust_log"
+        expected, _ = normalize(mode, np.load(path)[0])
+        np.testing.assert_array_equal(load_display_cadence(path, 0, mode), expected)
+        write_candidate_snippet_sidecar(path, [0])
+        os.remove(path)
+        np.testing.assert_array_equal(load_display_cadence(path, 0, mode), expected)
+
     def test_round_trip_after_pruning(self, tmp_path):
         rng = np.random.default_rng(29)
         stamps = rng.chisquare(df=4, size=(6, 6, 4, 16)).astype(np.float32)
@@ -98,13 +109,17 @@ class TestCandidateSnippetSidecar:
         np.save(npy_path, stamps)
 
         # Pre-prune display values are the reference; indices deliberately unsorted + dup
-        reference = {idx: load_display_cadence(npy_path, idx) for idx in (4, 1)}
+        reference = {
+            idx: load_display_cadence(npy_path, idx, LEGACY_NORMALIZATION) for idx in (4, 1)
+        }
         sidecar = write_candidate_snippet_sidecar(npy_path, [4, 1, 4])
         assert sidecar == candidate_sidecar_path(npy_path)
         os.remove(npy_path)  # the prune
 
         for idx, expected in reference.items():
-            np.testing.assert_array_equal(load_display_cadence(npy_path, idx), expected)
+            np.testing.assert_array_equal(
+                load_display_cadence(npy_path, idx, LEGACY_NORMALIZATION), expected
+            )
 
     def test_non_candidate_snippet_raises_after_pruning(self, tmp_path):
         stamps = np.random.default_rng(31).random((3, 6, 4, 16)).astype(np.float32)
@@ -113,24 +128,32 @@ class TestCandidateSnippetSidecar:
         write_candidate_snippet_sidecar(npy_path, [0])
         os.remove(npy_path)
 
-        load_display_cadence(npy_path, 0)  # the candidate survives
+        load_display_cadence(npy_path, 0, LEGACY_NORMALIZATION)  # the candidate survives
         with pytest.raises(KeyError, match="not in the candidate sidecar"):
-            load_display_cadence(npy_path, 2)  # a non-candidate's pixels are gone by design
+            load_display_cadence(
+                npy_path, 2, LEGACY_NORMALIZATION
+            )  # a non-candidate's pixels are gone by design
 
     def test_missing_npy_and_sidecar_raises_oserror(self, tmp_path):
         with pytest.raises((OSError, FileNotFoundError)):
-            load_display_cadence(str(tmp_path / "gone.npy"), 0)
+            load_display_cadence(str(tmp_path / "gone.npy"), 0, LEGACY_NORMALIZATION)
 
 
 class TestRenderCandidateFigure:
     def test_saves_png(self, tmp_path, candidate_rows):
-        path = render_candidate_figure(candidate_rows(0), 0, "test_v1", str(tmp_path))
+        path = render_candidate_figure(
+            candidate_rows(0), 0, "test_v1", str(tmp_path), normalization=LEGACY_NORMALIZATION
+        )
         assert path == os.path.join(str(tmp_path), "candidate_0_test_v1.png")
         assert os.path.getsize(path) > 0
 
     def test_no_latent_vector_still_renders(self, tmp_path, candidate_rows):
         path = render_candidate_figure(
-            candidate_rows(1, latent_vector=None), 1, "test_v1", str(tmp_path)
+            candidate_rows(1, latent_vector=None),
+            1,
+            "test_v1",
+            str(tmp_path),
+            normalization=LEGACY_NORMALIZATION,
         )
         assert os.path.getsize(path) > 0
 
@@ -138,26 +161,37 @@ class TestRenderCandidateFigure:
 class TestRenderCandidateFigures:
     def test_serial_path_preserves_index_order(self, tmp_path, candidate_rows):
         rows = [candidate_rows(i) for i in range(3)]  # below the pool floor -> in-process
-        results = render_candidate_figures(rows, "test_v1", str(tmp_path))
+        results = render_candidate_figures(
+            rows, "test_v1", str(tmp_path), normalization=LEGACY_NORMALIZATION
+        )
         assert [index for index, _ in results] == [0, 1, 2]
         assert all(path and os.path.exists(path) for _, path in results)
 
     def test_failed_row_returns_none_without_aborting(self, tmp_path, candidate_rows):
         rows = [candidate_rows(0), candidate_rows(1, npy_path="/nonexistent/stamps.npy")]
-        results = render_candidate_figures(rows, "test_v1", str(tmp_path))
+        results = render_candidate_figures(
+            rows, "test_v1", str(tmp_path), normalization=LEGACY_NORMALIZATION
+        )
         assert results[0][1] is not None
         assert results[1][1] is None
 
     def test_pool_path_matches_serial_output(self, tmp_path, candidate_rows):
         rows = [candidate_rows(i) for i in range(5)]  # above the pool floor
-        results = render_candidate_figures(rows, "test_v1", str(tmp_path), n_workers=2)
+        results = render_candidate_figures(
+            rows, "test_v1", str(tmp_path), n_workers=2, normalization=LEGACY_NORMALIZATION
+        )
         assert [index for index, _ in results] == [0, 1, 2, 3, 4]
         for index, path in results:
             assert path == os.path.join(str(tmp_path), f"candidate_{index}_test_v1.png")
             assert os.path.getsize(path) > 0
 
     def test_empty_rows(self, tmp_path):
-        assert render_candidate_figures([], "test_v1", str(tmp_path)) == []
+        assert (
+            render_candidate_figures(
+                [], "test_v1", str(tmp_path), normalization=LEGACY_NORMALIZATION
+            )
+            == []
+        )
 
 
 class TestDrawCadenceStripFreqAxis:

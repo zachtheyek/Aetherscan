@@ -2,7 +2,7 @@
 """
 Micro-benchmark: the two per-cadence CPU transforms of the load path — frequency
 downsampling (skimage downscale_local_mean, as in _downsample_worker / stamp extraction)
-and log-normalization (data_generation.log_norm, as in load_inference_data).
+and log-normalization (normalization.log_norm, as in load_inference_data).
 
     python benchmarks/bench_lognorm_downsample.py [--cadences 64] [--repeats 3]
 
@@ -18,7 +18,7 @@ import numpy as np
 from _common import summarize, time_repeats, write_result
 from skimage.transform import downscale_local_mean
 
-from aetherscan.data_generation import log_norm
+from aetherscan.normalization import log_norm
 
 NUM_OBSERVATIONS = 6
 TIME_BINS = 16

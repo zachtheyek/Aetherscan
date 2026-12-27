@@ -10,6 +10,16 @@ import threading
 from dataclasses import dataclass, field
 from multiprocessing import cpu_count
 
+LEGACY_NORMALIZATION = "legacy_split"
+# Keep the version table available to the CLI without importing the numeric transforms.
+TRANSFORM_VERSIONS = {
+    LEGACY_NORMALIZATION: 1,
+    "cadence_minmax_log": 1,
+    "observation_robust_log": 1,
+    "observation_minmax_log": 1,
+}
+NORMALIZATION_CHOICES = tuple(TRANSFORM_VERSIONS)
+
 
 @dataclass
 class DBConfig:
@@ -275,6 +285,8 @@ class DataConfig:
     # If non-None, takes precedence over test_files during inference and triggers
     # the energy detection preprocessing pipeline.
     inference_files: list[str] | None = field(default_factory=lambda: None)
+    normalization: str = LEGACY_NORMALIZATION
+    normalization_version: int = TRANSFORM_VERSIONS[LEGACY_NORMALIZATION]
 
 
 @dataclass
@@ -888,6 +900,8 @@ class Config:
                 "gpu_thread_count": self.gpu.gpu_thread_count,
             },
             "data": {
+                "normalization": self.data.normalization,
+                "normalization_version": self.data.normalization_version,
                 "num_observations": self.data.num_observations,
                 "width_bin": self.data.width_bin,
                 "downsample_factor": self.data.downsample_factor,

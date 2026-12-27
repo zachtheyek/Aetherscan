@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 
 from aetherscan import data_generation
+from aetherscan.config import LEGACY_NORMALIZATION
 from aetherscan.data_generation import (
     MAX_INTERSECTION_RETRIES,
     _compute_intensity_stats,
@@ -241,6 +242,7 @@ class TestCreateCadences:
             "width_bin": _WIDTH_BIN,
             "freq_resolution": _FREQ_RES,
             "time_resolution": _TIME_RES,
+            "normalization": LEGACY_NORMALIZATION,
         }
 
     def _assert_common(self, final, sample_info, plate):
@@ -374,6 +376,7 @@ class TestFloat16RoundArrays:
             round_num=1,
             seed=11,
             array_dtype=array_dtype,
+            normalization=LEGACY_NORMALIZATION,
         )
         return paths
 
@@ -391,8 +394,18 @@ class TestFloat16RoundArrays:
         assert np.load(paths16.lognorm_paths["main"]).dtype == np.float32
         np.testing.assert_array_equal(np.load(paths16.labels_path), np.load(paths32.labels_path))
         # Manifest gates reuse by dtype
-        assert validate_done_manifest(paths16, expected_array_dtype="float16") is not None
-        assert validate_done_manifest(paths16, expected_array_dtype="float32") is None
+        assert (
+            validate_done_manifest(
+                paths16, expected_array_dtype="float16", expected_normalization=LEGACY_NORMALIZATION
+            )
+            is not None
+        )
+        assert (
+            validate_done_manifest(
+                paths16, expected_array_dtype="float32", expected_normalization=LEGACY_NORMALIZATION
+            )
+            is None
+        )
 
     def test_unknown_dtype_rejected(self, plate, tmp_path):
         with pytest.raises(ValueError, match="array_dtype"):
@@ -514,7 +527,9 @@ class TestDrawFirstEquivalence:
         state_np_ref = np.random.get_state()
         random.seed(seed)
         np.random.seed(seed)
-        final_new, info_new = create_true_double(plate, **kwargs)
+        final_new, info_new = create_true_double(
+            plate, normalization=LEGACY_NORMALIZATION, **kwargs
+        )
         np.testing.assert_array_equal(final_new, final_ref)
         np.testing.assert_array_equal(
             info_new.pop("lognorm_params"), info_ref.pop("lognorm_params")

@@ -15,6 +15,7 @@ import numpy as np
 import psutil
 import pytest
 
+from aetherscan.config import LEGACY_NORMALIZATION
 from aetherscan.data_generation import (
     build_chunk_segments,
     build_segment_tasks,
@@ -78,6 +79,7 @@ def _write_small_round(
         wall_time_s=1.0,
         chunk_count=1,
         array_dtype=str(np.dtype(dtype)),
+        normalization=LEGACY_NORMALIZATION,
     )
     write_done_manifest(paths, manifest)
     return manifest
@@ -105,7 +107,9 @@ class TestManifest:
     def test_roundtrip_validates(self, tmp_path):
         paths = RoundDataPaths.for_round(str(tmp_path), 1)
         written = _write_small_round(paths)
-        manifest = validate_done_manifest(paths, expected_n_samples=8)
+        manifest = validate_done_manifest(
+            paths, expected_n_samples=8, expected_normalization=LEGACY_NORMALIZATION
+        )
         assert manifest is not None
         assert manifest["n_samples"] == written["n_samples"] == 8
         assert manifest["round_idx"] == 1
@@ -123,7 +127,7 @@ class TestManifest:
         paths = RoundDataPaths.for_round(str(tmp_path), 1)
         _write_small_round(paths)
         os.remove(paths.done_path)
-        assert validate_done_manifest(paths) is None
+        assert validate_done_manifest(paths, expected_normalization=LEGACY_NORMALIZATION) is None
 
     def test_array_dtype_gate(self, tmp_path):
         # A float32 round validates against a float32 expectation but must not be silently
@@ -131,19 +135,36 @@ class TestManifest:
         # switches are a resume hazard, not a reuse opportunity.
         paths = RoundDataPaths.for_round(str(tmp_path), 1)
         _write_small_round(paths)
-        assert validate_done_manifest(paths, expected_array_dtype="float32") is not None
-        assert validate_done_manifest(paths, expected_array_dtype="float16") is None
+        assert (
+            validate_done_manifest(
+                paths, expected_array_dtype="float32", expected_normalization=LEGACY_NORMALIZATION
+            )
+            is not None
+        )
+        assert (
+            validate_done_manifest(
+                paths, expected_array_dtype="float16", expected_normalization=LEGACY_NORMALIZATION
+            )
+            is None
+        )
 
     def test_float16_round_validates_and_gates(self, tmp_path):
         paths = RoundDataPaths.for_round(str(tmp_path), 1)
         _write_small_round(paths, dtype=np.float16)
-        manifest = validate_done_manifest(paths, expected_array_dtype="float16")
+        manifest = validate_done_manifest(
+            paths, expected_array_dtype="float16", expected_normalization=LEGACY_NORMALIZATION
+        )
         assert manifest is not None
         assert manifest["array_dtype"] == "float16"
         assert manifest["dtypes"]["main"] == "float16"
         # Sidecars stay float32 regardless of the cadence-array dtype
         assert manifest["dtypes"]["main_lognorm"] == "float32"
-        assert validate_done_manifest(paths, expected_array_dtype="float32") is None
+        assert (
+            validate_done_manifest(
+                paths, expected_array_dtype="float32", expected_normalization=LEGACY_NORMALIZATION
+            )
+            is None
+        )
 
     def test_legacy_manifest_without_dtype_keys_validates_as_float32(self, tmp_path):
         # Manifests written before the dtype keys existed are all float32 rounds: they must
@@ -153,13 +174,28 @@ class TestManifest:
         manifest.pop("dtypes")
         manifest.pop("array_dtype")
         write_done_manifest(paths, manifest)
-        assert validate_done_manifest(paths, expected_array_dtype="float32") is not None
-        assert validate_done_manifest(paths, expected_array_dtype="float16") is None
+        assert (
+            validate_done_manifest(
+                paths, expected_array_dtype="float32", expected_normalization=LEGACY_NORMALIZATION
+            )
+            is not None
+        )
+        assert (
+            validate_done_manifest(
+                paths, expected_array_dtype="float16", expected_normalization=LEGACY_NORMALIZATION
+            )
+            is None
+        )
 
     def test_expected_n_samples_mismatch_invalid(self, tmp_path):
         paths = RoundDataPaths.for_round(str(tmp_path), 1)
         _write_small_round(paths, n_samples=8)
-        assert validate_done_manifest(paths, expected_n_samples=16) is None
+        assert (
+            validate_done_manifest(
+                paths, expected_n_samples=16, expected_normalization=LEGACY_NORMALIZATION
+            )
+            is None
+        )
 
     def test_round_idx_mismatch_invalid(self, tmp_path):
         # A manifest written for round 1 dropped into a round-2 dir must not validate.
@@ -168,26 +204,26 @@ class TestManifest:
         paths_2 = RoundDataPaths.for_round(str(tmp_path), 2)
         _write_small_round(paths_2)
         write_done_manifest(paths_2, manifest)
-        assert validate_done_manifest(paths_2) is None
+        assert validate_done_manifest(paths_2, expected_normalization=LEGACY_NORMALIZATION) is None
 
     def test_missing_array_invalid(self, tmp_path):
         paths = RoundDataPaths.for_round(str(tmp_path), 1)
         _write_small_round(paths)
         os.remove(paths.true_path)
-        assert validate_done_manifest(paths) is None
+        assert validate_done_manifest(paths, expected_normalization=LEGACY_NORMALIZATION) is None
 
     def test_missing_lognorm_sibling_invalid(self, tmp_path):
         # A round dir predating the lognorm-sibling feature fails validation & regenerates.
         paths = RoundDataPaths.for_round(str(tmp_path), 1)
         _write_small_round(paths)
         os.remove(paths.lognorm_paths["main"])
-        assert validate_done_manifest(paths) is None
+        assert validate_done_manifest(paths, expected_normalization=LEGACY_NORMALIZATION) is None
 
     def test_shape_mismatch_invalid(self, tmp_path):
         paths = RoundDataPaths.for_round(str(tmp_path), 1)
         _write_small_round(paths)
         np.save(paths.main_path, np.zeros((2, 2), dtype=np.float32))
-        assert validate_done_manifest(paths) is None
+        assert validate_done_manifest(paths, expected_normalization=LEGACY_NORMALIZATION) is None
 
     def test_corrupted_values_invalid(self, tmp_path):
         paths = RoundDataPaths.for_round(str(tmp_path), 1)
@@ -197,14 +233,14 @@ class TestManifest:
         arr[:] = arr[:] + 7.0
         arr.flush()
         del arr
-        assert validate_done_manifest(paths) is None
+        assert validate_done_manifest(paths, expected_normalization=LEGACY_NORMALIZATION) is None
 
     def test_corrupted_manifest_json_invalid(self, tmp_path):
         paths = RoundDataPaths.for_round(str(tmp_path), 1)
         _write_small_round(paths)
         with open(paths.done_path, "w") as f:
             f.write("{not json")
-        assert validate_done_manifest(paths) is None
+        assert validate_done_manifest(paths, expected_normalization=LEGACY_NORMALIZATION) is None
 
     def test_load_round_arrays_returns_memmaps(self, tmp_path):
         paths = RoundDataPaths.for_round(str(tmp_path), 1)
@@ -225,7 +261,9 @@ class TestManifest:
 class TestPrepareRoundDataDir:
     def test_creates_missing_base_dir(self, tmp_path):
         base = tmp_path / "round_data" / "test_v1"
-        prepare_round_data_dir(str(base), start_round=1)
+        prepare_round_data_dir(
+            str(base), start_round=1, expected_normalization=LEGACY_NORMALIZATION
+        )
         assert base.is_dir()
 
     def test_resume_semantics(self, tmp_path):
@@ -244,7 +282,7 @@ class TestPrepareRoundDataDir:
         with open(os.path.join(base, "stray.txt"), "w") as f:
             f.write("x")
 
-        prepare_round_data_dir(base, start_round=3)
+        prepare_round_data_dir(base, start_round=3, expected_normalization=LEGACY_NORMALIZATION)
 
         assert os.path.isdir(os.path.join(base, "round_01"))
         assert not os.path.exists(os.path.join(base, "round_02"))
@@ -256,7 +294,7 @@ class TestPrepareRoundDataDir:
         base = str(tmp_path)
         _write_small_round(RoundDataPaths.for_round(base, 1))
         _write_small_round(RoundDataPaths.for_round(base, 2))
-        prepare_round_data_dir(base, start_round=1)
+        prepare_round_data_dir(base, start_round=1, expected_normalization=LEGACY_NORMALIZATION)
         assert not os.path.exists(os.path.join(base, "round_01"))
         assert not os.path.exists(os.path.join(base, "round_02"))
 
@@ -292,7 +330,16 @@ class TestChunkSegmentsAndTasks:
         seed_rng = np.random.default_rng(0)
         for segment in segments:
             tasks = build_segment_tasks(
-                segment, "arr.npy", 3, 10.0, 40.0, _WIDTH_BIN, _FREQ_RES, _TIME_RES, seed_rng
+                segment,
+                "arr.npy",
+                3,
+                10.0,
+                40.0,
+                _WIDTH_BIN,
+                _FREQ_RES,
+                _TIME_RES,
+                seed_rng,
+                normalization=LEGACY_NORMALIZATION,
             )
             covered = []
             for _, start_idx, count, *_rest in tasks:
@@ -317,6 +364,7 @@ class TestChunkSegmentsAndTasks:
                 _FREQ_RES,
                 _TIME_RES,
                 np.random.default_rng(0),
+                normalization=LEGACY_NORMALIZATION,
             )
 
     def test_task_seeds_stable_for_root_seed_and_round(self):
@@ -336,6 +384,7 @@ class TestChunkSegmentsAndTasks:
                 _FREQ_RES,
                 _TIME_RES,
                 derive_rng(42, STREAM_DATA_GEN, round_idx),
+                normalization=LEGACY_NORMALIZATION,
             )
             return [task[11] for task in tasks]  # per-task seed slot
 
@@ -368,6 +417,7 @@ class TestGenerateRoundToMemmap:
             time_resolution=_TIME_RES,
             pool=None,
             backgrounds=plate,
+            normalization=LEGACY_NORMALIZATION,
             round_num=1,
             stats_cb=stats_segments.append,
             progress_cb=lambda chunk, n_chunks: progress.append((chunk, n_chunks)),
@@ -401,7 +451,12 @@ class TestGenerateRoundToMemmap:
         assert np.all(np.isfinite(recovered))  # finite inversion (exp of a finite value is > 0)
 
         # Manifest validates and matches the generation request
-        assert validate_done_manifest(paths, expected_n_samples=8) is not None
+        assert (
+            validate_done_manifest(
+                paths, expected_n_samples=8, expected_normalization=LEGACY_NORMALIZATION
+            )
+            is not None
+        )
         assert manifest["chunk_count"] == 2
         assert manifest["snr_base"] == 10.0
 
@@ -441,6 +496,7 @@ class TestGenerateRoundToMemmap:
             "freq_resolution": _FREQ_RES,
             "time_resolution": _TIME_RES,
             "backgrounds": plate,
+            "normalization": LEGACY_NORMALIZATION,
             "round_num": 1,
         }
         paths_a = RoundDataPaths.for_round(str(tmp_path / "a"), 1)
@@ -486,9 +542,15 @@ class TestGenerateRoundToMemmap:
             freq_resolution=_FREQ_RES,
             time_resolution=_TIME_RES,
             backgrounds=plate,
+            normalization=LEGACY_NORMALIZATION,
         )
         assert not os.path.exists(stale)
-        assert validate_done_manifest(paths, expected_n_samples=4) is not None
+        assert (
+            validate_done_manifest(
+                paths, expected_n_samples=4, expected_normalization=LEGACY_NORMALIZATION
+            )
+            is not None
+        )
 
     def test_invalid_inputs_raise(self, tmp_path, plate):
         paths = RoundDataPaths.for_round(str(tmp_path), 1)
@@ -500,6 +562,7 @@ class TestGenerateRoundToMemmap:
             "freq_resolution": _FREQ_RES,
             "time_resolution": _TIME_RES,
             "backgrounds": plate,
+            "normalization": LEGACY_NORMALIZATION,
         }
         with pytest.raises(ValueError, match="n_samples"):
             generate_round_to_memmap(paths, 6, 10.0, 5.0, chunk_size=4, **common)
@@ -534,7 +597,7 @@ class TestProducerProtocol:
     def _run(self, tmp_path, generate_fn, requests):
         request_queue: queue.Queue = queue.Queue()
         result_queue: queue.Queue = queue.Queue()
-        params = {"base_dir": str(tmp_path), "n_samples": 8}
+        params = {"base_dir": str(tmp_path), "n_samples": 8, "normalization": LEGACY_NORMALIZATION}
         for request in requests:
             request_queue.put(request)
         request_queue.put(("shutdown",))
@@ -649,8 +712,9 @@ class TestProducerRfByteIdentity:
     breaks, producer pre-generation silently changes the RF training data relative to the
     documented in-process semantics."""
 
+    @pytest.mark.parametrize("normalization", ["legacy_split", "observation_robust_log"])
     def test_producer_rf_request_matches_in_process_generation(
-        self, tmp_path, monkeypatch, make_background_npy
+        self, tmp_path, monkeypatch, make_background_npy, normalization
     ):
         plate = np.load(make_background_npy("plate.npy", n_cadences=4, width_bin=_WIDTH_BIN))
         sentinel = 4  # num_training_rounds=3 + 1; any value shared by both sides works
@@ -665,6 +729,7 @@ class TestProducerRfByteIdentity:
             "task_size": 3,
             "freq_resolution": _FREQ_RES,
             "time_resolution": _TIME_RES,
+            "normalization": normalization,
         }
 
         # In-process reference: exactly the fallback's call shape (rf/ dir, paths
@@ -739,6 +804,7 @@ class TestProducerRfByteIdentity:
             "shapes",
             "dtypes",
             "array_dtype",
+            "normalization",
             "snr_base",
             "snr_range",
             "checksums",
@@ -762,7 +828,11 @@ class TestProducerParentDeathWatch:
     def _start(self, tmp_path, request_queue, result_queue, parent_pid):
         thread = threading.Thread(
             target=_producer_main,
-            args=(request_queue, result_queue, {"base_dir": str(tmp_path), "n_samples": 8}),
+            args=(
+                request_queue,
+                result_queue,
+                {"base_dir": str(tmp_path), "n_samples": 8, "normalization": LEGACY_NORMALIZATION},
+            ),
             kwargs={
                 "generate_fn": _stub_generate_ok,
                 "parent_pid": parent_pid,
@@ -836,6 +906,7 @@ class TestProducerPidfile:
             time_resolution=_TIME_RES,
             db=_FakeDB(),
             tag="test_v1",
+            normalization=LEGACY_NORMALIZATION,
         )
         # Swap the spawn context for a no-op process AFTER construction (the queues in
         # __init__ must stay real) and keep the manager out of the way.
@@ -1018,6 +1089,7 @@ class TestRoundDataProducerDrainer:
             time_resolution=_TIME_RES,
             db=_FakeDB(),
             tag="test_v1",
+            normalization=LEGACY_NORMALIZATION,
         )
         producer._process = _FakeProcess()
         producer._drainer = threading.Thread(target=producer._drain_results, daemon=True)
@@ -1168,6 +1240,7 @@ class TestRoundDataProducerSpawnEndToEnd:
                 time_resolution=_TIME_RES,
                 db=db,
                 tag="test_v1",
+                normalization=LEGACY_NORMALIZATION,
             )
             producer.start()
             producer.request_generation(1, 10, 5)
@@ -1175,7 +1248,12 @@ class TestRoundDataProducerSpawnEndToEnd:
             assert manifest["n_samples"] == 8
 
             paths = RoundDataPaths.for_round(str(tmp_path), 1)
-            assert validate_done_manifest(paths, expected_n_samples=8) is not None
+            assert (
+                validate_done_manifest(
+                    paths, expected_n_samples=8, expected_normalization=LEGACY_NORMALIZATION
+                )
+                is not None
+            )
 
             # Streamed stats land in the main-process drainer (DB writes stay in main)
             deadline = time.time() + 30
@@ -1191,3 +1269,24 @@ class TestRoundDataProducerSpawnEndToEnd:
                 producer.shutdown()
             shm.close()
             shm.unlink()
+
+
+def test_normalization_manifest_gates_reuse(tmp_path):
+    paths = RoundDataPaths.for_round(str(tmp_path), 1)
+    manifest = _write_small_round(paths)
+    assert manifest["normalization"] == {"name": "legacy_split", "version": 1}
+    assert validate_done_manifest(paths, expected_normalization="legacy_split") is not None
+    assert validate_done_manifest(paths, expected_normalization="cadence_minmax_log") is None
+
+    manifest.pop("normalization")
+    write_done_manifest(paths, manifest)
+    assert validate_done_manifest(paths, expected_normalization="legacy_split") is not None
+    assert validate_done_manifest(paths, expected_normalization="cadence_minmax_log") is None
+
+    manifest["normalization"] = {"name": "cadence_minmax_log", "version": 1}
+    write_done_manifest(paths, manifest)
+    assert validate_done_manifest(paths, expected_normalization="cadence_minmax_log") is not None
+    assert validate_done_manifest(paths, expected_normalization="legacy_split") is None
+    manifest["normalization"]["version"] = 99
+    write_done_manifest(paths, manifest)
+    assert validate_done_manifest(paths, expected_normalization="cadence_minmax_log") is None
