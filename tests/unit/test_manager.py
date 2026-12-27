@@ -32,15 +32,16 @@ def manager():
 
 def test_cleanup_budget_includes_all_managed_resources_and_service_timeouts(manager, monkeypatch):
     config = manager.config
-    assert manager._signal_cleanup_budget() == 650.0
+    assert manager._signal_cleanup_budget() == 710.0
 
     monkeypatch.setattr(config.manager, "pool_terminate_timeout", 4)
     monkeypatch.setattr(config.monitor, "stop_monitor_timeout", 11)
+    monkeypatch.setattr(config.monitor, "final_plot_timeout", 7)
     monkeypatch.setattr(config.db, "stop_drain_timeout", 100)
     monkeypatch.setattr(config.db, "stop_writer_timeout", 9)
     monkeypatch.setattr(manager, "_pools", [None, None])
     monkeypatch.setattr(manager, "_processes", [None])
-    assert manager._signal_cleanup_budget() == 174
+    assert manager._signal_cleanup_budget() == 181
 
     monkeypatch.setattr(config.manager, "signal_cleanup_timeout", 12)
     assert manager._signal_cleanup_budget() == 12

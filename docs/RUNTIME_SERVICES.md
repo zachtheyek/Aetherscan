@@ -176,10 +176,10 @@ and SIGUSR2 in both commands (#463):
 - **Deadlines**. `manager.signal_ack_timeout` defaults to 30 seconds from handler entry.
   `manager.signal_cleanup_timeout` starts at acknowledgement. Its default (`None`) uses
   `2 × manager.pool_terminate_timeout × (tracked pools + tracked processes)`, plus
-  `db.stop_drain_timeout`, `db.stop_writer_timeout`, `monitor.stop_monitor_timeout`, and
-  a 30-second margin for dashboard, logging, and service timeout rounding. With default
-  service settings the cleanup budget is 650 seconds plus 20 seconds per tracked pool
-  or process. A first signal during normal cleanup starts the cleanup deadline.
+  `db.stop_drain_timeout`, `db.stop_writer_timeout`, `monitor.stop_monitor_timeout`,
+  `monitor.final_plot_timeout`, and a 30-second margin for dashboard, logging, and service
+  timeout rounding. With default service settings the cleanup budget is 710 seconds plus
+  20 seconds per tracked pool or process. A first signal during normal cleanup starts the cleanup deadline.
   At acknowledgement, the main thread logs the signal and cleanup budget. The watchdog
   writes elapsed time and the budget to stderr after 10 seconds and every 30 seconds
   thereafter. Each heartbeat is written by a thread of its own so a stalled stderr consumer
