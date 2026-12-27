@@ -15,7 +15,10 @@ start time lets a sweep tell whether a PID has been reused.
 A writer removes its own temporary when the write raises. Run cleanup removes registered
 temporaries after the pools stop. A sweep reclaims what a hard kill left behind: immediately
 when the owner is known to be gone, and after 24 hours when the owner cannot be judged from
-here. The sweep matches only the file name formats written by this cache code.
+here (another host or PID namespace, or a name from before this scheme). A local owner whose
+process exists but cannot be inspected counts as alive: its file is kept whatever its age, and
+a later sweep reclaims it once that process is gone. The sweep matches only the file name
+formats written by this cache code.
 """
 
 from __future__ import annotations
@@ -155,9 +158,9 @@ def remove_live_tmps() -> int:
     return removed
 
 
-def _abandonment_reason(path: str, info: os.stat_result, cutoff: float) -> str | None:
+def _abandonment_reason(path: str, info: os.stat_result, cutoff: float, scope: str) -> str | None:
     owner = parse_tmp_owner(path)
-    if owner is not None and owner[0] == _owner_scope():
+    if owner is not None and owner[0] == scope:
         _, pid, start = owner
         try:
             live_start = _process_start(pid)
@@ -174,21 +177,27 @@ def _abandonment_reason(path: str, info: os.stat_result, cutoff: float) -> str |
     return None
 
 
-def sweep_abandoned_tmps(directory: str, *, stem: str | None = None) -> None:
-    """Reclaim abandoned temporaries in a cache directory or for a single cadence stem."""
+def sweep_abandoned_tmps(directory: str, *, stem: str | None = None, context: str = "") -> None:
+    """Reclaim abandoned temporaries in a cache directory or for a single cadence stem.
+
+    `context` goes in front of each log line, for example to name the cadence.
+    """
     pattern = "*" if stem is None else f"{glob.escape(stem)}.*"
-    prefix = os.path.join(glob.escape(directory), pattern)
+    prefix = os.path.join(glob.escape(directory or "."), pattern)
     cutoff = time.time() - _STALE_TMP_MAX_AGE_S
+    scope = _owner_scope()  # the same for every file of this sweep
     for path in glob.glob(f"{prefix}.tmp.npy") + glob.glob(f"{prefix}.tmp"):
         name = os.path.basename(path)
         if _OWNER_TOKEN.search(name) is None and _LEGACY_NAME.search(name) is None:
             continue  # not a temporary this code wrote
         try:
             info = os.stat(path)
-            reason = _abandonment_reason(path, info, cutoff)
+            reason = _abandonment_reason(path, info, cutoff, scope)
             if reason is None:
                 continue
             os.remove(path)
         except OSError:
             continue
-        logger.warning(f"Removed abandoned temporary {path} ({info.st_size:,} bytes): {reason}")
+        logger.warning(
+            f"{context}Removed abandoned temporary {path} ({info.st_size:,} bytes): {reason}"
+        )

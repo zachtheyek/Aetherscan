@@ -270,6 +270,17 @@ def test_cleanup_removes_open_temp_after_closing_pools(manager, monkeypatch, tmp
     assert events == ["pool closed", "temporary removed"]
 
 
+def test_cleanup_goes_on_when_removing_open_temps_fails(manager, monkeypatch):
+    def fail():
+        raise RuntimeError("cannot remove")
+
+    monkeypatch.setattr(owned_tmp, "remove_live_tmps", fail)
+    manager.create_shared_memory(size=1024, name="after-the-temporaries")
+    manager.cleanup_all()
+    # Shared memory is released after this step: the cleanup did not end at the failure.
+    assert manager.stats.shared_memories_cleaned == 1
+
+
 def test_memory_measurement_propagates_unrelated_attribute_errors(manager, monkeypatch):
     from aetherscan import monitor  # noqa: PLC0415
 

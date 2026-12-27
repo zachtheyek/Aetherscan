@@ -887,9 +887,16 @@ class ResourceManager:
             if not managed.closed:
                 self._close_managed_pool(managed)
 
+        # Imported here, not at the top: the test of this step's place in the order (after
+        # the pools, before shared memory) replaces the function on its module.
         from aetherscan.owned_tmp import remove_live_tmps  # noqa: PLC0415
 
-        remove_live_tmps()
+        try:
+            remove_live_tmps()
+        except Exception as e:
+            # Shared memory, the monitor and the database below must still be shut down.
+            with contextlib.suppress(Exception):
+                logger.error(f"Error removing open cache temporaries: {e}")
 
         # Close managed shared memory
         logger.info("Closing shared memory...")

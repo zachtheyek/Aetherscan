@@ -366,10 +366,12 @@ def test_cadence_sweep_continues_after_remove_failure(tmp_path, monkeypatch, cap
         real_remove(path)
 
     monkeypatch.setattr(owned_tmp.os, "remove", remove)
-    owned_tmp.sweep_abandoned_tmps(str(tmp_path), stem="cad")
+    owned_tmp.sweep_abandoned_tmps(str(tmp_path), stem="cad", context="Cadence A/L: ")
     assert [path.exists() for path in paths] == [True, False, False, True]
+    # The caller's context (the cadence, for the per-cadence sweep) leads each line.
     assert {r.message for r in caplog.records} == {
-        f"Removed abandoned temporary {path} (0 bytes): older than 24 hours" for path in paths[1:3]
+        f"Cadence A/L: Removed abandoned temporary {path} (0 bytes): older than 24 hours"
+        for path in paths[1:3]
     }
     assert len(caplog.records) == 2
 
