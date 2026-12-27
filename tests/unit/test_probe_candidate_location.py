@@ -79,17 +79,22 @@ def test_probe_reports_all_missing_paths_before_reading(tmp_path):
     assert all(path in str(exc.value) for path in missing)
 
 
-def test_probe_scores_with_the_selected_normalization():
+@pytest.mark.parametrize("stored_downsampled", [True, False])
+def test_probe_scores_with_the_selected_normalization(stored_downsampled):
+    # The probe follows production's path: stamps stored at the model's width are only
+    # normalised; full-width stamps are downsampled first. Both must use the model's mode.
     config = get_config()
     config.data.normalization = "observation_robust_log"
     config.data.width_bin = 128
     config.data.downsample_factor = 2
+    config.inference.store_downsampled_stamps = stored_downsampled
     power = np.random.default_rng(53).uniform(1, 5, (6, 16, 64)).astype(np.float32)
     power *= np.array([1, 20, 3, 70, 5, 100], dtype=np.float32)[:, None, None]
     power[0, :, 7] += 1e5
     expected, _ = normalize(config.data.normalization, power)
 
-    actual = probe._normalize_stamp(np.repeat(power, 2, axis=-1), config)
+    stamp = power if stored_downsampled else np.repeat(power, 2, axis=-1)
+    actual = probe._normalize_stamp(stamp, config)
 
     np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
 
