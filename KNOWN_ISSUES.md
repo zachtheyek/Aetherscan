@@ -1371,7 +1371,17 @@ and sidecars in place.
 
 ### Status
 
-**Open.** Tracked in [#472](https://github.com/zachtheyek/Aetherscan/issues/472).
+**Closed.** Fixed by [#PRNUM](https://github.com/zachtheyek/Aetherscan/pull/PRNUM) (on master,
+unreleased), closing [#472](https://github.com/zachtheyek/Aetherscan/issues/472). On master a
+writer removes its own temporary when its write ends in an exception or a shutdown request, and
+every temporary's name records its writer (host and PID namespace, PID, start time). A later
+run sweeps the stamp cache directory once at start-up, files next to completed cadences
+included: a temporary whose writer was a process of the same machine and user and no longer
+exists is removed at once, a live writer's file is never removed, and one whose writer cannot
+be judged from there (another machine, another user, a name from an older checkout) is removed
+after 24 hours as before. A run killed with SIGKILL still leaves its temporaries behind, until
+the next run's sweep. See [`INFERENCE_PIPELINE.md`](docs/INFERENCE_PIPELINE.md). The workaround
+above applies to the published release.
 [Audit section 4](docs/audits/2026-12-pre-roadmap-audit.md#4-operations-and-robustness).
 
 ---

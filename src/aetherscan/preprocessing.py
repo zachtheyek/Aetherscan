@@ -12,7 +12,6 @@ import contextlib
 import csv
 import functools
 import gc
-import glob
 import hashlib
 import json
 import logging
@@ -20,7 +19,6 @@ import math
 import os
 import signal
 import time
-import uuid
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -44,6 +42,7 @@ from aetherscan.logger import init_worker_logging
 from aetherscan.manager import get_manager
 from aetherscan.manager.manager import raise_if_shutdown_requested
 from aetherscan.normalization import normalize_for_inference
+from aetherscan.owned_tmp import owned_tmp_path, sweep_abandoned_tmps
 from aetherscan.pfb import (
     edge_mid_band_slices,
     ensure_pfb_response,
@@ -99,10 +98,6 @@ _CHUNK_CACHE_NSLOTS = 10007
 # ~44% of worker-seconds. ~4 tasks/worker keeps the tail to ~1/4 of one task length while
 # each task still spans enough contiguous sorted stamps for chunk-cache reuse to pay.
 _EXTRACT_TASKS_PER_WORKER = 4
-# Age past which an unpromoted *.tmp.npy in the (cross-run, #298 I3) stamp cache directory
-# is considered abandoned and removed. Live writes are minutes-scale; a day of margin means
-# a concurrent run's in-progress tmp can never be mistaken for a dead one.
-_STALE_TMP_MAX_AGE_S = 24 * 3600
 # Cap on one coalesced extraction read (#301): overlapping/abutting stamp windows (the
 # overlap_search triplets abut at offset stamp_width // 2) are fetched as ONE wide h5
 # read and sliced, instead of re-reading the shared span per stamp. 2**20 bins bounds the
@@ -1331,6 +1326,7 @@ class DataPreprocessor:
         # Persistent worker pool for energy detection + stamp extraction, shared across all
         # cadences of a run (see start/stop_energy_detection_pool)
         self._ed_pool: Pool | None = None
+        self._swept_cache_dirs: set[str] = set()
 
         # npy_paths THIS process freshly extracted (#302 disk-leak fix): survives the
         # in-process retry loop because the preprocessor outlives it. A cadence this run
@@ -1928,6 +1924,7 @@ class DataPreprocessor:
         )
         os.makedirs(output_dir, exist_ok=True)
         logger.info(f"Stamp cache directory: {output_dir}")
+        self._sweep_cache_dir_once(output_dir)
 
         group_by_cols = self.config.inference.cadence_group_by_cols
         h5_path_col = self.config.inference.cadence_h5_path_col
@@ -2488,90 +2485,66 @@ class DataPreprocessor:
         # (which treats npy_path's existence as proof of a complete write) still holds.
         n_stamps = len(stamp_centers)
         stored_width = stamp_width // downsample_factor
-        # Per-run-unique tmp name (#298 I3): the default output dir is now shared across
-        # runs with the same ED config, and a single fixed "<stem>.tmp.npy" would let two
-        # concurrent runs truncate/delete each other's in-progress write. Content is
-        # deterministic given the ED config, so whichever writer publishes last is
-        # harmless; os.replace stays atomic.
-        tmp_npy_path = f"{os.path.splitext(npy_path)[0]}.{os.getpid()}.{uuid.uuid4().hex}.tmp.npy"
-        # A leftover per-cadence tmp means an attempt died (e.g. SIGKILL) between creation
-        # and os.replace; it was never promoted, so it is safe to drop once clearly
-        # abandoned. Only age-expired tmps are removed — a fresh one may be a live
-        # concurrent run's in-progress write. The glob "<stem>.*.tmp" sweeps every
-        # per-cadence tmp uniformly: the stamp memmap "<stem>.<pid>.<hex>.tmp.npy", the
-        # metadata "<stem>.json.<pid>.<hex>.tmp", and the #302 candidate sidecar
-        # "<stem>.candidates.npz.<pid>.<hex>.tmp" (the latter two ended in ".tmp" but not
-        # ".tmp.npy", so the old ".*.tmp.npy" glob leaked them). The fixed pre-#298
-        # "<stem>.tmp.npy" legacy sweep entry is gone (#412): no historical writer ever
-        # produced it next to a content-hashed stem.
-        stale_cutoff = time.time() - _STALE_TMP_MAX_AGE_S
-        stem = os.path.splitext(npy_path)[0]
-        escaped = glob.escape(stem)
-        # Stamp memmap tmps, then metadata + candidate-sidecar tmps
-        stale_tmps = glob.glob(f"{escaped}.*.tmp.npy") + glob.glob(f"{escaped}.*.tmp")
-        for stale in stale_tmps:
-            with contextlib.suppress(OSError):
-                if os.path.getmtime(stale) < stale_cutoff:
-                    logger.warning(
-                        f"Cadence {group.key}: removing stale partial output {stale} "
-                        f"from an interrupted previous run"
-                    )
-                    os.remove(stale)
-        # NOTE: np.lib.format.open_memmap is a semi-public numpy API (stable across 1.x and
-        # documented via np.lib.format); revisit if a future numpy bump moves it
-        memmap = np.lib.format.open_memmap(
-            tmp_npy_path,
-            mode="w+",
-            dtype=np.float32,
-            shape=(n_stamps, len(group.h5_paths), time_bins, stored_width),
-        )
-        memmap.flush()
-        del memmap  # header + full-size file are on disk; workers reopen it in r+ mode
-
-        stamp_starts = [start for start, _, _ in stamp_centers]
-        # Split each obs file's (already start-sorted) stamps into contiguous chunks so more
-        # than len(h5_paths) workers can run, while keeping each worker's reads sequential to
-        # preserve the hdf5 chunk-cache reuse that the sort above buys us. Oversubscribe to
-        # ~_EXTRACT_TASKS_PER_WORKER tasks per worker so the stage's final wave is a fraction
-        # of one task instead of doubling the makespan (see the constant's rationale).
-        chunks_per_file = max(
-            1, -(-(_EXTRACT_TASKS_PER_WORKER * n_processes) // len(group.h5_paths))
-        )  # ceil div
-        chunk_size = max(1, -(-n_stamps // chunks_per_file))  # ceil div
-        # Chunk-cache kwargs are a pure function of each file's layout — computed once per
-        # obs file here instead of once per task in the workers (#301: ~2 redundant
-        # network-FS open/inspect cycles x ~132 tasks per cadence; the same hoist the
-        # PFB-check tasks already used)
-        cache_kwargs = {obs_h5: _chunk_cache_kwargs(obs_h5, time_bins) for obs_h5 in group.h5_paths}
-        tasks = [
-            (
+        directory, filename = os.path.split(npy_path)
+        sweep_abandoned_tmps(directory, stem=os.path.splitext(filename)[0])
+        with owned_tmp_path(npy_path, npy_suffix=True) as tmp_npy_path:
+            # NOTE: np.lib.format.open_memmap is a semi-public numpy API (stable across 1.x and
+            # documented via np.lib.format); revisit if a future numpy bump moves it
+            memmap = np.lib.format.open_memmap(
                 tmp_npy_path,
-                obs_idx,
-                obs_h5,
-                stamp_starts[base : base + chunk_size],
-                base,
-                time_bins,
-                stamp_width,
-                downsample_factor,
-                cache_kwargs[obs_h5],
+                mode="w+",
+                dtype=np.float32,
+                shape=(n_stamps, len(group.h5_paths), time_bins, stored_width),
             )
-            for obs_idx, obs_h5 in enumerate(group.h5_paths)
-            for base in range(0, n_stamps, chunk_size)
-        ]
+            memmap.flush()
+            del memmap  # header + full-size file are on disk; workers reopen it in r+ mode
 
-        with stage_timer("extract"):
-            if self._ed_pool is not None and len(tasks) > 1:
-                # Reuse the persistent energy-detection pool — extraction workers are plain
-                # (no shared memory), so the same pool serves both stages without churn.
-                # imap_unordered: workers write disjoint absolute rows (base_idx offsets),
-                # so completion order is irrelevant and stragglers backfill immediately.
-                for _ in self._ed_pool.imap_unordered(_extract_stamps_worker, tasks):
-                    pass
-            else:
-                for task in tasks:
-                    _extract_stamps_worker(task)
+            stamp_starts = [start for start, _, _ in stamp_centers]
+            # Split each obs file's (already start-sorted) stamps into contiguous chunks so more
+            # than len(h5_paths) workers can run, while keeping each worker's reads sequential to
+            # preserve the hdf5 chunk-cache reuse that the sort above buys us. Oversubscribe to
+            # ~_EXTRACT_TASKS_PER_WORKER tasks per worker so the stage's final wave is a fraction
+            # of one task instead of doubling the makespan (see the constant's rationale).
+            chunks_per_file = max(
+                1, -(-(_EXTRACT_TASKS_PER_WORKER * n_processes) // len(group.h5_paths))
+            )  # ceil div
+            chunk_size = max(1, -(-n_stamps // chunks_per_file))  # ceil div
+            # Chunk-cache kwargs are a pure function of each file's layout — computed once per
+            # obs file here instead of once per task in the workers (#301: ~2 redundant
+            # network-FS open/inspect cycles x ~132 tasks per cadence; the same hoist the
+            # PFB-check tasks already used)
+            cache_kwargs = {
+                obs_h5: _chunk_cache_kwargs(obs_h5, time_bins) for obs_h5 in group.h5_paths
+            }
+            tasks = [
+                (
+                    tmp_npy_path,
+                    obs_idx,
+                    obs_h5,
+                    stamp_starts[base : base + chunk_size],
+                    base,
+                    time_bins,
+                    stamp_width,
+                    downsample_factor,
+                    cache_kwargs[obs_h5],
+                )
+                for obs_idx, obs_h5 in enumerate(group.h5_paths)
+                for base in range(0, n_stamps, chunk_size)
+            ]
 
-            os.replace(tmp_npy_path, npy_path)
+            with stage_timer("extract"):
+                if self._ed_pool is not None and len(tasks) > 1:
+                    # Reuse the persistent energy-detection pool — extraction workers are plain
+                    # (no shared memory), so the same pool serves both stages without churn.
+                    # imap_unordered: workers write disjoint absolute rows (base_idx offsets),
+                    # so completion order is irrelevant and stragglers backfill immediately.
+                    for _ in self._ed_pool.imap_unordered(_extract_stamps_worker, tasks):
+                        pass
+                else:
+                    for task in tasks:
+                        _extract_stamps_worker(task)
+
+                os.replace(tmp_npy_path, npy_path)
 
         metadata_path = self.cadence_metadata_path(npy_path)
         # Per-stamp frequency = center bin's frequency, computed from header's fch1/foff
@@ -2655,10 +2628,10 @@ class DataPreprocessor:
         # shares the cross-run cache directory (same clobber race as the .npy tmp), and
         # indent=2 over the 1e4-1e5-float hit lists cost ~0.5-1.5 s per cadence ON THE
         # PREFETCH CRITICAL PATH for purely cosmetic whitespace.
-        tmp_metadata_path = f"{metadata_path}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
-        with open(tmp_metadata_path, "w") as f:
-            json.dump(self._to_json_safe(metadata), f, separators=(",", ":"))
-        os.replace(tmp_metadata_path, metadata_path)
+        with owned_tmp_path(metadata_path) as tmp_metadata_path:
+            with open(tmp_metadata_path, "w") as f:
+                json.dump(self._to_json_safe(metadata), f, separators=(",", ":"))
+            os.replace(tmp_metadata_path, metadata_path)
 
         # NOTE: the full gc.collect() that used to run here sat on the PREFETCH thread's
         # critical path (once per cadence, ~0.3 s with TF loaded, GIL held against the
@@ -2731,12 +2704,21 @@ class DataPreprocessor:
             _spline_flatten_bandpass, spl_order=self.config.inference.spline_order
         )
 
+    def _sweep_cache_dir_once(self, cache_dir: str) -> None:
+        """Reclaim abandoned temporaries in a cache directory, once per preprocessor: this is
+        what finds one lying next to a file that later runs find complete and never rewrite."""
+        if cache_dir not in self._swept_cache_dirs:
+            sweep_abandoned_tmps(cache_dir)
+            self._swept_cache_dirs.add(cache_dir)
+
     def _ensure_pfb_response_file(
         self, fine_per_coarse: int, num_coarse_channels: int, taps_per_channel: int
     ) -> str:
         """Return the strictly verified PFB cache file for inference workers."""
+        cache_dir = os.path.join(self.config.data_path, "cache", "pfb")
+        self._sweep_cache_dir_once(cache_dir)
         path, _ = ensure_pfb_response(
-            os.path.join(self.config.data_path, "cache", "pfb"),
+            cache_dir,
             fine_per_coarse,
             num_coarse_channels,
             taps_per_channel,

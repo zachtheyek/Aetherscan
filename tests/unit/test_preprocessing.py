@@ -14,6 +14,10 @@ import logging
 import math
 import os
 import re
+import subprocess
+import sys
+import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -26,6 +30,7 @@ from aetherscan.config import LEGACY_NORMALIZATION, get_config
 from aetherscan.db import get_machine_name
 from aetherscan.display_tag import display_tag
 from aetherscan.normalization import log_norm
+from aetherscan.owned_tmp import build_tmp_path, parse_tmp_owner
 from aetherscan.pfb import edge_mid_power_ratio, equalize_passband, gen_coarse_channel_response
 from aetherscan.preprocessing import (
     ED_STAT_HIST_EDGES,
@@ -543,46 +548,6 @@ class TestExtractStampsWorkerDownsample:
                 )
                 np.testing.assert_array_equal(written[i, 1], expected)
 
-    def test_stale_tmp_sweep_covers_all_tmp_suffixes(self, tmp_path, monkeypatch):
-        """#305: the age-gated sweep must catch the metadata '.json.<pid>.<hex>.tmp' and
-        candidate-sidecar '.candidates.npz.<pid>.<hex>.tmp' orphans, not just the stamp
-        '.tmp.npy' — a crash between np.savez/json.dump and os.replace otherwise leaks them
-        forever in the shared cache dir."""
-        import glob as _glob  # noqa: PLC0415
-        import time as _time  # noqa: PLC0415
-
-        from aetherscan.preprocessing import _STALE_TMP_MAX_AGE_S  # noqa: PLC0415
-
-        stem = str(tmp_path / "cad")
-        old = _time.time() - _STALE_TMP_MAX_AGE_S - 100
-        fresh = _time.time()
-        tmps = {
-            f"{stem}.12345.abcdef.tmp.npy": old,  # stamp memmap tmp (already swept)
-            f"{stem}.json.12345.abcdef.tmp": old,  # metadata tmp (was leaked)
-            f"{stem}.candidates.npz.12345.abcdef.tmp": old,  # #302 sidecar tmp (was leaked)
-            f"{stem}.99999.fedcba.tmp": fresh,  # a live concurrent run's tmp — must survive
-        }
-        for path, mtime in tmps.items():
-            open(path, "wb").close()
-            os.utime(path, (mtime, mtime))
-
-        # Exercise the exact sweep expression from _process_cadence
-        stale_cutoff = _time.time() - _STALE_TMP_MAX_AGE_S
-        escaped = _glob.escape(stem)
-        swept = (
-            _glob.glob(f"{escaped}.*.tmp.npy")
-            + _glob.glob(f"{escaped}.*.tmp")
-            + [f"{stem}.tmp.npy"]
-        )
-        for stale in swept:
-            if os.path.exists(stale) and os.path.getmtime(stale) < stale_cutoff:
-                os.remove(stale)
-
-        assert not os.path.exists(f"{stem}.json.12345.abcdef.tmp")
-        assert not os.path.exists(f"{stem}.candidates.npz.12345.abcdef.tmp")
-        assert not os.path.exists(f"{stem}.12345.abcdef.tmp.npy")
-        assert os.path.exists(f"{stem}.99999.fedcba.tmp")  # fresh tmp untouched
-
     def test_coalesce_grouping_rules(self):
         from aetherscan.preprocessing import (  # noqa: PLC0415
             _COALESCE_MAX_BINS,
@@ -669,6 +634,58 @@ class TestProcessCadenceEndToEnd:
         config.inference.overlap_fraction = 0.5
         return config
 
+    @pytest.fixture
+    def extraction(self, tmp_path, initialized_runtime):
+        self._configure()
+        group = preprocessing.CadenceGroup(
+            key=("T1", "S1", "L", "7", "2251"),
+            h5_paths=self._make_cadence(tmp_path),
+            csv_path="unused.csv",
+            expected_obs=6,
+            is_valid=True,
+        )
+        cache = tmp_path / "out"
+        cache.mkdir()
+        return DataPreprocessor(), group, cache / "cadence.npy"
+
+    @pytest.mark.parametrize("error", [KeyboardInterrupt, RuntimeError])
+    def test_extraction_cleans_tmp_on_failure(self, extraction, monkeypatch, error):
+        preprocessor, group, npy_path = extraction
+
+        def fail_extraction(task):
+            assert os.path.getsize(task[0]) > 0
+            raise error("interrupted extraction")
+
+        monkeypatch.setattr(preprocessing, "_extract_stamps_worker", fail_extraction)
+        with pytest.raises(error, match="interrupted extraction"):
+            preprocessor._process_cadence(group, str(npy_path))
+        assert not list(npy_path.parent.iterdir())
+
+    @pytest.mark.parametrize("stage", ["write", "replace"])
+    def test_metadata_cleans_tmp_on_failure(self, extraction, monkeypatch, stage):
+        preprocessor, group, npy_path = extraction
+        replace = os.replace
+
+        def fail_write(obj, file, **kwargs):
+            file.write("partial")
+            raise OSError("metadata write failed")
+
+        def fail_replace(source, target):
+            if target.endswith(".json"):
+                assert os.path.getsize(source) > 0
+                raise OSError("metadata replace failed")
+            replace(source, target)
+
+        if stage == "write":
+            monkeypatch.setattr(json, "dump", fail_write)
+        else:
+            monkeypatch.setattr(os, "replace", fail_replace)
+
+        with pytest.raises(OSError, match=f"metadata {stage} failed"):
+            preprocessor._process_cadence(group, str(npy_path))
+
+        assert list(npy_path.parent.iterdir()) == [npy_path]
+
     @pytest.mark.parametrize(("bandpass_method", "pfb_shaped"), [("spline", False), ("pfb", True)])
     def test_process_and_resume(self, tmp_path, initialized_runtime, bandpass_method, pfb_shaped):
         from aetherscan.preprocessing import CadenceGroup  # noqa: PLC0415
@@ -685,24 +702,17 @@ class TestProcessCadenceEndToEnd:
         npy_path = str(tmp_path / "out" / "cadence.npy")
         os.makedirs(os.path.dirname(npy_path), exist_ok=True)
 
-        # Abandoned partial outputs are age-swept (#298 I3: tmp names are per-run-unique in
-        # the shared cache dir, so only AGE proves abandonment): an expired unique-name tmp
-        # is removed; a fresh unique-name tmp may be a live concurrent run's in-progress
-        # write and must survive. The fixed pre-#298 "<stem>.tmp.npy" legacy name is NOT
-        # swept anymore (#412: no historical writer ever produced it next to a
-        # content-hashed stem).
-        import time as time_module  # noqa: PLC0415
-
-        expired = (time_module.time() - 25 * 3600,) * 2
+        # The cadence sweep applies the age fallback to old-format writer names.
+        expired = (time.time() - 25 * 3600,) * 2
         legacy_tmp = os.path.splitext(npy_path)[0] + ".tmp.npy"
         with open(legacy_tmp, "wb") as f:
             f.write(b"a fixed-name file the sweep no longer targets")
         os.utime(legacy_tmp, expired)
-        stale_unique_tmp = os.path.splitext(npy_path)[0] + ".12345.deadbeef.tmp.npy"
+        stale_unique_tmp = os.path.splitext(npy_path)[0] + f".12345.{'ab' * 16}.tmp.npy"
         with open(stale_unique_tmp, "wb") as f:
             f.write(b"junk from a SIGKILLed run")
         os.utime(stale_unique_tmp, expired)
-        fresh_tmp = os.path.splitext(npy_path)[0] + ".67890.cafebabe.tmp.npy"
+        fresh_tmp = os.path.splitext(npy_path)[0] + f".67890.{'cd' * 16}.tmp.npy"
         with open(fresh_tmp, "wb") as f:
             f.write(b"a live concurrent run's in-progress write")
 
@@ -1150,6 +1160,28 @@ class TestBandpassFlattenerSelection:
         expected = gen_coarse_channel_response(512, 4, config.inference.pfb_taps_per_channel)
         np.testing.assert_array_equal(np.load(response_path), expected)
 
+    @pytest.mark.parametrize("stage", ["write", "replace"])
+    def test_pfb_response_cleans_tmp_on_failure(self, initialized_runtime, monkeypatch, stage):
+        preprocessor = DataPreprocessor()
+
+        def fail_write(file, response):
+            file.write(b"partial")
+            raise OSError("PFB response write failed")
+
+        def fail_replace(source, target):
+            assert os.path.getsize(source) > 0
+            raise OSError("PFB response replace failed")
+
+        if stage == "write":
+            monkeypatch.setattr(np, "save", fail_write)
+        else:
+            monkeypatch.setattr(os, "replace", fail_replace)
+
+        with pytest.raises(OSError, match=f"PFB response {stage} failed"):
+            preprocessor._ensure_pfb_response_file(512, 4, 12)
+
+        assert not list((Path(get_config().data_path) / "cache" / "pfb").iterdir())
+
     def test_response_file_keyed_by_resolved_width(self, initialized_runtime):
         preprocessor = DataPreprocessor()
         first = preprocessor._get_bandpass_flattener(4, 512)
@@ -1574,6 +1606,49 @@ class TestResumeProvenanceGuard:
             ed_config_fingerprint=preprocessing_config_fingerprint(get_config().to_dict()),
         )
         assert preprocessor._resume_provenance_ok(group, npy_path, metadata_path, 1)
+
+    def test_run_sweeps_next_to_completed_cadence_once(
+        self, tmp_path, initialized_runtime, make_inference_csv, caplog
+    ):
+        config = get_config()
+        group, _, _ = self._group_with_real_files(tmp_path)
+        keys = dict(zip(config.inference.cadence_group_by_cols, group.key, strict=True))
+        make_inference_csv("catalog.csv", groups=[(keys, group.h5_paths)])
+        config.data.inference_files = ["catalog.csv"]
+        [unit] = DataPreprocessor().plan_cadences()
+        np.save(unit.npy_path, np.ones((1, 6, 16, 8), dtype=np.float32))
+        self._write_metadata(
+            DataPreprocessor.cadence_metadata_path(unit.npy_path),
+            h5_paths=group.h5_paths,
+            h5_file_stats=self._stats_for(group.h5_paths),
+        )
+
+        live = Path(build_tmp_path(unit.npy_path, npy_suffix=True))
+        host, _, _ = parse_tmp_owner(str(live))
+        live.touch()
+        os.utime(live, (time.time() - 2 * 86400,) * 2)
+        with subprocess.Popen([sys.executable, "-c", "pass"]) as child:
+            assert child.wait(timeout=5) == 0
+        dead = Path(unit.npy_path).with_suffix(f".{host}.{child.pid}.1.{'ef' * 16}.tmp.npy")
+        dead.write_bytes(b"orphan")
+
+        preprocessor = DataPreprocessor()
+        [unit] = preprocessor.plan_cadences()
+        assert not dead.exists()
+        assert live.exists()
+        result = preprocessor.process_pending_cadence(unit)
+        assert result is not None and not result.freshly_extracted
+        messages = [r.message for r in caplog.records if r.name == "aetherscan.owned_tmp"]
+        assert messages == [
+            f"Removed abandoned temporary {dead} (6 bytes): its owner process is gone"
+        ]
+
+        caplog.clear()
+        DataPreprocessor().plan_cadences()
+        assert not [r for r in caplog.records if r.name == "aetherscan.owned_tmp"]
+        dead.touch()
+        preprocessor.plan_cadences()
+        assert dead.exists()
 
     def test_h5_path_mismatch_reprocesses(self, tmp_path, initialized_runtime):
         preprocessor = DataPreprocessor()

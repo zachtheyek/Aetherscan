@@ -96,6 +96,23 @@ symlink alias or a different mount prefix for the same files misses the cache; k
 path spellings stable across regenerations. Pass `--preprocess-output-dir` explicitly to
 pin a different directory (reuse is still guarded).
 
+Every write into the cache goes to a temporary of its own, published with `os.replace`. The
+temporary's name records its writer: `<target>.<host and PID namespace>.<pid>.<start
+time>.<hex>.tmp` (`.tmp.npy` for the stamp array). A writer removes its own temporary when the
+write ends in an exception or a shutdown request. What a writer could not remove (it was
+killed) is reclaimed by a sweep, which runs once per run over the stamp cache directory,
+temporaries next to completed cadences included, over the PFB response cache directory, and
+again for a cadence's own temporaries before its stamps are written:
+
+- the writer was a process of this machine, PID namespace and user, and it no longer exists
+  (or its PID now belongs to a process with another start time): removed at once;
+- the writer is alive: never removed, however old the file looks;
+- the writer cannot be judged from here (another machine or PID namespace, another user's
+  process, a name from before this scheme): removed once the file is 24 hours old.
+
+Only names in the two formats this code has written are touched, so other files in a directory
+given with `--preprocess-output-dir` are left alone.
+
 > **Migrating from the pre-#412 layout.** The old trees —
 > `{data_path}/inference/preprocessed/<csv_stem>_ed<hash12>/` and `{output_path}/cache/pfb/`
 > — are orphaned by the re-keying (nothing reads or deletes them): delete them by hand after

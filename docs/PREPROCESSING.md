@@ -247,8 +247,10 @@ Extraction writes straight into a memmap-backed `.npy` of shape
 (observation, stamp-range) slices (`_extract_stamps_worker`) at ~4 tasks per worker (#298 —
 oversubscription keeps the stage's final wave to a fraction of one task, drained via
 `imap_unordered`; rows land at absolute indices, so completion order is irrelevant), with a
-per-run-unique `.tmp` → `os.replace` atomicity — the resume path treats the `.npy`'s
-existence as proof of a complete write, and abandoned tmps are age-swept (see the guarded
+per-writer temporary (`<stem>.<host and PID namespace>.<pid>.<start>.<hex>.tmp.npy`) published
+by `os.replace`. The resume path treats the `.npy`'s existence as proof of a complete write.
+The stamp, metadata, candidate sidecar, and PFB response writers remove their own temporaries
+when a write is interrupted, and a sweep reclaims what a killed writer left behind (see the
 cross-run stamp cache in [`INFERENCE_PIPELINE.md`](INFERENCE_PIPELINE.md)).
 
 Within a task, overlapping or abutting stamp windows (the overlap_search triplets abut at
