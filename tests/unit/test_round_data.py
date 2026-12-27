@@ -2727,9 +2727,9 @@ class NeverCloses:
         return [w for w in multiprocessing.active_children() if w.pid in self.workers]
 
     def mark(self):
-        # How many of the pool's workers are alive when the spool is touched. A killed one
-        # takes a moment to be reaped; a pool that is still running starts replacements,
-        # which are not counted.
+        # How many of the pool's workers are left when the spool is touched: a killed one
+        # takes a moment to be reaped, so this waits that moment before it counts. A pool
+        # that is still running starts replacements, which are not counted.
         patience = time.monotonic() + 0.8
         while self.left() and time.monotonic() < patience:
             time.sleep(0.02)
@@ -2896,9 +2896,9 @@ class TestProducerAndWorkersStopTogether:
             assert (ready / "spool").read_text() == "0"
 
     def test_sigterm_ends_the_workers_before_it_touches_the_spool(self, tmp_path):
-        """The handler kills the workers (these ignore SIGTERM) before it does the one thing
-        in it that can wait, the removal of the spool, and then dies by the signal: whatever
-        the file system under the spool does, no worker is left."""
+        """The handler sends the workers SIGKILL (these ignore SIGTERM) before it does the one
+        thing in it that can wait, the removal of the spool, and then dies by the signal:
+        whatever the file system under the spool does, no worker is left."""
         with self._helper(tmp_path, "sigterm") as (owner, children, ready, look):
 
             def started():
@@ -2918,7 +2918,9 @@ class TestProducerAndWorkersStopTogether:
 
             assert _wait_until(ended, 15), "the handler did not return"
             assert owner.returncode == -signal.SIGTERM
-            # The pool's workers were dead by the time the spool was touched.
+            # The pool's workers had been killed when the spool was touched: with nothing
+            # else acting on them, they were gone within the moment the helper allows for a
+            # killed process to be reaped.
             assert (ready / "spool").read_text() == "0"
             assert _gone(children, 20)
 

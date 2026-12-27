@@ -329,8 +329,9 @@ prefetch/callback threads used to make round-2+ generation far slower than round
     - The removal of the v2 spool (one unlink in the system's temporary directory) is
       bounded only on the deadline's way out. In the SIGTERM handler and on the ordinary
       way out it waits for that file system, as it always did: a signal handler cannot
-      safely start the thread that a bound needs. The workers are dead by then; a producer
-      held there is found through its files.
+      safely start the thread that a bound needs. The workers have been sent SIGKILL by
+      then (the handler does not wait for them to be gone); a producer held there is found
+      through its files.
     - Older than this fix and unchanged by it: the producer's own kernel death signal is
       not checked when it is registered, and while the producer is generating (outside its
       request loop and its teardown) only that signal tells it that its main has died; the

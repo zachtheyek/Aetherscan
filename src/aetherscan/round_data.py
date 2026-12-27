@@ -901,7 +901,8 @@ def _die_on_sigterm(pool_files) -> None:
     lock, start a thread or wait, either: the handler runs on top of whatever the main thread
     was doing, the pool's own teardown included. The one exception is the removal of the v2
     spool, a single unlink in the system's temporary directory, which waits for that file
-    system (as on the ordinary way out); it comes after the workers are dead.
+    system (as on the ordinary way out); it comes after the workers have been sent SIGKILL
+    (the handler does not wait for them to be gone).
     """
     # The workers directly, never Pool.terminate() (see _kill_pool_workers), and before
     # anything that touches a file system.
