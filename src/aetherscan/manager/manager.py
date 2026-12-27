@@ -399,7 +399,7 @@ class ManagedProcess:
                 logger.info(f"Terminating process '{self.name}' (PID {self.process.pid})")
 
                 # SIGTERM first: the process's handler gets a chance to clean up (e.g. the
-                # producer terminates its own worker pool before dying)
+                # producer kills its own pool workers before dying)
                 self.process.terminate()
                 self.process.join(timeout)
 

@@ -140,8 +140,12 @@ The **creator-unlinks rule** ([`CLAUDE.md`](../CLAUDE.md)): workers attaching to
 block never unlink it; their mapping goes when the worker ends. Only the main process, via
 the manager, unlinks.
 
-**Pool workers take SIGTERM with the default action**, set explicitly in every initializer
-because a forked worker inherits its parent's handler. A handler written in Python runs only
+**Pool workers take SIGTERM with the default action.** The four initializers of fork-started
+pools set it explicitly, because a forked worker inherits its parent's handler
+(`data_generation._init_worker`, `data_generation_v2.init_v2_worker`, and
+`preprocessing`'s `_init_worker` and `_init_plain_worker`); the forkserver plot workers are
+forked from a server that never had a handler, so theirs is the default without being set.
+A handler written in Python runs only
 when the main thread returns to the interpreter, and a worker that is about to sleep on the
 task queue's lock looks at signals only if that sleep is interrupted: a SIGTERM that lands just
 before it is recorded and never acted on, and `Pool.terminate()` then waits for that worker
@@ -233,8 +237,9 @@ and SIGUSR2 in both commands (#463):
   its context from `plot_worker_context()`, which starts the server with SIGUSR2 blocked.
   The mask on the SHAP compute thread protects child bootstrap. The watchdog still targets
   the main thread. Worker initializers ignore SIGUSR2. Managed preprocessing and
-  data-generation worker initializers ignore SIGINT. Every worker initializer restores the
-  default action for SIGTERM (see the paragraph on pool workers above). The forkserver
+  data-generation worker initializers ignore SIGINT. No pool worker handles SIGTERM in Python:
+  the fork-started pools' initializers restore the default action, and the forkserver plot
+  workers start with it (see the paragraph on pool workers above). The forkserver
   plot-pool initializers leave SIGINT at its default.
 - **Group signals and plotting**. A process-group SIGTERM, such as a scheduler cancellation,
   can kill idle pool workers holding the input queue lock. Pool termination and join can

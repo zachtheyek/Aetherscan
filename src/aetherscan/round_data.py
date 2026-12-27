@@ -1326,7 +1326,8 @@ class RoundDataProducer:
     def shutdown(self, timeout: float = 10.0) -> None:
         """Request a graceful producer exit, escalating to terminate and then kill (through
         the manager's ManagedProcess when there is one) if the producer doesn't wind down in
-        time (e.g. mid-generation)."""
+        time (e.g. mid-generation). Without a manager each of the three steps waits up to
+        `timeout`."""
         if self._process is None:
             return
 

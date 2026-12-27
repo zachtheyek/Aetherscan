@@ -242,7 +242,8 @@ def test_v2_worker_leaves_sigterm_to_the_kernel(prepared, monkeypatch):
         assert signal.getsignal(signal.SIGINT) is signal.SIG_IGN
     finally:
         for sig, handler in before.items():
-            signal.signal(sig, handler)
+            # getsignal() gives None for a handler that was not set from Python.
+            signal.signal(sig, handler if handler is not None else signal.SIG_DFL)
 
 
 def test_injection_replay_and_calibration(prepared, tmp_path):

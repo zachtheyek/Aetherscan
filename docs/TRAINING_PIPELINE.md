@@ -290,7 +290,10 @@ prefetch/callback threads used to make round-2+ generation far slower than round
   for SIGKILL when the producer dies (`PR_SET_PDEATHSIG`), whatever killed it: a worker
   waiting for a lock that a dead producer held would otherwise wait for good. On other
   platforms an orphaned worker ends when the task pipe closes, unless it is waiting for
-  that lock.
+  that lock. The producer itself keeps SIGTERM as its own death signal, because its handler
+  has work to do (the spool). One case is therefore left to the restart-race guard below
+  and to the kill script: a producer that is waiting in its pool's teardown when its main
+  dies, and loses that one signal, stays with its workers until one of the two reaps it.
 - **Pidfile (`producer.pid`) and producer record (`producer.json`).**
   `start()` writes both into `{round_data_root}/{tag}/`; `shutdown()` removes
   them on graceful exit, and leaves them if the producer did not stop. The

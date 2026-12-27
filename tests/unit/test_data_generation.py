@@ -660,7 +660,8 @@ class TestStageAStatsMemo:
             assert signal.getsignal(signal.SIGINT) is signal.SIG_IGN
         finally:
             for sig, handler in before.items():
-                signal.signal(sig, handler)
+                # getsignal() gives None for a handler that was not set from Python.
+                signal.signal(sig, handler if handler is not None else signal.SIG_DFL)
             with contextlib.suppress(Exception):
                 data_generation._GLOBAL_SHM.close()
             shm.close()
