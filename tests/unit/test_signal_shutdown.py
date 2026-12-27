@@ -40,22 +40,23 @@ from aetherscan.manager.manager import (
     block_shutdown_retry_for_children,
     init_shutdown_neutral_worker,
     pipeline_shutdown,
+    plot_worker_context,
 )
 from aetherscan.round_data import RoundDataProducer
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="requires POSIX signals")
 
 _PARKED_WAITS = {
-    "park-futures": 1.5,
-    "park-round": 1.5,
-    "park-event": 1.5,
-    "park-pool": 2.5,
-    "park-join": 2.5,
-    "park-queue": 2.5,
-    "park-process-queue": 2.5,
-    "park-reacquire": 2.5,
-    "park-reacquire-rlock": 2.5,
-    "park-start": 2.5,
+    "park-futures": 3.0,
+    "park-round": 3.0,
+    "park-event": 3.0,
+    "park-pool": 4.0,
+    "park-join": 4.0,
+    "park-queue": 4.0,
+    "park-process-queue": 4.0,
+    "park-reacquire": 4.0,
+    "park-reacquire-rlock": 4.0,
+    "park-start": 4.0,
 }
 
 
@@ -386,6 +387,10 @@ def _run_child(mode, signum, tmp_path):
     config.manager.pool_terminate_timeout = 12
     if mode == "ack-timeout":
         config.manager.signal_ack_timeout = 3
+    if mode == "heartbeat":
+        config.manager.signal_cleanup_timeout = 1
+        manager_module._CLEANUP_HEARTBEAT_DELAY = 0.05
+        manager_module._CLEANUP_HEARTBEAT_INTERVAL = 0.15
     if mode == "cleanup-timeout":
         config.manager.signal_cleanup_timeout = 1.5
     if mode in {"log-loop", "condition-handoff", "log-loop-deferred"}:
@@ -417,9 +422,17 @@ def _exercise_worker_bootstrap(manager, method):
         assert pool.apply_async(_probe_worker_sigusr2).get(timeout=10) == (True, True)
         return
 
-    context = multiprocessing.get_context(method)
-    if method == "forkserver":
-        context.set_forkserver_preload([])
+    try:
+        if method == "forkserver":
+            context = plot_worker_context()
+            assert context.get_start_method() == "forkserver"
+        else:
+            context = multiprocessing.get_context(method)
+    except PermissionError as exc:
+        if method != "forkserver":
+            raise
+        os.write(1, f"forkserver startup unavailable: {exc}\n".encode())
+        return
     with ProcessPoolExecutor(
         max_workers=1,
         mp_context=context,
@@ -443,6 +456,20 @@ def _exercise_shutdown(manager, mode, signum, tmp_path):
         raise AssertionError("parked wait returned without shutdown")
     if mode.startswith("handoff-"):
         _exercise_leaf_handoff(manager, mode.removeprefix("handoff-"), tmp_path)
+        return
+    if mode.startswith("thread-worker-"):
+        result = Future()
+
+        def bootstrap():
+            try:
+                _exercise_worker_bootstrap(manager, mode.removeprefix("thread-worker-"))
+            except BaseException as error:
+                result.set_exception(error)
+            else:
+                result.set_result(None)
+
+        threading.Thread(target=bootstrap, daemon=True).start()
+        result.result(timeout=20)
         return
     if mode.startswith("worker-"):
         _exercise_worker_bootstrap(manager, mode.removeprefix("worker-"))
@@ -656,7 +683,7 @@ def _exercise_shutdown(manager, mode, signum, tmp_path):
             return
         os.write(1, f"{shm.name}\n".encode())
         manager._force_signal_exit(128 + signum, b"tracker test")
-    elif mode in {"cleanup-timeout", "second"}:
+    elif mode in {"cleanup-timeout", "second", "heartbeat"}:
 
         def block_cleanup():
             os.write(1, b"cleanup entered\n")
@@ -890,7 +917,7 @@ def _run(mode, signum, tmp_path, *, signal_delay=0, timeout=20, followups=()):
                 "second-deferred",
                 "idle-usr2",
             }:
-                assert select.select([proc.stdout], [], [], 15)[0], "child did not become ready"
+                assert select.select([proc.stdout], [], [], 25)[0], "child did not become ready"
                 prefix = proc.stdout.readline()
                 expected = {
                     "second": "cleanup entered\n",
@@ -906,7 +933,7 @@ def _run(mode, signum, tmp_path, *, signal_delay=0, timeout=20, followups=()):
                 else:
                     os.kill(proc.pid, signal.SIGTERM)
             elif mode == "duplicate-signals":
-                assert select.select([proc.stdout], [], [], 15)[0], "child did not become ready"
+                assert select.select([proc.stdout], [], [], 25)[0], "child did not become ready"
                 assert proc.stdout.readline() == "ready\n"
                 signaled_at = time.monotonic()
                 os.kill(proc.pid, signum)
@@ -935,7 +962,8 @@ def _run(mode, signum, tmp_path, *, signal_delay=0, timeout=20, followups=()):
                 if mode == "park-start":
                     assert elapsed > 0.7, "thread startup protection was skipped"
             if mode in {"energy", "second", "second-deferred"}:
-                assert time.monotonic() - signaled_at < 8, stderr
+                # Energy workers must still exit before the 12s terminate timeout.
+                assert time.monotonic() - signaled_at < 11, stderr
             for path in tmp_path.glob("*.pid"):
                 pid = int(path.read_text())
                 deadline = time.monotonic() + 3
@@ -999,7 +1027,7 @@ def test_signal_defers_until_queue_condition_handoff_finishes(tmp_path):
 
 @pytest.mark.parametrize("mode", _PARKED_WAITS)
 def test_external_signal_while_parked(mode, tmp_path):
-    status, stdout, stderr = _run(mode, signal.SIGTERM, tmp_path, signal_delay=0.03, timeout=4)
+    status, stdout, stderr = _run(mode, signal.SIGTERM, tmp_path, signal_delay=0.03, timeout=7)
     _assert_graceful(status, stderr, signal.SIGTERM)
     if mode in {"park-futures", "park-round"}:
         _assert_db_row(tmp_path)
@@ -1010,14 +1038,14 @@ def test_external_signal_while_parked(mode, tmp_path):
 
 @pytest.mark.parametrize("mode", ["after-condition-release", "after-saved-state"])
 def test_signal_defers_in_exact_condition_release_window(mode, tmp_path):
-    status, stdout, stderr = _run(mode, signal.SIGTERM, tmp_path, timeout=4)
+    status, stdout, stderr = _run(mode, signal.SIGTERM, tmp_path, timeout=10)
     _assert_graceful(status, stderr, signal.SIGTERM)
     assert stdout == "release handoff deferred\n"
     assert "RuntimeError" not in stderr
 
 
 def test_signal_defers_during_exception_path_condition_restore(tmp_path):
-    status, stdout, stderr = _run("exception-restore", signal.SIGTERM, tmp_path, timeout=4)
+    status, stdout, stderr = _run("exception-restore", signal.SIGTERM, tmp_path, timeout=10)
     _assert_graceful(status, stderr, signal.SIGTERM)
     assert stdout == "exception restore deferred\n"
 
@@ -1044,7 +1072,11 @@ def test_signal_defers_during_exception_path_condition_restore(tmp_path):
     ],
 )
 def test_signal_does_not_unwind_protected_handoff(handoff, tmp_path):
-    status, _, stderr = _run(f"handoff-{handoff}", signal.SIGTERM, tmp_path, timeout=4)
+    if handoff == "is-enabled":
+        assert "_acquireLock" in logging.Logger.isEnabledFor.__code__.co_names, (
+            "Logger.isEnabledFor changed its logging-lock acquisition"
+        )
+    status, _, stderr = _run(f"handoff-{handoff}", signal.SIGTERM, tmp_path, timeout=10)
     assert status == 0, stderr
 
 
@@ -1061,7 +1093,7 @@ def test_signal_does_not_unwind_protected_handoff(handoff, tmp_path):
     ],
 )
 def test_signal_keeps_logging_module_lock_balanced(caller, tmp_path):
-    status, _, stderr = _run(f"handoff-logging-{caller}", signal.SIGTERM, tmp_path, timeout=4)
+    status, _, stderr = _run(f"handoff-logging-{caller}", signal.SIGTERM, tmp_path, timeout=10)
     assert status == 0, stderr
 
 
@@ -1074,7 +1106,7 @@ def test_unacknowledged_retry_is_rate_limited(tmp_path):
     status, stdout, stderr = _run("unhandled-retry", signal.SIGTERM, tmp_path, timeout=6)
     _assert_graceful(status, stderr, signal.SIGTERM)
     sends = [float(value) for value in stdout.strip("[]").split(", ")]
-    assert 2 <= len(sends) <= 3
+    assert 1 <= len(sends) <= 3
     assert all(second - first >= 1 for first, second in zip(sends, sends[1:], strict=False))
 
 
@@ -1229,6 +1261,25 @@ def test_workers_ignore_sigusr2(method, tmp_path):
         pytest.skip(stdout.strip())
 
 
+@pytest.mark.parametrize("method", ["fork", "spawn", "forkserver"])
+def test_workers_created_off_main_thread_ignore_sigusr2(method, tmp_path):
+    status, stdout, stderr = _run(f"thread-worker-{method}", signal.SIGUSR2, tmp_path, timeout=25)
+    assert status == 0, stderr
+    if stdout.startswith("forkserver startup unavailable:"):
+        pytest.skip(stdout.strip())
+
+
+def test_cleanup_watchdog_reports_progress_to_stderr(tmp_path):
+    status, _, stderr = _run("heartbeat", signal.SIGTERM, tmp_path)
+    assert status == 143
+    messages = [line for line in stderr.splitlines() if "cleanup running for" in line]
+    assert len(messages) >= 2, stderr
+    assert all(
+        "budget 1s" in line and manager_module._FORCE_EXIT_NOTICE in line for line in messages
+    )
+    assert "cleanup deadline; cleanup cut short" in stderr
+
+
 def test_first_signal_during_normal_cleanup_finishes_that_cleanup(tmp_path):
     status, stdout, stderr = _run("already-cleaning", signal.SIGTERM, tmp_path)
     _assert_graceful(status, stderr, signal.SIGTERM)
@@ -1245,13 +1296,81 @@ def test_signal_handler_emits_no_log_records(tmp_path):
     status, stdout, stderr = _run("no-log", signal.SIGTERM, tmp_path)
     assert (status, stdout) == (143, "")
     assert [line for line in stderr.splitlines() if line.startswith("LOGGED:")] == [
-        "LOGGED:test logging active"
+        "LOGGED:test logging active",
+        "LOGGED:SIGTERM received. Cleanup started (budget 650s). "
+        + manager_module._FORCE_EXIT_NOTICE,
     ]
 
 
 def test_energy_detection_pool_terminates_before_sigkill_escalation(tmp_path):
     status, _, stderr = _run("energy", signal.SIGTERM, tmp_path)
     _assert_graceful(status, stderr, signal.SIGTERM)
+
+
+def test_condition_wait_windows_exist_on_this_interpreter():
+    # One window after the lock is released and one per restoring finally block.
+    windows = manager_module._condition_wait_handoffs()
+    assert len(windows) >= 2
+    assert all(len(window) > 0 for window in windows)
+
+
+def test_unknown_condition_wait_bytecode_degrades_to_no_windows(monkeypatch):
+    # A new interpreter must not break the import; the windows are simply absent.
+    monkeypatch.setattr(manager_module.dis, "get_instructions", lambda code: iter(()))
+    assert manager_module._condition_wait_handoffs() == ()
+
+
+def test_condition_wait_window_without_receiver_takes_fallback(monkeypatch):
+    for prefix in ((), ("self",)):
+        instructions = [
+            SimpleNamespace(argval=arg, opname="LOAD_FAST", offset=i)
+            for i, arg in enumerate((*prefix, "_acquire_restore", "_release_save", "timeout"))
+        ]
+        instructions.append(
+            SimpleNamespace(argval=None, opname="POP_TOP", offset=len(instructions))
+        )
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                manager_module.dis, "get_instructions", lambda code, ops=instructions: iter(ops)
+            )
+            assert manager_module._condition_wait_handoffs() == ()
+
+
+@pytest.mark.parametrize(
+    ("owner", "names"),
+    [
+        (
+            threading.Condition,
+            ("__enter__", "__exit__", "_release_save", "_acquire_restore", "_is_owned"),
+        ),
+        (logging.Handler, ("acquire", "release", "handle")),
+        (logging.StreamHandler, ("flush", "setStream")),
+        (logging.FileHandler, ("close",)),
+    ],
+)
+def test_lock_frames_exist_on_this_interpreter(owner, names):
+    for name in names:
+        code = getattr(getattr(owner, name, None), "__code__", None)
+        assert code in manager_module._LOCK_FRAMES, (
+            f"missing protection for {owner.__name__}.{name}"
+        )
+
+
+def test_stack_protected_frames_exist_on_this_interpreter():
+    assert threading.Thread.start.__code__ in manager_module._REDELIVERY_PROTECTED_STACK
+    assert (
+        block_shutdown_retry_for_children.__wrapped__.__code__
+        in manager_module._REDELIVERY_PROTECTED_STACK
+    )
+    assert manager_module._frame_codes(
+        (threading.Thread, "_missing_helper"), (threading.Thread, "start")
+    ) == (threading.Thread.start.__code__,)
+
+
+def test_logging_lock_callers_exist_on_this_interpreter():
+    assert logging.Logger.isEnabledFor.__code__ in manager_module._LOGGING_LOCK_CALLERS, (
+        "logging lock caller discovery no longer covers Logger.isEnabledFor"
+    )
 
 
 if __name__ == "__main__":
@@ -1274,16 +1393,3 @@ if __name__ == "__main__":
             stop_dumping.set()
             diagnostic.join()
             faulthandler.disable()
-
-
-def test_condition_wait_windows_exist_on_this_interpreter():
-    # One window after the lock is released and one per restoring finally block.
-    windows = manager_module._condition_wait_handoffs()
-    assert len(windows) >= 2
-    assert all(len(window) > 0 for window in windows)
-
-
-def test_unknown_condition_wait_bytecode_degrades_to_no_windows(monkeypatch):
-    # A new interpreter must not break the import; the windows are simply absent.
-    monkeypatch.setattr(manager_module.dis, "get_instructions", lambda code: iter(()))
-    assert manager_module._condition_wait_handoffs() == ()

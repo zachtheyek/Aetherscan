@@ -8,7 +8,7 @@
 #     ./utils/kill_pipeline.sh              # graceful: SIGTERM, then SIGKILL after a timeout
 #     ./utils/kill_pipeline.sh --dry-run    # show what would be killed, send nothing
 #     ./utils/kill_pipeline.sh --force      # skip graceful shutdown, SIGKILL immediately
-#     ./utils/kill_pipeline.sh --timeout 60 # wait 60s for graceful shutdown (default 30)
+#     ./utils/kill_pipeline.sh --timeout 60 # wait 60s for graceful shutdown (default 120)
 #
 # Assumptions (kept deliberately narrow — read before relying on this):
 #
@@ -37,8 +37,8 @@
 # ResourceManager handler unwinds to main-thread cleanup, which closes pools,
 # unlinks shared memory, drains the DB and logger, and exits with status 143.
 # We poll until the tree is gone or the script's timeout elapses, then escalate
-# to SIGKILL. Use --timeout to allow a database drain longer than the script's
-# default grace period.
+# to SIGKILL. The 120s default leaves cleanup time after the 30s acknowledgement
+# deadline. Use --timeout for a longer drain.
 #
 # A forced SIGKILL (either --force or timeout escalation) bypasses that cleanup,
 # so orphaned /dev/shm segments may be left behind (the OS reclaims GPU memory and
@@ -64,7 +64,7 @@ PATTERN='-m[[:space:]]+aetherscan\.main'
 # {data_path}/training/round_data — see config.py get_training_file_path).
 ROUND_DATA_ROOT="${AETHERSCAN_DATA_PATH:-/datax/scratch/zachy/data/aetherscan}/training/round_data"
 
-TIMEOUT=30
+TIMEOUT=120
 FORCE=0
 DRYRUN=0
 
@@ -77,7 +77,7 @@ Usage: ./utils/kill_pipeline.sh [options]
   (default)         graceful: SIGTERM, then SIGKILL after the timeout
   -n, --dry-run     show what would be killed, send nothing
   -f, --force       skip graceful shutdown, SIGKILL immediately
-  -t, --timeout N   seconds to wait for graceful shutdown (default 30)
+  -t, --timeout N   seconds to wait for graceful shutdown (default 120)
   -r, --round-data-root DIR
                     where to look for orphaned-producer pidfiles when the main
                     process is already dead (default: AETHERSCAN_DATA_PATH-based)

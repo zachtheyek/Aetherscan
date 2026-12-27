@@ -239,6 +239,13 @@ identical hit sets on real data (see [`PREPROCESSING.md`](PREPROCESSING.md)).
 
 ## CI
 
+`tests/unit/test_signal_shutdown.py` stays in the default selection. It drives real POSIX
+signals in a subprocess for each signal scenario and injects retries at chosen bytecode
+offsets to exercise lock handoffs. The release-container unit selection took about 624
+seconds with the file and 570 seconds without it. Hosted CI legs were roughly 11 minutes
+either way. The wall-clock bounds are deliberately loose to allow shared-runner scheduling
+while still detecting hung cleanup, forced escalation, and excessive retry delivery.
+
 [`.github/workflows/tests.yml`](../.github/workflows/tests.yml) runs on every PR and on
 pushes to master, on Python **3.10, 3.11, and 3.12** (the full `requires-python` range —
 3.10 and 3.12 are the conda and NGC-container runtimes; `fail-fast: false` so all report):

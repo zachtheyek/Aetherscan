@@ -1051,6 +1051,7 @@ def _run_streaming_csv_inference(
         # background thread exists (forking after threads spin up risks inheriting
         # mid-operation locks in the children)
         preprocessor.start_energy_detection_pool()
+        unwind_error = None
         try:
             # Prefetch depth (#298 N2) with completion-order consumption (#401): `depth`
             # cadences preprocess+load concurrently ahead of the GPU stage, and the main
@@ -1082,7 +1083,7 @@ def _run_streaming_csv_inference(
 
                 n_consumed = 0
                 while in_flight:
-                    # Periodically return to Python so the main thread services pending signals.
+                    # Poll as a backstop. SIGUSR2 can also interrupt the blocking wait.
                     done, _ = wait(in_flight, timeout=0.1, return_when=FIRST_COMPLETED)
                     if not done:
                         continue
@@ -1220,9 +1221,12 @@ def _run_streaming_csv_inference(
                     for future in done:
                         del in_flight[future]
                 raise
+        except BaseException as error:
+            unwind_error = error
+            raise
         finally:
-            if not isinstance(error := sys.exc_info()[1], ShutdownRequested):
-                raise_if_shutdown_requested(error)
+            if not isinstance(unwind_error, ShutdownRequested):
+                raise_if_shutdown_requested(unwind_error)
                 preprocessor.stop_energy_detection_pool()
                 # Release TF dataset/iterator state after the loaded models are done.
                 tf.keras.backend.clear_session()

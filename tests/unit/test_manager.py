@@ -84,6 +84,95 @@ class TestSingletonSemantics:
             # drop the first instance's hook here so it can't fire at interpreter exit.
             atexit.unregister(manager.cleanup_all)
 
+    def test_boundary_preserves_early_initialization_error(self, monkeypatch):
+        def fail():
+            raise RuntimeError("config unavailable")
+
+        monkeypatch.setattr(manager_module, "get_config", fail)
+        try:
+            with (
+                pytest.raises(RuntimeError, match="config unavailable"),
+                manager_module.pipeline_shutdown(),
+            ):
+                init_manager()
+            manager_module.raise_if_shutdown_requested()
+        finally:
+            ResourceManager._reset()
+
+
+@pytest.mark.parametrize("forced", [False, True])
+def test_child_sweep_survives_snapshot_failure(manager, monkeypatch, forced):
+    def fail(*args):
+        raise RuntimeError("snapshot unavailable")
+
+    swept = []
+
+    def stop(status):
+        raise SystemExit(status)
+
+    with monkeypatch.context() as patch, pytest.raises(SystemExit) as error:
+        patch.setattr(manager, "_kill_run_children", swept.append)
+        if forced:
+
+            class BrokenSnapshot(list):
+                copy = fail
+                __iter__ = fail
+
+            patch.setattr(manager, "_pools", BrokenSnapshot())
+            patch.setattr(manager_module.os, "_exit", stop)
+            manager._force_signal_exit(143, b"test")
+        else:
+            patch.setattr(manager_module.multiprocessing, "active_children", fail)
+            patch.setattr(manager, "_exit_after_cleanup", stop)
+            patch.setattr(manager, "_signal_exit_status", 143)
+            manager._finish_run()
+    assert error.value.code == 143
+    assert swept == [set()]
+
+
+def test_cleanup_flushes_and_closes_local_handlers_after_logger_stop_error(manager, monkeypatch):
+    from aetherscan import logger as logger_package  # noqa: PLC0415
+
+    events = []
+    handler = SimpleNamespace(
+        flush=lambda: events.append("flush"), close=lambda: events.append("close")
+    )
+    manager.set_logger(
+        SimpleNamespace(log_listener=SimpleNamespace(handlers=[handler]), slack_handler=None)
+    )
+
+    def fail():
+        raise RuntimeError("listener could not stop")
+
+    monkeypatch.setattr(logger_package, "shutdown_logger", fail)
+    manager.cleanup_all()
+    assert events == ["flush", "close"]
+
+
+def test_cleanup_omits_memory_freed_without_measurement(manager, caplog):
+    with caplog.at_level("INFO", logger=manager_module.__name__):
+        manager.cleanup_all()
+    assert "ResourceManager cleanup complete" in caplog.text
+    assert "Memory freed" not in caplog.text
+
+
+def test_memory_measurement_propagates_unrelated_attribute_errors(manager, monkeypatch):
+    from aetherscan import monitor  # noqa: PLC0415
+
+    monkeypatch.setattr(manager, "_monitor", object())
+    monkeypatch.setattr(
+        manager_module.psutil,
+        "Process",
+        lambda pid: SimpleNamespace(memory_full_info=lambda: SimpleNamespace(pss=1)),
+    )
+
+    def fail(process):
+        raise AttributeError("unrelated process-tree bug")
+
+    monkeypatch.setattr(monitor, "get_process_tree_stats", fail)
+    with pytest.raises(AttributeError, match="unrelated process-tree bug"):
+        manager._get_memory_usage()
+
 
 class TestPoolTracking:
     def test_create_pool_tracks_and_works(self, manager):

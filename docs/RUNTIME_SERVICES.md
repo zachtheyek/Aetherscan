@@ -162,10 +162,16 @@ and SIGUSR2 in both commands (#463):
   a 30-second margin for dashboard, logging, and service timeout rounding. With default
   service settings the cleanup budget is 650 seconds plus 20 seconds per tracked pool
   or process. A first signal during normal cleanup starts the cleanup deadline.
+  At acknowledgement, the main thread logs the signal and cleanup budget. The watchdog
+  writes elapsed time and the budget to stderr after 10 seconds and every 30 seconds
+  thereafter. Both messages explain how to force exit.
+  `utils/kill_pipeline.sh` waits 120 seconds by default before escalating to SIGKILL.
 - **Repeated signals and forced exit**. SIGINT and SIGTERM received within one second of the first
   request are treated as the same request. This covers a terminal signal that reaches the pipeline
   directly and is also forwarded by the container runtime. A SIGINT or SIGTERM after that grace
-  period forces exit with its own status. An expired deadline uses the first signal's status.
+  period forces exit with its own status, even when cleanup is running and making progress.
+  Queued DB writes and buffered log messages can be lost. An expired deadline uses the
+  first signal's status.
   The process sends SIGKILL to its visible descendants and the detached
   dashboard group, warns on stderr, and exits. The multiprocessing resource tracker stays
   alive to unlink registered shared-memory segments and semaphores after its clients exit.
@@ -174,7 +180,10 @@ and SIGUSR2 in both commands (#463):
   and delayed both deadlines. Python cannot bound this delay while native code holds the GIL.
 - **Pool workers**. The main-process handler has a PID guard. Aetherscan blocks SIGUSR2
   across multiprocessing startup so fork, spawn, and forkserver children inherit a
-  protected mask. Worker initializers ignore SIGUSR2. Managed preprocessing and
+  protected mask. A forkserver child inherits the server's mask, so every plot pool gets
+  its context from `plot_worker_context()`, which starts the server with SIGUSR2 blocked.
+  The mask on the SHAP compute thread protects child bootstrap. The watchdog still targets
+  the main thread. Worker initializers ignore SIGUSR2. Managed preprocessing and
   data-generation worker initializers ignore SIGINT. Plain energy-detection and stamp-extraction
   workers restore default SIGTERM. Workers attached to shared memory install a SIGTERM handler
   to close their mapping. The forkserver plot-pool initializers leave SIGINT at its default.
@@ -186,6 +195,13 @@ and SIGUSR2 in both commands (#463):
 
 The table lists protections after the initial 100 ms. The handoff test cases are in
 `tests/unit/test_signal_shutdown.py`.
+
+The initial 100 ms grace also covers nested logging calls whose innermost frame is not a
+protected lock caller. After that grace, unwinding in such a call can leave the module
+lock held. The main thread's lock is reentrant, but other threads can block on it and
+stall the logging drain until the cleanup deadline. Unwinding between
+`Condition._waiters.append` and `_release_save` can leave a waiter behind, which is
+harmless at process exit.
 
 | Frame | Scope | Hazard | Regression |
 | --- | --- | --- | --- |

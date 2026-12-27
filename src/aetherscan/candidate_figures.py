@@ -23,7 +23,6 @@ from __future__ import annotations
 import functools
 import json
 import logging
-import multiprocessing as mp
 import os
 import uuid
 from concurrent.futures import ProcessPoolExecutor
@@ -34,6 +33,7 @@ from matplotlib.figure import Figure
 from aetherscan.manager.manager import (
     block_shutdown_retry_for_children,
     init_shutdown_neutral_worker,
+    plot_worker_context,
 )
 from aetherscan.normalization import normalize_for_inference
 
@@ -333,8 +333,7 @@ def render_candidate_figures(
         # forkserver with an EMPTY preload: the fork server is spawned clean and does NOT
         # re-import the parent's __main__ (aetherscan.main -> TF -> CUDA) — a bare fork of
         # the CUDA-initialized 5-GPU parent at finalize time is exactly what this avoids.
-        ctx = mp.get_context("forkserver")
-        ctx.set_forkserver_preload([])
+        ctx = plot_worker_context()
         with ProcessPoolExecutor(
             max_workers=n_workers,
             mp_context=ctx,

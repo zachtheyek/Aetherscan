@@ -21,7 +21,6 @@ GIF assembly (imageio) and Slack upload stay in the caller — only PNG renderin
 
 from __future__ import annotations
 
-import multiprocessing as mp
 import os
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
@@ -31,6 +30,7 @@ import numpy as np
 from aetherscan.manager.manager import (
     block_shutdown_retry_for_children,
     init_shutdown_neutral_worker,
+    plot_worker_context,
 )
 
 # Worker-global render state, set up once per worker by _worker_init (module globals survive
@@ -200,8 +200,7 @@ def render_latent_gif_frames(
 
     # Forkserver with an empty preload list, exactly like shap_parallel.py: workers get a
     # clean interpreter that imports only this light module, never the parent's TF stack
-    ctx = mp.get_context("forkserver")
-    ctx.set_forkserver_preload([])
+    ctx = plot_worker_context()
 
     chunk_bounds = np.array_split(np.arange(len(frames)), n_workers)
     tasks = [
@@ -514,8 +513,7 @@ def run_umap_gif_sweep(tasks: list[dict], n_workers: int) -> list[dict]:
             _SWEEP_BUNDLE = None
             _SWEEP_BUNDLE_PATH = None
 
-    ctx = mp.get_context("forkserver")
-    ctx.set_forkserver_preload([])
+    ctx = plot_worker_context()
     with ProcessPoolExecutor(
         max_workers=n_workers,
         mp_context=ctx,

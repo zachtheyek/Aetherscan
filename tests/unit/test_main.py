@@ -685,6 +685,24 @@ def stubbed_streaming(tmp_path, initialized_runtime, monkeypatch):
 
 
 class TestShutdown:
+    def test_streaming_success_inside_handler_stops_pool_and_clears_session(
+        self, stubbed_streaming, monkeypatch
+    ):
+        _, make_preprocessor = stubbed_streaming
+        preprocessor = make_preprocessor(keys=[("A", "1")])
+        events = []
+        monkeypatch.setattr(
+            preprocessor, "stop_energy_detection_pool", lambda: events.append("pool stopped")
+        )
+        monkeypatch.setattr(
+            main.tf.keras.backend, "clear_session", lambda: events.append("TF session cleared")
+        )
+        try:
+            raise main.ShutdownRequested(143)
+        except main.ShutdownRequested:
+            assert _run_streaming_csv_inference(preprocessor, strategy=None)["n_cadences"] == 1
+        assert events == ["pool stopped", "TF session cleared"]
+
     @pytest.mark.parametrize(
         ("stage", "method"),
         [
