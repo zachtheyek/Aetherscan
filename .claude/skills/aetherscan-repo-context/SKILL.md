@@ -158,6 +158,8 @@ benchmarks/              # Standalone benchmarks — CPU micro-benchmarks + a GP
                          # by pytest. See benchmarks/README.md + docs/BENCHMARKING.md
 ```
 
+`utils/probe_candidate_location.py` is the command line for `aetherscan.location_probe`.
+
 ---
 
 ## Architecture Patterns (load-bearing)
@@ -307,7 +309,7 @@ Paths relative to the repo root:
 - `docs/MODELS.md` — Beta-VAE architecture/loss math, RF features + threshold semantics
 - `docs/DATABASE.md` — schema, writer thread, flush/supersede protocols, migrations
 - `docs/RUNTIME_SERVICES.md` — logger/Slack, ResourceManager lifecycle, resource monitor
-- `docs/BENCHMARKING.md` — always-on stage timing, benchmark/perband reports, the cascade location probe, micro-benchmarks. `utils/probe_candidate_location.py` is the command line for `aetherscan.location_probe`.
+- `docs/BENCHMARKING.md` — always-on stage timing, benchmark/perband reports, the cascade location probe, micro-benchmarks
 - `docs/TESTING.md` — suite layout, markers, isolation fixtures, CI, cluster smokes
 - `docs/GITHUB_AUTOMATION.md` — every workflow, dedup guards, assistant-handle rules
 - `docs/RELEASE.md` — the SemVer versioning policy (which segment to bump; a same-contract retrain is at least a MINOR), the four-object version-coupling contract (git/PyPI + GitHub Release + HF weights + GHCR image), CD gates, release runbook

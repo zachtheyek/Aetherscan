@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import csv
+import errno
+import os
 import runpy
 import subprocess
 import sys
@@ -30,7 +32,7 @@ class ArrayReader:
         self, path: str, time_bins: int, coarse_channel: int, coarse_width: int
     ) -> NDArray[Any]:
         start = coarse_channel * coarse_width
-        return self.arrays[path][:time_bins, start : start + coarse_width].copy()
+        return self.arrays[path][:time_bins, start : start + coarse_width]
 
     def read_span(
         self, paths: list[str], time_bins: int, start: int, end: int
@@ -59,16 +61,20 @@ def synthetic_cadence(make_h5_observation):
 
     paths = list(arrays)
     axis = location_probe.resolve_geometry(paths, config)
-    return config, paths, axis, ArrayReader(arrays)
+    data_dtypes = location_probe.resolve_data_dtypes(paths)
+    return config, paths, axis, data_dtypes, ArrayReader(arrays)
 
 
 @pytest.mark.parametrize("stored_downsampled", [True, False])
 def test_reader_parity(synthetic_cadence, stored_downsampled):
-    config, paths, axis, reader = synthetic_cadence
+    config, paths, axis, data_dtypes, reader = synthetic_cadence
+    original = {path: array.copy() for path, array in reader.arrays.items()}
     config.inference.store_downsampled_stamps = stored_downsampled
     flatten, method, _ = location_probe.select_bandpass_flattener(config, axis)
-    disk = location_probe.ProbeContext(paths, axis, config, flatten, method)
-    memory = location_probe.ProbeContext(paths, axis, config, flatten, method, reader=reader)
+    disk = location_probe.ProbeContext(paths, axis, config, flatten, method, data_dtypes)
+    memory = location_probe.ProbeContext(
+        paths, axis, config, flatten, method, data_dtypes, reader=reader
+    )
 
     disk_k2 = location_probe.energy_k2(disk, paths[0], 1)
     memory_k2 = location_probe.energy_k2(memory, paths[0], 1)
@@ -89,21 +95,72 @@ def test_reader_parity(synthetic_cadence, stored_downsampled):
     np.testing.assert_array_equal(
         disk_result.normalized_stamp.view(np.uint32), memory_result.normalized_stamp.view(np.uint32)
     )
+    for path in paths:
+        np.testing.assert_array_equal(
+            reader.arrays[path].view(np.uint32), original[path].view(np.uint32)
+        )
 
 
-def test_import_with_tensorflow_blocked():
+def test_reader_rejects_wrong_dtype(synthetic_cadence):
+    config, paths, axis, data_dtypes, reader = synthetic_cadence
+    flatten, method, _ = location_probe.select_bandpass_flattener(config, axis)
+    float64_reader = ArrayReader(
+        {path: data.astype(np.float64) for path, data in reader.arrays.items()}
+    )
+    context = location_probe.ProbeContext(
+        paths, axis, config, flatten, method, data_dtypes, reader=float64_reader
+    )
+
+    with pytest.raises(
+        ValueError, match="coarse channel 1 yielded dtype float64; expected float32"
+    ):
+        location_probe.energy_k2(context, paths[0], 1)
+    with pytest.raises(ValueError, match="stamp yielded dtype float64; expected float32"):
+        location_probe.extract_stamp(context, 0, config.inference.stamp_width)
+
+
+def test_array_reader_must_mirror_each_files_dtype(synthetic_cadence):
+    config, paths, axis, _, reader = synthetic_cadence
+    path = paths[-1]
+    with h5py.File(path, "r+") as handle:
+        attrs = dict(handle["data"].attrs)
+        del handle["data"]
+        data = handle.create_dataset(
+            "data", data=reader.arrays[path][:, None, :].astype(np.float64)
+        )
+        data.attrs.update(attrs)
+
+    # A cadence whose files differ in dtype is read as before through the HDF5 reader.
+    data_dtypes = location_probe.resolve_data_dtypes(paths)
+    assert [str(data_dtypes[p]) for p in paths] == ["float32"] * 5 + ["float64"]
+    flatten, method, _ = location_probe.select_bandpass_flattener(config, axis)
+    disk = location_probe.ProbeContext(paths, axis, config, flatten, method, data_dtypes)
+    stamp = location_probe.extract_stamp(disk, 0, config.inference.stamp_width)
+    assert stamp.dtype == np.float32 and np.isfinite(stamp).all()
+
+    # An array reader that holds float32 for the float64 file is refused, by file.
+    memory = location_probe.ProbeContext(
+        paths, axis, config, flatten, method, data_dtypes, reader=reader
+    )
+    with pytest.raises(ValueError, match=r"obs5\.h5 stamp yielded dtype float32; expected float64"):
+        location_probe.extract_stamp(memory, 0, config.inference.stamp_width)
+
+
+def test_import_with_scientific_dependencies_blocked():
     code = """
 import importlib.abc
 import sys
 
-class BlockTensorFlow(importlib.abc.MetaPathFinder):
+blocked = {'tensorflow', 'numpy', 'h5py', 'hdf5plugin'}
+
+class BlockDependencies(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
-        if fullname.split('.')[0] == 'tensorflow':
+        if fullname.split('.')[0] in blocked:
             raise AssertionError(f'Unexpected import: {fullname}')
 
-sys.meta_path.insert(0, BlockTensorFlow())
+sys.meta_path.insert(0, BlockDependencies())
 import aetherscan.location_probe
-assert 'tensorflow' not in sys.modules
+assert not blocked.intersection(sys.modules)
 """
     completed = subprocess.run(
         [sys.executable, "-c", code], cwd=_ROOT / "src", capture_output=True, text=True, check=False
@@ -111,36 +168,71 @@ assert 'tensorflow' not in sys.modules
     assert completed.returncode == 0, completed.stderr
 
 
-def test_cli_csv_reader_parity(synthetic_cadence, tmp_path, monkeypatch, capsys):
-    _, paths, axis, reader = synthetic_cadence
+@pytest.mark.parametrize("read", ["coarse", "span"])
+def test_hdf5_reader_registers_bitshuffle(tmp_path, read):
+    import hdf5plugin  # noqa: PLC0415
+
+    path = tmp_path / "bitshuffle.h5"
+    with h5py.File(path, "w") as handle:
+        handle.create_dataset(
+            "data", data=np.arange(16, dtype=np.float32).reshape(2, 1, 8), **hdf5plugin.Bitshuffle()
+        )
+
+    code = """
+import sys
+from aetherscan.location_probe import HDF5LocationReader
+
+assert 'aetherscan.preprocessing' not in sys.modules
+assert 'hdf5plugin' not in sys.modules
+reader = HDF5LocationReader()
+path, read = sys.argv[1:]
+if read == 'coarse':
+    result = reader.read_coarse_channel(path, 2, 1, 4)
+else:
+    result, = reader.read_span([path], 2, 4, 8)
+assert result.tolist() == [[4, 5, 6, 7], [12, 13, 14, 15]]
+assert 'hdf5plugin' in sys.modules
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", code, str(path), read],
+        cwd=_ROOT / "src",
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+
+
+@pytest.fixture
+def probe_cli(synthetic_cadence, tmp_path, monkeypatch):
+    _, paths, axis, _, _ = synthetic_cadence
+    monkeypatch.setattr(sys, "path", sys.path.copy())
     cli = runpy.run_path(str(_ROOT / "utils" / "probe_candidate_location.py"))
     saved_config = tmp_path / "config.json"
     saved_config.write_text("{}")
     output = tmp_path / "probe.csv"
-    args = cli["build_parser"]().parse_args(
-        [
-            "--h5-files",
-            *paths,
-            "--frequency-mhz",
-            str(axis.fch1),
-            str(axis.fch1 + axis.foff * 1000),
-            "-1",
-            "--encoder-path",
-            "unused.keras",
-            "--rf-path",
-            "unused.joblib",
-            "--config-path",
-            str(saved_config),
-            "--decision-score",
-            "deterministic",
-            "--mc-draws",
-            "3",
-            "--seed",
-            "11",
-            "--csv",
-            str(output),
-        ]
-    )
+    command = [
+        "probe_candidate_location.py",
+        "--h5-files",
+        *paths,
+        "--frequency-mhz",
+        str(axis.fch1),
+        str(axis.fch1 + axis.foff * 1400),
+        "--encoder-path",
+        "unused.keras",
+        "--rf-path",
+        "unused.joblib",
+        "--config-path",
+        str(saved_config),
+        "--decision-score",
+        "deterministic",
+        "--mc-draws",
+        "3",
+        "--seed",
+        "11",
+        "--csv",
+        str(output),
+    ]
 
     def encode(stamps):
         means = stamps.mean(axis=(-2, -1)).reshape(-1, 1)
@@ -156,6 +248,14 @@ def test_cli_csv_reader_parity(synthetic_cadence, tmp_path, monkeypatch, capsys)
         None,
     )
     monkeypatch.setattr(location_probe, "load_scoring_assets", lambda *args: assets)
+    return cli, command, output
+
+
+def test_cli_csv_reader_parity(synthetic_cadence, probe_cli, capsys):
+    _, paths, _, _, reader = synthetic_cadence
+    original = {path: array.copy() for path, array in reader.arrays.items()}
+    cli, command, output = probe_cli
+    args = cli["build_parser"]().parse_args([*command[1:], "--frequency-mhz", "-1"])
     cli["_run"](args)
     disk_csv = output.read_bytes()
     disk_stdout = capsys.readouterr().out
@@ -166,3 +266,61 @@ def test_cli_csv_reader_parity(synthetic_cadence, tmp_path, monkeypatch, capsys)
     cli["_run"](args, reader=reader)
     assert output.read_bytes() == disk_csv
     assert capsys.readouterr().out == disk_stdout
+    for path in paths:
+        np.testing.assert_array_equal(
+            reader.arrays[path].view(np.uint32), original[path].view(np.uint32)
+        )
+
+
+def test_cli_prints_pfb_fallback_warning(synthetic_cadence, probe_cli, monkeypatch, capsys):
+    config, _, axis, _, _ = synthetic_cadence
+    config.inference.bandpass_method = "pfb"
+    response_name = (
+        f"pfb_response_w{axis.coarse_channel_width}_c{axis.n_coarse_channels}"
+        f"_t{config.inference.pfb_taps_per_channel}.npy"
+    )
+    response_path = Path(config.data_path) / "cache" / "pfb" / response_name
+    missing_response = FileNotFoundError(
+        errno.ENOENT, os.strerror(errno.ENOENT), str(response_path)
+    )
+    cli, command, _ = probe_cli
+    monkeypatch.setattr(sys, "argv", command)
+
+    assert cli["main"]() == 0
+    captured = capsys.readouterr()
+    # Exact wording from master's utils/probe_candidate_location.py.
+    assert captured.err == (
+        f"WARNING: PFB response is not usable at {response_path} ({missing_response}); "
+        "falling back to spline without writing the cache\n"
+    )
+    assert "bandpass=spline (PFB fallback)" in captured.out
+
+
+def test_cli_prints_stamp_traceback_and_keeps_other_rows(
+    synthetic_cadence, probe_cli, monkeypatch, capsys
+):
+    _, paths, axis, _, _ = synthetic_cadence
+    # Invalidate one OFF observation in the edge stamp only.
+    with h5py.File(paths[1], "r+") as handle:
+        handle["data"][:, 0, :4] = -100
+    third_frequency = axis.fch1 + axis.foff * 1600
+    cli, command, output = probe_cli
+    monkeypatch.setattr(
+        sys, "argv", [*command, "--traceback", "--frequency-mhz", str(third_frequency)]
+    )
+
+    assert cli["main"]() == 0
+    captured = capsys.readouterr()
+    error = "ValueError: Stamp failed production log-normalization validation"
+    assert captured.err.startswith("Traceback (most recent call last):\n")
+    assert captured.err.endswith(f"{error}\n")
+    assert f"stamp stage failed — {error}" in captured.out
+    frequencies = [axis.fch1, axis.fch1 + axis.foff * 1400, third_frequency]
+    lines = captured.out.splitlines()
+    table_header = next(
+        index for index, line in enumerate(lines) if line.startswith("Frequency MHz")
+    )
+    printed_rows = [line.split()[0] for line in lines[table_header + 2 : table_header + 5]]
+    assert printed_rows == [f"{frequency:.9f}" for frequency in frequencies]
+    with output.open(newline="") as handle:
+        assert [row["status"] for row in csv.DictReader(handle)] == ["error", "ok", "ok"]

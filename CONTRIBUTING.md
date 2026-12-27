@@ -261,8 +261,6 @@ Aetherscan/
 
 ### Module Responsibilities
 
-`utils/probe_candidate_location.py` is the command line for `aetherscan.location_probe`.
-
 | Module                    | Purpose                                                                |
 | ------------------------- | ---------------------------------------------------------------------- |
 | `main.py`                 | CLI entry point, command routing, GPU strategy setup (NCCL + fallback) |
@@ -272,6 +270,7 @@ Aetherscan/
 | `round_data.py`           | Disk-backed round datasets, `.done` manifests, background producer     |
 | `run_state.py`            | Persisted training-run manifest driving stage-aware resume             |
 | `inference.py`            | Model inference, candidate detection                                   |
+| `location_probe.py`       | Preprocessing and scoring at one cadence frequency. `utils/probe_candidate_location.py` is its command line. |
 | `inference_viz.py`        | End-of-run inference visualization suite                               |
 | `candidate_figures.py`    | Per-candidate figure rendering (TF-free; forkserver + empty preload; called by `inference_viz.py`) |
 | `candidate_triage.py`     | Report-time candidate triage: frequency-exclusion partitioning for tallies/Slack surfaces and Mahalanobis OOD scores for review ordering (TF-free; stdlib-only at import so `cli.py` can import its validator) |

@@ -234,6 +234,9 @@ path (no catalog CSV) is skipped for the same reason.
 
 ## The cascade location probe (`utils/probe_candidate_location.py`)
 
+[`utils/probe_candidate_location.py`](../utils/probe_candidate_location.py) is the command line
+for [`aetherscan.location_probe`](../src/aetherscan/location_probe.py).
+
 A standalone diagnostic (container/source path — it drives the real preprocessing helpers and
 the encoder, so it needs the TF stack; `--help` alone is stdlib-only) that answers the question
 catalog runs deliberately don't persist: **where does a specific (cadence, frequency) location

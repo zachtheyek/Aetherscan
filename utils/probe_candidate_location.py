@@ -474,6 +474,7 @@ def _run(args: argparse.Namespace, *, reader: LocationReader | None = None) -> N
     if len(h5_paths) != 6:
         raise ValueError(f"Expected exactly six observation paths, got {len(h5_paths)}")
     axis = location_probe.resolve_geometry(h5_paths, config)
+    data_dtypes = location_probe.resolve_data_dtypes(h5_paths)
     bandpass_flatten, bandpass_method, warning = location_probe.select_bandpass_flattener(
         config, axis
     )
@@ -485,6 +486,7 @@ def _run(args: argparse.Namespace, *, reader: LocationReader | None = None) -> N
         config=config,
         bandpass_flatten=bandpass_flatten,
         bandpass_method=bandpass_method,
+        data_dtypes=data_dtypes,
         reader=reader if reader is not None else location_probe.HDF5LocationReader(),
     )
     # One bad location must not abort a batch over a published event table — capture the

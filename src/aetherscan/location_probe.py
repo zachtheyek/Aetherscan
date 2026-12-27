@@ -6,11 +6,12 @@ import functools
 import logging
 import math
 import os
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
+    from numpy import dtype
     from numpy.typing import NDArray
 
     from aetherscan.config import Config
@@ -22,12 +23,15 @@ logger = logging.getLogger(__name__)
 
 
 class LocationReader(Protocol):
-    """Read native power as (time, fine channels) arrays for one probe context."""
+    """Read native power as (time, fine channels) arrays, which may be views.
+
+    Build a new ProbeContext when the data change because each context has its own k² cache.
+    """
 
     def read_coarse_channel(
         self, path: str, time_bins: int, coarse_channel: int, coarse_width: int
     ) -> NDArray[Any]:
-        """Return a fresh, writable array for in-place DC removal."""
+        """Return one coarse channel in the dataset's dtype."""
         ...
 
     def read_span(
@@ -44,6 +48,7 @@ class HDF5LocationReader:
         self, path: str, time_bins: int, coarse_channel: int, coarse_width: int
     ) -> NDArray[Any]:
         import h5py  # noqa: PLC0415
+        import hdf5plugin  # noqa: F401, PLC0415  # NOTE: Register bitshuffle for standalone reads.
 
         start = coarse_channel * coarse_width
         end = start + coarse_width
@@ -54,6 +59,7 @@ class HDF5LocationReader:
         self, paths: list[str], time_bins: int, start: int, end: int
     ) -> Iterator[NDArray[Any]]:
         import h5py  # noqa: PLC0415
+        import hdf5plugin  # noqa: F401, PLC0415  # NOTE: Register bitshuffle for standalone reads.
 
         for path in paths:
             with h5py.File(path, "r") as handle:
@@ -106,13 +112,17 @@ class ScoringAssets:
 
 @dataclass
 class ProbeContext:
-    """Cadence settings and k² cache for a reader with stable data across locations."""
+    """Cadence settings, each file's power dtype, and a per-context k² cache.
+
+    Build a new context whenever the data behind the reader change.
+    """
 
     h5_paths: list[str]
     axis: CadenceGeometry
     config: Config
     bandpass_flatten: Callable[[NDArray[Any]], NDArray[Any]]
     bandpass_method: str
+    data_dtypes: Mapping[str, dtype[Any]]
     reader: LocationReader = field(default_factory=HDF5LocationReader)
     energy_cache: dict[tuple[str, int], NDArray[Any]] = field(default_factory=dict)
 
@@ -177,6 +187,21 @@ def resolve_geometry(h5_paths: list[str], config: Config) -> CadenceGeometry:
     )
     log_cadence_geometry("Probe cadence", geometry, h5_paths, config.data.time_bins)
     return geometry
+
+
+def resolve_data_dtypes(h5_paths: list[str]) -> dict[str, dtype[Any]]:
+    """Return the dtype of each observation's data dataset, keyed by path.
+
+    A reader must return each file's samples in that file's dtype: the cascade's arithmetic
+    follows the dtype, so anything else would change the numbers without an error.
+    """
+    import h5py  # noqa: PLC0415
+
+    dtypes = {}
+    for path in h5_paths:
+        with h5py.File(path, "r") as handle:
+            dtypes[path] = handle["data"].dtype
+    return dtypes
 
 
 def select_bandpass_flattener(
@@ -282,9 +307,16 @@ def energy_k2(context: ProbeContext, h5_path: str, coarse_channel: int) -> NDArr
             f"{h5_path} coarse channel {coarse_channel} yielded shape {channel.shape}; "
             f"expected ({config.data.time_bins}, {width})"
         )
+    if channel.dtype != context.data_dtypes[h5_path]:
+        raise ValueError(
+            f"{h5_path} coarse channel {coarse_channel} yielded dtype {channel.dtype}; "
+            f"expected {context.data_dtypes[h5_path]}"
+        )
 
     # NOTE: mirrors preprocessing.py:732-754: read, in-place DC removal, configured
-    # bandpass flattening, then the vectorized sliding normality statistic.
+    # bandpass flattening, then the vectorized sliding normality statistic. Copy the
+    # channel so DC removal leaves reader-owned arrays intact.
+    channel = channel.copy()
     _remove_dc_spike(channel, width, 1)
     flattened = context.bandpass_flatten(channel)
     k2 = _sliding_normality_k2(
@@ -386,6 +418,11 @@ def extract_stamp(context: ProbeContext, start: int, end: int) -> NDArray[Any]:
     for observation, (h5_path, stamp) in enumerate(zip(context.h5_paths, spans, strict=True)):
         if stamp.shape != (config.data.time_bins, end - start):
             raise ValueError(f"{h5_path} yielded a short stamp with shape {stamp.shape}")
+        if stamp.dtype != context.data_dtypes[h5_path]:
+            raise ValueError(
+                f"{h5_path} stamp yielded dtype {stamp.dtype}; "
+                f"expected {context.data_dtypes[h5_path]}"
+            )
         raw[observation] = downscale_local_mean(stamp, (1, factor)) if factor > 1 else stamp
     return raw
 
