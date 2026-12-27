@@ -1373,8 +1373,9 @@ and sidecars in place.
 
 **Closed.** Fixed by [#PRNUM](https://github.com/zachtheyek/Aetherscan/pull/PRNUM) (on master,
 unreleased), closing [#472](https://github.com/zachtheyek/Aetherscan/issues/472). On master a
-writer removes its own temporary when a write fails on the writing thread. When a run is told
-to stop, the resource manager removes its remaining open temporaries after the pools stop.
+writer removes its own temporary when a write fails on the writing thread. When a run ends
+through its cleanup (a stop request, an error, or normal completion), the resource manager
+removes the temporaries the process still has open, after the pools stop.
 A kill or forced exit can leave files for the next run's startup sweep, which checks the stamp
 cache even next to completed cadences. The sweep removes a temporary immediately when its
 writer belonged to the same machine, boot, PID namespace, and user account and is known to be

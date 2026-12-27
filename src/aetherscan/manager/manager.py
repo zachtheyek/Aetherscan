@@ -838,7 +838,7 @@ class ResourceManager:
         Strict order:
             1. Processes (before shared memory — e.g. the producer's workers attach to the
                background-plate block)
-            2. Pools
+            2. Pools, then the cache temporaries this process still has open
             3. SharedMemory
             4. Monitor
             5. DB

@@ -250,9 +250,9 @@ oversubscription keeps the stage's final wave to a fraction of one task, drained
 per-writer temporary (`<stem>.<scope>.<pid>.<start>.<hex>.tmp.npy`) published
 by `os.replace`. The resume path treats the `.npy`'s existence as proof of a complete write.
 The stamp, metadata, candidate sidecar, and PFB response writers remove their own temporaries
-when a write fails on the writing thread. When a run is told to stop, the resource manager
-removes any remaining open temporaries after its pools have stopped. A kill or forced exit
-can leave temporaries for the next run's sweep. See the cross-run stamp cache in
+when a write fails on the writing thread. When a run ends through its cleanup (a stop request,
+an error, or normal completion), the resource manager removes any temporaries still open after
+its pools have stopped. A kill or forced exit can leave temporaries for the next run's sweep. See the cross-run stamp cache in
 [`INFERENCE_PIPELINE.md`](INFERENCE_PIPELINE.md) for owner scope and the age fallback.
 
 Within a task, overlapping or abutting stamp windows (the overlap_search triplets abut at

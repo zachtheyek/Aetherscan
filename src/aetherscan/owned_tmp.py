@@ -94,9 +94,15 @@ def build_tmp_path(target: str, *, npy_suffix: bool = False) -> str:
     stem = os.path.splitext(target)[0] if npy_suffix else target
     suffix = ".tmp.npy" if npy_suffix else ".tmp"
     pid = os.getpid()
-    start = _process_start(pid)
+    try:
+        start = _process_start(pid)
+    except (OSError, psutil.Error, ValueError, IndexError):
+        start = None
     if start is None:
-        raise ProcessLookupError(pid)
+        # This process cannot read its own entry in the process table (a /proc that belongs
+        # to another PID namespace, say). A write must not fail for that: use the name
+        # without an owner, which a sweep judges by age alone.
+        return f"{stem}.{pid}.{uuid.uuid4().hex}{suffix}"
     return f"{stem}.{_owner_scope()}.{pid}.{start}.{uuid.uuid4().hex}{suffix}"
 
 

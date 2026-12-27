@@ -39,6 +39,24 @@ def test_name_round_trip(tmp_path, monkeypatch, npy_suffix):
     assert owned_tmp.parse_tmp_owner(str(path)) == (scope, os.getpid(), start)
 
 
+@pytest.mark.parametrize("failure", [None, PermissionError("hidden"), ValueError("unparsable")])
+def test_unreadable_own_start_falls_back_to_a_name_without_owner(tmp_path, monkeypatch, failure):
+    # A process that cannot read its own entry in the process table must still be able to
+    # write: its temporary then carries no owner and is judged by age alone.
+    def unreadable(pid):
+        if failure is not None:
+            raise failure
+
+    monkeypatch.setattr(owned_tmp, "_process_start", unreadable)
+    path = Path(owned_tmp.build_tmp_path(str(tmp_path / "cadence.npy"), npy_suffix=True))
+
+    assert re.fullmatch(rf"cadence\.{os.getpid()}\.[0-9a-f]{{32}}\.tmp\.npy", path.name)
+    assert owned_tmp.parse_tmp_owner(str(path)) is None
+    path.touch()
+    owned_tmp.sweep_abandoned_tmps(str(tmp_path))
+    assert path.exists()
+
+
 @pytest.mark.parametrize("suffix", [".tmp.npy", ".tmp"])
 def test_old_format_has_no_owner(suffix):
     assert owned_tmp.parse_tmp_owner(f"cadence.12345.{_HEX}{suffix}") is None

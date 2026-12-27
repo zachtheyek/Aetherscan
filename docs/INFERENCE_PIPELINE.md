@@ -97,9 +97,10 @@ path spellings stable across regenerations. Pass `--preprocess-output-dir` expli
 pin a different directory (reuse is still guarded).
 
 Every write into the cache goes to a temporary of its own, published with `os.replace`. A
-writer removes its own temporary when a write fails on that thread. When a run is told to
-stop, the resource manager removes its remaining open temporaries after stopping its pools.
-A kill or forced exit can leave temporaries for the next sweep. The sweep runs once per run
+writer removes its own temporary when a write fails on that thread. When a run ends through
+its cleanup (a stop request, an error, or normal completion), the resource manager removes the
+temporaries the process still has open, after stopping its pools. A kill or forced exit can
+leave temporaries for the next sweep. The sweep runs once per run
 over the stamp cache directory, including beside completed cadences, and over the PFB
 response cache. It also runs for a cadence's own temporaries before writing its stamps.
 
