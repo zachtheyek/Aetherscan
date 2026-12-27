@@ -801,6 +801,10 @@ def prepare_round_data_dir(
 # RoundDataProducer — background generation process
 # ---------------------------------------------------------------------------
 
+# Producer-process-local handle to its worker pool, so the SIGTERM handler can
+# terminate the pool's children before the producer itself dies.
+_PRODUCER_POOL = None
+
 
 def _default_generate(paths, round_idx, snr_base, snr_range, pool, params, stats_cb, progress_cb):
     """Real generation entry point for the producer process (test hooks can replace it)."""
@@ -854,7 +858,7 @@ def _producer_main(
     poll_interval: float = _PARENT_POLL_INTERVAL_S,
 ) -> None:
     """
-    Producer process entry point (spawn-started — see _MP_CONTEXT). Owns a managed worker pool
+    Producer process entry point (spawn-started — see _MP_CONTEXT). Owns a private worker pool
     (workers attach to the background-plate shared memory created by the main process) and
     generates rounds on request, isolated from the main process's GIL (TF's prefetch threads no
     longer slow generation down, and generation no longer steals cycles from training).
@@ -893,74 +897,92 @@ def _producer_main(
     reparents this process, and the watch terminates the pool and exits instead of leaving
     an orphan generating at full CPU and pinning the background SHM forever.
     """
+    global _PRODUCER_POOL
+
     if parent_pid is None:
         parent_pid = os.getppid()
 
-    from aetherscan.manager.manager import (  # noqa: PLC0415
-        pipeline_shutdown,
-        raise_if_shutdown_requested,
-    )
+    # Files the worker pool reads at start-up; they must outlive the pool (a replaced worker
+    # reads them again) and are removed when it is torn down.
+    pool_files = contextlib.ExitStack()
 
-    with contextlib.ExitStack() as resources:
-        pool = None
-        if generate_fn is None:
-            from aetherscan.config import get_config, init_config  # noqa: PLC0415
-            from aetherscan.manager import init_manager  # noqa: PLC0415
+    is_main_thread = threading.current_thread() is threading.main_thread()
+    if is_main_thread:
+        signal.signal(signal.SIGUSR2, signal.SIG_IGN)
+        # The log queue is a multiprocessing.Queue — safe to use from this process.
+        init_worker_logging(log_queue)
 
-            init_worker_logging(log_queue)
-            if get_config() is None:
-                init_config()
-            resources.enter_context(pipeline_shutdown())
-            init_manager()
-            manager = get_manager()
-            # Ctrl-C is handled by the trainer. SIGTERM unwinds through the manager.
-            signal.signal(signal.SIGINT, signal.SIG_IGN)
-            signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGUSR2})
-            if sys.platform == "linux":
+        # Ignore SIGINT: the main process's ResourceManager coordinates Ctrl-C cleanup.
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+        # SIGTERM handler mirrors data_generation._init_worker's:
+        # WARN: DO NOT LOG ANYTHING IN THIS HANDLER — the log QueueHandler's feeder thread
+        # needs the GIL, which may be held elsewhere, and a blocked handler deadlocks
+        # termination (see data_generation.py's canonical worker handler).
+        def _cleanup_on_sigterm(signum, frame):
+            with contextlib.suppress(Exception):
+                if _PRODUCER_POOL is not None:
+                    # Forward termination to the pool's children so they don't outlive us
+                    # (SIGKILL on this process would otherwise orphan them).
+                    _PRODUCER_POOL.terminate()
+            with contextlib.suppress(Exception):
+                pool_files.close()
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        signal.signal(signal.SIGTERM, _cleanup_on_sigterm)
+
+        if sys.platform == "linux":
+            # Belt-and-braces (Linux only): ask the kernel to SIGTERM this process the moment
+            # its parent dies — covers mid-generation parent death, when the request-loop
+            # ppid watch below isn't polling. PR_SET_PDEATHSIG is set here in the child's
+            # main entry (it fires on exit of the *thread* that set it, and is cleared
+            # across this process's own fork() — the pool workers don't inherit it, but the
+            # SIGTERM handler above terminates the pool for them).
+            with contextlib.suppress(Exception):
                 import ctypes  # noqa: PLC0415
 
-                # Wake the producer on parent death even while a round is in progress.
-                pr_set_pdeathsig = 1
+                _pr_set_pdeathsig = 1  # linux/prctl.h
                 ctypes.CDLL("libc.so.6", use_errno=True).prctl(
-                    pr_set_pdeathsig, signal.SIGTERM, 0, 0, 0
-                )
-            if os.getppid() != parent_pid:
-                return
-
-            generate_fn = _default_generate
-            if (v2 := params.get("v2")) is not None:
-                from aetherscan.data_generation_v2 import (  # noqa: PLC0415
-                    init_v2_worker,
-                    spooled_background_pool,
+                    _pr_set_pdeathsig, signal.SIGTERM, 0, 0, 0
                 )
 
-                if v2.workers > 1:
-                    spool = resources.enter_context(spooled_background_pool(v2.background))
-                    pool = manager.create_pool(
-                        v2.workers,
-                        name="round-producer-v2",
-                        initializer=init_v2_worker,
-                        initargs=(spool, log_queue),
-                    )
-            else:
-                from aetherscan.data_generation import _init_worker  # noqa: PLC0415
+    pool = None
+    if generate_fn is None:
+        generate_fn = _default_generate
+        if (v2 := params.get("v2")) is not None:
+            from aetherscan.data_generation_v2 import (  # noqa: PLC0415
+                init_v2_worker,
+                spooled_background_pool,
+            )
 
-                pool = manager.create_pool(
-                    max(1, params["n_processes"]),
-                    name="round-producer-legacy",
-                    initializer=_init_worker,
-                    initargs=(
-                        params["shm_name"],
-                        tuple(params["background_shape"]),
-                        np.dtype(params["background_dtype"]),
-                        log_queue,
-                    ),
+            if v2.workers > 1:
+                # A path, not the pool: large initializer arguments make a spawn-started
+                # pool start its workers one at a time (see spooled_background_pool).
+                spool = pool_files.enter_context(spooled_background_pool(v2.background))
+                pool = multiprocessing.Pool(
+                    processes=v2.workers,
+                    initializer=init_v2_worker,
+                    initargs=(spool, log_queue),
                 )
-            if pool is not None:
-                resources.callback(manager.close_pool, pool)
+        else:
+            from aetherscan.data_generation import _init_worker  # noqa: PLC0415
 
-        logger.info(f"RoundDataProducer started (PID {os.getpid()})")
+            pool = multiprocessing.Pool(
+                processes=max(1, params["n_processes"]),
+                initializer=_init_worker,
+                initargs=(
+                    params["shm_name"],
+                    tuple(params["background_shape"]),
+                    np.dtype(params["background_dtype"]),
+                    log_queue,
+                ),
+            )
+        _PRODUCER_POOL = pool
 
+    logger.info(f"RoundDataProducer started (PID {os.getpid()})")
+
+    try:
         while True:
             try:
                 message = request_queue.get(timeout=poll_interval)
@@ -1043,9 +1065,15 @@ def _producer_main(
                 # before await_round() unblocks on the done message
                 result_queue.put(("timing", round_idx, generation_start, time.time()))
                 result_queue.put(("done", round_idx, manifest))
-            except Exception as error:
-                raise_if_shutdown_requested(error)
+            except Exception:
                 result_queue.put(("error", round_idx, traceback.format_exc()))
+    finally:
+        _PRODUCER_POOL = None
+        if pool is not None:
+            with contextlib.suppress(Exception):
+                pool.terminate()
+                pool.join()
+        pool_files.close()
 
 
 class RoundDataProducer:

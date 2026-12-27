@@ -9,6 +9,7 @@ import math
 import os
 import pickle
 import shutil
+import signal as process_signal
 import tempfile
 import time
 from collections import Counter, defaultdict
@@ -444,11 +445,9 @@ def spooled_background_pool(background: BackgroundPool):
 
 def init_v2_worker(background_path: str, log_queue=None) -> None:
     """Load the pool that `spooled_background_pool` wrote."""
-    import signal  # noqa: PLC0415
-
     global _reader
-    signal.signal(signal.SIGINT, signal.SIG_IGN)
-    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    process_signal.signal(process_signal.SIGINT, process_signal.SIG_IGN)
+    process_signal.signal(process_signal.SIGTERM, process_signal.SIG_DFL)
     init_worker_logging(log_queue)
     with open(background_path, "rb") as stream:
         _reader = _PlateReader(pickle.load(stream))

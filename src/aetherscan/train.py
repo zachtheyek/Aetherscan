@@ -1927,15 +1927,7 @@ class TrainingPipeline:
         # Obtain this round's disk-backed data: reuse a validated on-disk dataset if one
         # exists, otherwise wait on the background producer (which was asked to generate it
         # while the previous round trained) or generate in-process (overlap disabled)
-        # The v2 producer can publish its manifest before the drainer reports a DB error.
-        v2_producer = (
-            self._round_producer is not None and getattr(self, "_v2_generation", None) is not None
-        )
-        if (
-            not v2_producer
-            and self._validated_round(paths, n_samples, snr_base, snr_range, round_number)
-            is not None
-        ):
+        if self._validated_round(paths, n_samples, snr_base, snr_range, round_number) is not None:
             logger.info(f"Reusing validated round {round_number} data at {paths.round_dir}")
         elif self._round_producer is not None:
             logger.info(f"Waiting for round {round_number} data from the background producer")
@@ -2999,13 +2991,7 @@ class TrainingPipeline:
                         self._round_producer.await_round(self._rf_producer_request)
                         logger.info(f"RF dataset ready (waited {time.time() - wait_start:.1f}s)")
                     except RuntimeError as e:
-                        from aetherscan.db.db import DatabaseWriteError  # noqa: PLC0415
-
                         raise_if_shutdown_requested(e)
-                        if getattr(self, "_v2_generation", None) is not None and isinstance(
-                            e, DatabaseWriteError
-                        ):
-                            raise
                         logger.warning(
                             f"Producer RF pre-generation failed — falling back to "
                             f"in-process generation: {e}"

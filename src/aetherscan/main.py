@@ -19,11 +19,9 @@ import time
 from concurrent.futures import FIRST_COMPLETED, Future, wait
 from pathlib import Path
 
-# Spawned v2 workers import the entry point before unpickling their CPU-only target.
-if __name__ != "__mp_main__" or os.environ.get("AETHERSCAN_V2_GENERATION_CHILD") != "1":
-    import numpy as np
-    import tensorflow as tf
-    from dotenv import find_dotenv, load_dotenv
+import numpy as np
+import tensorflow as tf
+from dotenv import find_dotenv, load_dotenv
 
 from aetherscan.benchmark import stage_timer
 from aetherscan.candidate_figures import write_candidate_snippet_sidecar
@@ -459,7 +457,6 @@ def train_command():
     try:
         strategy = setup_gpu_strategy()
     except Exception as e:
-        raise_if_shutdown_requested(e)
         logger.error(f"Failed to setup GPU strategy: {e}")
         sys.exit(1)
 
@@ -481,7 +478,6 @@ def train_command():
                 background_data = preprocessor.load_train_data().astype(np.float32)
         # NOTE: do we need to close preprocessing pools and/or shared memory?
     except Exception as e:
-        raise_if_shutdown_requested(e)
         logger.error(f"Failed to load train backgrounds: {e}")
         sys.exit(1)
 

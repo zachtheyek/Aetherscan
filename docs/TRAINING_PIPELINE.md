@@ -237,8 +237,9 @@ prefetch/callback threads used to make round-2+ generation far slower than round
 
 - A **spawn**-started `multiprocessing.Process` (never fork — the TF/NCCL/CUDA-laden parent
   holds locks a forked child can inherit mid-acquisition and deadlock on). The producer owns
-  a private fork-started worker pool whose workers attach to the background-plate shared
-  memory created by the main process.
+  a private worker pool. Legacy workers attach to the background-plate shared memory
+  created by the main process. v2 workers open the spooled background-pool file by path.
+  The producer removes the spool after pool teardown, including on SIGTERM.
 - Protocol over two spawn-context queues: main sends `("generate", round_idx, snr_base,
   snr_range[, overrides])` / `("shutdown",)`; the producer streams back `stats` (per
   class-segment injection statistics), `progress`, and terminal `done`/`error` messages.
