@@ -200,8 +200,8 @@ and SIGUSR2 in both commands (#463):
   or, if none exists, a sole orphan. It lists ambiguous targets without
   signalling. For some seconds after a main has died without cleanup, its pool
   workers look like mains (same command line, no Python parent) until they exit
-  on their own; the producer of a training run stays, and is what `--tag` or the
-  sweep reaps. The script reports its own exit status: 0 for a stopped tree,
+  on their own; the producer of a training run can stay (#524), and is what
+  `--tag` or the sweep reaps. The script reports its own exit status: 0 for a stopped tree,
   a dry-run preview, or no target with automatic selection, 1 for survivors
   or a failed descendant refresh after signalling, 2 for usage errors, and
   3 when a target is invalid, ambiguous, or cannot be determined.

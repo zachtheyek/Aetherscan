@@ -216,7 +216,10 @@ prefetch/callback threads used to make round-2+ generation far slower than round
 - **Restart-race guard.** `prepare_round_data_dir()` calls
   `_reap_stale_producer()` before any `rmtree`, terminating a live orphan
   recorded in the pidfile (with a PID-reuse guard via `create_time()` vs
-  pidfile mtime) so a new run cannot race an orphan's live writes.
+  pidfile mtime) so a new run cannot race an orphan's live writes. This guard
+  still allows one second between the two clocks, where the kill script allows
+  a minute; bringing them together is
+  [#523](https://github.com/zachtheyek/Aetherscan/issues/523).
 
 `--no-overlap-data-generation` falls back to sequential in-process generation (the debugging
 path, also used automatically when `manager.n_processes == 1`).

@@ -315,8 +315,10 @@ workers still look like main processes: the same command line, and no Python
 parent any more. They finish what they are doing and exit on their own
 (measured on a real extraction pool of eight: one left after 2 s, none after
 30 s), so in that window automatic selection can list them or pick one. A
-training run's producer does not exit on its own; it is the orphan that the
-sweep, or `--tag`, reaps.
+training run's producer can outlive its main: in the run measured here it was
+still generating, with its eight workers, ten seconds after the main was
+killed ([#524](https://github.com/zachtheyek/Aetherscan/issues/524)). It is
+the orphan that the sweep, or `--tag`, reaps.
 It exits 0 after a successful stop or preview, or when automatic selection
 finds nothing. It exits 1 if any selected processes survive or it cannot
 refresh the process tree after signalling, 2 for usage errors, and 3 when

@@ -626,11 +626,20 @@ def test_timeout_overflow_is_a_usage_error(processes):
 def test_child_started_during_shutdown_is_tracked(processes):
     root, tree, _, run, _ = processes
     late_child = root.parent / "late.pid"
-    _, (main, _) = tree("inf", late_child=late_child)
-    result = run("--pid", str(main), "--timeout", "4")
-    assert_status(result, 0)
-    assert result.stdout.rstrip().endswith("killed after the grace period.")
-    assert not alive(int(late_child.read_text()))
+    launcher, (main, _) = tree("inf", late_child=late_child)
+    try:
+        result = run("--pid", str(main), "--timeout", "4")
+        assert_status(result, 0)
+        assert result.stdout.rstrip().endswith("killed after the grace period.")
+        assert not alive(int(late_child.read_text()))
+    finally:
+        # The late child is in no record the teardown has. If the script lost track of it
+        # (the regression this test is for), end it here, and only while it is still in
+        # the fixture's session.
+        with contextlib.suppress(ProcessLookupError, ValueError, OSError):
+            late = int(late_child.read_text())
+            if os.getsid(late) == launcher.pid:
+                os.kill(late, signal.SIGKILL)
 
 
 @pytest.mark.parametrize("selector", ["--tag", "--pid", None])
