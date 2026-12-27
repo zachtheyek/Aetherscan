@@ -883,10 +883,10 @@ def _init_producer_worker(alive, initializer, *initargs) -> None:
 
 
 def _remove_spool_within(pool_files, seconds: float = 1.0) -> None:
-    """Remove the v2 spool, waiting at most `seconds` for it: a file system that does not
-    answer must not hold a process that is on its way out. The removal runs on a daemon
-    thread; starting and joining one takes no lock that interrupted code could hold, so the
-    SIGTERM handler may do it as well."""
+    """Remove the v2 spool on a thread of its own, waiting at most `seconds` for it: a file
+    system that does not answer must not hold the deadline's way out. Not for the SIGTERM
+    handler: starting a thread there re-enters whatever thread-start code the interrupted
+    frame was in (an audit hook that holds a lock, for one), and can wait for good."""
     with contextlib.suppress(Exception):
         remover = threading.Thread(target=pool_files.close, daemon=True)
         remover.start()
@@ -898,15 +898,18 @@ def _die_on_sigterm(pool_files) -> None:
 
     DO NOT LOG ANYTHING HERE: the log QueueHandler's feeder thread needs the GIL, which may
     be held elsewhere, and a blocked handler deadlocks termination. Nothing here may take a
-    lock or wait without a bound, either: the handler runs on top of whatever the main thread
-    was doing, the pool's own teardown included.
+    lock, start a thread or wait, either: the handler runs on top of whatever the main thread
+    was doing, the pool's own teardown included. The one exception is the removal of the v2
+    spool, a single unlink in the system's temporary directory, which waits for that file
+    system (as on the ordinary way out); it comes after the workers are dead.
     """
     # The workers directly, never Pool.terminate() (see _kill_pool_workers), and before
     # anything that touches a file system.
     with contextlib.suppress(Exception):
         _kill_pool_workers()
     # The spool: its workers have loaded it, and nothing else removes it.
-    _remove_spool_within(pool_files)
+    with contextlib.suppress(Exception):
+        pool_files.close()
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
     os.kill(os.getpid(), signal.SIGTERM)
 
@@ -1049,8 +1052,8 @@ def _producer_main(
         # Ignore SIGINT: the main process's ResourceManager coordinates Ctrl-C cleanup.
         signal.signal(signal.SIGINT, signal.SIG_IGN)
 
-        # WARN: DO NOT LOG ANYTHING IN THIS HANDLER, and nothing in it may take a lock or
-        # wait without a bound (see _die_on_sigterm).
+        # WARN: DO NOT LOG ANYTHING IN THIS HANDLER, and nothing in it may take a lock,
+        # start a thread or wait (see _die_on_sigterm).
         signal.signal(signal.SIGTERM, lambda signum, frame: _die_on_sigterm(pool_files))
 
         if sys.platform == "linux":

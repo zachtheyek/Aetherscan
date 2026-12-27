@@ -298,12 +298,10 @@ prefetch/callback threads used to make round-2+ generation far slower than round
     Each worker also sets SIGTERM to the default action before anything else, so that none
     can ever run the producer's handler.
   - The producer's SIGTERM handler sends SIGKILL straight to its pool workers (which also
-    ends one that cannot run its watch), gives the removal of the v2 spool one second on a
-    thread of its own, and dies by the signal: a file system that does not answer cannot
-    keep a signalled producer alive. It never calls `Pool.terminate()`, which takes the task
-    queue's lock, signals the workers and joins each one without a timeout. A pool that was
-    still running replaces the killed workers in that moment; the replacements end through
-    their watch.
+    ends one that cannot run its watch), removes the v2 spool and dies by the signal. It
+    never calls `Pool.terminate()`, which takes the task queue's lock, signals the workers
+    and joins each one without a timeout. A pool that was still running may replace a
+    killed worker in that moment; the replacement ends through its watch.
   - On a graceful exit the pool's own teardown gets five seconds. After that the producer
     kills its workers and leaves without it, so it does not depend on anyone being left to
     signal it. A teardown that is merely slow, or that raises, is treated the same way. The
@@ -328,6 +326,11 @@ prefetch/callback threads used to make round-2+ generation far slower than round
     - A worker that is stopped when its producer is killed outright with SIGKILL stays until
       it is continued. Nothing in the pipeline finds it: it was never recorded, and both
       the guard and the kill script start from a producer that is still there.
+    - The removal of the v2 spool (one unlink in the system's temporary directory) is
+      bounded only on the deadline's way out. In the SIGTERM handler and on the ordinary
+      way out it waits for that file system, as it always did: a signal handler cannot
+      safely start the thread that a bound needs. The workers are dead by then; a producer
+      held there is found through its files.
     - Older than this fix and unchanged by it: the producer's own kernel death signal is
       not checked when it is registered, and while the producer is generating (outside its
       request loop and its teardown) only that signal tells it that its main has died; the

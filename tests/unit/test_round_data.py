@@ -2726,7 +2726,7 @@ class NeverCloses:
     def left(self):
         return [w for w in multiprocessing.active_children() if w.pid in self.workers]
 
-    def close(self):
+    def mark(self):
         # How many of the pool's workers are alive when the spool is touched. A killed one
         # takes a moment to be reaped; a pool that is still running starts replacements,
         # which are not counted.
@@ -2735,7 +2735,16 @@ class NeverCloses:
             time.sleep(0.02)
         with open(os.path.join(sys.argv[2], "spool"), "w") as marker:
             marker.write(str(len(self.left())))
+
+    def close(self):
+        self.mark()
         time.sleep(600)
+
+
+class SlowToClose(NeverCloses):
+    def close(self):
+        self.mark()
+        time.sleep(0.3)
 
 
 def refuse(*_):
@@ -2774,9 +2783,8 @@ if __name__ == "__main__":
         pool._change_notifier.put = refuse
         round_data._tear_down_pool(pool, contextlib.ExitStack())
     if mode == "sigterm":
-        # The producer's handler with a spool whose removal never returns. The pool is still
-        # running, as during a generation, so it replaces the workers the handler kills.
-        files = NeverCloses(pool)
+        # The producer's handler, with a pool that is still running, as during a generation.
+        files = SlowToClose(pool)
         signal.signal(signal.SIGTERM, lambda signum, frame: round_data._die_on_sigterm(files))
         open(os.path.join(ready, "armed"), "w").close()
         time.sleep(600)
@@ -2887,10 +2895,10 @@ class TestProducerAndWorkersStopTogether:
             # The workers were dead by the time the spool was touched.
             assert (ready / "spool").read_text() == "0"
 
-    def test_sigterm_does_not_wait_for_a_spool_that_cannot_be_removed(self, tmp_path):
-        """The handler kills the workers (these ignore SIGTERM), gives the spool's removal its
-        moment, and dies by the signal although the removal never returns: after a SIGTERM
-        the producer is gone, whatever the file system under the spool does."""
+    def test_sigterm_ends_the_workers_before_it_touches_the_spool(self, tmp_path):
+        """The handler kills the workers (these ignore SIGTERM) before it does the one thing
+        in it that can wait, the removal of the spool, and then dies by the signal: whatever
+        the file system under the spool does, no worker is left."""
         with self._helper(tmp_path, "sigterm") as (owner, children, ready, look):
 
             def started():
@@ -2905,15 +2913,13 @@ class TestProducerAndWorkersStopTogether:
             owner.send_signal(signal.SIGTERM)
 
             def ended():
-                look()  # the running pool replaces the killed workers: see those too
+                look()
                 return owner.poll() is not None
 
             assert _wait_until(ended, 15), "the handler did not return"
             assert owner.returncode == -signal.SIGTERM
             # The pool's workers were dead by the time the spool was touched.
             assert (ready / "spool").read_text() == "0"
-            # And nothing outlives the producer, a replacement started in between included
-            # (its watch ends it).
             assert _gone(children, 20)
 
     def test_a_teardown_that_raises_leaves_no_worker(self, tmp_path):
