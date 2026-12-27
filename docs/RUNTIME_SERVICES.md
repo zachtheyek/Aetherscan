@@ -229,8 +229,10 @@ and SIGUSR2 in both commands (#463):
 - **Group signals and plotting**. A process-group SIGTERM, such as a scheduler cancellation,
   can kill idle pool workers holding the input queue lock. Pool termination and join can
   then each wait for the full configured timeout (20 seconds total observed with the
-  10-second default), followed by a clean exit. A signal during a plot stage can wait on
-  running plot tasks while the executor unwinds and reach the forced path (#494).
+  10-second default), followed by a clean exit. When a plot pool unwinds on a stop request,
+  it cancels pending work, terminates its workers, and kills any that survive the configured
+  termination timeout. Manager cleanup also stops registered plot pools, including SHAP when
+  its compute thread still owns the pool (#494).
 
 The table lists protections after the initial 100 ms. The handoff test cases are in
 `tests/unit/test_signal_shutdown.py`.
@@ -283,7 +285,8 @@ still need the ones after it:
 
 1. **Processes** — before shared memory: the producer's workers hold attachments to the
    background-plate block.
-2. **Pools** — same reasoning.
+2. **Pools** — stop managed multiprocessing pools and any registered plot pools before shared
+   memory is released.
    After the pools stop, remove the process's registered cache temporaries.
 3. **Shared memory** — nothing is attached anymore; unlink + verify.
 4. **Monitor** — stopping it triggers the final resource plot, which *queries the DB*.

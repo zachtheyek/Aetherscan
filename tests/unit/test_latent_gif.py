@@ -5,11 +5,13 @@ per-snapshot splits. TF-free by design — the module mirrors shap_parallel's is
 from __future__ import annotations
 
 import os
+from unittest.mock import patch
 
 import joblib
 import numpy as np
 import pytest
 
+from aetherscan import latent_gif
 from aetherscan.latent_gif import (
     FrameCategory,
     batched_umap_transform,
@@ -55,16 +57,23 @@ class TestRenderLatentGifFrames:
             method_name="bench",
             n_workers=1,
         )
-        paths_n = render_latent_gif_frames(
-            frames,
-            categories=_CATEGORIES,
-            xlim=(-3, 9),
-            ylim=(-3, 9),
-            legend_kwargs=_LEGEND,
-            out_dir=str(tmp_path / "many"),
-            method_name="bench",
-            n_workers=3,
-        )
+        with patch.object(
+            latent_gif,
+            "plot_worker_pool",
+            wraps=getattr(latent_gif, "plot_worker_pool", None),
+            create=True,
+        ) as worker_pool:
+            paths_n = render_latent_gif_frames(
+                frames,
+                categories=_CATEGORIES,
+                xlim=(-3, 9),
+                ylim=(-3, 9),
+                legend_kwargs=_LEGEND,
+                out_dir=str(tmp_path / "many"),
+                method_name="bench",
+                n_workers=2,
+            )
+        worker_pool.assert_called_once()
         assert len(paths_1) == len(paths_n) == 6
         for path_1, path_n in zip(paths_1, paths_n, strict=True):
             with open(path_1, "rb") as f1, open(path_n, "rb") as f2:
@@ -233,7 +242,14 @@ class TestRunUmapGifSweep:
     def test_pooled_sweep_byte_identical_to_serial(self, tmp_path):
         bundle_path = self._bundle(tmp_path)
         serial = run_umap_gif_sweep(self._tasks(bundle_path, str(tmp_path), "s"), n_workers=1)
-        pooled = run_umap_gif_sweep(self._tasks(bundle_path, str(tmp_path), "p"), n_workers=2)
+        with patch.object(
+            latent_gif,
+            "plot_worker_pool",
+            wraps=getattr(latent_gif, "plot_worker_pool", None),
+            create=True,
+        ) as worker_pool:
+            pooled = run_umap_gif_sweep(self._tasks(bundle_path, str(tmp_path), "p"), n_workers=2)
+        worker_pool.assert_called_once()
         assert len(serial) == len(pooled) == 2
         for s, p in zip(serial, pooled, strict=True):
             assert s["method_name"] == p["method_name"]

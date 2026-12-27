@@ -33,14 +33,12 @@ from __future__ import annotations
 
 import contextlib
 import os
-from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
 
 from aetherscan.manager.manager import (
     block_shutdown_retry_for_children,
-    init_shutdown_neutral_worker,
-    plot_worker_context,
+    plot_worker_pool,
 )
 
 # Kinds of SHAP pass a worker can run.
@@ -196,12 +194,11 @@ def shap_pool(rf_path: str, n_workers: int, *, background: np.ndarray | None = N
 
     # forkserver with an EMPTY preload: the fork server is spawned clean and does NOT re-import the
     # parent's __main__ (aetherscan.main -> TF -> the whole training stack), so workers stay light.
-    ctx = plot_worker_context()
-    with ProcessPoolExecutor(
-        max_workers=n_workers,
-        mp_context=ctx,
-        initializer=init_shutdown_neutral_worker,
-        initargs=(_worker_init, rf_path, background),
+    with plot_worker_pool(
+        n_workers,
+        name="shap",
+        initializer=_worker_init,
+        initargs=(rf_path, background),
     ) as pool:
 
         def run(kind: str, x: np.ndarray, y: np.ndarray | None = None) -> np.ndarray:

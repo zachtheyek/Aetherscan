@@ -22,15 +22,13 @@ GIF assembly (imageio) and Slack upload stay in the caller — only PNG renderin
 from __future__ import annotations
 
 import os
-from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 
 import numpy as np
 
 from aetherscan.manager.manager import (
     block_shutdown_retry_for_children,
-    init_shutdown_neutral_worker,
-    plot_worker_context,
+    plot_worker_pool,
 )
 
 # Worker-global render state, set up once per worker by _worker_init (module globals survive
@@ -198,10 +196,6 @@ def render_latent_gif_frames(
                 plt.close(_FIG)
             _FIG = _AX = _ARTISTS = _STYLE = None
 
-    # Forkserver with an empty preload list, exactly like shap_parallel.py: workers get a
-    # clean interpreter that imports only this light module, never the parent's TF stack
-    ctx = plot_worker_context()
-
     chunk_bounds = np.array_split(np.arange(len(frames)), n_workers)
     tasks = [
         ([frames[i] for i in chunk], [int(i) for i in chunk])
@@ -209,11 +203,13 @@ def render_latent_gif_frames(
         if len(chunk)
     ]
 
-    with ProcessPoolExecutor(
-        max_workers=len(tasks),
-        mp_context=ctx,
-        initializer=init_shutdown_neutral_worker,
-        initargs=(_worker_init, style),
+    # Forkserver with an empty preload list, exactly like shap_parallel.py: workers get a
+    # clean interpreter that imports only this light module, never the parent's TF stack
+    with plot_worker_pool(
+        len(tasks),
+        name="latent-gif-frames",
+        initializer=_worker_init,
+        initargs=(style,),
     ) as pool:
         with block_shutdown_retry_for_children():
             results = pool.map(_render_chunk, tasks)
@@ -513,12 +509,10 @@ def run_umap_gif_sweep(tasks: list[dict], n_workers: int) -> list[dict]:
             _SWEEP_BUNDLE = None
             _SWEEP_BUNDLE_PATH = None
 
-    ctx = plot_worker_context()
-    with ProcessPoolExecutor(
-        max_workers=n_workers,
-        mp_context=ctx,
-        initializer=init_shutdown_neutral_worker,
-        initargs=(_sweep_worker_init,),
+    with plot_worker_pool(
+        n_workers,
+        name="umap-gif-sweep",
+        initializer=_sweep_worker_init,
     ) as pool:
         with block_shutdown_retry_for_children():
             results = pool.map(run_umap_gif_combo, tasks)

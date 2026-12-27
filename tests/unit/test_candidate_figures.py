@@ -5,11 +5,13 @@ containment (a bad row degrades to None, never aborts the batch)."""
 from __future__ import annotations
 
 import os
+from unittest.mock import patch
 
 import numpy as np
 import pytest
 from matplotlib.figure import Figure
 
+from aetherscan import candidate_figures
 from aetherscan.candidate_figures import (
     candidate_frequency_range_mhz,
     candidate_sidecar_path,
@@ -177,9 +179,16 @@ class TestRenderCandidateFigures:
 
     def test_pool_path_matches_serial_output(self, tmp_path, candidate_rows):
         rows = [candidate_rows(i) for i in range(5)]  # above the pool floor
-        results = render_candidate_figures(
-            rows, "test_v1", str(tmp_path), n_workers=2, normalization=LEGACY_NORMALIZATION
-        )
+        with patch.object(
+            candidate_figures,
+            "plot_worker_pool",
+            wraps=getattr(candidate_figures, "plot_worker_pool", None),
+            create=True,
+        ) as worker_pool:
+            results = render_candidate_figures(
+                rows, "test_v1", str(tmp_path), n_workers=2, normalization=LEGACY_NORMALIZATION
+            )
+        worker_pool.assert_called_once()
         assert [index for index, _ in results] == [0, 1, 2, 3, 4]
         for index, path in results:
             assert path == os.path.join(str(tmp_path), f"candidate_{index}_test_v1.png")

@@ -5,11 +5,14 @@ process-pool wrapper, whose output must be byte-identical to the single-threaded
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
 import joblib
 import numpy as np
 import pytest
 from sklearn.ensemble import RandomForestClassifier
 
+from aetherscan import shap_parallel
 from aetherscan.shap_parallel import parallel_shap, select_positive_class_shap, shap_pool
 
 
@@ -78,13 +81,13 @@ def small_rf(tmp_path_factory):
 @pytest.mark.parametrize("kind", ["summary", "interaction", "logloss"])
 def test_parallel_matches_single_process(small_rf, kind):
     """The pooled result must equal the single-process result for every pass, in sample order.
-    24 samples across 4 workers now split into 16 chunks (~4 per worker), so this also pins the
+    24 samples across 2 workers split into 8 chunks (~4 per worker), so this also pins the
     multi-chunk-per-worker path against the serial computation."""
     pytest.importorskip("shap")  # the compute path needs shap in the workers
     rf_path, val_x, val_y, background = small_rf
     extra = {"background": background, "y": val_y} if kind == "logloss" else {}
     serial = parallel_shap(rf_path, val_x, kind, 1, **extra)
-    pooled = parallel_shap(rf_path, val_x, kind, 4, **extra)
+    pooled = parallel_shap(rf_path, val_x, kind, 2, **extra)
     assert serial.shape == pooled.shape
     assert serial.shape[0] == len(val_x)  # sample axis preserved
     # TreeSHAP is per-sample deterministic, so chunking yields a bitwise-identical result.
@@ -103,7 +106,15 @@ def test_shared_pool_all_passes_match_single_process(small_rf):
         "interaction": parallel_shap(rf_path, val_x, "interaction", 1),
         "logloss": parallel_shap(rf_path, val_x, "logloss", 1, background=background, y=val_y),
     }
-    with shap_pool(rf_path, 4, background=background) as run_pass:
+    with (
+        patch.object(
+            shap_parallel,
+            "plot_worker_pool",
+            wraps=getattr(shap_parallel, "plot_worker_pool", None),
+            create=True,
+        ) as worker_pool,
+        shap_pool(rf_path, 2, background=background) as run_pass,
+    ):
         pooled = {
             "summary": run_pass("summary", val_x),
             "interaction": run_pass("interaction", val_x),
@@ -112,6 +123,7 @@ def test_shared_pool_all_passes_match_single_process(small_rf):
         # A summary pass AFTER the log-loss pass ran: the workers' "raw" cache slot must
         # survive the log-loss explainer being built alongside it.
         summary_again = run_pass("summary", val_x)
+    worker_pool.assert_called_once()
     for kind, expected in serial.items():
         np.testing.assert_array_equal(pooled[kind], expected)
     np.testing.assert_array_equal(summary_again, serial["summary"])

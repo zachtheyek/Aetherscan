@@ -1,0 +1,265 @@
+from __future__ import annotations
+
+import os
+import signal
+import threading
+import time
+from concurrent.futures.process import BrokenProcessPool
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from aetherscan.manager import init_manager
+from aetherscan.manager import manager as manager_module
+from aetherscan.manager.manager import ShutdownRequested
+
+
+def _sleep(marker: Path, ignore_term: bool = False):
+    if ignore_term:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    marker.touch()
+    time.sleep(60)
+
+
+def _return_after(value: int, delay: float) -> int:
+    time.sleep(delay)
+    return value
+
+
+def _wait_for_start(*markers: Path):
+    deadline = time.monotonic() + 10
+    while not all(marker.exists() for marker in markers):
+        assert time.monotonic() < deadline, "Workers did not start"
+        time.sleep(0.01)
+
+
+def _assert_workers_gone(workers):
+    assert len(workers) == 2
+    for worker in workers:
+        assert not worker.is_alive()
+        with pytest.raises(ProcessLookupError):
+            os.kill(worker.pid, 0)
+
+
+def _kill_leftovers(workers):
+    for worker in workers:
+        if worker.is_alive():
+            worker.kill()
+            worker.join(timeout=2)
+
+
+@pytest.fixture
+def manager(monkeypatch):
+    manager = init_manager()
+    monkeypatch.setattr(manager.config.manager, "pool_terminate_timeout", 0.25)
+    return manager
+
+
+@pytest.mark.parametrize(
+    ("error", "ignore_term"),
+    [(ShutdownRequested(143), True), (ValueError("plot task failed"), False)],
+    ids=["shutdown-and-kill-escalation", "ordinary-exception"],
+)
+def test_exception_stops_running_workers_and_queued_work(manager, tmp_path, error, ignore_term):
+    workers = []
+    try:
+        with (
+            pytest.raises(type(error)) as caught,
+            manager_module.plot_worker_pool(2, name="exception") as pool,
+        ):
+            started = [tmp_path / f"started-{i}" for i in range(2)]
+            for marker in started:
+                pool.submit(_sleep, marker, ignore_term)
+            workers.extend(pool._processes.values())
+            _wait_for_start(*started)
+            queued = [tmp_path / f"queued-{i}" for i in range(6)]
+            futures = [pool.submit(_sleep, marker) for marker in queued]
+            start = time.monotonic()
+            raise error
+        assert time.monotonic() - start < 15
+        assert caught.value is error
+        assert all(future.done() for future in futures)
+        assert all(
+            future.cancelled() or isinstance(future.exception(), BrokenProcessPool)
+            for future in futures
+        )
+        assert not any(marker.exists() for marker in queued)
+        _assert_workers_gone(workers)
+        assert not manager._plot_pools
+    finally:
+        _kill_leftovers(workers)
+
+
+def test_normal_exit_waits_for_ordered_results():
+    workers = []
+    try:
+        with manager_module.plot_worker_pool(2, name="normal") as pool:
+            futures = [pool.submit(_return_after, 1, 0.3), pool.submit(_return_after, 2, 0)]
+            workers.extend(pool._processes.values())
+        assert all(future.done() for future in futures)
+        assert [future.result() for future in futures] == [1, 2]
+        _assert_workers_gone(workers)
+    finally:
+        _kill_leftovers(workers)
+
+
+def test_manager_cleanup_counts_and_stops_open_pool(manager, tmp_path):
+    budget = manager._signal_cleanup_budget()
+    workers = []
+    try:
+        with manager_module.plot_worker_pool(2, name="registered") as pool:
+            markers = [tmp_path / f"running-{i}" for i in range(2)]
+            futures = [pool.submit(_sleep, marker) for marker in markers]
+            workers.extend(pool._processes.values())
+            _wait_for_start(*markers)
+            assert manager._signal_cleanup_budget() == budget + 0.5
+            manager.cleanup_all()
+            assert all(future.done() for future in futures)
+            _assert_workers_gone(workers)
+        assert not manager._plot_pools
+        assert manager._signal_cleanup_budget() == budget
+    finally:
+        _kill_leftovers(workers)
+
+
+def test_manager_cleanup_unblocks_background_map(manager, tmp_path):
+    markers = [tmp_path / f"background-{i}" for i in range(2)]
+    workers = []
+    errors = []
+    pools = []
+    submitted = threading.Event()
+
+    def run():
+        try:
+            with manager_module.plot_worker_pool(2, name="background") as pool:
+                pools.append(pool)
+                results = pool.map(_sleep, markers)
+                workers.extend(pool._processes.values())
+                submitted.set()
+                list(results)
+        except Exception as error:
+            errors.append(error)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    try:
+        assert submitted.wait(timeout=10)
+        _wait_for_start(*markers)
+        with patch.object(pools[0], "shutdown", wraps=pools[0].shutdown) as shutdown:
+            manager.cleanup_all()
+            thread.join(timeout=5)
+            assert not thread.is_alive()
+            shutdown.assert_called_once_with(wait=False, cancel_futures=True)
+        assert len(errors) == 1 and isinstance(errors[0], BrokenProcessPool)
+        _assert_workers_gone(workers)
+        assert not manager._plot_pools
+    finally:
+        _kill_leftovers(workers)
+        thread.join(timeout=2)
+
+
+def test_shutdown_during_the_drain_stops_the_workers(manager, tmp_path):
+    # The usual shape of an interrupted plot stage: the work is submitted, the block has
+    # been left, and the main thread waits for the workers when the run is told to stop.
+    def interrupt(signum, frame):
+        raise ShutdownRequested(143)
+
+    markers = [tmp_path / f"draining-{i}" for i in range(2)]
+    workers = []
+    previous = signal.signal(signal.SIGALRM, interrupt)
+    try:
+        start = time.monotonic()
+        with (
+            pytest.raises(ShutdownRequested),
+            manager_module.plot_worker_pool(2, name="drain") as pool,
+        ):
+            futures = [pool.submit(_sleep, marker) for marker in markers]
+            workers.extend(pool._processes.values())
+            _wait_for_start(*markers)
+            signal.setitimer(signal.ITIMER_REAL, 0.3)
+        assert time.monotonic() - start < 15
+        _assert_workers_gone(workers)
+        assert not manager._plot_pools
+        # The executor's own thread marks the futures. On Python 3.10 to 3.12 a join that an
+        # exception from a signal handler interrupted leaves the thread object marked as
+        # finished, so the stop cannot wait for that thread here: the futures follow shortly.
+        deadline = time.monotonic() + 5
+        while not all(future.done() for future in futures):
+            assert time.monotonic() < deadline, "futures of the stopped workers never completed"
+            time.sleep(0.01)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+        _kill_leftovers(workers)
+
+
+def test_manager_cleanup_cuts_short_a_drain_in_another_thread(manager, tmp_path):
+    # The SHAP stage: a background thread owns the pool and is already waiting for its
+    # workers when the main thread's cleanup stops the pool.
+    markers = [tmp_path / f"owned-{i}" for i in range(2)]
+    workers = []
+    errors = []
+
+    def run():
+        try:
+            with manager_module.plot_worker_pool(2, name="owned") as pool:
+                for marker in markers:
+                    pool.submit(_sleep, marker)
+                workers.extend(pool._processes.values())
+        except BaseException as error:
+            errors.append(error)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    try:
+        _wait_for_start(*markers)
+        time.sleep(0.2)  # the owner is in its wait by now
+        manager.cleanup_all()
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+        assert errors == []
+        _assert_workers_gone(workers)
+        assert not manager._plot_pools
+    finally:
+        _kill_leftovers(workers)
+        thread.join(timeout=2)
+
+
+def test_cleanup_goes_on_when_stopping_a_plot_pool_fails(manager, tmp_path):
+    marker = tmp_path / "running"
+    workers = []
+    try:
+        with manager_module.plot_worker_pool(1, name="failing") as pool:
+            pool.submit(_sleep, marker)
+            workers.extend(pool._processes.values())
+            _wait_for_start(marker)
+            (managed,) = manager._plot_pools
+            stopped = []
+            real_stop = managed.stop
+
+            def stop():
+                stopped.append(True)
+                real_stop()
+                raise RuntimeError("stop failed")
+
+            with patch.object(managed, "stop", stop):
+                manager.cleanup_all()
+            assert stopped == [True]
+            assert manager._cleanup_executed
+        assert len(workers) == 1 and not workers[0].is_alive()
+    finally:
+        _kill_leftovers(workers)
+
+
+def test_no_manager_or_config_needed(monkeypatch):
+    assert manager_module.get_manager() is None
+    monkeypatch.setattr(manager_module, "get_config", lambda: None)
+    workers = []
+    try:
+        with manager_module.plot_worker_pool(1, name="unregistered") as pool:
+            future = pool.submit(abs, -42)
+            workers.extend(pool._processes.values())
+        assert future.result() == 42
+    finally:
+        _kill_leftovers(workers)
