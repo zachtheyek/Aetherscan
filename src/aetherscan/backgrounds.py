@@ -11,6 +11,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -22,6 +23,8 @@ from contextlib import ExitStack, contextmanager, suppress
 from multiprocessing.connection import Connection
 from pathlib import Path
 from tempfile import TemporaryFile
+from threading import current_thread, main_thread
+from time import monotonic
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -34,7 +37,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-TOOL_VERSION = 3
+TOOL_VERSION = 4
+_CADENCE_OBSERVATIONS = 6
 _PLATE_CHECKS = (
     "finite",
     "non_negative",
@@ -80,6 +84,7 @@ _FIELDS = [
 ]
 _READ_FAILURES = {"read_timeout", "read_error", "reader_crashed"}
 _CATALOG_FIELDS = ("target", "session", "band", "cadence_id", "catalog_frequency")
+_CATALOG_COLUMNS = {"Target", "Session", "Band", "Cadence ID", "Frequency"}
 
 
 def _digest(*values) -> str:
@@ -109,10 +114,18 @@ def assign_partitions(
         raise ValueError("Partition fractions must be finite, nonnegative, and sum to 1")
     names = sorted(name for name, fraction in fractions.items() if fraction)
     cuts = [math.fsum(fractions[name] for name in names[:i]) for i in range(1, len(names))]
-    rows = metadata.to_dict("records") if hasattr(metadata, "to_dict") else metadata
-    plates = Counter(
-        (row["partition_group"], row["partition_stratum"], row["source_id"]) for row in rows
-    )
+    if hasattr(metadata, "columns"):
+        rows = zip(
+            metadata["partition_group"],
+            metadata["partition_stratum"],
+            metadata["source_id"],
+            strict=True,
+        )
+    else:
+        rows = (
+            (row["partition_group"], row["partition_stratum"], row["source_id"]) for row in metadata
+        )
+    plates = Counter(rows)
     cadence_counts = defaultdict(Counter)
     for group, stratum, _ in plates:
         cadence_counts[group][stratum] += 1
@@ -192,6 +205,15 @@ def _h5_reader(fd: int) -> None:
                         conn.send(("invalid_observation", f"{path} has no 'data' dataset"))
                         continue
                     data = hf["data"]
+                    if data.ndim != 3 or data.shape[1] == 0:
+                        conn.send(
+                            (
+                                "invalid_observation",
+                                f"{path}: data has shape {data.shape}; expected "
+                                "(time, polarization, frequency) with at least one polarization",
+                            )
+                        )
+                        continue
                     if selection is None:
                         result = (path, dict(data.attrs), data.shape)
                     else:
@@ -199,7 +221,7 @@ def _h5_reader(fd: int) -> None:
                         result = data[:time_bins, 0, lo:hi]
             except OSError as exc:
                 conn.send(("read_error", str(exc)))
-            except ValueError as exc:
+            except (ValueError, IndexError, TypeError) as exc:
                 conn.send(("invalid_observation", f"{path}: {exc}"))
             else:
                 conn.send((None, result))
@@ -361,12 +383,12 @@ def _plate_noise(stamp: np.ndarray) -> tuple[str | None, list[float]]:
     return None, noise
 
 
-def _observation_starts(observations, time_bins):
+def _observation_starts(observations):
     from aetherscan.preprocessing import CadenceSkipError  # noqa: PLC0415
 
     starts = []
     previous_path, previous_end = "", 0.0
-    for path, header, _ in observations:
+    for path, header, shape in observations:
         start = _finite_or_none(header.get("tstart"))
         if start is None:
             raise CadenceSkipError(
@@ -380,15 +402,18 @@ def _observation_starts(observations, time_bins):
         if starts and start <= starts[-1]:
             raise CadenceSkipError(
                 "invalid_observation",
-                f"{path}: tstart is not strictly increasing after {previous_path}",
+                f"{path}: tstart is not strictly increasing after {previous_path} "
+                f"(start MJD {start}, previous end MJD {previous_end})",
             )
         if starts and start < previous_end:
             raise CadenceSkipError(
-                "invalid_observation", f"{path}: observation overlaps {previous_path}"
+                "invalid_observation",
+                f"{path}: observation overlaps {previous_path}: "
+                f"start MJD {start} is before end MJD {previous_end}",
             )
         starts.append(start)
         previous_path = path
-        previous_end = start + time_bins * tsamp / 86400
+        previous_end = start + shape[0] * tsamp / 86400
     return starts
 
 
@@ -510,7 +535,7 @@ def _compile_cadence(paths, metadata, args, settings, scratch):
                 raise CadenceSkipError(
                     "excluded_target", f"header source_name matches {sorted(matched)}"
                 )
-            starts = _observation_starts(observations, time_bins)
+            starts = _observation_starts(observations)
             try:
                 geometry = resolve_cadence_geometry(
                     observations,
@@ -582,7 +607,12 @@ def _compile_cadence(paths, metadata, args, settings, scratch):
                     {
                         "descr": np.dtype(np.float32).str,
                         "fortran_order": False,
-                        "shape": (sum(counts.values()), 6, time_bins, stamp_width),
+                        "shape": (
+                            sum(counts.values()),
+                            _CADENCE_OBSERVATIONS,
+                            time_bins,
+                            stamp_width,
+                        ),
                     },
                 )
                 raw.seek(0)
@@ -650,11 +680,19 @@ def _catalog_attrs(catalog, settings, input_base, args):
     path_col = settings["h5_path_col"]
     by_cadence = defaultdict(set)
     by_path = defaultdict(set)
+    resolved_paths = {}
     with catalog.open(newline="") as stream:
         reader = csv.DictReader(stream)
-        missing = {*columns, path_col, partition_by, stratify_by} - set(reader.fieldnames or ())
+        missing = {*_CATALOG_COLUMNS, *columns, path_col, partition_by, stratify_by} - set(
+            reader.fieldnames or ()
+        )
         if missing:
             raise ValueError(f"Catalog {catalog} is missing columns: {', '.join(sorted(missing))}")
+        if missing_key := _CATALOG_COLUMNS - set(columns):
+            raise ValueError(
+                f"Catalog {catalog} needs these columns in cadence_group_by_cols: "
+                f"{', '.join(sorted(missing_key))}"
+            )
         for row in reader:
             if excluded_targets:
                 target = _normalized_target(row["Target"])
@@ -671,7 +709,10 @@ def _catalog_attrs(catalog, settings, input_base, args):
             if not partition_group or not stratum:
                 raise ValueError(f"Empty {partition_by} or {stratify_by} for catalog path {path}")
             by_cadence[key].add((partition_group, stratum))
-            by_path[_absolute_h5(path, input_base)].add(partition_group)
+            absolute = _absolute_h5(path, input_base)
+            if absolute not in resolved_paths:
+                resolved_paths[absolute] = os.path.realpath(absolute)
+            by_path[resolved_paths[absolute]].add(partition_group)
     conflicts = [
         f"{path}: {', '.join(sorted(groups))}"
         for path, groups in sorted(by_path.items())
@@ -712,7 +753,7 @@ def _plan_catalog(catalog, settings, args, input_base):
     columns = settings["group_by_cols"]
     attrs, target_matches, group_matches = _catalog_attrs(catalog, settings, input_base, args)
     valid, flagged = group_observations_from_csv(
-        str(catalog), columns, settings["h5_path_col"], expected_obs=6
+        str(catalog), columns, settings["h5_path_col"], expected_obs=_CADENCE_OBSERVATIONS
     )
     excluded_targets, excluded_groups = set(args["excluded_targets"]), set(args["excluded_groups"])
     excluded_sources = {}
@@ -739,9 +780,9 @@ def _plan_catalog(catalog, settings, args, input_base):
                 f"catalog target {key['Target']} matches",
             )
         if group_name in excluded_groups:
-            excluded_sources[metadata["source_id"]] = (
-                "excluded_group",
-                f"partition group {partition_group} matches",
+            excluded_sources.setdefault(
+                metadata["source_id"],
+                ("excluded_group", f"partition group {partition_group} matches"),
             )
 
     candidates = defaultdict(list)
@@ -755,7 +796,10 @@ def _plan_catalog(catalog, settings, args, input_base):
         elif source in excluded_sources:
             reason = excluded_sources[source]
         elif not valid:
-            reason = ("observation_count", f"expected six observations, found {len(paths)}")
+            reason = (
+                "observation_count",
+                f"expected {_CADENCE_OBSERVATIONS} observations, found {len(paths)}",
+            )
         else:
             candidates[metadata["band"]].append((paths, metadata))
             continue
@@ -811,7 +855,7 @@ def _record_skips(manifest, skips):
 
 def _report_exclusions(manifest, args):
     matched_targets = set(manifest["matched_targets"])
-    matched_groups = set(manifest["matched_groups"])
+    matched_groups = set(manifest.get("matched_groups", []))
     manifest["unmatched_exclusions"] = {
         "targets": sorted(
             name
@@ -838,6 +882,29 @@ def _report_exclusions(manifest, args):
             f"Unmatched group exclusion {name!r}: matched no catalog partition group "
             f"({examined} examined for sampling)"
         )
+
+
+@contextmanager
+def _checkpoint_interrupts():
+    """Defer process signals until progress is safe to checkpoint."""
+    interrupted_by = None
+
+    def request_stop(signum, _frame):
+        nonlocal interrupted_by
+        interrupted_by = signum
+
+    def check():
+        if interrupted_by == signal.SIGINT:
+            raise KeyboardInterrupt
+        if interrupted_by is not None:
+            raise SystemExit(128 + interrupted_by)
+
+    with ExitStack() as stack:
+        if current_thread() is main_thread():
+            for signum in (signal.SIGINT, signal.SIGTERM):
+                previous = signal.signal(signum, request_stop)
+                stack.callback(signal.signal, signum, previous)
+        yield check
 
 
 def _run_compile(catalog, out_dir, args, settings):
@@ -895,6 +962,7 @@ def _run_compile(catalog, out_dir, args, settings):
         }
     manifest["runs"].append({**args, "git_commit": _git_commit()})
     if manifest["complete"]:
+        _catalog_attrs(catalog, settings, manifest["input_base"], args)
         _report_exclusions(manifest, args)
         _write_manifest(manifest_path, manifest)
         return manifest
@@ -917,55 +985,67 @@ def _run_compile(catalog, out_dir, args, settings):
     scratch = out_dir / ".staging"
     scratch.mkdir(exist_ok=True)
     read_failures = []
-    with ThreadPoolExecutor(max_workers=args["workers"]) as executor:
-        for band, entries in plan.items():
-            remaining = args["cadences_per_band"] - sum(
-                s["band"] == band for s in manifest["shards"]
-            )
-            if remaining <= 0:
-                continue
-            pending = [
-                (rank, paths, metadata)
-                for rank, (paths, metadata) in enumerate(entries)
-                if tuple(metadata[field] for field in _CATALOG_FIELDS) not in done
-            ]
-            cursor = 0
-            while remaining and cursor < len(pending):
-                batch = pending[cursor : cursor + min(remaining, args["workers"])]
-                cursor += len(batch)
-                futures = [
-                    executor.submit(_compile_cadence, paths, metadata, args, settings, scratch)
-                    for _, paths, metadata in batch
+    next_checkpoint = monotonic() + args["manifest_interval_s"]
+    with (
+        _checkpoint_interrupts() as check_interrupt,
+        ThreadPoolExecutor(max_workers=args["workers"]) as executor,
+    ):
+        try:
+            for band, entries in plan.items():
+                remaining = args["cadences_per_band"] - sum(
+                    s["band"] == band for s in manifest["shards"]
+                )
+                if remaining <= 0:
+                    continue
+                pending = [
+                    (rank, paths, metadata)
+                    for rank, (paths, metadata) in enumerate(entries)
+                    if tuple(metadata[field] for field in _CATALOG_FIELDS) not in done
                 ]
-                for (rank, _, metadata), future in zip(batch, futures, strict=True):
-                    shard, skip, matches = future.result()
-                    target_matches.update(matches)
-                    manifest["matched_targets"] = sorted(target_matches)
-                    if skip is not None and skip["reason"] in _READ_FAILURES:
-                        read_failures.append({**metadata, **skip})
-                        if len(read_failures) >= args["max_consecutive_read_failures"]:
-                            raise ValueError(
-                                f"Stopped after {len(read_failures)} consecutive cadence read failures. "
-                                f"Last failure: {skip['path']}: {skip['detail']}. Resume to retry this streak."
-                            )
-                        continue
-                    manifest["cadences_examined"] += 1 + len(read_failures)
-                    _record_skips(manifest, read_failures)
-                    read_failures.clear()
-                    if skip is not None:
-                        _record_skips(manifest, [{**metadata, **skip}])
-                    else:
-                        _publish_shard(shard, scratch, out_dir)
-                        manifest["shards"].append({**shard, "sampling_order": rank})
-                        manifest["shards"].sort(key=lambda s: (s["band"], s["sampling_order"]))
-                        _count_shard(manifest, shard)
-                        remaining -= 1
-                    _write_manifest(manifest_path, manifest)
-    manifest["cadences_examined"] += len(read_failures)
-    _record_skips(manifest, read_failures)
-    _report_exclusions(manifest, args)
-    manifest["complete"] = True
-    _write_manifest(manifest_path, manifest)
+                cursor = 0
+                while remaining and cursor < len(pending):
+                    check_interrupt()
+                    batch = pending[cursor : cursor + min(remaining, args["workers"])]
+                    cursor += len(batch)
+                    futures = [
+                        executor.submit(_compile_cadence, paths, metadata, args, settings, scratch)
+                        for _, paths, metadata in batch
+                    ]
+                    for (rank, _, metadata), future in zip(batch, futures, strict=True):
+                        shard, skip, matches = future.result()
+                        check_interrupt()
+                        target_matches.update(matches)
+                        manifest["matched_targets"] = sorted(target_matches)
+                        if skip is not None and skip["reason"] in _READ_FAILURES:
+                            read_failures.append({**metadata, **skip})
+                            if len(read_failures) >= args["max_consecutive_read_failures"]:
+                                raise ValueError(
+                                    f"Stopped after {len(read_failures)} consecutive cadence read failures. "
+                                    f"Last failure: {skip['path']}: {skip['detail']}. Resume to retry this streak."
+                                )
+                            continue
+                        if skip is None:
+                            _publish_shard(shard, scratch, out_dir)
+                        manifest["cadences_examined"] += 1 + len(read_failures)
+                        _record_skips(manifest, read_failures)
+                        read_failures.clear()
+                        if skip is not None:
+                            _record_skips(manifest, [{**metadata, **skip}])
+                        else:
+                            manifest["shards"].append({**shard, "sampling_order": rank})
+                            manifest["shards"].sort(key=lambda s: (s["band"], s["sampling_order"]))
+                            _count_shard(manifest, shard)
+                            remaining -= 1
+                        if monotonic() >= next_checkpoint:
+                            _write_manifest(manifest_path, manifest)
+                            next_checkpoint = monotonic() + args["manifest_interval_s"]
+            check_interrupt()
+            manifest["cadences_examined"] += len(read_failures)
+            _record_skips(manifest, read_failures)
+            _report_exclusions(manifest, args)
+            manifest["complete"] = True
+        finally:
+            _write_manifest(manifest_path, manifest)
     shutil.rmtree(scratch)
     return manifest
 
@@ -990,6 +1070,7 @@ def compile_backgrounds(
     read_timeout_s: float = 60,
     read_retries: int = 2,
     max_consecutive_read_failures: int = 10,
+    manifest_interval_s: float = 30,
 ) -> dict:
     """Sample a catalog and atomically register each finished cadence shard."""
     if min(cadences_per_band, channels_per_cadence, workers) < 1:
@@ -1007,8 +1088,18 @@ def compile_backgrounds(
         )
     if not math.isfinite(read_timeout_s) or read_timeout_s <= 0:
         raise ValueError("Read timeout must be finite and positive")
+    if not math.isfinite(manifest_interval_s) or manifest_interval_s < 0:
+        raise ValueError("Manifest interval must be finite and nonnegative")
     if not math.isfinite(hit_threshold) or hit_threshold < 0:
         raise ValueError("Hit threshold must be finite and nonnegative")
+
+    config = get_config() or init_config()
+    inf = config.inference
+    if inf.cadence_expected_obs != _CADENCE_OBSERVATIONS:
+        raise ValueError(
+            f"The training shard format requires exactly {_CADENCE_OBSERVATIONS} observations "
+            f"per cadence. inference.cadence_expected_obs is {inf.cadence_expected_obs}."
+        )
 
     catalog, out_dir = Path(catalog).resolve(), Path(out_dir).resolve()
     names = list(exclude_targets)
@@ -1027,6 +1118,7 @@ def compile_backgrounds(
         "hit_threshold": hit_threshold,
         "seed": seed,
         "workers": workers,
+        "manifest_interval_s": manifest_interval_s,
         "read_timeout_s": read_timeout_s,
         "read_retries": read_retries,
         "max_consecutive_read_failures": max_consecutive_read_failures,
@@ -1039,12 +1131,10 @@ def compile_backgrounds(
         "excluded_targets": sorted({_normalized_target(name) for name in target_entries}),
         "excluded_groups": sorted({name.casefold() for name in group_entries}),
     }
-    config = get_config() or init_config()
     cache_dir = (
         Path(config.data_path) / "cache" / "pfb" if pfb_cache_dir is None else Path(pfb_cache_dir)
     )
     args["pfb_cache_dir"] = str(cache_dir.resolve())
-    inf = config.inference
     if inf.bandpass_method not in {"pfb", "spline"}:
         raise ValueError(f"Unknown bandpass method {inf.bandpass_method!r}")
     settings = {

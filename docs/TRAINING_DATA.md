@@ -14,7 +14,7 @@ HDF5 paths accessible under `/datag`:
 ```bash
 AETHERSCAN_EXTRA_BINDS=/datag ./utils/run_container.sh sh -c '
   python utils/compile_backgrounds.py --catalog complete_cadences_catalog.csv \
-    --out-dir "$AETHERSCAN_OUTPUT_PATH/backgrounds_466_checked_smoke" \
+    --out-dir "$AETHERSCAN_OUTPUT_PATH/backgrounds_466_v4_smoke" \
     --cadences-per-band 2 --channels-per-cadence 2 \
     --random-per-channel 5 --hits-per-channel 5 --seed 466 \
     --workers 2 --read-timeout-s 60 \
@@ -34,8 +34,9 @@ Partition by observing session to keep shared observations and same-epoch interf
 one split. Sliding cadences can share observations even when their ordered path lists differ.
 `--partition-by` selects the grouping column (default `Session`), and `--stratify-by`
 selects the stratification column (default `Band`). Both values must be constant within a
-cadence. Compilation fails with a list of paths if any catalog path belongs to more than
-one partition group.
+cadence. Compilation fails if the same resolved HDF5 path belongs to more than one
+partition group and lists the conflicting paths. The check follows symbolic links.
+Shard provenance retains the catalog paths.
 
 The compiler visits groups round-robin within each band, with seeded group and within-group
 orders. Each pass visits up to one cadence per group. A skipped cadence leaves room for
@@ -56,11 +57,15 @@ finalizes the manifest without a separate header audit.
 ## Stamps and provenance
 
 Before sampling, each cadence must have six finite `tstart` values in strictly increasing
-order and a finite, positive `tsamp` in every header. The start of each observation
-must be at or after the end of the previous observation's `data.time_bins` sampled rows.
+order and a finite, positive `tsamp` in every header. Each observation must start at or
+after the previous file's start plus its full dataset row count times its own `tsamp`.
+Overlap details report the two file paths and the compared start and end times in MJD.
 Shared geometry validation checks for a finite, nonzero frequency increment. The manifest
 records unusable timing or frequency increments as `invalid_observation` and names the
 offending file.
+
+The training shard format requires exactly six observations per cadence. The compiler
+rejects other `inference.cadence_expected_obs` settings at startup.
 
 Each coarse-channel read takes the first `data.time_bins` rows of polarization 0. The
 compiler uses shared geometry validation and the production detection window, step, DC
@@ -121,13 +126,17 @@ and leaves that streak pending. Resume attempts the streak again in the same ord
 
 The manifest records the tool version, catalog SHA-256, effective sampling arguments
 and settings, counts, skipped cadences, and SHA-256 hashes for each registered shard.
-The compiler fsyncs shard files and directories before registering them. Resume verifies the
-recorded hashes, rebuilding missing or corrupt shards. The tool version, catalog hash and
+The compiler fsyncs shard files and directories before registering them. It writes an
+initial manifest and checkpoints progress at most once per `--manifest-interval-s`
+seconds (default 30). It also checkpoints at completion, on a handled SIGINT or SIGTERM,
+and on a sampling error. After an abrupt kill, resume rebuilds and atomically replaces
+any published shard absent from the last checkpoint. Resume verifies the recorded hashes,
+rebuilding missing or corrupt shards. The tool version, catalog hash and
 content-changing settings must match. Worker count, timeout, retries, paths and git
 commit are recorded per invocation. Relative observation paths resolve against the
 working directory of the original invocation. The PFB cache directory is recorded per
-invocation and can change on resume. Tool version 3 adds plate validation. A directory
-created by an earlier compiler needs a new output directory to receive this guarantee.
+invocation and can change on resume. Tool version 4 checks overlap using every row in
+the observation. Runs created with version 3 or earlier require a new output directory.
 
 For the smoke run, check that the manifest is complete, that the exclusions matched or
 are listed as unmatched, and that there are up to two shards per band from distinct
@@ -145,7 +154,7 @@ and cache directory.
 ```python
 from aetherscan.backgrounds import assign_partitions, load_background_shards
 
-shards, metadata = load_background_shards("backgrounds_466_checked_smoke")
+shards, metadata = load_background_shards("backgrounds_466_v4_smoke")
 partitions, summary = assign_partitions(metadata, salt=466)
 metadata["partition"] = metadata["partition_group"].map(partitions)
 ```
@@ -155,9 +164,10 @@ The default probabilities are 70% train, 15% validation, and 15% test. The initi
 assignment hashes each group with the salt independently. A group belongs to the stratum
 where it has the most distinct cadences, with alphabetical ties. In a stratum with at
 least three groups, each empty evaluation partition receives the available train group
-with the smallest hash. This repair is the only case where adding groups can change an
-existing assignment.
+with the smallest hash. Moving a group also moves its cadences in other strata to the new
+partition. This repair is the only case where adding groups can change an existing assignment.
 
-The summary reports overall and per-stratum group, cadence and plate counts and realised
-fractions, and lists any repairs. Cadences and plates count in their own strata. A plate
-fraction below half or above twice the target in any stratum logs a warning.
+The summary reports group, cadence and plate counts and realised fractions both overall and
+per stratum, so the effect of a repair is visible across strata. It also lists any repairs.
+Cadences and plates count in their own strata. A plate fraction below half or above twice
+the target in any stratum logs a warning.

@@ -5,8 +5,10 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import multiprocessing
 import os
 import shutil
+import signal
 import subprocess
 import sys
 from collections import Counter
@@ -262,16 +264,14 @@ def test_seed_exclusions_and_resume(catalog, tmp_path, monkeypatch):
         "Mismatch",
     }
 
-    publish = backgrounds._write_manifest
+    publish = backgrounds._publish_shard
 
-    def interrupt(path, manifest):
-        if manifest["shards"] and not manifest["complete"]:
-            publish(path, manifest)
-            raise KeyboardInterrupt
-        publish(path, manifest)
+    def interrupt(shard, scratch, out_dir):
+        publish(shard, scratch, out_dir)
+        signal.raise_signal(signal.SIGINT)
 
     with monkeypatch.context() as patch:
-        patch.setattr(backgrounds, "_write_manifest", interrupt)
+        patch.setattr(backgrounds, "_publish_shard", interrupt)
         with pytest.raises(KeyboardInterrupt):
             compile_fixture(catalog, resumed_dir, **options)
     shard = resumed_dir / reference["shards"][0]["npy"]
@@ -443,6 +443,9 @@ def test_refuses_bad_timing(catalog, tmp_path, monkeypatch):
         assert skips[name]["reason"] == "invalid_observation"
         assert f"{name}_{index}.h5" in skips[name]["detail"]
         assert problem in skips[name]["detail"]
+    out_of_order = skips["out_of_order"]["detail"]
+    assert "out_of_order_1.h5" in out_of_order and "start MJD 60000.0" in out_of_order
+    assert f"previous end MJD {60000.01 + (ROWS + 1) * 18 / 86400}" in out_of_order
 
 
 def test_no_stamps_does_not_publish(catalog, tmp_path):
@@ -454,6 +457,48 @@ def test_no_stamps_does_not_publish(catalog, tmp_path):
         "Alpha",
         "Beta",
     }
+
+
+@pytest.mark.parametrize("gap_s", [400, 576])
+def test_overlap_uses_full_observation_duration(catalog, tmp_path, gap_s):
+    paths = catalog[1]["Alpha"].copy()
+    for obs in (0, 1):
+        path = tmp_path / f"timing_{obs}.h5"
+        with h5py.File(paths[obs], "r") as original, h5py.File(path, "w") as output:
+            data = original["data"]
+            power = data[:] if obs else np.concatenate([data[:], data[:]], axis=0)
+            copied = output.create_dataset("data", data=power, chunks=data.chunks)
+            copied.attrs.update(data.attrs)
+            if obs:
+                copied.attrs["tstart"] = 60000.0 + gap_s / 86400
+        paths[obs] = path
+
+    source = write_catalog(tmp_path / "full-duration.csv", [("Alpha", "G", paths)])
+    out = tmp_path / "full-duration"
+    manifest = compile_fixture(source, out)
+    if gap_s == 400:
+        assert not manifest["shards"]
+        (skip,) = manifest["skipped"]
+        assert skip["reason"] == "invalid_observation"
+        assert str(paths[0]) in skip["detail"] and str(paths[1]) in skip["detail"]
+        assert f"start MJD {60000.0 + 400 / 86400}" in skip["detail"]
+        assert f"end MJD {60000.0 + 576 / 86400}" in skip["detail"]
+    else:
+        (shard,) = manifest["shards"]
+        array = np.load(out / shard["npy"], mmap_mode="r")
+        assert len(array) > 0 and array.shape[1:] == (6, ROWS, STAMP)
+
+
+def test_compiler_refuses_non_six_observation_config(tmp_path):
+    from aetherscan.config import get_config  # noqa: PLC0415
+
+    get_config().inference.cadence_expected_obs = 5
+    out = tmp_path / "must-not-start"
+    with pytest.raises(
+        ValueError, match=r"requires exactly 6 observations.*cadence_expected_obs is 5"
+    ):
+        compile_fixture((tmp_path / "unread.csv", {}), out)
+    assert not out.exists()
 
 
 @pytest.mark.parametrize("keep_usable", [True, False])
@@ -516,11 +561,26 @@ def test_counts_unusable_plates(catalog, tmp_path, monkeypatch, keep_usable):
         assert f"rejected_plates={expected}" in skip["detail"]
 
 
-def test_resume_refuses_pre_validation_manifest(catalog, tmp_path):
+@pytest.mark.parametrize("tool_version", [2, 3])
+def test_resume_refuses_earlier_manifest(catalog, tmp_path, tool_version):
     out = tmp_path / "earlier"
     out.mkdir()
     path = out / "manifest.json"
-    original = '{"tool_version":2,"complete":true,"shards":[]}'
+    record = {"tool_version": tool_version, "complete": True, "shards": []}
+    if tool_version == 3:
+        record["plate_checks"] = {
+            "version": 1,
+            "checks": [
+                "finite",
+                "non_negative",
+                "no_zero_observation",
+                "noise_std",
+                "start_times",
+                "tsamp",
+                "foff",
+            ],
+        }
+    original = json.dumps(record)
     path.write_text(original)
     with pytest.raises(ValueError, match="earlier compiler.*new output directory"):
         compile_fixture(catalog, out)
@@ -546,6 +606,145 @@ def write_catalog(path, cadences):
             for h5_path in paths:
                 writer.writerow([target, "session", "L", index, 1400, h5_path, group, "r1"])
     return path, {}
+
+
+def test_compiler_validates_catalog_and_group_columns(tmp_path):
+    from aetherscan.config import get_config  # noqa: PLC0415
+
+    catalog = tmp_path / "missing-column.csv"
+    config = get_config()
+    config.inference.cadence_group_by_cols.remove("Target")
+    catalog.write_text("Session,Band,Cadence ID,Frequency,.h5 path\n")
+    with pytest.raises(ValueError, match=r"missing-column\.csv.*missing columns: Target"):
+        compile_fixture((catalog, {}), tmp_path / "missing")
+
+    catalog.write_text("Target,Session,Band,Cadence ID,Frequency,.h5 path\n")
+    with pytest.raises(ValueError, match=r"missing-column\.csv.*group.*Target"):
+        compile_fixture((catalog, {}), tmp_path / "missing-key")
+
+
+def test_target_exclusion_precedes_group_for_aliases(catalog, tmp_path):
+    paths = catalog[1]["Alpha"]
+    source = write_catalog(tmp_path / "aliases.csv", [("Alias", "G", paths), ("Alpha", "G", paths)])
+    manifest = compile_fixture(
+        source,
+        tmp_path / "aliases",
+        partition_by="Epoch",
+        exclude_targets=["Alpha"],
+        exclude_groups=["G"],
+    )
+    assert [(skip["target"], skip["reason"]) for skip in manifest["skipped"]] == [
+        ("Alias", "excluded_target"),
+        ("Alpha", "duplicate_source"),
+    ]
+
+
+def test_symlink_cannot_hide_cross_partition_file(catalog, tmp_path):
+    original = catalog[1]["Alpha"][0]
+    alias = tmp_path / "alias.h5"
+    alias.symlink_to(original)
+    source = write_catalog(
+        tmp_path / "symlink.csv",
+        [
+            ("A", "G1", catalog[1]["Alpha"]),
+            ("B", "G2", [alias, *catalog[1]["Beta"][1:]]),
+        ],
+    )
+    with pytest.raises(ValueError, match=rf"{original.name}: G1, G2"):
+        compile_fixture(source, tmp_path / "symlink", partition_by="Epoch")
+
+
+def test_two_dimensional_dataset_is_invalid_at_reader_and_compile(catalog, tmp_path):
+    from aetherscan.preprocessing import CadenceSkipError  # noqa: PLC0415
+
+    path = tmp_path / "2d.h5"
+    with h5py.File(path, "w") as hf:
+        data = hf.create_dataset("data", shape=(ROWS, WIDTH), dtype="f4")
+        data.attrs.update(tstart=60000.0, tsamp=18.0)
+    args = {"read_retries": 0, "read_timeout_s": 2}
+    with backgrounds._observation_reader(args, CadenceSkipError) as read:
+        for selection in (None, (ROWS, 0, WIDTH)):
+            with pytest.raises(CadenceSkipError, match="2d.h5") as exc:
+                read(str(path), selection)
+            assert exc.value.reason == "invalid_observation"
+
+    paths = [path, *catalog[1]["Alpha"][1:]]
+    source = write_catalog(tmp_path / "malformed.csv", [("A", "G", paths)])
+    manifest = compile_fixture(source, tmp_path / "malformed", max_consecutive_read_failures=1)
+    (skip,) = manifest["skipped"]
+    assert skip["reason"] == "invalid_observation" and path.name in skip["detail"]
+
+
+def test_manifest_interval_and_kill_before_checkpoint(catalog, tmp_path, monkeypatch):
+    source = write_catalog(
+        tmp_path / "kill.csv", [(name, name, catalog[1][name]) for name in ("Alpha", "Beta")]
+    )
+    options = {"cadences_per_band": 2, "manifest_interval_s": 3600}
+    writes = []
+    write = backgrounds._write_manifest
+
+    def track(path, manifest):
+        writes.append((len(manifest["shards"]), manifest["complete"]))
+        write(path, manifest)
+
+    monkeypatch.setattr(backgrounds, "_write_manifest", track)
+    reference_dir, killed_dir = tmp_path / "reference", tmp_path / "killed"
+    reference = compile_fixture(source, reference_dir, **options)
+    assert writes == [(0, False), (2, True)]
+
+    publish = backgrounds._publish_shard
+
+    def fail_second(shard, scratch, out_dir):
+        if shard["source_id"] == reference["shards"][1]["source_id"]:
+            raise OSError("simulated publication failure")
+        publish(shard, scratch, out_dir)
+
+    error_dir = tmp_path / "error"
+    with monkeypatch.context() as patch:
+        patch.setattr(backgrounds, "_publish_shard", fail_second)
+        with pytest.raises(OSError, match="simulated publication failure"):
+            compile_fixture(source, error_dir, **options)
+    checkpoint = json.loads((error_dir / "manifest.json").read_text())
+    assert checkpoint["shards"] == reference["shards"][:1]
+    assert checkpoint["cadences_examined"] == 1 and not checkpoint["complete"]
+
+    # A forked child inherits this process's imports, so it needs neither the source path
+    # nor its own TensorFlow. It dies by SIGKILL right after publishing its first shard,
+    # before any manifest checkpoint.
+    def compile_then_die():
+        def kill_after_publish(*args):
+            publish(*args)
+            os.kill(os.getpid(), signal.SIGKILL)
+
+        backgrounds._publish_shard = kill_after_publish
+        backgrounds.compile_backgrounds(
+            str(source[0]),
+            str(killed_dir),
+            cadences_per_band=2,
+            channels_per_cadence=2,
+            random_per_channel=3,
+            hits_per_channel=2,
+            seed=17,
+            workers=1,
+            manifest_interval_s=3600,
+        )
+
+    child = multiprocessing.get_context("fork").Process(target=compile_then_die)
+    child.start()
+    child.join(120)
+    assert child.exitcode == -signal.SIGKILL
+    checkpoint = json.loads((killed_dir / "manifest.json").read_text())
+    assert not checkpoint["complete"] and checkpoint["shards"] == []
+    (uncheckpointed,) = killed_dir.glob("backgrounds_*.npy")
+    original_inode = uncheckpointed.stat().st_ino
+    assert uncheckpointed.read_bytes() == (reference_dir / uncheckpointed.name).read_bytes()
+    resumed = compile_fixture(source, killed_dir, **options, workers=1)
+    assert resumed["complete"] and resumed["shards"] == reference["shards"]
+    assert uncheckpointed.stat().st_ino != original_inode
+    for shard in resumed["shards"]:
+        for key in ("npy", "csv"):
+            name = shard[key]
+            assert (killed_dir / name).read_bytes() == (reference_dir / name).read_bytes()
 
 
 def test_shared_files_round_robin_and_duplicate(catalog, tmp_path):

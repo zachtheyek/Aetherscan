@@ -133,6 +133,8 @@ def _cached_response(path, width, expected=None, *, warn=False):
             valid = valid and bool(np.isfinite(response).all())
         if valid:
             return response
+        if isinstance(response, np.memmap):
+            response._mmap.close()
     else:
         response.close()
     if warn:
@@ -158,8 +160,8 @@ def ensure_pfb_response(
         if cached is not None:
             return path, cached
 
-    # Serialize cold responses across workers. Recheck after acquiring the lock in
-    # case another worker populated the same cache entry while we waited.
+    # Serialize cold responses across threads in this process. Recheck the cache
+    # after acquiring the lock in case another thread populated it while we waited.
     with _CACHE_LOCK:
         expected = None
         if verify:

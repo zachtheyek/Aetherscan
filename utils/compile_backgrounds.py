@@ -31,6 +31,7 @@ def main() -> None:
     )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--workers", type=int, default=min(8, os.cpu_count() or 1))
+    parser.add_argument("--manifest-interval-s", type=float, default=30)
     parser.add_argument("--read-timeout-s", type=float, default=60)
     parser.add_argument("--read-retries", type=int, default=2)
     parser.add_argument("--max-consecutive-read-failures", type=int, default=10)
