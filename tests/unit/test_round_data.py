@@ -2992,9 +2992,9 @@ class TestProducerAndWorkersStopTogether:
         real_relay, never = producer._log_relay, threading.Event()
         stuck = threading.Thread(target=never.wait, args=(60,), daemon=True)
         stuck.start()
-        # A listener whose thread never sees its sentinel.
+        # A listener whose thread never sees its sentinel; its own stop() would wait for it.
         producer._log_relay = SimpleNamespace(
-            queue=None, _thread=stuck, enqueue_sentinel=lambda: None
+            queue=None, _thread=stuck, enqueue_sentinel=lambda: None, stop=stuck.join
         )
         try:
             finished = threading.Event()

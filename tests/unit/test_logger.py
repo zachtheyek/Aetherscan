@@ -725,6 +725,33 @@ class TestLoggerStop:
                 instance.log_queue.cancel_join_thread()
             Logger._reset()
 
+    def test_stop_disposes_the_queue_when_the_wait_for_the_listener_is_interrupted(self):
+        # The bounded wait for the listener (#538) can be interrupted: a second signal during
+        # cleanup raises in the main thread. The queue is closed all the same, or its feeder
+        # thread holds the interpreter's exit (#221).
+        from aetherscan.logger.logger import stop_listener_within  # noqa: PLC0415
+
+        instance = Logger(save_tag="test_v538")
+        try:
+            with (
+                patch(
+                    "aetherscan.logger.logger.stop_listener_within",
+                    side_effect=KeyboardInterrupt,
+                ),
+                patch.object(instance.log_queue, "close") as mock_close,
+                pytest.raises(KeyboardInterrupt),
+            ):
+                instance.stop()
+            mock_close.assert_called_once()
+        finally:
+            # The stop was replaced and close() was mocked out: stop the real listener and
+            # dispose of the real queue, as in the test above.
+            with contextlib.suppress(Exception):
+                stop_listener_within(instance.log_listener, 10)
+                instance.log_queue.close()
+                instance.log_queue.cancel_join_thread()
+            Logger._reset()
+
 
 class TestTeardownRecursionFix:
     """#281: Logger.stop() must restore the real streams and disarm the logging error path,
