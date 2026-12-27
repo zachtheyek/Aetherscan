@@ -116,6 +116,7 @@ src/aetherscan/
 ├── round_data.py        # Disk-backed (memmap) round datasets + background producer process
 ├── run_state.py         # Persisted training-run manifest (stage-aware resume)
 ├── inference.py         # Inference orchestration, candidate detection
+├── location_probe.py    # Preprocessing and scoring at one cadence frequency
 ├── inference_viz.py     # End-of-run inference visualization suite
 ├── candidate_figures.py # Per-candidate figure renderer (TF-free; forkserver pool; called by inference_viz.py)
 ├── candidate_triage.py  # Report-time frequency exclusion + OOD review ordering (TF-free; stdlib-only at import)
@@ -306,7 +307,7 @@ Paths relative to the repo root:
 - `docs/MODELS.md` — Beta-VAE architecture/loss math, RF features + threshold semantics
 - `docs/DATABASE.md` — schema, writer thread, flush/supersede protocols, migrations
 - `docs/RUNTIME_SERVICES.md` — logger/Slack, ResourceManager lifecycle, resource monitor
-- `docs/BENCHMARKING.md` — always-on stage timing, benchmark/perband reports, the cascade location probe (`utils/probe_candidate_location.py`), micro-benchmarks
+- `docs/BENCHMARKING.md` — always-on stage timing, benchmark/perband reports, the cascade location probe, micro-benchmarks. `utils/probe_candidate_location.py` is the command line for `aetherscan.location_probe`.
 - `docs/TESTING.md` — suite layout, markers, isolation fixtures, CI, cluster smokes
 - `docs/GITHUB_AUTOMATION.md` — every workflow, dedup guards, assistant-handle rules
 - `docs/RELEASE.md` — the SemVer versioning policy (which segment to bump; a same-contract retrain is at least a MINOR), the four-object version-coupling contract (git/PyPI + GitHub Release + HF weights + GHCR image), CD gates, release runbook

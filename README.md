@@ -429,6 +429,9 @@ PYTHONPATH=src python -m aetherscan.main inference \
     --save-tag inf
 ```
 
+`utils/probe_candidate_location.py` is the command line for `aetherscan.location_probe`, which
+traces a cadence and frequency through energy detection, stamp preprocessing, and scoring.
+
 **Inference with async-allocator fallbacks (e.g. on a 5-GPU Blackwell topology)**
 
 ```bash

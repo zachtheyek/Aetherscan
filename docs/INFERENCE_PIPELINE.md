@@ -433,6 +433,10 @@ fingerprint-scoped stamp cache automatically (see the output-directory paragraph
 
 ## The GPU stage: `InferencePipeline.run_inference()`
 
+[`utils/probe_candidate_location.py`](../utils/probe_candidate_location.py) is the command line
+for [`aetherscan.location_probe`](../src/aetherscan/location_probe.py), which traces a requested
+frequency through one cadence's preprocessing and scoring cascade.
+
 For one cadence's snippet array `(n, 6, 16, 512)`:
 
 1. `_distributed_encode()` (#298) feeds the replicas **directly from numpy slices** via

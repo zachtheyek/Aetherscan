@@ -19,12 +19,12 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from aetherscan import location_probe
 from aetherscan.config import get_config
 from aetherscan.normalization import normalize
 
 # utils/ is not a package — load the tool straight from its file (same pattern as
-# tests/unit/test_perband_report.py). sys.modules registration precedes exec_module for
-# PEP 563 dataclass annotation resolution.
+# tests/unit/test_perband_report.py).
 _TOOL_PATH = Path(__file__).resolve().parents[2] / "utils" / "probe_candidate_location.py"
 _spec = importlib.util.spec_from_file_location("probe_candidate_location", _TOOL_PATH)
 probe = importlib.util.module_from_spec(_spec)
@@ -48,7 +48,7 @@ def test_probe_uses_file_geometry(make_h5_observation, monkeypatch, capsys):
             hf["data"].attrs["nfpc"] = 512
     with h5py.File(paths[1], "r+") as hf:
         hf["data"].attrs["fch1"] += abs(hf["data"].attrs["foff"]) / 2
-    geometry = probe._resolve_geometry(paths, config)
+    geometry = location_probe.resolve_geometry(paths, config)
     assert geometry.coarse_channel_width == 512
     assert geometry.n_coarse_channels == 4
 
@@ -75,7 +75,7 @@ def test_probe_reports_all_missing_paths_before_reading(tmp_path):
     existing.write_bytes(b"not an HDF5 file")
     missing = [str(tmp_path / f"missing{i}.h5") for i in range(2)]
     with pytest.raises(FileNotFoundError, match=r"Observation file\(s\) not found") as exc:
-        probe._resolve_geometry([str(existing), *missing], None)
+        location_probe.resolve_geometry([str(existing), *missing], None)
     assert all(path in str(exc.value) for path in missing)
 
 
@@ -94,7 +94,7 @@ def test_probe_scores_with_the_selected_normalization(stored_downsampled):
     expected, _ = normalize(config.data.normalization, power)
 
     stamp = power if stored_downsampled else np.repeat(power, 2, axis=-1)
-    actual = probe._normalize_stamp(stamp, config)
+    actual = location_probe.normalize_stamp(stamp, config)
 
     np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
 
@@ -102,21 +102,21 @@ def test_probe_scores_with_the_selected_normalization(stored_downsampled):
 class TestFrequencyBin:
     def test_negative_foff_round_trip(self):
         axis = _axis(fch1=4126.0, foff=-1e-3, nchans=1000)
-        absolute_bin, resolved, offset_hz = probe._frequency_bin(axis, 4125.5)
+        absolute_bin, resolved, offset_hz = location_probe.frequency_bin(axis, 4125.5)
         assert absolute_bin == 500
         assert resolved == pytest.approx(4125.5)
         assert offset_hz == pytest.approx(0.0, abs=1e-6)
 
     def test_positive_foff_round_trip(self):
         axis = _axis(fch1=1100.0, foff=1e-3, nchans=1000)
-        absolute_bin, resolved, _ = probe._frequency_bin(axis, 1100.25)
+        absolute_bin, resolved, _ = location_probe.frequency_bin(axis, 1100.25)
         assert absolute_bin == 250
         assert resolved == pytest.approx(1100.25)
 
     def test_rounds_to_nearest_bin_center(self):
         axis = _axis(fch1=1000.0, foff=1e-3, nchans=100)
         # 1000.0014 sits 1.4 bins up -> nearest center is bin 1, i.e. 400 Hz below request
-        absolute_bin, resolved, offset_hz = probe._frequency_bin(axis, 1000.0014)
+        absolute_bin, resolved, offset_hz = location_probe.frequency_bin(axis, 1000.0014)
         assert absolute_bin == 1
         assert resolved == pytest.approx(1000.001)
         assert offset_hz == pytest.approx(-400.0, abs=1e-3)
@@ -124,28 +124,28 @@ class TestFrequencyBin:
     def test_out_of_range_raises_with_bin_center_span(self):
         axis = _axis(fch1=4126.0, foff=-1e-3, nchans=100)
         with pytest.raises(ValueError, match="outside the h5 bin-center range"):
-            probe._frequency_bin(axis, 4200.0)
+            location_probe.frequency_bin(axis, 4200.0)
 
 
 class TestStampBounds:
     def test_centered_when_room(self):
-        start, end, clamped = probe._stamp_bounds(5000, 4096, 100_000)
+        start, end, clamped = location_probe._stamp_bounds(5000, 4096, 100_000)
         assert (start, end) == (5000 - 2048, 5000 - 2048 + 4096)
         assert not clamped
 
     def test_clamps_at_low_edge(self):
-        start, end, clamped = probe._stamp_bounds(10, 4096, 100_000)
+        start, end, clamped = location_probe._stamp_bounds(10, 4096, 100_000)
         assert (start, end) == (0, 4096)
         assert clamped
 
     def test_clamps_at_high_edge(self):
-        start, end, clamped = probe._stamp_bounds(99_999, 4096, 100_000)
+        start, end, clamped = location_probe._stamp_bounds(99_999, 4096, 100_000)
         assert (start, end) == (100_000 - 4096, 100_000)
         assert clamped
 
     def test_nchans_narrower_than_stamp_raises(self):
         with pytest.raises(ValueError, match="smaller than configured stamp_width"):
-            probe._stamp_bounds(100, 4096, 1000)
+            location_probe._stamp_bounds(100, 4096, 1000)
 
 
 class TestMaxK2InStamp:
@@ -154,18 +154,18 @@ class TestMaxK2InStamp:
         # the same arithmetic preprocessing uses to place hits. Stamp [2150, 2350)
         # covers window starts 2200 and 2300 only.
         k2 = np.array([1.0, 2.0, 9.0, 4.0, 5.0], dtype=np.float64)
-        value = probe._max_k2_in_stamp(k2, 2, 1000, 100, 2150, 2350)
+        value = location_probe._max_k2_in_stamp(k2, 2, 1000, 100, 2150, 2350)
         assert value == 9.0
 
     def test_stamp_boundary_is_half_open(self):
         k2 = np.array([1.0, 2.0, 3.0], dtype=np.float64)
         # Stamp end exactly at a window start excludes it.
-        value = probe._max_k2_in_stamp(k2, 0, 1000, 100, 0, 100)
+        value = location_probe._max_k2_in_stamp(k2, 0, 1000, 100, 0, 100)
         assert value == 1.0
 
     def test_no_finite_windows_returns_nan(self):
         k2 = np.array([np.nan, np.nan], dtype=np.float64)
-        assert math.isnan(probe._max_k2_in_stamp(k2, 0, 1000, 100, 0, 1000))
+        assert math.isnan(location_probe._max_k2_in_stamp(k2, 0, 1000, 100, 0, 1000))
 
 
 class TestValidateArgs:
@@ -234,7 +234,7 @@ class TestCatalogKeyMap:
 
 class TestCsvRowContract:
     def test_error_row_serializes_without_scores(self):
-        result = probe.ProbeResult(
+        result = location_probe.ProbeResult(
             requested_frequency_mhz=7499.0,
             resolved_frequency_mhz=float("nan"),
             frequency_offset_hz=float("nan"),
@@ -268,7 +268,7 @@ class TestCsvRowContract:
         assert row["ed_proposal_scan_hi_inclusive"] == -1
 
     def test_partial_row_keeps_computed_ed_fields(self):
-        result = probe.ProbeResult(
+        result = location_probe.ProbeResult(
             requested_frequency_mhz=1400.0,
             resolved_frequency_mhz=1400.0,
             frequency_offset_hz=0.0,
@@ -301,7 +301,7 @@ class TestCsvRowContract:
         assert row["mc_pass"] == ""
 
     def test_ok_row_keeps_real_booleans(self):
-        result = probe.ProbeResult(
+        result = location_probe.ProbeResult(
             requested_frequency_mhz=1400.0,
             resolved_frequency_mhz=1400.0,
             frequency_offset_hz=0.0,
@@ -350,11 +350,11 @@ class TestCsvRowContract:
 
 class TestProposalScan:
     def test_bounds_widen_by_overlap(self):
-        lo, hi = probe._proposal_scan_bounds(10_000, 4096, 2048)
+        lo, hi = location_probe._proposal_scan_bounds(10_000, 4096, 2048)
         assert (lo, hi) == (10_000 - 2048 - 2048, 10_000 + 2048 + 2048)
 
     def test_bounds_without_overlap(self):
-        lo, hi = probe._proposal_scan_bounds(10_000, 4096, 0)
+        lo, hi = location_probe._proposal_scan_bounds(10_000, 4096, 0)
         assert (lo, hi) == (10_000 - 2048, 10_000 + 2048)
 
     def test_half_openness_matches_production_coverage(self):
@@ -362,7 +362,7 @@ class TestProposalScan:
         # a hit exactly at L-half yields stamp [L-2*half, L), which does NOT cover L.
         k2 = np.array([9.0, 5.0, 7.0], dtype=np.float64)  # window starts 0, 100, 200
         half = 50
-        value = probe._max_k2_for_proposal(k2, 0, 1000, 100, 150, 2 * half, [0], 10_000)
+        value = location_probe._max_k2_for_proposal(k2, 0, 1000, 100, 150, 2 * half, [0], 10_000)
         # Coverage is (100, 200]: start 100 == L-half is excluded, start 200 == L+half included.
         assert value == 7.0
 
@@ -371,11 +371,13 @@ class TestProposalScan:
         # Its only placement [ -1048, 3048 ) covers L but starts < 0 -> production drops it,
         # so the probe must NOT count it.
         k2 = np.where(np.arange(31) == 10, 9999.0, np.nan)  # window starts 0..3000 step 100
-        value = probe._max_k2_for_proposal(k2, 0, 1_000_000, 100, 2500, 4096, [0], 1_000_000)
+        value = location_probe._max_k2_for_proposal(
+            k2, 0, 1_000_000, 100, 2500, 4096, [0], 1_000_000
+        )
         assert math.isnan(value)
         # The same hit WITH overlap offsets gains an in-bounds covering placement
         # (o=+2048 -> start = 1000 + 2048 - 2048 = 1000 >= 0, covers 2500) and counts.
-        value = probe._max_k2_for_proposal(
+        value = location_probe._max_k2_for_proposal(
             k2, 0, 1_000_000, 100, 2500, 4096, [-2048, 0, 2048], 1_000_000
         )
         assert value == 9999.0
@@ -385,20 +387,22 @@ class TestProposalScan:
         # this pins the early-return branch (np.max would propagate nan the same way, so the
         # isfinite mask itself is pinned by the mixed-set test below).
         k2 = np.array([np.nan, np.nan], dtype=np.float64)
-        assert math.isnan(probe._max_k2_for_proposal(k2, 0, 1000, 100, 100, 100, [0], 10_000))
+        assert math.isnan(
+            location_probe._max_k2_for_proposal(k2, 0, 1000, 100, 100, 100, [0], 10_000)
+        )
 
     def test_isfinite_mask_selects_only_finite_windows(self):
         # Window starts 100 and 200 are BOTH covering ((50, 250] for L=150, width 200) and
         # in bounds (>= half = 100); one is nan — the mask must pick the finite 5.0 rather
         # than letting np.max propagate the nan.
         k2 = np.array([0.0, np.nan, 5.0], dtype=np.float64)
-        assert probe._max_k2_for_proposal(k2, 0, 1000, 100, 150, 200, [0], 10_000) == 5.0
+        assert location_probe._max_k2_for_proposal(k2, 0, 1000, 100, 150, 200, [0], 10_000) == 5.0
 
     def test_envelope_low_edge_matches_extraction_width(self):
         # Odd width: the envelope's exclusive low bound must admit the lowest hit whose
         # o=+overlap placement covers L — L + half - stamp_width - overlap, one bin below
         # the naive L - half - overlap.
-        lo, hi = probe._proposal_scan_bounds(100_000, 4097, 2048)
+        lo, hi = location_probe._proposal_scan_bounds(100_000, 4097, 2048)
         assert lo == 100_000 + 2048 - 4097 - 2048
         assert hi == 100_000 + 2048 + 2048
 
@@ -435,7 +439,7 @@ class TestPrintTable:
             "normalized_stamp": None,
         }
         base.update(overrides)
-        return probe.ProbeResult(**base)
+        return location_probe.ProbeResult(**base)
 
     def test_clamp_marker_on_ok_row(self, capsys):
         result = self._result(
@@ -505,8 +509,8 @@ def test_probe_matches_pipeline_for_same_stamp(tmp_path, rule):
         stamp_starts=[23, 71, 120],
     )
     location = TestPrintTable._result(normalized_stamp=x[1], stamp_start_bin=71, absolute_bin=99)
-    assets = probe.ScoringAssets(pipeline, pipeline.rf_model, None)
-    probe._score_locations([location], assets, config, paths)
+    assets = location_probe.ScoringAssets(pipeline, pipeline.rf_model, None)
+    location_probe.score_locations([location], assets, config, paths)
     assert location.decision_probability == results["proba_true"][1]
     assert location.screening_probability == results["screening_probas"][1]
     assert location.mc_mean == results["mc_mean"][1]
@@ -514,7 +518,7 @@ def test_probe_matches_pipeline_for_same_stamp(tmp_path, rule):
     assert location.is_candidate == bool(results["predictions"][1])
     below = TestPrintTable._result(normalized_stamp=x[0], stamp_start_bin=23)
     together = TestPrintTable._result(normalized_stamp=x[1], stamp_start_bin=71, absolute_bin=99)
-    probe._score_locations([below, together], assets, config, paths)
+    location_probe.score_locations([below, together], assets, config, paths)
     for field in (
         "raw_rf_probability",
         "screening_probability",
@@ -549,4 +553,4 @@ def test_probe_rejects_invalid_stored_downsampled_power(power):
         stamp.fill(1)
         stamp[0, 0, 0] = power
     with pytest.raises(ValueError, match="production log-normalization validation"):
-        probe._normalize_stamp(stamp, config)
+        location_probe.normalize_stamp(stamp, config)
