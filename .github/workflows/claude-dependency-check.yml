@@ -23,10 +23,12 @@ concurrency:
 jobs:
   claude-dependency-check:
     runs-on: ubuntu-latest
-    # Scanning every manifest + querying registries/advisories. The first limit was 20 minutes,
-    # and the data showed otherwise: 9 of the 13 scheduled runs between 2026-07-13 and
-    # 2026-10-19 were cancelled at it without filing a report (#508). Settle the value from
-    # the durations of the next runs (#479 records them).
+    # Scanning every manifest and querying registries and advisories takes about 20 minutes:
+    # of the 13 scheduled runs between 2026-07-13 and 2026-10-19, 9 were cancelled at the
+    # first limit of 20 minutes without filing a report, and the four that finished took 5.9,
+    # 6.8, 19.0 and 16.5 minutes, in that order (#508). 45 minutes leaves 15 before the
+    # flaky-test tracker's hour (see the stagger note in docs/GITHUB_AUTOMATION.md). Settle
+    # the value from the durations of the next runs (#479 records them).
     # If Claude continues going down rabbit holes, consider refining the prompt to be more focused
     timeout-minutes: 45
     permissions:
