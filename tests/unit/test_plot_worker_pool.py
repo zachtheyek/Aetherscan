@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import os
 import signal
 import threading
@@ -34,19 +35,12 @@ def _wait_for_start(*markers: Path):
         time.sleep(0.01)
 
 
-def _assert_workers_gone(workers):
-    assert len(workers) == 2
+def _assert_workers_gone(workers, count=2):
+    assert len(workers) == count
     for worker in workers:
         assert not worker.is_alive()
         with pytest.raises(ProcessLookupError):
             os.kill(worker.pid, 0)
-
-
-def _assert_one_worker_gone(workers):
-    (worker,) = workers
-    assert not worker.is_alive()
-    with pytest.raises(ProcessLookupError):
-        os.kill(worker.pid, 0)
 
 
 def _kill_leftovers(workers):
@@ -273,18 +267,35 @@ def test_cleanup_finishes_a_stop_that_a_shutdown_request_cut_short(manager, tmp_
         _kill_leftovers(workers)
 
 
-@pytest.mark.parametrize("stop_in_between", [True, False], ids=["a-stop-did-it", "unrelated"])
-def test_owner_wait_and_the_executors_own_shutdown_race(manager, tmp_path, stop_in_between):
+@pytest.mark.parametrize("stop", ["completed", "cut-short", None])
+def test_owner_wait_and_the_executors_own_shutdown_race(manager, tmp_path, stop):
     # ProcessPoolExecutor.shutdown reads its attributes twice. A stop from another thread can
     # clear them in between, and the owner's call then fails with AttributeError. The window
     # is two bytecodes wide, so the test opens it by hand: the owner's wait runs a stop on
     # another thread and then fails the way the executor would.
+    #   completed: the stop ran to its end; the owner returns as if it had waited.
+    #   cut-short: a shutdown request interrupted that stop. It still has the pool (the
+    #     handles are taken, nothing is closed yet), so the owner returns, the pool stays
+    #     registered and the manager's cleanup finishes it.
+    #   None: no stop at all; the error is somebody else's and propagates.
     marker = tmp_path / "running"
     workers = []
+    real_wait = manager_module.wait
+    interrupted = []
+
+    def wait_once_interrupted(*args, **kwargs):
+        if stop == "cut-short" and not interrupted:
+            interrupted.append(True)
+            raise ShutdownRequested(143)
+        return real_wait(*args, **kwargs)
+
+    def stop_from_another_thread(managed):
+        with contextlib.suppress(ShutdownRequested):
+            managed.stop()
 
     def leave_the_block():
         with manager_module.plot_worker_pool(1, name="race") as pool:
-            pool.submit(_sleep, marker)
+            pool.submit(_sleep, marker, stop == "cut-short")
             workers.extend(pool._processes.values())
             _wait_for_start(marker)
             (managed,) = manager._plot_pools
@@ -293,21 +304,28 @@ def test_owner_wait_and_the_executors_own_shutdown_race(manager, tmp_path, stop_
             def shutdown(wait=True, *, cancel_futures=False):
                 if not wait:
                     return real_shutdown(wait=False, cancel_futures=cancel_futures)
-                if stop_in_between:
-                    stopper = threading.Thread(target=managed.stop)
+                if stop:
+                    stopper = threading.Thread(target=stop_from_another_thread, args=(managed,))
                     stopper.start()
                     stopper.join(timeout=10)
+                    assert not stopper.is_alive()
                 raise AttributeError("'NoneType' object has no attribute 'join'")
 
             pool.shutdown = shutdown
 
     try:
-        if stop_in_between:
-            leave_the_block()  # the stop has the pool: the owner returns as if it had waited
-        else:
-            with pytest.raises(AttributeError, match="has no attribute 'join'"):
+        with patch.object(manager_module, "wait", wait_once_interrupted):
+            if stop is None:
+                with pytest.raises(AttributeError, match="has no attribute 'join'"):
+                    leave_the_block()
+            else:
                 leave_the_block()
-        _assert_one_worker_gone(workers)
+            if stop == "cut-short":
+                assert interrupted == [True]
+                assert len(manager._plot_pools) == 1
+                assert all(worker.is_alive() for worker in workers)
+                manager.cleanup_all()
+        _assert_workers_gone(workers, count=1)
         assert not manager._plot_pools
     finally:
         _kill_leftovers(workers)
