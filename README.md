@@ -447,7 +447,7 @@ PYTHONPATH=src python -m aetherscan.main inference \
 
 - [`utils/probe_candidate_location.py`](utils/probe_candidate_location.py) is the command line
   for `aetherscan.location_probe`. It traces a cadence frequency through energy detection, stamp
-  preprocessing, and scoring. [Location probe documentation](docs/BENCHMARKING.md#the-cascade-location-probe-utilsprobe_candidate_locationpy)
+  preprocessing, and scoring. [Location probe documentation](docs/BENCHMARKING.md#the-cascade-location-probe-utilsprobe_candidate_locationpy).
 
 ---
 

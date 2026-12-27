@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import functools
-import logging
 import math
 import os
 from collections.abc import Callable, Iterator, Mapping
@@ -18,8 +17,6 @@ if TYPE_CHECKING:
     from aetherscan.inference import InferencePipeline
     from aetherscan.models import RandomForestModel
     from aetherscan.preprocessing import CadenceGeometry
-
-logger = logging.getLogger(__name__)
 
 
 class LocationReader(Protocol):
@@ -126,6 +123,11 @@ class ProbeContext:
     reader: LocationReader = field(default_factory=HDF5LocationReader)
     energy_cache: dict[tuple[str, int], NDArray[Any]] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        missing = [path for path in self.h5_paths if path not in self.data_dtypes]
+        if missing:
+            raise ValueError(f"data_dtypes is missing an entry for observation(s): {missing}")
+
 
 def validate_config(config: Config) -> None:
     """Check the probe model geometry and scoring contract."""
@@ -168,6 +170,7 @@ def validate_config(config: Config) -> None:
 
 
 def resolve_geometry(h5_paths: list[str], config: Config) -> CadenceGeometry:
+    """Resolve and log the shared frequency grid and coarse channels from the HDF5 headers."""
     missing_paths = [path for path in h5_paths if not os.path.isfile(path)]
     if missing_paths:
         raise FileNotFoundError(f"Observation file(s) not found: {missing_paths}")
@@ -266,6 +269,7 @@ def select_bandpass_flattener(
 
 
 def frequency_bin(axis: CadenceGeometry, frequency_mhz: float) -> tuple[int, float, float]:
+    """Return the nearest bin, its center in MHz, and the center-minus-request offset in Hz."""
     fractional_bin = (frequency_mhz - axis.fch1) / axis.foff
     absolute_bin = int(math.floor(fractional_bin + 0.5))
     if not 0 <= absolute_bin < axis.nchans:
@@ -288,6 +292,7 @@ def _stamp_bounds(center_bin: int, stamp_width: int, nchans: int) -> tuple[int, 
 
 
 def energy_k2(context: ProbeContext, h5_path: str, coarse_channel: int) -> NDArray[Any]:
+    """Return the cached, read-only k² array for one observation's coarse channel."""
     from aetherscan.preprocessing import (  # noqa: PLC0415
         _remove_dc_spike,
         _sliding_normality_k2,
@@ -324,6 +329,7 @@ def energy_k2(context: ProbeContext, h5_path: str, coarse_channel: int) -> NDArr
         config.inference.detection_window_size,
         config.inference.detection_step_size,
     )
+    k2.setflags(write=False)
     context.energy_cache[cache_key] = k2
     return k2
 
@@ -404,6 +410,7 @@ def _max_k2_for_proposal(
 
 
 def extract_stamp(context: ProbeContext, start: int, end: int) -> NDArray[Any]:
+    """Read a cadence stamp over [start, end), downsampling when configured."""
     import numpy as np  # noqa: PLC0415
     from skimage.transform import downscale_local_mean  # noqa: PLC0415
 
@@ -428,6 +435,7 @@ def extract_stamp(context: ProbeContext, start: int, end: int) -> NDArray[Any]:
 
 
 def normalize_stamp(raw_stamp: NDArray[Any], config: Config) -> NDArray[Any]:
+    """Apply the model's normalization, downsampling first if the stamp is at native resolution."""
     import numpy as np  # noqa: PLC0415
 
     from aetherscan.preprocessing import (  # noqa: PLC0415
@@ -453,6 +461,12 @@ def normalize_stamp(raw_stamp: NDArray[Any], config: Config) -> NDArray[Any]:
 def prepare_location(
     context: ProbeContext, frequency_mhz: float, *, capture_traceback: bool = False
 ) -> ProbeResult:
+    """Run the cascade for one frequency, up to the normalized stamp that scoring needs.
+
+    Raises ValueError for a frequency outside the band or in an incomplete trailing coarse
+    channel. If only the stamp stage fails, returns a result with status="error" and the bin
+    and energy-detection fields intact.
+    """
     import numpy as np  # noqa: PLC0415
 
     config = context.config
@@ -620,6 +634,10 @@ def _validate_rf_layout(rf_model: RandomForestModel, config: Config) -> None:
 def load_scoring_assets(
     encoder_path: str, rf_path: str, config_path: str, config: Config
 ) -> ScoringAssets:
+    """Load the encoder, the forest and its calibrator when active, for the production encode path.
+
+    Raises FileNotFoundError when an artifact file is missing.
+    """
     import joblib  # noqa: PLC0415
     import tensorflow as tf  # noqa: PLC0415
 
@@ -684,6 +702,12 @@ def score_locations(
     results: list[ProbeResult], assets: ScoringAssets, config: Config, h5_paths: list[str]
 ) -> None:
     """Score a location identically alone or with other locations in the same probe."""
+    unscorable = [index for index, result in enumerate(results) if result.normalized_stamp is None]
+    if unscorable:
+        raise ValueError(
+            f"score_locations requires a normalized stamp; results {unscorable} have none"
+        )
+
     import numpy as np  # noqa: PLC0415
 
     from aetherscan.inference import _above_threshold, score_stamps  # noqa: PLC0415

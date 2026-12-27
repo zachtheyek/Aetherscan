@@ -9,6 +9,7 @@ import runpy
 import subprocess
 import sys
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -63,6 +64,124 @@ def synthetic_cadence(make_h5_observation):
     axis = location_probe.resolve_geometry(paths, config)
     data_dtypes = location_probe.resolve_data_dtypes(paths)
     return config, paths, axis, data_dtypes, ArrayReader(arrays)
+
+
+@pytest.mark.parametrize("by_basename", [False, True], ids=["missing-path", "basenames"])
+def test_context_requires_dtype_for_each_path(synthetic_cadence, by_basename):
+    config, paths, axis, data_dtypes, _ = synthetic_cadence
+    flatten, method, _ = location_probe.select_bandpass_flattener(config, axis)
+    if by_basename:
+        data_dtypes = {Path(path).name: dtype for path, dtype in data_dtypes.items()}
+        missing = paths
+    else:
+        del data_dtypes[paths[-1]]
+        missing = [paths[-1]]
+
+    with pytest.raises(ValueError) as exc_info:
+        location_probe.ProbeContext(paths, axis, config, flatten, method, data_dtypes)
+    assert str(exc_info.value) == f"data_dtypes is missing an entry for observation(s): {missing}"
+
+
+def test_energy_k2_returns_read_only_cache(synthetic_cadence):
+    config, paths, axis, data_dtypes, reader = synthetic_cadence
+    flatten, method, _ = location_probe.select_bandpass_flattener(config, axis)
+    context = location_probe.ProbeContext(
+        paths, axis, config, flatten, method, data_dtypes, reader=reader
+    )
+    k2 = location_probe.energy_k2(context, paths[0], 1)
+    original = k2.copy()
+
+    with pytest.raises(ValueError, match="read-only"):
+        k2[0] = -1
+
+    cached = location_probe.energy_k2(context, paths[0], 1)
+    assert cached is k2
+    np.testing.assert_array_equal(cached, original)
+
+
+def test_score_locations_rejects_missing_stamps_before_stacking(synthetic_cadence, monkeypatch):
+    config, paths, axis, data_dtypes, reader = synthetic_cadence
+    flatten, method, _ = location_probe.select_bandpass_flattener(config, axis)
+    context = location_probe.ProbeContext(
+        paths, axis, config, flatten, method, data_dtypes, reader=reader
+    )
+    valid = location_probe.prepare_location(context, axis.fch1)
+    assert valid.normalized_stamp is not None
+    missing = replace(valid, normalized_stamp=None, status="error")
+    assets = location_probe.ScoringAssets(SimpleNamespace(), SimpleNamespace(), None)
+
+    def unexpected_stack(*args, **kwargs):
+        pytest.fail("score_locations stacked inputs before checking for missing stamps")
+
+    monkeypatch.setattr(np, "stack", unexpected_stack)
+    with pytest.raises(ValueError) as exc_info:
+        location_probe.score_locations([missing, valid, missing], assets, config, paths)
+    assert (
+        str(exc_info.value)
+        == "score_locations requires a normalized stamp; results [0, 2] have none"
+    )
+
+
+@pytest.mark.parametrize(
+    ("data", "inference", "message"),
+    [
+        (
+            {"time_bins": 8},
+            {},
+            "This probe requires the production six-observation, 16-time-bin model geometry; "
+            "saved config declares (6, 8)",
+        ),
+        (
+            {},
+            {"stamp_width": 2048},
+            "Saved config mismatch: inference.stamp_width=2048 but data.width_bin=4096",
+        ),
+        (
+            {"downsample_factor": 3},
+            {},
+            "stamp_width=4096 is not divisible by downsample_factor=3",
+        ),
+        (
+            {"downsample_factor": 4},
+            {},
+            "Saved config produces 1024 frequency bins, but the deployed encoder contract requires 512",
+        ),
+        ({}, {"decision_score": "unknown"}, "Unknown decision score 'unknown'"),
+        (
+            {},
+            {"decision_score": "mc_mean", "mc_draws": 0},
+            "Invalid mc_draws=0 for mc_mean",
+        ),
+        (
+            {},
+            {
+                "decision_score": "mc_mean",
+                "screening_threshold": 0.9,
+                "classification_threshold": 0.8,
+            },
+            "screening_threshold=0.9 exceeds classification_threshold=0.8",
+        ),
+    ],
+    ids=[
+        "geometry",
+        "stamp-width",
+        "divisibility",
+        "encoder-width",
+        "decision-score",
+        "mc-draws",
+        "thresholds",
+    ],
+)
+def test_validate_config_rejects_invalid_settings(data, inference, message):
+    config = get_config()
+    for name, value in data.items():
+        setattr(config.data, name, value)
+    for name, value in inference.items():
+        setattr(config.inference, name, value)
+
+    with pytest.raises(ValueError) as exc_info:
+        location_probe.validate_config(config)
+    assert str(exc_info.value) == message
 
 
 @pytest.mark.parametrize("stored_downsampled", [True, False])

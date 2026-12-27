@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import importlib.util
 import math
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -28,7 +27,6 @@ from aetherscan.normalization import normalize
 _TOOL_PATH = Path(__file__).resolve().parents[2] / "utils" / "probe_candidate_location.py"
 _spec = importlib.util.spec_from_file_location("probe_candidate_location", _TOOL_PATH)
 probe = importlib.util.module_from_spec(_spec)
-sys.modules["probe_candidate_location"] = probe
 _spec.loader.exec_module(probe)
 
 
