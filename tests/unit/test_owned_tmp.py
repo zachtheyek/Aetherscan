@@ -410,8 +410,10 @@ def test_process_identity_names_one_process_until_it_exits():
     assert scope == owned_tmp.owner_scope()
     assert start == owned_tmp._process_start(pid)
     assert owned_tmp.process_is_live(pid, start)
-    # The same PID with another start time is another process (PID reuse).
-    assert not owned_tmp.process_is_live(pid, start + 100_000)
+    # The same PID with another start time is another process (PID reuse): exactly, with no
+    # allowance, on every platform. A process may be signalled on this answer.
+    assert not owned_tmp.process_is_live(pid, start + 1)
+    assert not owned_tmp.process_is_live(pid, start - 1)
 
 
 def test_process_identity_of_a_dead_pid():

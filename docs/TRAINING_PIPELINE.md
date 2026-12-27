@@ -223,7 +223,9 @@ prefetch/callback threads used to make round-2+ generation far slower than round
   checkpoints are archived, and again in `prepare_round_data_dir()` before any
   `rmtree`. A new run therefore cannot race an orphan's live writes.
 
-  With a producer record the decision is exact:
+  With a producer record the decision is exact (the start time has to match
+  with no allowance, and a process is only ever signalled through a handle
+  that was taken before its start time was compared):
   - The recorded producer is gone, or another process holds its PID now:
     nothing is signalled, both files are removed, the start goes on.
   - It is running and its parent is still the main that started it: a run with
@@ -231,31 +233,39 @@ prefetch/callback threads used to make round-2+ generation far slower than round
     `RuntimeError` that names both PIDs and the kill-script command. If that
     main is this very process, the producer is left from an earlier attempt
     and is stopped like an orphan.
-  - It is running without that main: an orphan. It gets SIGTERM and a grace
-    period, then SIGKILL goes to the producer and to every worker found before
-    and after the grace period (the producer first, so that its pool cannot
-    replace a worker that is killed). The files are removed once none of them
-    is running; a zombie counts as stopped.
+  - It is running without that main: an orphan. What is about to be stopped
+    (the producer and its workers, each with its start time) is written into
+    the record before the first signal. The producer gets SIGTERM and a grace
+    period, then SIGKILL goes to it and to every worker found before and after
+    the grace period (the producer first, so that its pool cannot replace a
+    worker that is killed). The files are removed once none of them is
+    running; a zombie counts as stopped.
   - The record is from another host, PID namespace or boot: its PIDs name
     nothing that can be looked at from here, and it is dropped.
+  - The pidfile names another PID than the record (the kill script removes a
+    pidfile and leaves the record; a version without the record may then have
+    written a new pidfile): the record is ignored and the pidfile's rule
+    below decides.
 
   A pidfile without a record (written by a version before the record, or when
   the record could not be written) names a PID and nothing else, and no
   process is signalled on that. If the process holding the PID could be the
   producer by the kill script's conditions (this user's, not a zombie, started
   no later than a minute after the pidfile's modification time in whole
-  seconds, a multiprocessing spawn child), the start is refused and the
-  message gives the kill-script command, which stops an orphaned producer by
-  its own rules. Otherwise the pidfile is stale and is removed, as is one that
-  holds no positive 32-bit PID.
+  seconds, a multiprocessing spawn child, or with a command line that cannot
+  be seen), the start is refused and the message gives the kill-script
+  command, which stops an orphaned producer by its own rules. Otherwise the
+  pidfile is stale and is removed, as is one that holds no positive 32-bit
+  PID.
 
   The start is also refused whenever the answer could not be established: a
   file that cannot be read, a process that cannot be inspected, or part of an
-  orphan's tree still running after the kill. The identities of such
-  survivors are kept in the record, so the next attempt checks them again
-  even when the producer itself has gone by then. An error is never read as
-  an answer. A start refused by the first check has touched nothing of the
-  tag, and the training retry loop repeats the check on each attempt.
+  orphan's tree still running after the kill. Because the tree is in the
+  record, the next attempt signals and checks those processes again, even
+  when the producer itself has gone by then or the earlier attempt failed
+  half-way. An error is never read as an answer. A start refused by the first
+  check has touched nothing of the tag, and the training retry loop repeats
+  the check on each attempt.
 
   Limits ([#528](https://github.com/zachtheyek/Aetherscan/issues/528)): the
   kill script still goes by the pidfile and a time window; nothing holds a tag

@@ -106,11 +106,10 @@ def process_identity(pid: int) -> tuple[str, int] | None:
 def process_is_live(pid: int, start: int) -> bool:
     """
     Whether the PID is still held by the process that process_identity() reported `start` for
-    in this scope. Raises like process_identity() when the process cannot be read.
+    in this scope: the same start time exactly, with no allowance. Raises like
+    process_identity() when the process cannot be read.
     """
-    live_start = _process_start(pid)
-    tolerance = 0 if _USE_PROC_STAT else 200
-    return live_start is not None and abs(live_start - start) <= tolerance
+    return _process_start(pid) == start
 
 
 def build_tmp_path(target: str, *, npy_suffix: bool = False) -> str:
@@ -184,9 +183,11 @@ def _abandonment_reason(path: str, info: os.stat_result, cutoff: float, scope: s
     if owner is not None and owner[0] == scope:
         _, pid, start = owner
         try:
-            if process_is_live(pid, start):
-                return None
+            live_start = _process_start(pid)
         except (OSError, psutil.AccessDenied, ValueError, IndexError):
+            return None
+        tolerance = 0 if _USE_PROC_STAT else 200
+        if live_start is not None and abs(live_start - start) <= tolerance:
             return None
         # A process of our own would be visible to us. Another user's may only be hidden.
         if info.st_uid == os.getuid():
