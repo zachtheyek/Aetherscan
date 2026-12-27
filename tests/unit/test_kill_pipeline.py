@@ -150,15 +150,22 @@ def processes(tmp_path):
     # noexec, as on the cluster's /tmp) and silently runs the real tool, which sees them
     # all: an automatic selection then picks, and signals, a real run. So the tests run only
     # where the script is certain to get the wrappers.
-    search_path = f"{fixture_bin}{os.pathsep}{os.environ['PATH']}"
+    # A shell function of the same name would win over PATH (exported functions arrive as
+    # BASH_FUNC_* variables, BASH_ENV and ENV name start-up files), so none reaches the script.
+    script_env = {
+        name: value
+        for name, value in os.environ.items()
+        if name not in ("BASH_ENV", "ENV") and not name.startswith("BASH_FUNC_")
+    }
+    script_env["PATH"] = f"{fixture_bin}{os.pathsep}{os.environ['PATH']}"
     resolved = subprocess.run(
-        [BASH, "-c", "type -P pgrep; type -P ps"],
-        env={**os.environ, "PATH": search_path},
+        [BASH, "-c", "type -t pgrep; type -P pgrep; type -t ps; type -P ps"],
+        env=script_env,
         capture_output=True,
         text=True,
         check=False,
     ).stdout.split()
-    if resolved != [str(scoped_pgrep), str(ps_wrapper)]:
+    if resolved != ["file", str(scoped_pgrep), "file", str(ps_wrapper)]:
         pytest.skip(
             "the process-scoping wrappers cannot be executed from this temporary directory "
             "(mounted noexec?); pass --basetemp on a filesystem that allows execution"
@@ -226,7 +233,11 @@ def processes(tmp_path):
         return start(command, python_parent=python_parent)
 
     def orphan(full_tag, *, reparented=False):
-        _, (pid,) = start(FIXTURE_PRODUCER, reparented=reparented)
+        launcher, (pid,) = start(FIXTURE_PRODUCER, reparented=reparented)
+        if reparented:
+            # Once the launcher has been reaped, the kernel has handed its child over.
+            launcher.wait(timeout=10)
+            assert _parent(pid) not in (launcher.pid, os.getpid())
         pidfile = root / full_tag / "producer.pid"
         pidfile.parent.mkdir(parents=True)
         pidfile.write_text(str(pid))
@@ -236,8 +247,7 @@ def processes(tmp_path):
         once = tmp_path / "ps-once"
         command = [BASH, str(SCRIPT), "--round-data-root", str(root), "--timeout", "3", *args]
         env = {
-            **os.environ,
-            "PATH": search_path,
+            **script_env,
             "FIXTURE_PGREP": pgrep,
             "FIXTURE_PS": shutil.which("ps"),
             "FIXTURE_PS_MODE": ps_mode,
@@ -426,9 +436,6 @@ def test_producer_handed_to_init_is_an_orphan(processes, selector):
     # it. The script decides by looking at that process, whatever its PID.
     root, _, orphan, run, _ = processes
     pid = orphan(FULL_A, reparented=True)
-    deadline = time.monotonic() + 10
-    while _parent(pid) == os.getpid() and time.monotonic() < deadline:  # pragma: no cover
-        time.sleep(0.05)
     result = run(*(("--tag", FULL_A) if selector else ()))
     assert_status(result, 0)
     assert f"Orphaned producer: {pid}" in result.stdout
@@ -680,8 +687,10 @@ def test_grace_period_uses_one_process_listing_per_iteration(processes):
         assert result.stdout.rstrip().endswith("killed after the grace period.")
         assert 2 <= elapsed < 8
         calls = log.read_text().splitlines()
-        assert 1 <= sum(call.startswith("-e ") for call in calls) <= 5
-        assert len(calls) <= 10
+        # One listing before the signal, one per second of the wait (two to three seconds
+        # for --timeout 2, checked at both ends) and one after SIGKILL.
+        assert 1 <= sum(call.startswith("-e ") for call in calls) <= 6
+        assert len(calls) <= 11
         counts.append(len(calls))
         assert not any(map(alive, pids))
     assert counts[1] <= counts[0] + 1

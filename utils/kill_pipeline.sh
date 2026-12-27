@@ -456,7 +456,9 @@ if ((!FORCE)); then
             signalled=1
         fi
     fi
-    deadline=$((SECONDS + TIMEOUT))
+    # SECONDS counts whole wall-clock seconds, so the first one may be almost over: one more
+    # makes the grace period at least TIMEOUT seconds, never shorter.
+    deadline=$((SECONDS + TIMEOUT + (TIMEOUT > 0)))
     while :; do
         take_snapshot
         record_descendants
