@@ -23,7 +23,10 @@ overwritten by the per-task root-derived reseed before any draw).
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
+import os
 import random
 
 import numpy as np
@@ -44,9 +47,59 @@ STREAM_TF = 7  # tf.random.set_seed roots — sub-keyed 0=training (then per rou
 STREAM_INFERENCE_VIZ = 8  # inference_viz latent budget-fill subsample
 STREAM_SHAP_SAMPLES = 9  # SHAP summary/interaction row subsampling (feeds cached artifacts)
 STREAM_RF_PLOTS = 10  # RF plot subsamples (sub-keyed: 0=learning curve, 1=decision boundary)
-STREAM_INFERENCE_MC = 11  # pass-2 MC latent draws (sub-keyed by the cadence's catalog index)
+STREAM_INFERENCE_MC = 11  # MC latent draws keyed by cadence and stamp
 STREAM_REFERENCE_CLOUD = 12  # reservoir subsample of pass-1 rejects for the reference cloud
 STREAM_KERAS_INIT = 13  # Python's global random, which tf_keras initializers seed from (see below)
+
+
+def cadence_content_key(h5_paths: list[str]) -> int:
+    """Use the same ordered-path digest as the stamp cache."""
+    from aetherscan.preprocessing import DataPreprocessor  # noqa: PLC0415
+
+    return int(os.path.splitext(DataPreprocessor._cadence_npy_filename(h5_paths))[0], 16)
+
+
+def test_file_content_key(path: str) -> int:
+    """Key a legacy stamp file on its basename and size, or hash an in-memory input's path."""
+    identity = (
+        [os.path.basename(path), os.path.getsize(path)] if os.path.isfile(path) else str(path)
+    )
+    payload = json.dumps(identity).encode()
+    return int.from_bytes(hashlib.blake2b(payload, digest_size=8).digest(), "big")
+
+
+def stamp_mc_noise(
+    root_seed: int | None, identities: np.ndarray, draws: int, features: int
+) -> np.ndarray:
+    """One contiguous block of standard-normal draws per (cadence key, stamp key)."""
+    key_words = derive_rng(root_seed, STREAM_INFERENCE_MC).bit_generator.random_raw(2)
+    key = int(key_words[0]) | (int(key_words[1]) << 64)
+    noise = np.empty((len(identities), draws, features), dtype=np.float32)
+    for (cadence, stamp), row in zip(identities, noise, strict=True):
+        # Reserve a disjoint 128-bit Philox counter range for each stamp.
+        counter = (int(cadence) << 192) | (int(stamp) << 128)
+        rng = np.random.Generator(np.random.Philox(counter=counter, key=key))
+        rng.standard_normal(dtype=np.float32, out=row)
+    return noise
+
+
+def reference_cloud_priorities(
+    root_seed: int | None, cadence_key: int, stamp_keys: np.ndarray
+) -> np.ndarray:
+    """Uniform 64-bit priorities for the reference cloud's bottom-k sample."""
+    key = derive_rng(root_seed, STREAM_REFERENCE_CLOUD, cadence_key).bytes(16)
+    return np.fromiter(
+        (
+            int.from_bytes(
+                hashlib.blake2b(int(stamp).to_bytes(8, "big"), key=key, digest_size=8).digest(),
+                "big",
+            )
+            for stamp in stamp_keys
+        ),
+        dtype=np.uint64,
+        count=len(stamp_keys),
+    )
+
 
 # One-shot flag so an unseeded run warns exactly once instead of per derived stream.
 # Module-level, so the "once" is PER PROCESS: forkserver/spawn workers each carry their own

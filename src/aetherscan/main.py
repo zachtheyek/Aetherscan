@@ -60,6 +60,7 @@ from aetherscan.preprocessing import (
     refusal_provenance_matches,
 )
 from aetherscan.run_state import inference_config_fingerprint
+from aetherscan.seeding import cadence_content_key, test_file_content_key
 from aetherscan.tag_guards import enforce_tag_guards
 from aetherscan.train import run_training_pipeline
 
@@ -731,12 +732,14 @@ def _infer_cadence(
     try:
         with open(cadence_result.metadata_path) as f:
             metadata = json.load(f)
-    except (OSError, json.JSONDecodeError) as e:
-        logger.warning(
-            f"Cadence {cadence_result.key}: could not read metadata at "
-            f"{cadence_result.metadata_path} ({e}); provenance will be sparse"
-        )
-        metadata = {"h5_paths": cadence_result.h5_paths}
+        if not isinstance(metadata, dict):
+            raise ValueError("expected a JSON object")
+    except (OSError, ValueError) as e:
+        raise PermanentCadenceInferenceError(
+            f"Cadence {cadence_result.key}: could not read stamp sidecar "
+            f"{cadence_result.metadata_path} ({e}). A fresh run can re-extract "
+            f"the stamps from this cadence's observations."
+        ) from e
     provenance = derive_cadence_provenance(
         key=cadence_result.key,
         group_by_cols=config.inference.cadence_group_by_cols,
@@ -753,8 +756,8 @@ def _infer_cadence(
             npy_path=cadence_result.npy_path,
             snippet_indices=cadence_data.snippet_indices,
             n_file_rows=cadence_data.n_file_rows,
-            # Stable per-catalog cadence index -> reproducible per-cadence TF stream (#279)
-            seed_key=unit.index,
+            cadence_key=cadence_content_key(cadence_result.h5_paths),
+            stamp_starts=metadata.get("stamp_starts"),
             write_buffer=write_buffer,
             **provenance,
         )
@@ -766,7 +769,9 @@ def _infer_cadence(
         duration_s = time.time() - stage_start
 
         confidence_summary = summarize_confidences(
-            results["proba_true"], config.inference.classification_threshold
+            results["proba_true"],
+            config.inference.classification_threshold,
+            config.inference.decision_score,
         )
         confidence_summary["n_load_rejected"] = n_rejected
         db.write_inference_cadence(
@@ -825,8 +830,8 @@ def _run_streaming_csv_inference(
                                  preprocessing-artifact resume; see _prefetch_cadence)
             [main thread]        encode on GPUs -> RF -> write per-cadence results +
                                  manifest row (_infer_cadence), consuming cadences in
-                                 COMPLETION order (#401) — scores are order-free (seeded
-                                 on the catalog index), only row/log order varies
+                                 COMPLETION order (#401) — scores are keyed on cadence
+                                 and stamp content, so results are order-independent
 
     Cadence failures are recorded as status='failed' in the manifest. The pass processes
     the remaining cadences before reporting any failures. A later pass in the same run
@@ -889,6 +894,22 @@ def _run_streaming_csv_inference(
             ],
         )
     }
+
+    planned_paths = {unit.npy_path for unit in units}
+    stale_outside_catalog = sorted(
+        path
+        for path, row in final_rows.items()
+        if row["status"] == "inferred"
+        and path not in planned_paths
+        and row.get("config_fingerprint") != current_fingerprint
+    )
+    if stale_outside_catalog:
+        examples = ", ".join(repr(path) for path in stale_outside_catalog[:3])
+        raise PermanentCadenceInferenceError(
+            f"Tag {tag} has {len(stale_outside_catalog)} cadence(s) outside the current catalog "
+            f"scored under a different inference config. Example stamp paths are {examples}. "
+            "Use a new --save-tag with the changed settings or rerun with the same configuration."
+        )
 
     pending = []
     stale_config = 0
@@ -1011,8 +1032,7 @@ def _run_streaming_csv_inference(
             # other slots into idleness (measured: 12% of the depth-3 baseline run's wall
             # had ZERO preprocessing running while finished slots waited behind a
             # straggler). Per-cadence science is order-free by construction — seeding
-            # keys on unit.index (the catalog position, not execution order) and the
-            # reference-cloud reservoir selects by content-derived keys (#401) — so
+            # keys on cadence and stamp content, as does the reference cloud — so
             # results are identical at any depth and any completion order; what does vary
             # run-to-run is manifest/DB ROW ORDER, log interleaving, and the
             # latent-projection figure's bounded non-candidate subsample (viz-only; the
@@ -1203,29 +1223,27 @@ def _run_streaming_csv_inference(
     return totals
 
 
-def _warn_on_stale_test_file_sidecar(filepath: str, n_file_rows: int) -> None:
-    """Warn about stale legacy metadata because scoring uses only the stamp pixels.
-
-    Streaming inference stores the sidecar frequencies with the results, so a mismatch
-    there permanently fails the cadence.
-    """
+def _legacy_test_file_stamp_starts(filepath: str, n_file_rows: int) -> list[int] | None:
+    """Read stamp keys when the optional sidecar exists, and warn about stale frequencies."""
     metadata_path = DataPreprocessor.cadence_metadata_path(filepath)
     try:
         with open(metadata_path) as f:
             metadata = json.load(f)
+        if not isinstance(metadata, dict):
+            raise ValueError("expected a JSON object")
     except FileNotFoundError:
-        return
+        return None
     except (OSError, ValueError) as e:
-        # ValueError covers malformed JSON and undecodable bytes: an advisory sidecar must
-        # never fail the stamp file it describes.
-        logger.warning(f"Could not read test file metadata at {metadata_path} ({e})")
-        return
-    frequencies = metadata.get("stamp_frequencies_mhz") if isinstance(metadata, dict) else None
+        raise PermanentCadenceInferenceError(
+            f"Could not read test file stamp sidecar {metadata_path} ({e})"
+        ) from e
+    frequencies = metadata.get("stamp_frequencies_mhz")
     if isinstance(frequencies, list):
         try:
             validate_stamp_frequency_count(frequencies, n_file_rows, filepath)
         except PermanentCadenceInferenceError as e:
-            logger.warning(f"Ignoring legacy test file sidecar {metadata_path}: {e}")
+            logger.warning(f"Ignoring legacy test file sidecar frequencies at {metadata_path}: {e}")
+    return metadata.get("stamp_starts")
 
 
 def _run_legacy_test_files_inference(
@@ -1263,7 +1281,9 @@ def _run_legacy_test_files_inference(
                 with stage_timer(f"{stage}.load_lognorm"):
                     cadence_data = preprocessor.load_inference_data(filepath)
                     _check_all_rows_rejected(cadence_data)
-                    _warn_on_stale_test_file_sidecar(filepath, cadence_data.n_file_rows)
+                    stamp_starts = _legacy_test_file_stamp_starts(
+                        filepath, cadence_data.n_file_rows
+                    )
             except DatabaseWriteError:
                 raise
             except (PermanentCadenceInferenceError, InvalidInferenceDataError) as e:
@@ -1294,7 +1314,8 @@ def _run_legacy_test_files_inference(
                         npy_path=npy_path,
                         snippet_indices=cadence_data.snippet_indices,
                         n_file_rows=cadence_data.n_file_rows,
-                        seed_key=file_index if len(test_files) > 1 else None,
+                        cadence_key=test_file_content_key(filepath),
+                        stamp_starts=stamp_starts,
                     )
             except DatabaseWriteError:
                 raise
@@ -1647,7 +1668,7 @@ def main():
     # is unaffected.
     if args.command == "inference" and getattr(args, "config_path", None) is not None:
         try:
-            apply_saved_config(args.config_path)
+            apply_saved_config(args.config_path, decision_score_override=args.decision_score)
             logger.info(f"Saved config loaded from {args.config_path}")
         except Exception as e:
             parser.print_help()

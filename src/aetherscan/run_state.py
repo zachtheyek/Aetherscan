@@ -30,6 +30,9 @@ from aetherscan.config import LEGACY_NORMALIZATION
 
 logger = logging.getLogger(__name__)
 
+# Bump when the seeds or stream layout of persisted inference results change.
+INFERENCE_SEED_VERSION = 1
+
 # Ordered stage names for run_training_pipeline's stage machine.
 STAGE_VAE_ROUNDS = "vae_rounds"
 STAGE_VAE_PLOTS = "vae_plots"
@@ -110,15 +113,15 @@ def config_changed(state: TrainingRunState | None, current_fingerprint: str) -> 
 
 
 # Inference-result-affecting config for inference_config_fingerprint(). We DENYLIST the inference
-# keys that don't change per-cadence results (I/O paths, batching, retry knobs, and viz/debug
+# keys that don't change per-cadence results (I/O paths, scheduling, retry knobs, and viz/debug
 # toggles) rather than allowlisting the ones that do — a denylist can only over-invalidate (force a
 # harmless re-inference), never under-invalidate (the actual stale-reuse footgun). The data section
 # is the reverse: it is mostly training params, so we ALLOWLIST the fields that drive stamp
-# extraction and the encoder input.
+# extraction and the encoder input. Encoder batch shape can change low-order bits,
+# so per_replica_batch_size is part of the inference fingerprint.
 _INFERENCE_FINGERPRINT_EXCLUDE_INFERENCE_KEYS = frozenset(
     {
         "config_path",  # source-config file path, not a result input
-        "per_replica_batch_size",  # batching only; #120's pad+truncate makes results batch-invariant
         "coarse_channel_log_interval",  # progress-logging chunk size only (inert)
         "bandpass_debug_plot",  # opt-in debug artifact
         "preprocess_output_dir",  # where stamps are written (folded into npy_path, not values)
@@ -156,7 +159,9 @@ _PREPROCESSING_FINGERPRINT_EXTRA_EXCLUDE_KEYS = frozenset(
     {
         "encoder_path",
         "rf_path",
+        "per_replica_batch_size",
         "classification_threshold",
+        "decision_score",
         "screening_threshold",
         "mc_draws",
         "reference_cloud_size",
@@ -199,12 +204,20 @@ def inference_config_fingerprint(config_dict: dict) -> str:
     counterpart of config_fingerprint. Used to detect that inference was re-run under a reused
     --save-tag with a changed config so a stale 'inferred' manifest row is not silently reused as
     a skip. Covers the inference section minus non-result knobs (see the denylist above) plus the
-    data-section geometry and model input normalization.
+    data-section geometry and model input normalization, the runtime
+    reproducibility settings, and the inference seeding scheme version.
     """
     inference = config_dict.get("inference") or {}
     data = config_dict.get("data") or {}
+    reproducibility = config_dict.get("reproducibility") or {}
     relevant = {
         "cadence_grid_policy_version": _CADENCE_GRID_POLICY_VERSION,
+        "seed_scheme_version": INFERENCE_SEED_VERSION,
+        "reproducibility": {
+            key: reproducibility[key]
+            for key in ("seed", "tf_deterministic_ops")
+            if key in reproducibility
+        },
         "inference": {
             k: v
             for k, v in inference.items()

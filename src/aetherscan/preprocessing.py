@@ -2061,24 +2061,23 @@ class DataPreprocessor:
         key, so a benign re-stage re-extracts in place rather than churning keys). With the
         content-addressed default directory the h5_paths + fingerprint checks verify exactly
         what the key encodes; they are also what protects an EXPLICIT
-        --preprocess-output-dir against reusing another catalog's stamps. Fail-open on
-        anything that prevents VERIFYING rather than proves staleness: missing/unreadable
-        metadata (e.g. a crash between the .npy and .json publications), a sidecar without a
-        given field, or an un-stat-able h5 (raws archived, or a container run without the
-        raw-data bind — cached stamps are exactly what such a re-score run needs) all
-        degrade to warn-and-reuse / skip-that-check. Only positive evidence of staleness
-        (mismatched paths/fingerprint/stats) or a malformed sidecar re-extracts; the guard
-        itself never hard-fails the cadence.
+        --preprocess-output-dir against reusing another catalog's stamps. A missing or
+        unreadable sidecar triggers re-extraction because scoring needs the stamp metadata.
+        A readable sidecar missing a field or an un-stat-able h5 (for example an archived
+        raw file) skips that check. Paths, fingerprint, and file-stat mismatches also
+        trigger re-extraction.
         """
         try:
             with open(metadata_path) as f:
                 metadata = json.load(f)
-        except (OSError, json.JSONDecodeError) as e:
+            if not isinstance(metadata, dict):
+                raise ValueError("expected a JSON object")
+        except (OSError, ValueError) as e:
             logger.warning(
-                f"Cadence {group.key}: existing stamps at {npy_path} have no readable "
-                f"metadata sidecar ({e}); reusing them unguarded (historical behavior)"
+                f"Cadence {group.key}: could not read stamp sidecar {metadata_path} "
+                f"for {npy_path} ({e}); reprocessing instead of reusing"
             )
-            return True
+            return False
 
         recorded_h5_paths = metadata.get("h5_paths")
         if recorded_h5_paths is not None and list(recorded_h5_paths) != list(group.h5_paths):

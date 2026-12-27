@@ -68,8 +68,9 @@ runtime defaults  <  loaded config  <  CLI args
 the model-contract / result-affecting fields — the whole `beta_vae` section, the RF's
 deployed-representation contract (`latent_variant` / `active_dims` / `calibration_active` /
 `calibration_method` — not `n_jobs`, not seeds), the data geometry keys, and precisely the
-inference fields the resume fingerprints hash minus the artifact paths. Everything else —
-paths (in nested or legacy flat form), `gpu`, `manager`, `db` / `logger` / `monitor`, `hf`,
+inference fields the resume fingerprints hash minus artifact paths, runtime encoder batch
+size, and the data's coarse-channel geometry settings. Other settings, including paths
+(in nested or legacy flat form), `gpu`, `manager`, `db` / `logger` / `monitor`, `hf`,
 `training`, `checkpoint`, and `reproducibility` — always comes from env + defaults + CLI,
 and every ignored saved field whose value differs from the resolved one is logged as a
 startup diff line, so nothing disappears silently. The old inverse design (apply everything
@@ -162,6 +163,17 @@ settings bound transient write recovery together with `write_retry_delay` (1 sec
 The config-only `request_hard_timeout_s` (3,600 seconds) caps the acknowledgement wait
 from the time the writer starts a request. `flush_timeout` (10 seconds) bounds the queue wait.
 See [Database write failures and retry limits](DATABASE.md#write-failures-and-retry-limits-462).
+
+### Inference decision score
+
+`inference.decision_score` accepts `deterministic` (default) and `mc_mean`. A saved
+training config without the field uses `deterministic`. Startup warns about the change
+from the MC verdicts used through v1.2.0 when the command omits `--decision-score`.
+The flag overrides the saved value. With `deterministic`, the
+`--screening-threshold` selects stamps for uncertainty sampling and `--mc-draws 0`
+disables that sampling. With `mc_mean`, the screen also gates candidates and at least
+one draw is required. Both rules compare their final score strictly against
+`--classification-threshold` in float32.
 
 ## The CLI surface
 

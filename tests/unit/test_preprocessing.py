@@ -29,6 +29,7 @@ from aetherscan.normalization import log_norm
 from aetherscan.pfb import edge_mid_power_ratio, equalize_passband, gen_coarse_channel_response
 from aetherscan.preprocessing import (
     ED_STAT_HIST_EDGES,
+    CadenceResult,
     DataPreprocessor,
     InvalidInferenceDataError,
     NoInferenceDataError,
@@ -1543,8 +1544,8 @@ class TestPlanCadencesOutputDir:
 class TestResumeProvenanceGuard:
     """#298 I3 + #412: an existing stamp .npy is only reused when its metadata sidecar's
     h5_paths and recorded ED fingerprint match AND its recorded per-file (size, mtime) still
-    match the h5 files on disk; missing/legacy metadata (or a legacy sidecar without a given
-    field) degrades to warn-and-reuse / skip-that-check."""
+    match the h5 files on disk. Missing or unreadable sidecars trigger re-extraction.
+    Readable legacy sidecars can omit fields."""
 
     def _group_and_paths(self, tmp_path, h5_paths=None):
         from aetherscan.preprocessing import CadenceGroup  # noqa: PLC0415
@@ -1588,12 +1589,35 @@ class TestResumeProvenanceGuard:
         )
         assert not preprocessor._resume_provenance_ok(group, npy_path, metadata_path)
 
-    def test_missing_metadata_reuses_with_warning(self, tmp_path, initialized_runtime, caplog):
+    @pytest.mark.parametrize("sidecar", [None, "{", "[]"])
+    def test_unreadable_metadata_reprocesses_with_warning(
+        self, tmp_path, initialized_runtime, caplog, monkeypatch, sidecar
+    ):
         preprocessor = DataPreprocessor()
-        group, npy_path, metadata_path = self._group_and_paths(tmp_path)
+        group, npy_path, metadata_path = self._group_with_real_files(tmp_path)
+        np.save(npy_path, np.ones((1, 6, 16, 8), dtype=np.float32))
+        if sidecar is not None:
+            with open(metadata_path, "w") as f:
+                f.write(sidecar)
+        extractions = []
+
+        def extract(requested_group, path, *, h5_file_stats):
+            extractions.append(path)
+            self._write_metadata(
+                metadata_path, h5_paths=requested_group.h5_paths, h5_file_stats=h5_file_stats
+            )
+            return CadenceResult(
+                path, requested_group.h5_paths, requested_group.key, 1, metadata_path
+            )
+
+        monkeypatch.setattr(preprocessor, "_process_cadence", extract)
         with caplog.at_level("WARNING", logger="aetherscan.preprocessing"):
-            assert preprocessor._resume_provenance_ok(group, npy_path, metadata_path)
-        assert any("unguarded" in r.message for r in caplog.records)
+            unit = PendingCadence(group, npy_path)
+            assert preprocessor.process_pending_cadence(unit) is not None
+            assert preprocessor.process_pending_cadence(unit) is not None
+        assert extractions == [npy_path]
+        assert metadata_path in caplog.text
+        assert "reprocessing instead of reusing" in caplog.text
 
     def test_legacy_metadata_without_fingerprint_reuses(self, tmp_path, initialized_runtime):
         preprocessor = DataPreprocessor()

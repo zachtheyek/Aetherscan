@@ -1522,16 +1522,14 @@ def write_candidate_triage_report() -> str | None:
 
 
 def plot_candidate_uncertainty() -> str | None:
-    """
-    Candidate uncertainty view (#282): x = final RF probability (MC mean), y = MC spread,
-    each candidate bold red over a hexbin density background of the survey's reference
-    cloud (the seeded uniform subsample of pass-1 rejects persisted by
-    finalize_reference_cloud). Population context is the whole point: "p=0.97,
-    spread=0.05" is only interpretable against where the survey sits — and the dangerous
-    quadrant (high p, high spread: a mean that looks confident while draws swing) is
-    exactly what p alone cannot flag. The science threshold is drawn as a vertical line.
+    """Plot candidate decision scores against the selected rule's threshold.
+
+    Color shows MC mean and height shows MC spread when sampled. Marks along the
+    bottom show candidates without MC statistics. The reference cloud uses pass-1
+    probabilities under the deterministic rule and MC means under the legacy rule.
     """
     config = get_config()
+    rule = config.inference.decision_score
     tag = config.checkpoint.save_tag
 
     db = get_db()
@@ -1540,34 +1538,37 @@ def plot_candidate_uncertainty() -> str | None:
         return None
     db.flush()
     rows = db.query_inference_result(
-        tag=tag, prediction=1, columns=["mc_mean", "mc_std", "target", "frequency_mhz"]
+        tag=tag, prediction=1, columns=["confidence", "mc_mean", "mc_std"]
     )
-    rows = [r for r in rows if r.get("mc_mean") is not None and r.get("mc_std") is not None]
+    sampled = [row for row in rows if row["mc_mean"] is not None and row["mc_std"] is not None]
+    unsampled = [
+        row["confidence"] for row in rows if row["mc_mean"] is None or row["mc_std"] is None
+    ]
 
     cloud_path = _reference_cloud_path(config, tag)
     cloud = None
-    if os.path.exists(cloud_path):
+    cloud_enabled = config.inference.reference_cloud_size > 0 and config.inference.mc_draws > 0
+    if cloud_enabled and os.path.exists(cloud_path):
         # Materialize the arrays and close the archive immediately — an NpzFile keeps its
         # file handle open until GC, which would leak on this function's early returns
         with np.load(cloud_path) as cloud_npz:
             cloud = {key: cloud_npz[key] for key in cloud_npz.files}
-    elif config.inference.reference_cloud_size > 0:
+    elif cloud_enabled:
         logger.warning(
             f"Viz: reference cloud {cloud_path} not found — the candidate uncertainty plot "
-            "will lack the survey background (candidates would only be compared against "
-            "each other)"
+            "will lack the survey background"
         )
 
     if not rows and cloud is None:
-        logger.info("Viz: no MC-scored candidates and no reference cloud; skipping plot")
+        logger.info("Viz: no candidates and no reference cloud; skipping uncertainty plot")
         return None
 
     fig = Figure(figsize=(9, 7))
     ax = fig.subplots(1, 1)
-
-    if cloud is not None and len(cloud["mc_mean"]) > 0:
+    cloud_score = "screening_proba" if rule == "deterministic" else "mc_mean"
+    if cloud is not None and len(cloud[cloud_score]) > 0:
         hb = ax.hexbin(
-            cloud["mc_mean"],
+            cloud[cloud_score],
             cloud["mc_std"],
             gridsize=60,
             bins="log",
@@ -1576,32 +1577,44 @@ def plot_candidate_uncertainty() -> str | None:
         )
         fig.colorbar(hb, ax=ax, label="survey reference density (log count)")
 
-    if rows:
-        ax.scatter(
-            [r["mc_mean"] for r in rows],
-            [r["mc_std"] for r in rows],
-            c="red",
-            s=60,
+    if sampled:
+        markers = ax.scatter(
+            [row["confidence"] for row in sampled],
+            [row["mc_std"] for row in sampled],
+            c=[row["mc_mean"] for row in sampled],
+            vmin=0,
+            vmax=1,
+            cmap="viridis",
+            s=85,
             marker="*",
+            edgecolors="black",
+            linewidths=0.4,
             zorder=5,
-            label=f"candidates ({len(rows)})",
+            label=f"Candidates with MC ({len(sampled)})",
+        )
+        fig.colorbar(markers, ax=ax, label="Candidate MC mean")
+    if unsampled:
+        ax.plot(
+            unsampled,
+            np.full(len(unsampled), 0.04),
+            transform=ax.get_xaxis_transform(),
+            linestyle="none",
+            marker="x",
+            color="tab:red",
+            label=f"Candidates without MC ({len(unsampled)})",
         )
 
     threshold = config.inference.classification_threshold
-    ax.axvline(threshold, color="tab:blue", linestyle="--", linewidth=1.2, alpha=0.8)
-    ax.text(
-        threshold,
-        ax.get_ylim()[1],
-        f"  science threshold = {threshold}",
+    ax.axvline(
+        np.float32(threshold),
         color="tab:blue",
-        fontsize=8,
-        va="top",
+        linestyle="--",
+        linewidth=1.2,
+        label=f"Classification threshold = {threshold:g}",
     )
 
-    ax.set_xlabel(
-        "RF probability (MC mean"
-        + (", calibrated)" if config.rf.calibration_active else ", uncalibrated)")
-    )
+    calibrated = ", calibrated" if config.rf.calibration_active else ""
+    ax.set_xlabel(f"Decision score ({rule}{calibrated})")
     ax.set_ylabel("MC spread (std of draw probabilities)")
     cloud_note = ""
     if cloud is not None:
@@ -1613,8 +1626,7 @@ def plot_candidate_uncertainty() -> str | None:
         f"Candidate uncertainty vs survey population ({display_tag(tag, get_machine_name())}){cloud_note}",
         fontsize=11,
     )
-    if rows:
-        ax.legend(loc="upper left", fontsize=8)
+    ax.legend(loc="upper left", fontsize=8)
 
     return _save_and_upload(
         fig,

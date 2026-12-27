@@ -870,6 +870,7 @@ usage: inference [-h] [--seed SEED] [--unseeded]
                  [--config-path CONFIG_PATH]
                  [--per-replica-batch-size PER_REPLICA_BATCH_SIZE]
                  [--classification-threshold CLASSIFICATION_THRESHOLD]
+                 [--decision-score {deterministic,mc_mean}]
                  [--screening-threshold SCREENING_THRESHOLD]
                  [--mc-draws MC_DRAWS]
                  [--reference-cloud-size REFERENCE_CLOUD_SIZE]
@@ -996,17 +997,19 @@ options:
   --per-replica-batch-size PER_REPLICA_BATCH_SIZE
                         Batch size per GPU/device replica during inference
   --classification-threshold CLASSIFICATION_THRESHOLD
-                        Science threshold for candidate detection, applied to
-                        the pass-2 MC mean probability (the two-pass cascade's
-                        final score)
+                        Strict science threshold applied to the selected
+                        decision score (default: 0.99)
+  --decision-score {deterministic,mc_mean}
+                        Score used for candidate verdicts: deterministic
+                        forest probability (default), or the legacy screen
+                        followed by Monte-Carlo mean
   --screening-threshold SCREENING_THRESHOLD
-                        Permissive pass-1 screening threshold of the two-pass
-                        cascade (tuned for recall; must not exceed
-                        --classification-threshold). Snippets below it are
-                        rejected without MC scoring
-  --mc-draws MC_DRAWS   Seeded Monte-Carlo latent draws per pass-2 survivor
-                        (mean carries the science threshold; std is the
-                        reported uncertainty spread)
+                        Pass-1 threshold for MC sampling (default: 0.5). With
+                        --decision-score mc_mean it also gates candidates and
+                        must not exceed --classification-threshold
+  --mc-draws MC_DRAWS   Monte-Carlo draws per stamp above the screen (default:
+                        32). Set to 0 to skip uncertainty sampling with the
+                        deterministic decision rule
   --reference-cloud-size REFERENCE_CLOUD_SIZE
                         Size of the seeded uniform reservoir of pass-1 rejects
                         MC-scored as the candidate uncertainty plot's survey

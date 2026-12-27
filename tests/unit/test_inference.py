@@ -12,7 +12,6 @@ import tensorflow as tf
 
 from aetherscan.config import get_config
 from aetherscan.inference import (
-    _MIN_ENCODE_BUCKET,
     InferencePipeline,
     PermanentCadenceInferenceError,
     ReferenceCloudReservoir,
@@ -23,7 +22,6 @@ from aetherscan.latent_variants import (
     apply_probability_calibrator,
     build_variant_features,
     fit_probability_calibrator,
-    sample_z_flat,
 )
 
 
@@ -62,30 +60,6 @@ class TestDeriveEncodeModel:
         assert _derive_encode_model(enc) is enc
 
 
-class TestEncodeBucket:
-    """#298 I2+I4: the final-partial-step bucket must cover the remainder, stay a power of
-    two in [_MIN_ENCODE_BUCKET, max_bucket], and bound padding waste."""
-
-    def test_small_remainders_take_the_floor_bucket(self):
-        assert InferencePipeline._encode_bucket(1, 1, 256) == _MIN_ENCODE_BUCKET
-        assert InferencePipeline._encode_bucket(5, 5, 256) == _MIN_ENCODE_BUCKET
-
-    def test_bucket_covers_the_per_replica_need(self):
-        # remaining=900 over 5 replicas -> need 180 -> next power of two 256
-        assert InferencePipeline._encode_bucket(900, 5, 256) == 256
-        # remaining=300 over 5 replicas -> need 60 -> 64
-        assert InferencePipeline._encode_bucket(300, 5, 256) == 64
-
-    def test_bucket_never_exceeds_the_configured_cap(self):
-        assert InferencePipeline._encode_bucket(10_000, 1, 256) == 256
-        assert InferencePipeline._encode_bucket(3, 1, 2) == 2
-
-    def test_bucket_ladder_is_bounded(self):
-        # Whatever the catalog mix, the set of shapes is the power-of-two ladder
-        buckets = {InferencePipeline._encode_bucket(r, 5, 256) for r in range(1, 256 * 5)}
-        assert buckets <= {16, 32, 64, 128, 256}
-
-
 def _bare_pipeline(per_replica_batch: int, latent_dim: int = 1) -> InferencePipeline:
     """Minimal pipeline wired for _distributed_encode on the default (CPU) strategy."""
     config = get_config()
@@ -107,7 +81,7 @@ def _bare_pipeline(per_replica_batch: int, latent_dim: int = 1) -> InferencePipe
 
 class TestDistributedEncodeSlicing:
     """#298 I2 option (b): the numpy-slice encode must return exactly the real snippets'
-    latent rows, in snippet-major order, whatever the bucket/padding geometry."""
+    latent rows, in snippet-major order, with the same encode shape for the tail."""
 
     def _signatures(self, z_mean: np.ndarray, n: int) -> None:
         # _StubEncoder emits each observation's mean power == the snippet's signature value
@@ -131,9 +105,6 @@ class TestDistributedEncodeSlicing:
     def test_zero_samples_raises_in_run_inference(self):
         pipeline = _bare_pipeline(per_replica_batch=16)
         pipeline.rf_model = _RecordingRF()
-        pipeline.threshold = 0.99
-        pipeline.screening_threshold = 0.5
-        pipeline.mc_draws = 2
         pipeline.calibrator = None
         pipeline._reference_reservoir = ReferenceCloudReservoir(capacity=0)
         pipeline._write_inference_results = lambda **kwargs: 0
@@ -219,9 +190,6 @@ class TestLatentPaddingRowTruncation:
         pipeline.latent_dim = 1
         pipeline.num_observations = 6
         pipeline.per_replica_inf_batch_size = 2  # global batch 2: n=5 pads to 6
-        pipeline.threshold = 0.99
-        pipeline.screening_threshold = 0.5
-        pipeline.mc_draws = 2
         pipeline.calibrator = None
         pipeline._reference_reservoir = ReferenceCloudReservoir(capacity=0)
         pipeline._encode_step = None
@@ -229,7 +197,7 @@ class TestLatentPaddingRowTruncation:
         pipeline._write_inference_results = lambda **kwargs: 0
 
         data = _make_data(5)
-        results = pipeline.run_inference(data=data, npy_path="/fake/cadence.npy")
+        results = pipeline.run_inference(data=data, npy_path="/fake/cadence.npy", cadence_key=12)
 
         # 5 samples pad to 6 -> 36 latent rows encoded; only the 30 real ones survive, and
         # since #282 the RF consumes CADENCE-level variant features: one row per snippet.
@@ -284,8 +252,7 @@ class TestSummarizeConfidences:
 
 
 class TestBatchedMcScores:
-    """#298 I8: one stacked predict_proba call must reproduce the retired per-draw loop
-    bit-for-bit (n_jobs=1) — same values, same positions, same RNG stream consumption."""
+    """Stacked MC must reproduce one scoring call per draw and per stamp."""
 
     NUM_OBS, LATENT_DIM = 4, 2
 
@@ -297,10 +264,9 @@ class TestBatchedMcScores:
         rng = np.random.default_rng(5)
         features = rng.standard_normal((80, n_features))
         labels = (features[:, 0] > 0).astype(int)
-        model = RandomForestClassifier(n_estimators=16, random_state=0, n_jobs=1).fit(
+        model = RandomForestClassifier(n_estimators=67, max_depth=4, random_state=0, n_jobs=1).fit(
             features, labels
         )
-        # _batched_mc_scores only touches rf_model.model.predict_proba
         return types.SimpleNamespace(model=model)
 
     def _blocks(self, n):
@@ -311,30 +277,36 @@ class TestBatchedMcScores:
         return mean_flat, logvar_flat
 
     def _reference_loop(
-        self, rf, calibrator, variant, mean_flat, logvar_flat, active_dims, draws, rng
+        self, rf, calibrator, variant, mean_flat, logvar_flat, active_dims, draws, seed
     ):
-        """Verbatim re-implementation of the pre-#298 per-draw loop."""
-        out = np.empty((draws, len(mean_flat)))
-        for draw_index in range(draws):
-            draw_flat = sample_z_flat(mean_flat, logvar_flat, rng)
-            feats = build_variant_features(
-                variant, draw_flat, logvar_flat, self.NUM_OBS, self.LATENT_DIM, active_dims
-            )
-            out[draw_index] = apply_probability_calibrator(
-                calibrator, rf.model.predict_proba(feats)[:, 1]
-            )
+        from aetherscan.seeding import stamp_mc_noise  # noqa: PLC0415
+
+        identities = self._ids(len(mean_flat))
+        noise = stamp_mc_noise(seed, identities, draws, mean_flat.shape[1])
+        out = np.empty((len(mean_flat), draws))
+        for row, (mean, logvar) in enumerate(zip(mean_flat, logvar_flat, strict=True)):
+            for draw in range(draws):
+                sample = mean + np.exp(0.5 * logvar) * noise[row, draw]
+                feats = build_variant_features(
+                    variant, sample[None], logvar[None], self.NUM_OBS, self.LATENT_DIM, active_dims
+                )
+                out[row, draw] = apply_probability_calibrator(
+                    calibrator, rf.model.predict_proba(feats)[:, 1]
+                )[0]
         return out
 
+    @staticmethod
+    def _ids(n):
+        return np.column_stack([np.full(n, 100, dtype=np.uint64), np.arange(n, dtype=np.uint64)])
+
     @pytest.mark.parametrize("variant", ["z_mean", "z_mean_obs_logvar"])
-    def test_matches_per_draw_loop_bitwise(self, variant):
+    def test_matches_per_draw_loop(self, variant):
         base = self.NUM_OBS * self.LATENT_DIM
         n_features = base if variant == "z_mean" else base + self.NUM_OBS
         rf = self._tiny_rf(n_features)
         mean_flat, logvar_flat = self._blocks(12)
 
-        expected = self._reference_loop(
-            rf, None, variant, mean_flat, logvar_flat, None, 8, np.random.default_rng(77)
-        )
+        expected = self._reference_loop(rf, None, variant, mean_flat, logvar_flat, None, 8, 77)
         actual = _batched_mc_scores(
             rf,
             None,
@@ -345,12 +317,15 @@ class TestBatchedMcScores:
             self.LATENT_DIM,
             None,
             8,
-            np.random.default_rng(77),
+            77,
+            self._ids(len(mean_flat)),
         )
-        np.testing.assert_array_equal(actual, expected)
-        assert actual.shape == (8, 12)
+        np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-12)
+        assert actual.shape == (12, 8)
 
-    def test_matches_with_calibrator(self):
+    def test_matches_with_calibrator(self, monkeypatch):
+        from aetherscan import inference  # noqa: PLC0415
+
         base = self.NUM_OBS * self.LATENT_DIM
         rf = self._tiny_rf(base)
         mean_flat, logvar_flat = self._blocks(10)
@@ -360,9 +335,9 @@ class TestBatchedMcScores:
         )
 
         expected = self._reference_loop(
-            rf, calibrator, "z_mean", mean_flat, logvar_flat, None, 6, np.random.default_rng(21)
+            rf, calibrator, "z_mean", mean_flat, logvar_flat, None, 6, 21
         )
-        actual = _batched_mc_scores(
+        args = (
             rf,
             calibrator,
             "z_mean",
@@ -372,9 +347,19 @@ class TestBatchedMcScores:
             self.LATENT_DIM,
             None,
             6,
-            np.random.default_rng(21),
+            21,
+            self._ids(len(mean_flat)),
         )
-        np.testing.assert_array_equal(actual, expected)
+        actual = _batched_mc_scores(*args)
+        np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-12)
+
+        rf.model.n_jobs = 8
+        monkeypatch.setattr(inference, "_FOREST_PREDICTION_BLOCK_ROWS", 13)
+        np.testing.assert_array_equal(_batched_mc_scores(*args), actual)
+
+
+def _reservoir_ids(cadence, n):
+    return np.column_stack([np.full(n, cadence, dtype=np.uint64), np.arange(n, dtype=np.uint64)])
 
 
 class TestReferenceCloudReservoir:
@@ -386,13 +371,13 @@ class TestReferenceCloudReservoir:
         mean = np.arange(n * 4, dtype=np.float32).reshape(n, 4) + offset
         log_var = np.full((n, 4), -2.0, dtype=np.float32)
         screening = np.linspace(0, 0.4, n).astype(np.float32)
-        return keys, mean, log_var, screening
+        return keys, mean, log_var, screening, _reservoir_ids(key_seed, n)
 
     def test_fills_to_capacity_then_stays_bounded(self):
         reservoir = ReferenceCloudReservoir(capacity=5)
         reservoir.offer(*self._batch(3, key_seed=1))
         reservoir.offer(*self._batch(10, offset=100, key_seed=2))
-        mean, log_var, screening = reservoir.arrays()
+        mean, log_var, screening, _ = reservoir.arrays()
         assert mean.shape == (5, 4) and log_var.shape == (5, 4) and screening.shape == (5,)
         assert reservoir.seen == 13
 
@@ -402,8 +387,8 @@ class TestReferenceCloudReservoir:
         mean = np.arange(5, dtype=np.float32).reshape(5, 1)
         log_var = np.zeros((5, 1), dtype=np.float32)
         screening = np.arange(5, dtype=np.float32) / 10
-        reservoir.offer(keys, mean, log_var, screening)
-        mean_rows, _, screening_vals = reservoir.arrays()
+        reservoir.offer(keys, mean, log_var, screening, _reservoir_ids(0, len(keys)))
+        mean_rows, _, screening_vals, _ = reservoir.arrays()
         # Bottom-3 keys are 0.1, 0.3, 0.5 -> rows 1, 3, 2, returned key-ascending
         np.testing.assert_array_equal(mean_rows[:, 0], [1.0, 3.0, 2.0])
         np.testing.assert_allclose(screening_vals, [0.1, 0.3, 0.2], atol=1e-6)
@@ -430,7 +415,7 @@ class TestReferenceCloudReservoir:
     def test_zero_capacity_collects_nothing(self):
         reservoir = ReferenceCloudReservoir(capacity=0)
         reservoir.offer(*self._batch(6))
-        _, _, screening = reservoir.arrays()
+        _, _, screening, _ = reservoir.arrays()
         assert len(screening) == 0
 
     def test_selection_is_frozen(self):
@@ -445,8 +430,10 @@ class TestReferenceCloudReservoir:
             mean = (np.arange(5, dtype=np.float32) + 10 * chunk).reshape(5, 1)
             log_var = np.full((5, 1), -2.0, dtype=np.float32)
             screening = (np.arange(5, dtype=np.float32) + 10 * chunk) / 100.0
-            reservoir.offer(keys, mean, log_var, screening.astype(np.float32))
-        mean_rows, _, screening_vals = reservoir.arrays()
+            reservoir.offer(
+                keys, mean, log_var, screening.astype(np.float32), _reservoir_ids(chunk, len(keys))
+            )
+        mean_rows, _, screening_vals, _ = reservoir.arrays()
         assert reservoir.seen == 20
         np.testing.assert_array_equal(mean_rows[:, 0], [3.0, 20.0, 32.0])
         np.testing.assert_allclose(screening_vals, [0.03, 0.2, 0.32], atol=1e-6)
@@ -559,9 +546,56 @@ class TestReservoirCadenceCount:
         mean = np.zeros((4, 2), dtype=np.float32)
         log_var = np.zeros((4, 2), dtype=np.float32)
         screening = np.zeros(4, dtype=np.float32)
-        for _ in range(3):
-            reservoir.offer(keys, mean, log_var, screening)
+        for cadence in (2, 0, 1, 2):
+            reservoir.offer(keys, mean, log_var, screening, _reservoir_ids(cadence, len(keys)))
         # One offer() per cadence-with-rejects: the persisted n_contributing_cadences
         # signal downstream OOD consumers use to detect an unrepresentative cloud
         assert reservoir.cadences_offered == 3
-        assert reservoir.seen == 12
+        assert reservoir.seen == 16
+
+
+def test_forest_parallel_prediction_is_exact_across_workers_and_blockings(monkeypatch):
+    from sklearn.ensemble import RandomForestClassifier  # noqa: PLC0415
+
+    from aetherscan import inference  # noqa: PLC0415
+
+    rng = np.random.default_rng(447)
+    # Exercise conversion from float64, non-contiguous input and produce mixed leaf probabilities.
+    features = rng.normal(size=(4097, 16))[:, ::2]
+    forest = RandomForestClassifier(n_estimators=67, max_depth=5, random_state=449, n_jobs=1)
+    forest.fit(features[:400], features[:400, 0] > features[:400, 1])
+    expected = forest.predict_proba(features)
+    validate = forest._validate_X_predict
+    validations = []
+
+    def validate_features(rows):
+        validations.append(rows)
+        return validate(rows)
+
+    monkeypatch.setattr(forest, "_validate_X_predict", validate_features)
+    baseline = None
+    for block_size in (707, 1291):
+        monkeypatch.setattr(inference, "_FOREST_PREDICTION_BLOCK_ROWS", block_size, raising=False)
+        for jobs in (1, 2, 8, 32):
+            validations.clear()
+            forest.n_jobs = jobs
+            actual = inference._predict_forest_proba(forest, features)
+            assert forest.n_jobs == jobs
+            [validated] = validations
+            assert validated.shape == features.shape
+            assert validated.dtype == np.float32 and validated.flags.c_contiguous
+            np.testing.assert_allclose(actual, expected, atol=1e-12, rtol=0)
+            if baseline is None:
+                baseline = actual
+            else:
+                np.testing.assert_array_equal(actual, baseline)
+
+
+def test_forest_scorer_rejects_sparse_features():
+    from scipy.sparse import csr_matrix  # noqa: PLC0415
+    from sklearn.ensemble import RandomForestClassifier  # noqa: PLC0415
+
+    from aetherscan.inference import _predict_forest_proba  # noqa: PLC0415
+
+    with pytest.raises(TypeError, match="requires dense features"):
+        _predict_forest_proba(RandomForestClassifier(), csr_matrix([[0, 1]]))

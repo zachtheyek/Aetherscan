@@ -1204,3 +1204,57 @@ def test_stamp_gallery_uses_model_normalization(collector, monkeypatch, pruned):
     assert plot_stamp_gallery(collector.records, {}, {(record.npy_path, 0): raw}) == "gallery.png"
     assert len(rendered) == 1
     np.testing.assert_array_equal(rendered[0], expected)
+
+
+@pytest.mark.parametrize("rule", ["deterministic", "mc_mean"])
+def test_uncertainty_uses_decision_score_and_draws_unsampled_candidates(
+    initialized_runtime, monkeypatch, rule
+):
+    import aetherscan.inference_viz as viz  # noqa: PLC0415
+
+    config = get_config()
+    config.checkpoint.save_tag = TAG
+    config.inference.decision_score = rule
+    db = initialized_runtime
+    mc_mean = 0.73 if rule == "deterministic" else 0.997
+    db.write_inference_result("one.npy", 0, 1, 0.997, tag=TAG, mc_mean=mc_mean, mc_std=0.05)
+    db.write_inference_result("two.npy", 0, 1, 0.995, tag=TAG)
+    np.savez(
+        viz._reference_cloud_path(config, TAG),
+        screening_proba=[0.11, 0.12],
+        mc_mean=[0.19, 0.20],
+        mc_std=[0.03, 0.04],
+        subsample_size=2,
+        rejects_seen=4,
+        mc_draws=32,
+    )
+    captured = []
+
+    def capture(fig, filename, title):
+        captured.append(fig)
+        return filename
+
+    monkeypatch.setattr(viz, "_save_and_upload", capture)
+    assert viz.plot_candidate_uncertainty()
+    [fig] = captured
+    ax = fig.axes[0]
+    assert rule in ax.get_xlabel()
+    cloud, candidates = ax.collections
+    np.testing.assert_array_equal(candidates.get_offsets(), [[0.997, 0.05]])
+    np.testing.assert_array_equal(candidates.get_array(), [mc_mean])
+    cloud_x = cloud.get_offsets()[:, 0]
+    assert min(cloud_x) == pytest.approx(0.11 if rule == "deterministic" else 0.19)
+    unsampled, threshold = ax.lines
+    np.testing.assert_array_equal(unsampled.get_xdata(), [0.995])
+    assert "without MC" in unsampled.get_label()
+    assert threshold.get_xdata() == pytest.approx([0.99, 0.99])
+
+
+def test_uncertainty_renders_with_no_mc_samples(initialized_runtime):
+    import aetherscan.inference_viz as viz  # noqa: PLC0415
+
+    config = get_config()
+    config.checkpoint.save_tag = TAG
+    config.inference.mc_draws = 0
+    initialized_runtime.write_inference_result("one.npy", 0, 1, 0.997, tag=TAG)
+    _assert_figure(viz.plot_candidate_uncertainty())

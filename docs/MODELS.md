@@ -214,23 +214,24 @@ subtypes = 1). No `max_depth`/`min_samples_leaf` override is set, so trees grow 
 GPUTreeShap's warp-lane depth cap and keeps SHAP on the CPU multiprocessing path (see the SHAP
 performance section in [`TRAINING_PIPELINE.md`](TRAINING_PIPELINE.md)). `n_jobs` is a predict-time execution knob: `RandomForestModel.load()`
 re-pins it from the **runtime** config (#301) — the pickled artifact otherwise carried the
-training host's value wholesale. Prediction surfaces:
+training host's value wholesale. The inference pipeline and location probe parallelize
+over 32 fixed groups of contiguous trees (one group per tree for smaller forests).
+Each group sums its trees in estimator order, and the scorer adds the group totals
+in group order. Row blocks bound temporary memory. For each stamp the scorer uses
+the same summation order across worker counts and row block sizes. Prediction surfaces:
 
 - `predict_proba` → `(n, 2)` columns `[P(false), P(true)]`. With 1000 bootstrap trees the
   probability resolution is fine enough for a 0.99 operating point to be meaningful.
 - `predict(threshold=0.5)` / `predict_verbose(threshold=0.5)` — generic helpers; the
-  **pipeline never uses 0.5**. Inference thresholds at
-  `config.inference.classification_threshold` (default **0.99**), applied since #282 to the
-  final score of the two-pass cascade (the seeded MC mean for snippets that survive the
-  permissive `screening_threshold` pass — see
-  [`INFERENCE_PIPELINE.md`](INFERENCE_PIPELINE.md)). The RF diagnostics evaluate at this same
-  deployment threshold so the confusion matrix and error markers reflect production behavior,
-  not sklearn's argmax.
-- **Confidence semantics**: the `confidence` stored in `inference_results` is the probability
-  of the **predicted** class — `P(true)` for candidates, `1 − P(true)` for rejections — so a
-  confident rejection also scores ~1.0. The full `P(true)` vector per cadence is summarized
-  (quantiles, above-threshold counts) into the `inference_cadences` manifest
-  ([`DATABASE.md`](DATABASE.md)); don't confuse the two columns.
+  pipeline applies `config.inference.classification_threshold` (default **0.99**) to
+  the selected `inference.decision_score`. The default uses the calibrated deterministic
+  forest probability from `z_mean`. Use `--decision-score mc_mean` for the legacy rule,
+  which requires the stamp to pass the screen and then exceed the threshold on its MC mean.
+  The comparison is strict in float32. Saved configs without the field use
+  `deterministic`. See [the inference pipeline](INFERENCE_PIPELINE.md).
+- **Confidence semantics**: candidate rows store the decision score in `confidence`.
+  The cadence manifest records the rule and summarizes the decision probabilities,
+  including the above-threshold count. MC mean and spread are reported when sampled.
 
 ### Probability calibration
 

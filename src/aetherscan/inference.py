@@ -13,10 +13,13 @@ import itertools
 import logging
 import os
 import time
+from dataclasses import dataclass
 
 import joblib
 import numpy as np
 import tensorflow as tf
+from scipy.sparse import issparse
+from sklearn.ensemble import RandomForestClassifier
 
 from aetherscan.benchmark import stage_timer
 from aetherscan.config import get_config
@@ -25,15 +28,17 @@ from aetherscan.display_tag import display_tag
 from aetherscan.latent_variants import (
     apply_probability_calibrator,
     build_variant_features,
-    sample_z_flat,
     variant_feature_count,
 )
 from aetherscan.models import RandomForestModel, prepare_latent_features
+from aetherscan.run_state import INFERENCE_SEED_VERSION
 from aetherscan.seeding import (
     STREAM_INFERENCE_MC,
     STREAM_REFERENCE_CLOUD,
-    derive_rng,
+    reference_cloud_priorities,
     seed_tensorflow,
+    stamp_mc_noise,
+    test_file_content_key,
 )
 
 logger = logging.getLogger(__name__)
@@ -93,12 +98,34 @@ def validate_stamp_frequency_count(
         )
 
 
-def summarize_confidences(proba_true: np.ndarray, threshold: float) -> dict:
+def _above_threshold(scores: np.ndarray, threshold: float) -> np.ndarray:
+    return np.asarray(scores, dtype=np.float32) > np.float32(threshold)
+
+
+def decide_candidates(
+    rule: str,
+    screening_probas: np.ndarray,
+    screened: np.ndarray,
+    mc_mean: np.ndarray,
+    threshold: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return the reported decision probabilities and strict float32 verdicts."""
+    if rule == "deterministic":
+        return screening_probas, _above_threshold(screening_probas, threshold)
+    if rule == "mc_mean":
+        scores = np.where(screened, np.nan_to_num(mc_mean), screening_probas)
+        return scores, screened & _above_threshold(scores, threshold)
+    raise ValueError(f"Unknown decision score {rule!r}")
+
+
+def summarize_confidences(
+    proba_true: np.ndarray, threshold: float, decision_score: str = "deterministic"
+) -> dict:
     """
     Aggregate a cadence's P(true) vector into the JSON-serializable confidence summary
     stored on its inference_cadences manifest row.
 
-    Returns {n, threshold, n_above_threshold, mean, min, max, quantiles} where quantiles maps
+    Returns {n, threshold, decision_score, n_above_threshold, mean, min, max, quantiles} where quantiles maps
     'p01'/'p05'/.../'p99' to the corresponding quantile of proba_true. Keeping the summary in
     the manifest means run-level artifacts don't depend on the positives-only
     inference_results table. Raises ValueError on an empty vector (a cadence with zero
@@ -112,7 +139,8 @@ def summarize_confidences(proba_true: np.ndarray, threshold: float) -> dict:
     return {
         "n": int(proba_true.size),
         "threshold": float(threshold),
-        "n_above_threshold": int((proba_true > threshold).sum()),
+        "decision_score": decision_score,
+        "n_above_threshold": int(_above_threshold(proba_true, threshold).sum()),
         "mean": float(proba_true.mean()),
         "min": float(proba_true.min()),
         "max": float(proba_true.max()),
@@ -123,11 +151,48 @@ def summarize_confidences(proba_true: np.ndarray, threshold: float) -> dict:
     }
 
 
-# Final-partial-step bucket floor for _distributed_encode (#298 I2+I4): per-replica batch
-# sizes are powers of two in [_MIN_ENCODE_BUCKET, inference.per_replica_batch_size], so the
-# number of distinct traced shapes (and cuDNN autotune events) stays bounded across any
-# catalog while tiny cadences never launch degenerate single-digit-row kernels.
-_MIN_ENCODE_BUCKET = 16
+# Row blocks bound scratch memory. Tree grouping fixes the summation order across hosts.
+_FOREST_PREDICTION_BLOCK_ROWS = 65_536
+_FOREST_PREDICTION_TREE_GROUPS = 32
+
+
+def _sum_tree_probabilities(trees, features: np.ndarray, n_classes: int) -> np.ndarray:
+    total = np.zeros((len(features), n_classes), dtype=np.float64)
+    for tree in trees:
+        total += tree.predict_proba(features, check_input=False)
+    return total
+
+
+def _predict_forest_proba(model, features: np.ndarray) -> np.ndarray:
+    """Score contiguous groups of trees in parallel and reduce them in fixed order."""
+    if issparse(features):
+        raise TypeError("Forest inference requires dense features. Sparse input is unsupported.")
+    if not isinstance(model, RandomForestClassifier):
+        return model.predict_proba(features)
+
+    # NOTE: This private method is covered by our scikit-learn pin (<1.6).
+    # Re-check the method and the tree prediction contract on any scikit-learn bump.
+    features = model._validate_X_predict(np.ascontiguousarray(features, dtype=np.float32))
+    trees = model.estimators_
+    n_trees = len(trees)
+    n_groups = min(n_trees, _FOREST_PREDICTION_TREE_GROUPS)
+    groups = [
+        trees[i * n_trees // n_groups : (i + 1) * n_trees // n_groups] for i in range(n_groups)
+    ]
+    n_jobs = min(n_groups, joblib.effective_n_jobs(model.n_jobs))
+    result = np.empty((len(features), model.n_classes_), dtype=np.float64)
+    with joblib.Parallel(n_jobs=n_jobs, backend="threading") as parallel:
+        for start in range(0, len(features), _FOREST_PREDICTION_BLOCK_ROWS):
+            rows = slice(start, start + _FOREST_PREDICTION_BLOCK_ROWS)
+            total, *partials = parallel(
+                joblib.delayed(_sum_tree_probabilities)(group, features[rows], model.n_classes_)
+                for group in groups
+            )
+            for partial in partials:
+                total += partial
+            total /= n_trees
+            result[rows] = total
+    return result
 
 
 def _batched_mc_scores(
@@ -140,76 +205,95 @@ def _batched_mc_scores(
     latent_dim: int,
     active_dims: list[int] | None,
     mc_draws: int,
-    rng: np.random.Generator,
+    root_seed: int | None,
+    identities: np.ndarray,
 ) -> np.ndarray:
-    """
-    Score `mc_draws` reparameterized draws with ONE stacked predict_proba call, returning
-    scores of shape (mc_draws, n_rows) — row-for-row what the old per-draw loop produced
-    (#298 I8). Correctness rests on three invariants: the draws are generated SEQUENTIALLY
-    from `rng` first, so the #279 stream consumption order is byte-identical to the loop;
-    sklearn's predict_proba consumes no numpy RNG and scores rows independently, so batch
-    composition cannot change any row's probability; and the calibrator is elementwise
-    (isotonic interpolation / per-row logistic). What changes is only the fixed per-call
-    overhead — check_array + a 1000-tree joblib dispatch — paid once instead of mc_draws
-    times (dispatch dominates at typical survivor counts). Bit-identity is pinned by a
-    unit test at n_jobs=1 (threaded tree accumulation order is sklearn's own run-to-run
-    nondeterminism, present in the old loop too).
-    """
-    draw_features = [
-        build_variant_features(
+    """Return (stamp, draw) probabilities, with fixed reductions within each stamp."""
+    n_rows, n_features = mean_flat.shape
+    scores = np.empty((n_rows, mc_draws), dtype=np.float64)
+    # Cap temporary feature storage while keeping forest calls large enough to amortize dispatch.
+    for start in range(0, n_rows, 4096):
+        rows = slice(start, start + 4096)
+        logvar = logvar_flat[rows]
+        sampled = stamp_mc_noise(root_seed, identities[rows], mc_draws, n_features)
+        sampled *= np.exp(0.5 * logvar[:, None, :])
+        sampled += mean_flat[rows, None, :]
+        features = build_variant_features(
             variant,
-            sample_z_flat(mean_flat, logvar_flat, rng),
-            logvar_flat,
+            sampled.reshape(-1, n_features),
+            np.repeat(logvar, mc_draws, axis=0),
             num_observations,
             latent_dim,
             active_dims,
         )
-        for _ in range(mc_draws)
-    ]
-    stacked_features = np.vstack(draw_features)
-    # Release the per-draw list before the forest runs: holding it across predict_proba
-    # doubled the MC transient (mc_draws x n_rows x n_features, twice) for no reason —
-    # the stacked copy is the only thing the predict needs (#301)
-    del draw_features
-    stacked_scores = apply_probability_calibrator(
-        calibrator, rf_model.model.predict_proba(stacked_features)[:, 1]
+        probas = _predict_forest_proba(rf_model.model, features)[:, 1]
+        scores[rows] = apply_probability_calibrator(calibrator, probas).reshape(-1, mc_draws)
+    return scores
+
+
+@dataclass
+class StampScores:
+    raw: np.ndarray
+    screening: np.ndarray
+    screened: np.ndarray
+    mc_mean: np.ndarray
+    mc_std: np.ndarray
+    decision: np.ndarray
+    candidates: np.ndarray
+
+
+def score_stamps(
+    config,
+    rf_model: RandomForestModel,
+    calibrator: dict | None,
+    mean_flat: np.ndarray,
+    logvar_flat: np.ndarray,
+    identities: np.ndarray,
+) -> StampScores:
+    """Score the same posterior and stamp identity identically in inference and the probe."""
+    settings = config.inference
+    variant = config.rf.latent_variant
+    geometry = config.data.num_observations, config.beta_vae.latent_dim, config.rf.active_dims
+    features = build_variant_features(variant, mean_flat, logvar_flat, *geometry)
+    raw = _predict_forest_proba(rf_model.model, features)[:, 1]
+    screening = apply_probability_calibrator(calibrator, raw).astype(np.float32)
+    screened = _above_threshold(screening, settings.screening_threshold)
+    mc_mean = np.full(len(screening), np.nan, dtype=np.float32)
+    mc_std = np.full_like(mc_mean, np.nan)
+    if settings.mc_draws and screened.any():
+        draws = _batched_mc_scores(
+            rf_model,
+            calibrator,
+            variant,
+            mean_flat[screened],
+            logvar_flat[screened],
+            *geometry,
+            settings.mc_draws,
+            config.reproducibility.seed,
+            identities[screened],
+        )
+        mc_mean[screened] = draws.mean(axis=1)
+        mc_std[screened] = draws.std(axis=1)
+    scores, candidates = decide_candidates(
+        settings.decision_score, screening, screened, mc_mean, settings.classification_threshold
     )
-    return stacked_scores.reshape(mc_draws, -1)
+    return StampScores(raw, screening, screened, mc_mean, mc_std, scores, candidates)
 
 
 class ReferenceCloudReservoir:
-    """
-    Order-independent bottom-k reservoir over the pass-1 rejects' posterior parameters
-    (#282; reworked by #401): every offered row carries a caller-derived uniform random
-    KEY — a pure function of (root seed, cadence catalog index, row position), see
-    run_inference — and the reservoir keeps the `capacity` rows with the SMALLEST keys.
-    Bottom-k of iid uniform keys is a uniform k-subset (the same distribution the old
-    sequential algorithm R produced), but membership is now a pure function of the
-    survey's content, independent of the order cadences complete in — the property
-    completion-order consumption (#401) requires, and strictly stronger than the old
-    scheme, whose sample was depth-invariant only because consumption was forced into
-    catalog order. The sample stays deliberately survey-representative, NOT
-    near-threshold (that would bias the cloud toward the boundary and make every
-    candidate look ordinary); the MC scoring cost at finalize is fixed
-    (capacity x mc_draws) regardless of survey size.
+    """Keep the bottom-k pass-1 rejects by content-keyed priority.
 
-    Steady-state offer() cost is ~O(n) per batch for the key prefilter plus O(log k) per
-    accepted row (expected accepts decay as capacity/seen). arrays() returns rows sorted
-    by key, so the persisted cloud is byte-identical across arrival orders too. An exact
-    float64 key collision (~n^2 / 2^53) is the one residual order sensitivity — it could
-    swap that single row pair's membership, never the distribution.
+    The cadence and stamp identities break priority ties and travel with the posterior
+    parameters so the selected rows can be MC-scored in any order.
     """
 
     def __init__(self, capacity: int):
         self.capacity = int(capacity)
         self.seen = 0
-        # One offer() call per cadence-with-rejects: persisted as n_contributing_cadences
-        # so downstream OOD consumers can detect a survey-unrepresentative cloud (a
-        # failed-then-retried pass rebuilds the reservoir from only the final attempt)
-        self.cadences_offered = 0
+        self._contributing_cadences: set[int] = set()
         # Max-heap via negated keys; the monotonic counter breaks exact key ties without
         # ever comparing the payload arrays
-        self._heap: list[tuple[float, int, np.ndarray, np.ndarray, float]] = []
+        self._heap: list[tuple[tuple, int, np.ndarray, np.ndarray, float]] = []
         self._tiebreak = itertools.count()
 
     def offer(
@@ -218,26 +302,29 @@ class ReferenceCloudReservoir:
         mean_flat: np.ndarray,
         log_var_flat: np.ndarray,
         screening_probas: np.ndarray,
+        identities: np.ndarray,
     ) -> None:
         if self.capacity <= 0:
             return
-        keys = np.asarray(keys, dtype=np.float64)
         n_rows = len(mean_flat)
         self.seen += n_rows
-        self.cadences_offered += 1
+        self._contributing_cadences.add(int(identities[0, 0]))
 
-        # Vectorized prefilter: only rows that beat the current k-th smallest key can
-        # enter. Ascending-key processing lets the loop stop at the first non-qualifier.
+        # Prefilter against the worst retained priority. Process ties by stamp identity.
         if len(self._heap) >= self.capacity:
-            candidate_idx = np.nonzero(keys < -self._heap[0][0])[0]
+            candidate_idx = np.nonzero(keys <= -self._heap[0][0][0])[0]
         else:
             candidate_idx = np.arange(n_rows)
         candidate_idx = candidate_idx[np.argsort(keys[candidate_idx], kind="stable")]
 
         for i in candidate_idx:
             row = int(i)
+            cadence, stamp = (int(value) for value in identities[row])
+            priority = (-keys[row].item(), -cadence, -stamp)
+            if len(self._heap) >= self.capacity and priority[0] < self._heap[0][0][0]:
+                break
             item = (
-                -float(keys[row]),
+                priority,
                 next(self._tiebreak),
                 np.array(mean_flat[row]),
                 np.array(log_var_flat[row]),
@@ -245,20 +332,23 @@ class ReferenceCloudReservoir:
             )
             if len(self._heap) < self.capacity:
                 heapq.heappush(self._heap, item)
-            elif float(keys[row]) < -self._heap[0][0]:
+            elif priority > self._heap[0][0]:
                 heapq.heapreplace(self._heap, item)
-            else:
-                break  # keys ascend from here on — nothing later can qualify
 
-    def arrays(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    @property
+    def cadences_offered(self) -> int:
+        return len(self._contributing_cadences)
+
+    def arrays(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         if not self._heap:
             empty = np.empty((0, 0), dtype=np.float32)
-            return empty, empty, np.empty(0, dtype=np.float32)
-        ordered = sorted(self._heap, key=lambda item: -item[0])
+            return empty, empty, np.empty(0, dtype=np.float32), np.empty((0, 2), dtype=np.uint64)
+        ordered = sorted(self._heap, key=lambda item: item[0], reverse=True)
         return (
             np.stack([item[2] for item in ordered]),
             np.stack([item[3] for item in ordered]),
             np.asarray([item[4] for item in ordered], dtype=np.float32),
+            np.asarray([(-item[0][1], -item[0][2]) for item in ordered], dtype=np.uint64),
         )
 
 
@@ -344,9 +434,6 @@ class InferencePipeline:
         self.num_observations = self.config.data.num_observations
 
         self.per_replica_inf_batch_size = self.config.inference.per_replica_batch_size
-        self.threshold = self.config.inference.classification_threshold
-        self.screening_threshold = self.config.inference.screening_threshold
-        self.mc_draws = self.config.inference.mc_draws
 
         # Reference cloud (#282): a seeded uniform reservoir over the pass-1 REJECTS across
         # the whole run — MC-scored once at finalize so the candidate uncertainty plot
@@ -521,8 +608,9 @@ class InferencePipeline:
         stamp_frequencies_mhz: list[float] | None = None,
         timestamp_observed: float | None = None,
         h5_path: str | None = None,
-        seed_key: int | None = None,
         *,
+        cadence_key: int | None = None,
+        stamp_starts: list[int] | None = None,
         snippet_indices: np.ndarray | None = None,
         n_file_rows: int | None = None,
         write_buffer: list[tuple[str, tuple]] | None = None,
@@ -545,7 +633,9 @@ class InferencePipeline:
         snippet_indices maps scoring positions to original .npy rows, and n_file_rows is the
         full stamp file's row count. Both default to the identity mapping for unfiltered data.
         stamp_frequencies_mhz, when given, is indexed by original row and takes precedence
-        over the scalar frequency_mhz.
+        over the scalar frequency_mhz. stamp_starts is also indexed by original row.
+        Without cadence_key, real files use the basename-and-size key and in-memory inputs
+        use a key derived from the path string.
 
         Safe to call repeatedly on one pipeline instance (the per-cadence streaming loop does):
         models stay loaded, and per-call dataset state is released in the finally block. The
@@ -555,13 +645,6 @@ class InferencePipeline:
         # Sanity check
         if not self.encoder or not self.rf_model:
             raise RuntimeError("Encoder and/or Random Forest not initialized")
-
-        # Reproducibility (#279): re-seed TF per cadence when the caller provides a stable
-        # key (the streaming loop passes the catalog cadence index), so a cadence's sampled
-        # latents depend only on (root seed, cadence) — reproducible even when the catalog
-        # is subset or a run resumes partway
-        if seed_key is not None:
-            seed_tensorflow(self.config.reproducibility.seed, False, 1, seed_key)
 
         try:
             n_samples = data.shape[0]
@@ -590,9 +673,35 @@ class InferencePipeline:
                 )
             validate_stamp_frequency_count(stamp_frequencies_mhz, n_file_rows, npy_path)
 
+            if cadence_key is None:
+                cadence_key = test_file_content_key(npy_path)
+            stamp_keys = snippet_indices
+            if stamp_starts is not None:
+                try:
+                    starts = np.asarray(stamp_starts)
+                except ValueError as e:
+                    raise PermanentCadenceInferenceError(
+                        f"Invalid stamp_starts in {npy_path}"
+                    ) from e
+                if starts.shape != (n_file_rows,):
+                    raise PermanentCadenceInferenceError(
+                        f"stamp_starts must have one entry per original row in {npy_path} "
+                        f"({n_file_rows} rows, got shape {starts.shape})"
+                    )
+                if not np.issubdtype(starts.dtype, np.integer) or np.any(starts < 0):
+                    raise PermanentCadenceInferenceError(
+                        f"stamp_starts must be nonnegative fine-channel indices in {npy_path}"
+                    )
+                stamp_keys = starts[snippet_indices]
+            identities = np.empty((n_samples, 2), dtype=np.uint64)
+            identities[:, 0] = cadence_key
+            identities[:, 1] = stamp_keys
+            root_seed = self.config.reproducibility.seed
+            seed_tensorflow(root_seed, False, 1, cadence_key)
+
             # Encode directly from numpy slices (#298 I2+I4): no per-cadence tf.data
             # dataset build / distribute / iter() churn, no full-array pad copy — see
-            # _distributed_encode for the bucketed batch geometry and padding semantics.
+            # _distributed_encode for the fixed batch geometry and padding semantics.
             # Only the real snippets' latent rows come back (padding never leaves encode).
             with stage_timer("encode"):
                 z_mean, z_log_var = self._distributed_encode(data)
@@ -605,120 +714,32 @@ class InferencePipeline:
             # point.
             del data
 
-            # Two-pass cascade (#282). Pass 1 scores EVERY snippet deterministically
-            # (features per the saved config's winning variant, z_mean in the lead slot)
-            # against the permissive screening threshold; pass 2 re-scores the survivors
-            # with mc_draws seeded reparameterized draws and REPLACES their score with the
-            # MC mean, which carries the science threshold. Not two ANDed criteria — pass 1
-            # only exists to say "definitely not a candidate" cheaply.
-            logger.info("Running Random Forest classification (two-pass cascade)")
+            logger.info(
+                f"Running Random Forest classification ({self.config.inference.decision_score})"
+            )
             with stage_timer("rf"):
-                variant = self.config.rf.latent_variant
-                active_dims = self.config.rf.active_dims
-                latent_dim = self.latent_dim
-                num_observations = self.num_observations
-                # float32 here (not the training default float64): inference never runs the
-                # Active-Units .var() gate (active_dims comes from the saved config), and every
-                # downstream consumer — build_variant_features, sample_z_flat, the reference
-                # reservoir, predict_proba — casts to float32 anyway, so this is byte-identical
-                # while skipping two full-matrix float64 widenings per cadence on the RF stage
-                # that runs on the main thread while the GPUs are idle.
-                mean_flat = prepare_latent_features(z_mean, num_observations, dtype=np.float32)
-                logvar_flat = prepare_latent_features(z_log_var, num_observations, dtype=np.float32)
-
-                pass1_features = build_variant_features(
-                    variant, mean_flat, logvar_flat, num_observations, latent_dim, active_dims
+                mean_flat = prepare_latent_features(z_mean, self.num_observations, dtype=np.float32)
+                logvar_flat = prepare_latent_features(
+                    z_log_var, self.num_observations, dtype=np.float32
                 )
-                screening_probas = apply_probability_calibrator(
-                    self.calibrator, self.rf_model.model.predict_proba(pass1_features)[:, 1]
-                ).astype(np.float32)
-                survivors = screening_probas > self.screening_threshold
-
-                # Pass 2: seeded MC over the survivors. Draws are keyed on (root seed,
-                # cadence seed_key), so a cadence's MC statistics are independent of the
-                # rest of the catalog. Spread is computed on the SAME (calibrated when
-                # active) scale as the plotted probabilities — documented choice.
-                mc_mean = np.full(n_samples, np.nan, dtype=np.float32)
-                mc_std = np.full(n_samples, np.nan, dtype=np.float32)
-                survivor_idx = np.nonzero(survivors)[0]
-                if len(survivor_idx):
-                    # None gets the BARE stream key, a real cadence index its own sub-key.
-                    # NOTE: SeedSequence treats a trailing 0 entropy word as an identity,
-                    # so the keyless (root, id) stream IS catalog cadence 0's
-                    # (root, id, 0) — benign here because the keyless legacy path and the
-                    # streaming path never feed one run's results, but do not rely on
-                    # these streams being distinct (the reservoir keys below avoid the
-                    # same trap explicitly)
-                    mc_key = (
-                        (STREAM_INFERENCE_MC,)
-                        if seed_key is None
-                        else (STREAM_INFERENCE_MC, seed_key)
-                    )
-                    mc_rng = derive_rng(self.config.reproducibility.seed, *mc_key)
-                    # NOTE: Draws follow scoring positions after validity filtering.
-                    # The original stamp rows are used for provenance. #449 re-keys by content.
-                    draw_scores = _batched_mc_scores(
-                        self.rf_model,
-                        self.calibrator,
-                        variant,
-                        mean_flat[survivor_idx],
-                        logvar_flat[survivor_idx],
-                        num_observations,
-                        latent_dim,
-                        active_dims,
-                        self.mc_draws,
-                        mc_rng,
-                    )
-                    mc_mean[survivor_idx] = draw_scores.mean(axis=0)
-                    mc_std[survivor_idx] = draw_scores.std(axis=0)
-                    del draw_scores
-
-                # Final score: MC mean for survivors, the pass-1 score otherwise; the
-                # science threshold applies to the final score. Confidence of a NEGATIVE is
-                # 1 - final score on the DEPLOYED (calibrated when active) scale — a
-                # deliberate semantic choice: the old probas[:, 0] equalled 1 - p only on
-                # the raw scale, and a calibrator fit on the positive marginal does not
-                # commute with the complement (1 - cal(p1) != cal(p0) in general). All
-                # persisted/reported probabilities live on one scale this way.
-                proba_true = np.where(survivors, np.nan_to_num(mc_mean), screening_probas)
-                predictions = (proba_true > self.threshold).astype(int)
-                confidence_scores = np.where(predictions, proba_true, 1.0 - proba_true)
-
-                # Reference cloud: feed the pass-1 rejects to the bottom-k reservoir.
-                # Selection keys (#401) are a pure function of (root seed, cadence
-                # seed_key, snippet position) — every snippet owns a key whatever order
-                # cadences complete in, so reservoir membership is arrival-order-free.
-                # Sub-key layout: cadences use (STREAM_REFERENCE_CLOUD, 2, seed_key);
-                # the keyless legacy path uses (STREAM_REFERENCE_CLOUD, 3), NOT
-                # (STREAM_REFERENCE_CLOUD, 2) — SeedSequence treats a trailing 0 entropy
-                # word as an identity, so (S, 2) would be the SAME stream as catalog
-                # cadence 0's (S, 2, 0) and a caller mixing both derivations in one
-                # pipeline would offer duplicate keys (which the strict-< bottom-k can
-                # never both admit). (S, 3) collides with nothing: no cadence stream has
-                # 3 in that slot. Both stay disjoint from the finalize-time MC stream
-                # (STREAM_REFERENCE_CLOUD, 1).
-                # NOTE: Reservoir keys follow scoring positions after validity filtering.
-                # The original stamp rows are used for provenance. #449 re-keys by content.
-                reject_idx = np.nonzero(~survivors)[0]
-                if len(reject_idx):
-                    key_stream = (
-                        (STREAM_REFERENCE_CLOUD, 3)
-                        if seed_key is None
-                        else (STREAM_REFERENCE_CLOUD, 2, seed_key)
-                    )
-                    snippet_keys = derive_rng(self.config.reproducibility.seed, *key_stream).random(
-                        n_samples
-                    )
+                scores = score_stamps(
+                    self.config, self.rf_model, self.calibrator, mean_flat, logvar_flat, identities
+                )
+                predictions = scores.candidates.astype(int)
+                rejects = ~scores.screened
+                if (
+                    self.config.inference.mc_draws
+                    and self._reference_reservoir.capacity
+                    and rejects.any()
+                ):
+                    reject_ids = identities[rejects]
                     self._reference_reservoir.offer(
-                        snippet_keys[reject_idx],
-                        mean_flat[reject_idx],
-                        logvar_flat[reject_idx],
-                        screening_probas[reject_idx],
+                        reference_cloud_priorities(root_seed, cadence_key, reject_ids[:, 1]),
+                        mean_flat[rejects],
+                        logvar_flat[rejects],
+                        scores.screening[rejects],
+                        reject_ids,
                     )
-
-                # The per-observation z_mean rows are the latents consumers see (candidate
-                # provenance vectors + the viz collector) — deterministic, reproducible
-                latents = z_mean
 
             # Write results to database
             with stage_timer("db_write"):
@@ -726,11 +747,11 @@ class InferencePipeline:
                     npy_path=npy_path,
                     snippet_indices=snippet_indices,
                     predictions=predictions,
-                    confidence_scores=confidence_scores,
-                    latents=latents,
-                    screening_probas=screening_probas,
-                    mc_mean=mc_mean,
-                    mc_std=mc_std,
+                    confidence_scores=scores.decision,
+                    latents=z_mean,
+                    screening_probas=scores.screening,
+                    mc_mean=scores.mc_mean,
+                    mc_std=scores.mc_std,
                     target=target,
                     session=session,
                     cadence_id=cadence_id,
@@ -758,31 +779,14 @@ class InferencePipeline:
             "n_cadence_snippets": n_samples,
             "n_processed": n_samples,
             "n_candidates": n_candidates,
-            "proba_true": proba_true,
+            "proba_true": scores.decision,
             "predictions": predictions,
             "snippet_indices": snippet_indices,
-            "latents": latents,
-            "screening_probas": screening_probas,
-            "mc_mean": mc_mean,
-            "mc_std": mc_std,
+            "latents": z_mean,
+            "screening_probas": scores.screening,
+            "mc_mean": scores.mc_mean,
+            "mc_std": scores.mc_std,
         }
-
-    @staticmethod
-    def _encode_bucket(remaining: int, num_replicas: int, max_bucket: int) -> int:
-        """
-        Per-replica batch size for a final partial encode step: the smallest power of two
-        (floor _MIN_ENCODE_BUCKET, cap max_bucket) covering ceil(remaining / num_replicas).
-
-        Bucketing bounds two costs at once: padding waste (always under one bucketed global
-        batch per cadence — the old pad-to-full-global policy encoded a 100-stamp cadence
-        as 10,240 rows) and the number of distinct traced shapes / cuDNN autotune events
-        (at most len({16, 32, ..., max_bucket}) per run, however heterogeneous the catalog).
-        """
-        need = -(-remaining // num_replicas)  # ceil div
-        bucket = _MIN_ENCODE_BUCKET
-        while bucket < need and bucket < max_bucket:
-            bucket *= 2
-        return min(bucket, max_bucket)
 
     def _distributed_encode(self, data: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """
@@ -796,18 +800,15 @@ class InferencePipeline:
         experimental_distribute_values_from_function (#298 I2 option (b)): no tf.data
         dataset, no per-cadence distribute/iter() rebuild (measured ~9.1 s per iter() on a
         5-GPU distributed dataset), no per-element generator crossings, and no full-array
-        pad copy. Full steps run at per_replica_batch_size; the final partial step drops to
-        a bucketed size (_encode_bucket) with its tail padded by cycling rows from the
-        cadence start — padded outputs never leave this function (only real rows are
-        written to the output arrays). Batch-shape changes can flip cuDNN algorithm
-        selection, so kept-row latents may differ from the tf.data path in low bits —
-        same science, gated on candidate-set + mc_mean/mc_std equality in the on-cluster
-        A/B (#298). Per-replica results are gathered via experimental_local_results +
+        pad copy. Every step uses the same per-replica shape, including the partial tail:
+        changing the shape can change cuDNN's arithmetic for an otherwise identical stamp.
+        The tail is padded by cycling rows from the cadence start and only real rows are returned. Per-replica results are gathered via experimental_local_results +
         np.concatenate (cheaper than an NCCL gather for the small latent payload).
         """
         n_samples = len(data)
         num_replicas = self.num_replicas
-        max_bucket = self.per_replica_inf_batch_size
+        per_replica = self.per_replica_inf_batch_size
+        global_rows = num_replicas * per_replica
 
         # Pre-allocate output arrays
         # Use np.empty() instead of np.zeros() so problematic latent values don't fail silently
@@ -869,12 +870,6 @@ class InferencePipeline:
         start = 0
         while start < n_samples:
             remaining = n_samples - start
-            if remaining >= max_bucket * num_replicas:
-                bucket = max_bucket
-            else:
-                bucket = self._encode_bucket(remaining, num_replicas, max_bucket)
-            global_rows = bucket * num_replicas
-
             if remaining >= global_rows:
                 step_slice = data[start : start + global_rows]
                 real_rows = global_rows
@@ -886,9 +881,11 @@ class InferencePipeline:
                 step_slice = np.concatenate([data[start:], data[pad_indices]], axis=0)
                 real_rows = remaining
 
-            def value_fn(ctx, step_slice=step_slice, bucket=bucket):
+            def value_fn(ctx, step_slice=step_slice):
                 replica = ctx.replica_id_in_sync_group
-                return tf.convert_to_tensor(step_slice[replica * bucket : (replica + 1) * bucket])
+                return tf.convert_to_tensor(
+                    step_slice[replica * per_replica : (replica + 1) * per_replica]
+                )
 
             per_replica_batch = self.strategy.experimental_distribute_values_from_function(value_fn)
             per_replica_mean, per_replica_log_var = encode_step(per_replica_batch)
@@ -1013,7 +1010,10 @@ class InferencePipeline:
         last run_inference of the run. Returns the npz path (None when the cloud is
         disabled or no rejects were seen).
         """
-        mean_flat, logvar_flat, screening = self._reference_reservoir.arrays()
+        mc_draws = self.config.inference.mc_draws
+        if not mc_draws:
+            return None
+        mean_flat, logvar_flat, screening, identities = self._reference_reservoir.arrays()
         if len(screening) == 0:
             logger.info("Reference cloud: no pass-1 rejects collected — nothing to persist")
             return None
@@ -1021,11 +1021,10 @@ class InferencePipeline:
         logger.info(
             f"MC-scoring the reference cloud: {len(screening)} reject rows "
             f"(uniform reservoir over {self._reference_reservoir.seen} rejects) x "
-            f"{self.mc_draws} draws"
+            f"{mc_draws} draws"
         )
         variant = self.config.rf.latent_variant
         active_dims = self.config.rf.active_dims
-        cloud_rng = derive_rng(self.config.reproducibility.seed, STREAM_REFERENCE_CLOUD, 1)
         draw_scores = _batched_mc_scores(
             self.rf_model,
             self.calibrator,
@@ -1035,8 +1034,9 @@ class InferencePipeline:
             self.num_observations,
             self.latent_dim,
             active_dims,
-            self.mc_draws,
-            cloud_rng,
+            mc_draws,
+            self.config.reproducibility.seed,
+            identities,
         )
 
         tag = self.config.checkpoint.save_tag
@@ -1048,15 +1048,15 @@ class InferencePipeline:
         np.savez_compressed(
             cloud_path,
             screening_proba=screening,
-            mc_mean=draw_scores.mean(axis=0).astype(np.float32),
-            mc_std=draw_scores.std(axis=0).astype(np.float32),
+            mc_mean=draw_scores.mean(axis=1).astype(np.float32),
+            mc_std=draw_scores.std(axis=1).astype(np.float32),
             # Reservoir latents (#397): the reject rows' flattened z_mean features, making
             # the cloud a survey-representative latent sample for candidate OOD triage
             # (candidate_triage.survey_ood_scores). ~2 MB at the 10k default capacity.
             latent_mean=mean_flat.astype(np.float32),
             subsample_size=np.int64(len(screening)),
             rejects_seen=np.int64(self._reference_reservoir.seen),
-            mc_draws=np.int64(self.mc_draws),
+            mc_draws=np.int64(mc_draws),
             root_seed=np.int64(
                 -1 if self.config.reproducibility.seed is None else self.config.reproducibility.seed
             ),
@@ -1065,13 +1065,11 @@ class InferencePipeline:
             # attempt's cadences — OOD consumers compare this against the run's
             # inferred-cadence count and annotate when the cloud is unrepresentative.
             n_contributing_cadences=np.int64(self._reference_reservoir.cadences_offered),
-            # Explicit stream provenance so a reader can reproduce the cloud without
-            # reverse-engineering the derivation: each cadence's selection keys come from
-            # derive_rng(root, STREAM_REFERENCE_CLOUD, 2, cadence_index) (#401; the
-            # keyless legacy path uses (root, STREAM_REFERENCE_CLOUD, 3)) and the
-            # finalize-time MC scoring from derive_rng(root, STREAM_REFERENCE_CLOUD, 1)
-            reservoir_key_stream=np.array([STREAM_REFERENCE_CLOUD, 2], dtype=np.int64),
-            mc_stream_key=np.array([STREAM_REFERENCE_CLOUD, 1], dtype=np.int64),
+            seed_scheme_version=np.int64(INFERENCE_SEED_VERSION),
+            reservoir_key_stream=np.array([STREAM_REFERENCE_CLOUD], dtype=np.int64),
+            mc_stream_key=np.array([STREAM_INFERENCE_MC], dtype=np.int64),
+            cadence_keys=identities[:, 0],
+            stamp_keys=identities[:, 1],
         )
         logger.info(f"Reference cloud persisted to {cloud_path}")
         return cloud_path

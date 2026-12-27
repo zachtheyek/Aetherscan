@@ -29,6 +29,20 @@ See [`CONTRIBUTING.md`](/CONTRIBUTING.md) for more details.
 
 ---
 
+## Released weights use a new default decision rule (#447, #449)
+
+Inference config files without `decision_score` now use the deterministic forest probability.
+This intentionally changes verdicts for released weights. In the December 2026 audit, the
+v1.2.0 weights passed 0.84% of held-out clean ON-only injections under the legacy MC rule and
+78.6% under the deterministic rule at 0.99, with zero deterministic synthetic false positives
+in 60,000 matched examples. The v1.1.0 weights passed 79.8% under the same legacy MC rule.
+
+Use `--decision-score mc_mean` to restore the legacy screen and MC mean rule. Current MC draws
+are keyed to each stamp's content identity, so historical catalog-position-dependent draws
+and borderline verdicts may differ.
+
+---
+
 ## 1. CUDA Factory Registration Warnings
 
 ### Symptom

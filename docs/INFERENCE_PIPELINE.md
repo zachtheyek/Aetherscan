@@ -191,7 +191,7 @@ paths:
   directory — and a **missing calibrator artifact is a hard error**: scoring uncalibrated
   when training calibrated would be a silent train/serve mismatch. The saved
   `rf.latent_variant` / `rf.active_dims` drive how features are rebuilt from the encoder
-  outputs (never hardcoded — see the two-pass cascade below), and `_check_rf_feature_layout()`
+  outputs (never hardcoded — see candidate scoring below), and `_check_rf_feature_layout()`
   cross-checks them against the loaded forest via **three complementary checks** (#282/#318),
   each no-opping when the forest lacks its signal (so they only get stricter as a forest
   self-describes). **(1) Feature count** — the config variant's expected feature count vs the
@@ -219,8 +219,9 @@ paths:
   deployed-representation contract (`latent_variant` / `active_dims` / `calibration_active`
   / `calibration_method`), the data fields `downsample_factor`, `width_bin`,
   `num_observations`, `time_bins`, `normalization`, and `normalization_version`, and the
-  fingerprinted inference settings (such as thresholds, `mc_draws`, and ED parameters)
-  except `encoder_path` and `rf_path`, which are resolved for the current host.
+  fingerprinted inference settings (such as the decision rule, thresholds, `mc_draws`, and ED
+  parameters) except `encoder_path` and `rf_path`, which are resolved for the current host,
+  the per-file coarse-channel geometry settings, and the runtime encoder batch size.
   Everything else — paths, `gpu`, `manager`, `db`/`logger`/`monitor`, `hf`, `training`,
   `reproducibility`, and `checkpoint` (most damagingly `save_tag`: layering it would make an
   inference run masquerade under the training run's tag, corrupting DB provenance and
@@ -275,7 +276,9 @@ proportionally longer.)
    (`n_stamps`, `n_candidates`, confidence summary) fold into the run totals and the viz
    collector; on a mismatch the cadence is re-inferred instead of reused, so a reused
    `--save-tag` with a changed inference config (threshold / model / geometry) never serves
-   stale results (the supersede step retires the old row).
+   stale results. If a changed setting leaves old rows outside the current stamp paths,
+   use a new `--save-tag` or rerun with the original settings. The supersede step retires
+   each old row when its cadence is rescored.
 2. **Persistent worker pool first.** `preprocessor.start_energy_detection_pool()` starts the
    single pool that serves energy detection *and* stamp extraction for the whole run —
    started from the main thread before any background thread exists (forking after threads
@@ -284,7 +287,7 @@ proportionally longer.)
    the first prefetch is submitted (#298), so the 10–60 s encoder+RF+calibrator load hides
    under the first cadence's energy detection. The distributed encode step is a
    lazily-built, cached `tf.function` — repeated `run_inference` calls reuse a bounded set
-   of traces (one per batch-shape bucket) instead of retracing per cadence.
+   of traces (fixed per-replica batch shape) instead of retracing per cadence.
 4. **Prefetch depth = `inference.prefetch_depth`** (default 4 — the #406 grid searches
    on the full 350-cadence /datag subset, cold stamp cache per run, identical science on
    every run: depth 4 beat depth 3 under BOTH the pre-#401 strict-order loop (11,427 s
@@ -305,13 +308,9 @@ proportionally longer.)
    strict-catalog-order consumption, the depth-3 baseline run measured 12% of its wall —
    1,511 s — with ZERO preprocessing running while finished slots waited behind a
    straggler.) Per-cadence results are identical at any depth and any completion order:
-   seeding keys on the catalog index and the reference-cloud reservoir selects by
-   content-derived keys (see Reproducibility). What varies run-to-run is manifest/DB
-   ROW ORDER, log interleaving, and the latent-projection figure's bounded non-candidate
-   subsample (its viz-only budget fills at collection time in completion order; candidates
-   are always kept, and every other figure is rendered from catalog-sorted records) — row
-   content is unchanged, and resume/queries key on `(tag, npy_path)`, never on order. Each unit of depth overlaps disk-bound energy
-   detection with decompression-bound extraction and the serial per-cadence sections, at
+   seeding and the reference-cloud reservoir use content-derived keys. Manifest and database
+   insertion order and log interleaving can vary. Resume and queries key on `(tag, npy_path)`.
+   Each unit of depth overlaps disk-bound energy detection with decompression-bound extraction and the serial per-cadence sections, at
    the cost of one in-flight cadence of RAM (up to ~65 GB for RFI-dense C-band
    cadences). Each in-flight `observation_robust_log` transform uses a reusable float32
    scratch buffer of up to 256 MiB (or one cadence if larger) plus small block-local
@@ -425,22 +424,22 @@ For one cadence's snippet array `(n, 6, 16, 512)`:
 
 1. `_distributed_encode()` (#298) feeds the replicas **directly from numpy slices** via
    `experimental_distribute_values_from_function` — no per-cadence `tf.data` dataset,
-   distribution, or iterator rebuild. Full steps run at `per_replica_batch_size` snippets
-   per replica (default 256 — each snippet is 6 encoder inputs, so 1,536 observation
-   forwards, near the measured single-GPU encode throughput peak); the final partial step
-   drops to a power-of-two bucket (floor 16), its tail padded with duplicate rows cycled
-   from the cadence front so the remainder is **encoded rather than silently dropped**, and
-   the padded outputs never leave the encode (only real rows are written out). Order is
-   preserved (no shuffle), and the traced-shape count is bounded by the bucket ladder for
-   any catalog. The loop is a **one-step-deep software pipeline** (#301): step k+1 is
-   dispatched (eager TF enqueues its h2d + kernels asynchronously) *before* step k's
+   distribution, or iterator rebuild. Every step uses `per_replica_batch_size` snippets
+   per replica (default 256). Padding the last step to the same shape makes a stamp's
+   latents independent of how many other stamps the cadence contains. The location probe
+   uses the same shape to reproduce the pipeline bit for bit. The previous tail buckets
+   already preserved catalog-order independence. A small cadence pays for one full
+   encoder step. On one replica, 10 real stamps and the default batch size require 246
+   padded slots. The output contains only the real rows in input order. The loop is a
+   **one-step-deep software pipeline** (#301). Step k+1 is dispatched (eager TF enqueues
+   its h2d + kernels asynchronously) *before* step k's
    results are harvested, so the host-side d2h + numpy writes overlap the next step's
    device work instead of serializing against it — same tensors, same step geometry, same
    write order; peak memory grows by one step of latent outputs.
 2. Each snippet's 6 observations go through the encoder as independent `(16, 512, 1)`
    inputs and come back as the **deterministic posterior parameters** `z_mean` /
    `z_log_var` (#282 — no stochastic `z` ever crosses the GPU boundary; the MC draws below
-   are reparameterized in NumPy from these, seeded per cadence). The step runs an
+   are reparameterized in NumPy from these, seeded per stamp). The step runs an
    **encode-only submodel** `init_models` slices from the loaded encoder's first two
    outputs (#301): the discarded `Sampling` draw is a stateful op graph pruning must
    retain, so it used to execute per step per replica for nothing — excluding the sampling
@@ -448,31 +447,24 @@ For one cadence's snippet array `(n, 6, 16, 512)`:
    (a non-functional encoder falls back to the full model). Per-replica results are
    gathered with `experimental_local_results` + `np.concatenate` (cheaper than an NCCL
    gather for the tiny latent payload).
-3. **Two-pass cascade** (#282). Features are rebuilt per the saved config's winning
-   representation (`rf.latent_variant` / `rf.active_dims` — see [`MODELS.md`](MODELS.md)),
-   and the calibrator is applied to every probability when active:
-   - **Pass 1** scores *every* snippet deterministically (`z_mean` in the lead feature slot)
-     against the permissive `inference.screening_threshold` (default 0.5, tuned for recall;
-     validated `<= classification_threshold` at startup). Its only job is to say "definitely
-     not a candidate" cheaply — snippets below it are rejected without MC scoring.
-   - **Pass 2** re-scores the survivors with `inference.mc_draws` (default 32) seeded
-     reparameterized latent samples; the **MC mean replaces their score** and carries the
-     science threshold, while the MC std is the reported uncertainty spread. Draws are keyed
-     on (root seed, cadence), so a cadence's MC statistics are independent of the rest of
-     the catalog.
-   The two passes are a **cascade, not two ANDed criteria**: pass 1 can only ever *remove*
-   candidates (training's `check_screening_threshold` verifies it loses ~zero recall vs
-   MC-scoring everything — see [`TRAINING_PIPELINE.md`](TRAINING_PIPELINE.md)).
-4. Threshold semantics: `predictions = proba_true > classification_threshold` (default
-   **0.99** — deliberately conservative: at BL scale, false positives are expensive and true
-   positives are expected to be vanishingly rare), where `proba_true` is the MC mean for
-   pass-2 survivors and the pass-1 score for rejects. The stored `confidence` is the
-   probability of the **predicted** class — `proba_true` for candidates, `1 − proba_true`
-   for rejections — so a confident rejection also reads as ~1.0. Note the semantic shift
-   from pre-#282 rows: under an active calibrator the negative-class confidence is the
-   complement of the *calibrated* positive score, not the raw RF's class-0 probability
-   (`1 − cal(p₁) ≠ cal(p₀)` in general) — every persisted probability now lives on the one
-   deployed scale.
+3. **Deterministic score and optional uncertainty.** Inference rebuilds features for
+   the saved RF representation and calibrates every probability when a calibrator is
+   active. Pass 1 scores every snippet using `z_mean`. Stamps strictly above
+   `screening_threshold` (default 0.5) receive `mc_draws` reparameterized samples
+   (default 32). The forest scores fixed groups of contiguous trees in parallel with
+   `rf.n_jobs`. Each group sums its trees in estimator order, then the scorer sums
+   the groups in order and divides by the number of trees. Grouping is fixed across
+   worker counts. Row blocks bound temporary memory. Screening, MC, the reference
+   cloud, and the location probe all use the same scorer.
+4. **Candidate verdict.** The default `inference.decision_score = "deterministic"`
+   uses the pass-1 probability, including for stamps below the screen. Set
+   `--mc-draws 0` to skip uncertainty sampling. The legacy `--decision-score mc_mean`
+   requires a stamp to pass the screen and then uses its MC mean for the verdict.
+   This rule requires at least one draw and a screening threshold no higher than the
+   classification threshold. A candidate's score must be strictly greater than
+   `classification_threshold` (default 0.99) in float32. The manifest uses the same
+   comparison and records the selected rule. Saved training configs without
+   `decision_score` use `deterministic`.
 5. `_write_inference_results()` writes **positives only** to `inference_results` (a deliberate
    size trade — see [`DATABASE.md`](DATABASE.md)). The loader carries each kept snippet's
    original `.npy` row index through scoring. Persistence uses it as `snippet_index` and
@@ -483,7 +475,9 @@ For one cadence's snippet array `(n, 6, 16, 512)`:
    the flattened 48-dim latent vector (the deterministic `z_mean` rows), the schema-v5
    score columns (`screening_proba`, `mc_mean`, `mc_std`), and full provenance
    (target/session/band/cadence id/per-stamp frequency/observation
-   timestamp/`h5` path/tag). Aggregates for *all* snippets (count, threshold, above-threshold
+   timestamp/`h5` path/tag). Candidate `confidence` holds the decision score. Both MC
+   columns are NULL when a candidate was not sampled. Aggregates for *all* snippets
+   (count, threshold, above-threshold
    count, mean/min/max, quantiles p01–p99 via `summarize_confidences`) go into the cadence's
    manifest row, so run-level summaries never depend on the positives-only table.
 
@@ -511,7 +505,7 @@ spread over latent draws is the informative axis.
 
 A `(p, spread)` pair is only interpretable against where the *survey* sits, so pass 1 also
 feeds a seeded uniform reservoir (`inference.reference_cloud_size`, default 10 000; `0`
-disables) over the **rejects'** posterior parameters — deliberately uniform, not
+disables) over the **rejects'** posterior parameters when MC draws are enabled — deliberately uniform, not
 near-threshold, which would bias the cloud toward the boundary and make every candidate look
 ordinary. Selection is a bottom-k over per-snippet random keys (#401 — content-derived, so
 membership is independent of cadence completion order; see Reproducibility below). After
@@ -521,38 +515,32 @@ reservoir rows' latent `z_mean` features (#397 — the survey-representative lat
 `candidate_triage` scores OOD against), plus subsample size, rejects seen, root seed, and
 draw count), so the candidate uncertainty figure and the OOD triage scores can be
 regenerated without re-running inference. Best-effort: a failure degrades the plot, never
-the science. On a resumed run only the final attempt's cadences feed the reservoir
-(manifest-skipped cadences never re-offer their rejects).
+the science. For a seeded run completed in one pass, the cloud is independent of catalog
+order. After a resume or retry, it covers only cadences scored in the final pass (#493).
+`n_contributing_cadences` counts distinct cadences that offered screen rejects.
 
 ## Reproducibility
 
-Inference used to be entirely unseeded: the encoder's `Sampling` layer drew fresh entropy
-every run, so the same encoder + RF + stamps could yield a different candidate set each time.
-Since #279 the `InferencePipeline` constructor seeds TF's global RNG from the shared root
-seed (`config.reproducibility.seed`, default 11; `--seed`/`--unseeded` and
-`--tf-deterministic-ops`/`--no-tf-deterministic-ops` are on the inference subparser too),
-and `run_inference` re-seeds per cadence keyed on the stable catalog index — so a cadence's
-results depend only on (root seed, cadence), reproducible even when the catalog is subset
-or a run resumes partway. Deterministic ops are **ON by default** (#298): without them,
-cuDNN autotune noise between otherwise identical runs is enough to flip candidates sitting
-at the 0.99 threshold (measured live: 3 flips between two identical unflagged runs; two
-flagged runs were bit-identical). Neither reproducibility field is layered from the saved
-`--config-path` — opting out is always an explicit CLI act. The pass-2 MC draws and the
-reference-cloud reservoir derive their own NumPy streams from the same root (see
-[`seeding.py`](../src/aetherscan/seeding.py) and the Reproducibility section of
-[`TRAINING_PIPELINE.md`](TRAINING_PIPELINE.md)).
+Inference re-seeds TensorFlow for each cadence using the root seed and the stamp-cache
+digest of its ordered observation paths. Legacy `--test-files` inputs use a digest of
+the file's basename and size. Monte-Carlo draws and reference-cloud priorities use
+separate streams keyed by root seed, cadence digest, and each stamp's start fine-channel.
+The original stamp-file row index supplies the stamp key when metadata has no start
+channel or a legacy test file has no sidecar. The stamp cache re-extracts when a
+catalog sidecar is missing or unreadable. If the sidecar disappears or becomes unreadable
+between preprocessing and scoring, that cadence fails and the catalog continues. The
+reference cloud uses the same MC draws for each stamp and orders selected rows by their
+content-keyed priorities. The probe uses the same scorer and keys when given the same
+observation paths and stamp center. Use the same encoder batch shape, artifacts, and runtime settings for comparisons.
 
-Completion-order consumption (#401) keeps this contract with one refinement: the
-reference-cloud reservoir no longer consumes a sequential RNG stream in arrival order
-(algorithm R) but selects the bottom-k rows by per-snippet random keys derived from
-`(root seed, STREAM_REFERENCE_CLOUD, 2, cadence index, snippet position)` — the same
-uniform-subsample distribution, now a pure function of survey content, so the persisted
-cloud is byte-identical across prefetch depths *and* cadence completion orders. The
-deliberately NON-reproducible remainder: manifest/DB row insertion order, log-line
-interleaving, and the latent-projection figure's bounded non-candidate subsample (a
-viz-only collection-time budget; candidates always kept, all other figures render from
-catalog-sorted records) follow completion order and vary run-to-run (science content is
-order-free by construction — nothing in resume, queries, or reporting keys on row order).
+TensorFlow deterministic ops are on by default. The flags `--seed` and
+`--no-tf-deterministic-ops` apply at runtime, and `--unseeded` opts out of seeded
+reproducibility. The inference resume fingerprint includes the seed version, runtime
+seed settings, decision rule, thresholds, encoder batch size, and the cadence grid policy. Changing the rule or
+encoder batch size reuses the energy-detection cache.
+
+The latent projection figure's non-candidate background sample depends on cadence
+completion order.
 
 ## The run manifest: `inference_cadences`
 
@@ -676,7 +664,7 @@ borders high → low; a stamp with no recoverable `fch1`/`foff` (legacy sidecar)
 | `candidate_frequency_map_{tag}.png` | A dot-histogram (#423): frequencies binned along x, each bin's candidates **stacked bottom-up as dots** so column height reads as candidates-per-bin (log-scale y past 10⁴ total candidates, or past a 400-deep single bin — the trigger that fires on coincidence-heavy runs), **colored by target** with legend labels (top-18 targets by candidate count, distinct hues first + one gray aggregate entry; band is deliberately absent from the legend — x-position implies it), report-excluded ranges (#395) shaded. | The load-bearing read is one TALL, MULTI-COLOR column (#394): the same frequency stacking high across many targets is the multi-target-coincidence signature of a terrestrial transmitter; a genuine technosignature is a short single-color stack. [The RFI-triage report](#the-candidate-rfi-triage-report-utilscandidate_rfi_reportpy) (#396) quantifies the same signal off-cluster. |
 | `candidate_gallery_{tag}.png` + `candidate_{i}_{tag}.png` | Gallery of top candidates + up to `max_candidate_plots` (50) per-candidate figures: 6-panel waterfall, its frequency axis labeled with the MHz value at the left and right borders, annotated with confidence, frequency, target/session/band, and the latent bar chart; the gallery's column titles additionally carry the survey-OOD percentile (#397, when the reference cloud carries latents). Sourced from `inference_results`, so resumed cadences are included. Ordered by confidence desc, tie-broken by survey-OOD distance desc then MC spread asc (#397 — within a saturated P=1.000 tie, the candidate least like the survey background reviews first). Report-excluded candidates (#395) keep their saved figures but are dropped from the gallery and the Slack uploads. | The human veto stage. Check the ON/OFF pattern by eye, the frequency against known RFI allocations, and whether the latent vector resembles the true-class latents from training. |
 | `candidate_triage_{tag}.csv` | One row per candidate in review order: confidence, MC mean/spread, survey-OOD distance/percentile (vs this run's reference cloud), training-OOD distance/percentile (vs the training run's true-class features from the cluster-local `rf_eval_artifacts` joblib; `z_mean` variant only, gracefully skipped otherwise), and the report-exclusion flag. Not uploaded — Slack surfaces stay image-only. | The triage sheet (#397). OOD scores RANK review order and never gate candidacy — a genuine technosignature is itself OOD with respect to synthetic training data. High survey-OOD = unlike the surveyed sky background; high training-OOD = unlike the synthetic signal manifold. |
-| `candidate_uncertainty_{tag}.png` | Each candidate (red star) at x = final RF probability (MC mean), y = MC spread, over a hexbin density background of the reference cloud (the survey's pass-1 rejects), with the science threshold as a vertical line. | Population context is the whole point: "p = 0.97, spread = 0.05" is only interpretable against where the survey sits. The dangerous quadrant is **high p + high spread** — a mean that looks confident while draws swing — exactly what `p` alone cannot flag (see the interpretation table above). Candidates hugging the survey cloud are threshold noise. |
+| `candidate_uncertainty_{tag}.png` | Candidate decision score on the x axis with the selected rule's classification threshold. Color shows MC mean and height shows MC spread for sampled candidates. Candidates without MC statistics appear along the bottom. | The reference cloud shows pass-1 probabilities under `deterministic` and MC means under `mc_mean`, with MC spread on the y axis. |
 | `inference_latent_projection_{tag}.png` | This run's cadence-level latents projected through the **training run's persisted UMAP** (`umap_cadence_nn*_md*_*.joblib`, located via the training config JSON's `model_path` + tag), over the training embedding as backdrop; candidates highlighted. Skips gracefully if the UMAP is absent. | "Where does real data live relative to the synthetic classes?" Real snippets clustering onto the training false-class region = healthy. Candidates far from *any* training class are the interesting anomalies; candidates inside the false-class cloud are threshold noise. |
 | `inference_summary_{tag}.png` | Table-style run card: cadence/snippet/candidate counts (plus excluded vs reported-after-exclusion when `--report-exclude-frequency-range` is set, #395), per-stage durations and throughput from the manifest, per-target/band candidate counts. | The one-glance run report — read it before opening anything else. |
 
@@ -729,7 +717,7 @@ Inference-specific fields live on `InferenceConfig`
 | Group | Fields |
 | --- | --- |
 | Models | `encoder_path`, `rf_path`, `config_path` |
-| Classification | `per_replica_batch_size`, `classification_threshold`, `screening_threshold`, `mc_draws`, `reference_cloud_size` |
+| Classification | `per_replica_batch_size`, `classification_threshold`, `decision_score`, `screening_threshold`, `mc_draws`, `reference_cloud_size` |
 | Streaming | `prefetch_depth` |
 | Cadence grouping | `cadence_group_by_cols`, `cadence_h5_path_col`, `cadence_expected_obs` |
 | Energy detection | `coarse_channel_width`, `coarse_channel_bandwidth_mhz`, `coarse_channel_log_interval`, `bandpass_method`, `pfb_taps_per_channel`, `bandpass_debug_plot`, `spline_order`, `detection_window_size`, `detection_step_size`, `stat_threshold` |

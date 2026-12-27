@@ -782,6 +782,7 @@ class TestApplySavedConfigPrecedence:
                 "encoder_path",
                 "rf_path",
                 "config_path",
+                "per_replica_batch_size",
                 "coarse_channel_width",
                 "coarse_channel_bandwidth_mhz",
             }

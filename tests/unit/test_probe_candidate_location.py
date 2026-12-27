@@ -199,7 +199,11 @@ class TestValidateArgs:
         )
         # action="extend" accumulates repeated flags in argv order.
         assert args.frequency_mhz == [1500.5, 1400.0]
-        assert args.cadence_seed_key == 0
+        assert args.cadence_seed_key is None
+
+    def test_cadence_seed_override_is_deprecated(self, capsys):
+        self._parse(["--h5-files", *(["x.h5"] * 6), "--cadence-seed-key", "8", *self._BASE])
+        assert "deprecated and ignored" in capsys.readouterr().err
 
 
 class TestCatalogKeyMap:
@@ -331,6 +335,7 @@ class TestCsvRowContract:
                     screening_threshold=0.5,
                     classification_threshold=0.99,
                     mc_draws=32,
+                    decision_score="deterministic",
                 ),
                 rf=SimpleNamespace(latent_variant="z_mean"),
             ),
@@ -402,6 +407,7 @@ class TestPrintTable:
                 screening_threshold=0.5,
                 classification_threshold=0.99,
                 mc_draws=32,
+                decision_score="deterministic",
             ),
             rf=SimpleNamespace(latent_variant="z_mean"),
         )
@@ -427,7 +433,9 @@ class TestPrintTable:
         return probe.ProbeResult(**base)
 
     def test_clamp_marker_on_ok_row(self, capsys):
-        result = self._result(stamp_clamped=True, screen_pass=True, mc_mean=0.995, mc_pass=True)
+        result = self._result(
+            stamp_clamped=True, screen_pass=True, mc_mean=0.995, mc_pass=True, is_candidate=True
+        )
         probe._print_table([result], self._config())
         out = capsys.readouterr().out
         assert "(clamped)" in out
@@ -458,3 +466,44 @@ class TestPrintTable:
         out = capsys.readouterr().out
         assert "preprocessing failed" in out
         assert "ERROR" in out
+
+
+@pytest.mark.parametrize("rule", ["deterministic", "mc_mean"])
+def test_probe_matches_pipeline_for_same_stamp(tmp_path, rule):
+    from aetherscan.config import get_config  # noqa: PLC0415
+    from aetherscan.inference import InferencePipeline, ReferenceCloudReservoir  # noqa: PLC0415
+    from aetherscan.seeding import cadence_content_key  # noqa: PLC0415
+
+    config = get_config()
+    config.inference.decision_score = rule
+    config.beta_vae.latent_dim = 1
+    pipeline = InferencePipeline.__new__(InferencePipeline)
+    pipeline.config = config
+    pipeline.num_observations, pipeline.latent_dim = 6, 1
+    pipeline.encoder = object()
+    pipeline.calibrator = None
+    pipeline._reference_reservoir = ReferenceCloudReservoir(0)
+    pipeline._write_inference_results = lambda **kwargs: int(kwargs["predictions"].sum())
+    pipeline._distributed_encode = lambda x: (x.reshape(-1, 1), np.full_like(x.reshape(-1, 1), -2))
+
+    def predict(features):
+        p = np.clip(0.95 + features[:, 0].astype(np.float64) * 0.08, 0, 1)
+        return np.column_stack([1 - p, p])
+
+    pipeline.rf_model = SimpleNamespace(model=SimpleNamespace(predict_proba=predict))
+    x = np.repeat(np.array([[-0.8], [0.6], [0.9]], dtype=np.float32), 6, axis=1)
+    paths = [f"obs{i}.h5" for i in range(6)]
+    results = pipeline.run_inference(
+        x,
+        str(tmp_path / "stamps.npy"),
+        cadence_key=cadence_content_key(paths),
+        stamp_starts=[23, 71, 120],
+    )
+    location = TestPrintTable._result(normalized_stamp=x[1], stamp_start_bin=71, absolute_bin=99)
+    assets = probe.ScoringAssets(pipeline, pipeline.rf_model, None)
+    probe._score_locations([location], assets, config, paths)
+    assert location.decision_probability == results["proba_true"][1]
+    assert location.screening_probability == results["screening_probas"][1]
+    assert location.mc_mean == results["mc_mean"][1]
+    assert location.mc_std == results["mc_std"][1]
+    assert location.is_candidate == bool(results["predictions"][1])

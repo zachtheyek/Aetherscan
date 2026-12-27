@@ -481,14 +481,11 @@ class InferenceConfig:
     # ~1024-obs single-GPU encode throughput peak; see benchmarks/README.md). The old 2048
     # default was a units conflation (#298 I4): 2048 SNIPPETS = a 12,288-obs per-replica
     # forward, past the throughput peak and above the bench's documented >~8192-obs int32
-    # launch-config abort. Also the cap of _distributed_encode's bucketed batch geometry.
+    # launch-config abort. Padding the final step uses the same shape.
     per_replica_batch_size: int = 256
     classification_threshold: float = 0.99
-    # Two-pass cascade (#282). Pass 1 scores EVERY snippet deterministically (z_mean-based
-    # features) against this permissive screening threshold, tuned for recall — its only job
-    # is "definitely not a candidate". Pass 2 re-scores the survivors with mc_draws seeded
-    # latent samples and carries the actual science threshold (classification_threshold
-    # above, applied to the MC mean). The two are a cascade, not two ANDed criteria.
+    decision_score: str = "deterministic"
+    # The screen selects stamps for MC uncertainty. The legacy mc_mean rule also gates verdicts.
     screening_threshold: float = 0.5
     mc_draws: int = 32
     # Reference cloud (#282): pass 2 also MC-scores a seeded uniform reservoir subsample of
@@ -973,6 +970,7 @@ class Config:
                 "config_path": self.inference.config_path,
                 "per_replica_batch_size": self.inference.per_replica_batch_size,
                 "classification_threshold": self.inference.classification_threshold,
+                "decision_score": self.inference.decision_score,
                 "screening_threshold": self.inference.screening_threshold,
                 "mc_draws": self.inference.mc_draws,
                 "reference_cloud_size": self.inference.reference_cloud_size,
