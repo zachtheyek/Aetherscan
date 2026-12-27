@@ -93,12 +93,35 @@ def _process_start(pid: int) -> int | None:
         return None
 
 
+def _process_table_is_ours() -> bool:
+    """
+    Whether /proc numbers processes as this process does. A procfs that belongs to another
+    PID namespace (an outer one, seen from inside a container that did not mount its own)
+    shows OTHER processes under our PIDs, while a signal goes by our own numbering: an
+    identity read there would be a stranger's, twice over and consistently. /proc/self then
+    names this process by its number in that other namespace, or nothing at all.
+    """
+    if not _USE_PROC_STAT:
+        return True
+    try:
+        return os.readlink("/proc/self") == str(os.getpid())
+    except OSError:
+        return False
+
+
+def _require_our_process_table() -> None:
+    if not _process_table_is_ours():
+        raise OSError("/proc belongs to another PID namespace; a PID cannot be identified here")
+
+
 def process_identity(pid: int) -> tuple[str, int] | None:
     """
     (scope, start) of a live process: together with its PID they name that one process for as
     long as it exists, whatever takes the PID afterwards. None for a dead PID. A process table
-    that cannot be read raises (OSError, psutil.Error, ValueError or IndexError).
+    that cannot be read, or that numbers processes differently from this process (see
+    _process_table_is_ours), raises (OSError, psutil.Error, ValueError or IndexError).
     """
+    _require_our_process_table()
     start = _process_start(pid)
     return None if start is None else (owner_scope(), start)
 
@@ -109,6 +132,7 @@ def process_is_live(pid: int, start: int) -> bool:
     in this scope: the same start time exactly, with no allowance. Raises like
     process_identity() when the process cannot be read.
     """
+    _require_our_process_table()
     return _process_start(pid) == start
 
 

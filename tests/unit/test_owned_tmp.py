@@ -423,3 +423,34 @@ def test_process_identity_of_a_dead_pid():
     assert owned_tmp.process_identity(child.pid) is None
     if start is not None:
         assert not owned_tmp.process_is_live(child.pid, start)
+
+
+def test_identities_are_refused_when_proc_numbers_processes_differently(monkeypatch):
+    """A /proc that belongs to another PID namespace shows other processes under our PIDs,
+    while a signal goes by our own numbering. /proc/self gives it away: there it names this
+    process by another number (or does not resolve). No identity may be read then, so that
+    nothing is signalled on the strength of one."""
+    pid = os.getpid()
+    monkeypatch.setattr(owned_tmp, "_USE_PROC_STAT", True)
+    monkeypatch.setattr(owned_tmp, "_process_start", lambda _pid: 4242)
+
+    monkeypatch.setattr(owned_tmp.os, "readlink", lambda path: str(pid))
+    assert owned_tmp.process_identity(pid) == (owned_tmp.owner_scope(), 4242)
+    assert owned_tmp.process_is_live(pid, 4242)
+
+    monkeypatch.setattr(owned_tmp.os, "readlink", lambda path: str(pid + 1))
+    with pytest.raises(OSError, match="another PID namespace"):
+        owned_tmp.process_identity(pid)
+    with pytest.raises(OSError, match="another PID namespace"):
+        owned_tmp.process_is_live(pid, 4242)
+
+    def _dangling(path):
+        raise FileNotFoundError(path)
+
+    monkeypatch.setattr(owned_tmp.os, "readlink", _dangling)
+    with pytest.raises(OSError, match="another PID namespace"):
+        owned_tmp.process_identity(pid)
+
+    # Without procfs (psutil asks the kernel directly) there is nothing to compare.
+    monkeypatch.setattr(owned_tmp, "_USE_PROC_STAT", False)
+    assert owned_tmp.process_identity(pid) == (owned_tmp.owner_scope(), 4242)

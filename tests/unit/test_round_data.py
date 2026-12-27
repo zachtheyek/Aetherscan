@@ -2179,21 +2179,28 @@ class TestReapStaleProducerWithRealProcesses:
         assert producer.ppid() != owner.pid
         assert _running(producer)
 
-    def test_shutdown_kills_only_the_children_of_the_process_it_started(self, run):
+    def test_shutdown_kills_only_the_children_of_the_process_it_started(self, run, monkeypatch):
         """shutdown()'s sweep before a kill goes by the PID with its start time: a PID in
-        other hands yields nothing, the recorded process's children are killed."""
+        other hands yields nothing, the recorded process's children are killed. Each time
+        the sweep says whether it was carried out."""
         owner, child, _ = run
         scope, start = process_identity(owner.pid)
         stand_in = SimpleNamespace(_process=SimpleNamespace(pid=owner.pid))
         stand_in._identity = (scope, start + 1)  # another process held this PID
-        RoundDataProducer._kill_children(stand_in)
+        assert RoundDataProducer._kill_children(stand_in) is False
         # A kill takes a moment to show: look for a second, not once.
         assert not _gone([child], 1), "the children of a PID in other hands were killed"
         stand_in._identity = None  # the identity could not be read at start
-        RoundDataProducer._kill_children(stand_in)
+        assert RoundDataProducer._kill_children(stand_in) is False
         assert not _gone([child], 1)
         stand_in._identity = (scope, start)
-        RoundDataProducer._kill_children(stand_in)
+        # A process table that numbers processes differently from this process: the right
+        # numbers would be a stranger's there, so nothing is signalled.
+        with monkeypatch.context() as patched:
+            patched.setattr("aetherscan.owned_tmp._process_table_is_ours", lambda: False)
+            assert RoundDataProducer._kill_children(stand_in) is False
+        assert not _gone([child], 1)
+        assert RoundDataProducer._kill_children(stand_in) is True
         assert _gone([child], 10)
 
     def test_a_live_owner_refuses(self, run):
@@ -2382,9 +2389,17 @@ class TestRoundDataProducerDrainer:
             except RuntimeError as error:
                 outcome.append(str(error))
 
+        # The first wait on the condition tells the test that the waiter holds its handle.
+        waiting, real_wait = threading.Event(), producer._condition.wait
+
+        def _first_wait(timeout=None):
+            waiting.set()
+            return real_wait(timeout)
+
+        monkeypatch.setattr(producer._condition, "wait", _first_wait)
         waiter = threading.Thread(target=_wait, daemon=True)
         waiter.start()
-        time.sleep(0.2)
+        assert waiting.wait(10)
         producer._process = None  # what shutdown() does; the wait keeps its own handle
         waiter.join(15)
         assert not waiter.is_alive(), "await_round() kept waiting for a dead producer"
@@ -2412,15 +2427,18 @@ class TestRoundDataProducerDrainer:
         )
         producer._process = _FakeProcess()
         producer._process.alive = False
-        monkeypatch.setattr("aetherscan.round_data._DEAD_PRODUCER_GRACE_S", 0.3)
-        waits = []
+        # A clock that only the test moves, so that no scheduler delay decides the outcome.
+        clock, waits = [100.0], []
+        monkeypatch.setattr(
+            "aetherscan.round_data.time", SimpleNamespace(monotonic=lambda: clock[0])
+        )
 
         def _wait(timeout=None):
             waits.append(timeout)
             if len(waits) == 2:
                 # The drainer delivers the round while the grace runs out.
                 producer._results[3] = ("done", {"n_samples": 8})
-                time.sleep(0.5)
+                clock[0] += 1000.0
 
         monkeypatch.setattr(producer._condition, "wait", _wait)
         assert producer.await_round(3) == {"n_samples": 8}

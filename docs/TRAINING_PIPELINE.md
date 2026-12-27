@@ -320,7 +320,14 @@ prefetch/callback threads used to make round-2+ generation far slower than round
       not checked when it is registered, and while the producer is generating (outside its
       request loop and its teardown) only that signal tells it that its main has died; the
       manager's sweep of a producer's children goes by the PID alone
-      ([#528](https://github.com/zachtheyek/Aetherscan/issues/528)).
+      ([#528](https://github.com/zachtheyek/Aetherscan/issues/528)); and the main logger
+      stops its own listener without a bound, so a pool worker of the main process that is
+      killed in the middle of writing a log record can hang cleanup
+      ([#538](https://github.com/zachtheyek/Aetherscan/issues/538)).
+  - A producer's PID with its start time is only trusted where `/proc` numbers processes as
+    the pipeline does. In a container that shows an outer namespace's `/proc`, no identity
+    is read: no record is written, the restart-race guard refuses to act on one, and
+    `shutdown()` does not kill a producer that does not react.
 - **Pidfile (`producer.pid`) and producer record (`producer.json`).**
   `start()` writes both into `{round_data_root}/{tag}/`; `shutdown()` removes
   them on graceful exit, and leaves them if the producer did not stop. The
