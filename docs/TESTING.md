@@ -249,16 +249,16 @@ while still detecting hung cleanup, forced escalation, and excessive retry deliv
 
 [`.github/workflows/tests.yml`](../.github/workflows/tests.yml) runs on every PR and on
 pushes to master, on Python **3.10, 3.11, and 3.12**. All jobs report independently
-(`fail-fast: false`). The workflow substitutes the job's `base-provided` arguments below.
+(`fail-fast: false`). The workflow substitutes the job's `runtime-pins` arguments below.
 
-| Job | Runtime exercised | `base-provided` install arguments |
+| Job | Runtime exercised | `runtime-pins` install arguments |
 | --- | --- | --- |
 | 3.10 | Conda pins, including its narrower pytest range | `"h5py==3.11.*" "pandas>=2.3,<2.4" "psutil==6.0.*" "pytest>=9.0.3,<9.1"` |
 | 3.11 | Declared ranges | `"h5py>=3.10,<3.12" "pandas>=2.2,<2.4" "psutil>=6.0,<6.2"` |
 | 3.12 | NGC base minor versions | `"h5py==3.10.*" "pandas==2.2.*" "psutil==6.1.*"` |
 
 ```
-pip install "tensorflow-cpu==2.17.*" -r requirements-container.txt ${{ matrix.base-provided }}
+pip install "tensorflow-cpu==2.17.*" -r requirements-container.txt ${{ matrix.runtime-pins }}
 pip install --no-deps "tf_keras==2.17.*"   # legacy-Keras backend; --no-deps avoids the GPU TF wheel
 pytest -m "not gpu and not cluster and not integration" -q
 ```

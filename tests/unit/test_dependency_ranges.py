@@ -7,6 +7,7 @@ suite runs. Exercise the installed HDF5 stack with a Bitshuffle round trip.
 from __future__ import annotations
 
 import ast
+import os
 import re
 import shlex
 from collections.abc import Iterable
@@ -24,8 +25,13 @@ from packaging.version import Version
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _GROUPS = ("dependencies", "dashboard", "dev")
+# What the pinned NGC base supplies, so requirements-container.txt needn't pin it. The CI
+# 3.12 job stands in for the three the suite actually checks versions of; TensorFlow and
+# tf_keras come from the base too but CI substitutes tensorflow-cpu (see tests.yml).
+# Nothing in the repository records the base image's manifest, so this list is the record:
+# check it against the image when the base digest changes.
 _CI_BASE_PACKAGES = {"h5py", "pandas", "psutil"}
-_IMAGE_BASE_PROVIDED = {"tensorflow", "tf-keras", "h5py", "psutil", "pandas"}
+_IMAGE_BASE_PROVIDED = _CI_BASE_PACKAGES | {"tensorflow", "tf-keras"}
 
 
 def _line_parse_requirements(text: str) -> dict[str, list[str]]:
@@ -73,6 +79,19 @@ def _declared_requirements() -> list[str]:
     return [requirement for group in _GROUPS for requirement in groups[group]]
 
 
+def _runtime_requirements() -> list[str]:
+    """What the pipeline imports and what runs this suite: core, dashboard, and pytest.
+
+    The rest of the dev extra (ruff, pre-commit) is tooling the pipeline never imports. Its
+    versions are tied to the pre-commit configuration, not to a runtime, and a contributor's
+    environment may carry others without anything here being wrong.
+    """
+    groups = _dependency_groups()
+    pytest_pins = [raw for raw in groups["dev"] if Requirement(raw).name == "pytest"]
+    assert len(pytest_pins) == 1, f"Expected one pytest requirement in the dev extra: {pytest_pins}"
+    return [*groups["dependencies"], *groups["dashboard"], *pytest_pins]
+
+
 def _out_of_range(requirements: list[Requirement], installed: dict[str, str]) -> list[str]:
     offenders = []
     for requirement in requirements:
@@ -86,7 +105,7 @@ def _out_of_range(requirements: list[Requirement], installed: dict[str, str]) ->
 
 
 def test_installed_versions_satisfy_declared_ranges():
-    requirements = [Requirement(raw) for raw in _declared_requirements()]
+    requirements = [Requirement(raw) for raw in _runtime_requirements()]
     installed = {}
     for name in {"tensorflow-cpu", *(canonicalize_name(req.name) for req in requirements)}:
         with suppress(metadata.PackageNotFoundError):
@@ -193,7 +212,7 @@ def _ci_matrix() -> dict[str, list[Requirement]]:
         f"Unexpected CI matrix versions: {versions}"
     )
     return {
-        row["python-version"]: list(map(Requirement, shlex.split(row["base-provided"])))
+        row["python-version"]: list(map(Requirement, shlex.split(row["runtime-pins"])))
         for row in entries
     }
 
@@ -223,8 +242,8 @@ def test_ci_installs_inside_declared_ranges():
         line for line in install.splitlines() if "-r requirements-container.txt" in line
     ]
     assert len(install_lines) == 1, f"Expected one CI dependency install line, got {install_lines}"
-    matrix_ref = "${{ matrix.base-provided }}"
-    assert matrix_ref in install_lines[0], "CI dependency install must use matrix.base-provided"
+    matrix_ref = "${{ matrix.runtime-pins }}"
+    assert matrix_ref in install_lines[0], "CI dependency install must use matrix.runtime-pins"
     arguments = shlex.split(install_lines[0].replace(matrix_ref, ""))[2:]
     requirements_file = arguments.index("-r")
     del arguments[requirements_file : requirements_file + 2]
@@ -240,6 +259,10 @@ def test_ci_installs_inside_declared_ranges():
         unversioned
     )
 
+    # Containment is checked for the matrix only. The install line's own requirement is
+    # tensorflow-cpu, which pyproject.toml does not declare under that name; a drift between
+    # it (or the separate tf_keras line) and the declared TensorFlow range is caught on every
+    # job by test_installed_versions_satisfy_declared_ranges, through its tensorflow-cpu alias.
     declared = _specs(map(Requirement, _declared_requirements()))
     offenders = []
     for version, requirements in matrix.items():
@@ -273,11 +296,20 @@ def test_ci_range_job_matches_declared_ranges():
 
 def test_ci_container_job_matches_the_container():
     try:
-        tensorflow = Version(metadata.version("tensorflow"))
+        label = Version(metadata.version("tensorflow")).local or ""
     except metadata.PackageNotFoundError:
-        pytest.skip("NGC TensorFlow distribution is absent")
-    if "nv" not in (tensorflow.local or ""):
-        pytest.skip("Requires an NGC TensorFlow local version label containing 'nv'")
+        label = ""
+    if "nv" not in label:
+        # On a CI runner or a laptop this check has nothing to compare with. Inside a
+        # container it must not go quiet: a new base image that this test cannot recognise
+        # would leave the 3.12 job's pins tied to nothing.
+        container = os.environ.get("APPTAINER_CONTAINER") or os.environ.get("SINGULARITY_CONTAINER")
+        assert not container, (
+            f"Running inside the container {container}, but its TensorFlow ({label or 'none'}) "
+            "is not recognisable as the NGC build. Teach this test to recognise the new base "
+            "image and bring the 3.12 CI job's pins in line with it."
+        )
+        pytest.skip("Not the NGC release container (no 'nv' TensorFlow version label)")
 
     specs = _specs(_ci_matrix()["3.12"])
     missing = _CI_BASE_PACKAGES - specs.keys()
