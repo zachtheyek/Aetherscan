@@ -1371,7 +1371,7 @@ and sidecars in place.
 
 ### Status
 
-**Closed.** Fixed by [#PRNUM](https://github.com/zachtheyek/Aetherscan/pull/PRNUM) (on master,
+**Closed.** Fixed by [#520](https://github.com/zachtheyek/Aetherscan/pull/520) (on master,
 unreleased), closing [#472](https://github.com/zachtheyek/Aetherscan/issues/472). On master a
 writer removes its own temporary when a write fails on the writing thread. When a run ends
 through its cleanup (a stop request, an error, or normal completion), the resource manager
