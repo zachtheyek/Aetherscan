@@ -187,3 +187,20 @@ The summary reports group, cadence and plate counts and realised fractions both 
 per stratum, so the effect of a repair is visible across strata. It also lists any repairs.
 Cadences and plates count in their own strata. A plate fraction below half or above twice
 the target in any stratum logs a warning.
+
+### Consuming the compiled set in training
+
+Pass the compiler output directory as `--background-dir` to `train --generator v2`
+with an explicit shared `--normalization`. The loader requires a completed manifest from
+the current compiler version. When the manifest declares `plate_checks.version >= 1`,
+training trusts the compiler's pixel checks. If a supported manifest lacks that declaration,
+training checks for non-finite values, negatives and all-zero observations and logs the scan duration. It always checks the metadata, including all six start times, their
+order and overlap, the sample duration, signed channel step and all six noise estimates.
+Each rejection reason has a count in the log. The round manifest keeps the affected plate
+IDs by reason in the top-level `rejected_plates` field. For reuse, it compares
+`rejection_counts` and `rejected_plates_sha256`, the SHA-256 of the compact JSON mapping
+with sorted reasons and sorted IDs within each reason. A plate can contribute to several
+reason counts. Start-up requires usable plates in all three session partitions.
+Use `--partition-by Session` when compiling,
+or a grouping that keeps every observing session in just one assigned partition.
+See [Generator v2](TRAINING_PIPELINE.md#generator-v2) for generation and RF evaluation.

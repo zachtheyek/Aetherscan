@@ -63,6 +63,16 @@ _FINGERPRINT_EXCLUDE_SECTIONS = frozenset(
 # Retry knobs live in the training section but only control the retry loop, not the result.
 _FINGERPRINT_EXCLUDE_TRAINING_KEYS = frozenset({"max_retries", "retry_delay"})
 _NORMALIZATION_DATA_KEYS = frozenset({"normalization", "normalization_version"})
+_V2_TRAINING_KEYS = frozenset(
+    {
+        "generator",
+        "hit_fraction",
+        "partition_period",
+        "v2_snr_min_initial",
+        "v2_snr_min_final",
+        "injection_spec",
+    }
+)
 
 
 def _normalization_fingerprint_fields(data: dict) -> dict:
@@ -85,14 +95,20 @@ def config_fingerprint(config_dict: dict) -> str:
         if section not in _FINGERPRINT_EXCLUDE_SECTIONS
     }
     training = relevant.get("training")
+    is_v2 = isinstance(training, dict) and training.get("generator") == "v2"
     if isinstance(training, dict):
-        relevant["training"] = {
-            k: v for k, v in training.items() if k not in _FINGERPRINT_EXCLUDE_TRAINING_KEYS
-        }
+        excluded = _FINGERPRINT_EXCLUDE_TRAINING_KEYS
+        if not is_v2:
+            excluded |= _V2_TRAINING_KEYS
+        relevant["training"] = {k: v for k, v in training.items() if k not in excluded}
     data = relevant.get("data")
     if isinstance(data, dict):
         relevant["data"] = {
-            **{k: v for k, v in data.items() if k not in _NORMALIZATION_DATA_KEYS},
+            **{
+                k: v
+                for k, v in data.items()
+                if k not in _NORMALIZATION_DATA_KEYS and k != "background_dir"
+            },
             **_normalization_fingerprint_fields(data),
         }
     canonical = json.dumps(relevant, sort_keys=True, default=str)

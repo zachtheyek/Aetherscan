@@ -568,3 +568,22 @@ Rules of thumb at full-scale defaults (dominant terms only):
 
 WAL mode keeps readers (plots, resume queries) unblocked during heavy write phases; the WAL
 file is checkpointed back into the main db periodically by SQLite itself.
+
+### Generator v2 metrics
+
+For v2, `eti_snr` and `rfi_snr` store the matched S/N at model resolution.
+`*_drift_rate` is signed along the sky-frequency axis in Hz/s, `*_signal_width` is
+intrinsic FWHM in Hz, and `*_starting_bin` is the fractional model-grid index relative
+to channel zero at the first observation start. `background_index` indexes the compiler's
+concatenated shard table in manifest order. Stages A, B and C denote the averaged background,
+averaged injected stamp and normalised cadence respectively. The segment S/N endpoints
+use the configured spec definition. The round injection sidecars carry the remaining
+physical values, including the plate ID and native line power. v2 omits the legacy slope
+and intercept fields and the corresponding plot panels, including the slope-clamping
+panel in the stability figure.
+
+RF evaluation joblibs store `val_partition.split_rule` (`session_partition` or
+`row_shuffle`) beside the selection, calibration and test indices. The numeric
+`training_stats` lane records the same fact as one row, `split_by_session`: 1 when the
+evaluation rows come from held-out observing sessions (generator v2), 0 for the legacy
+row shuffle.

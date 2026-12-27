@@ -21,6 +21,7 @@ This module owns:
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import logging
 import math
@@ -119,6 +120,17 @@ class RoundDataPaths:
         return os.path.join(self.round_dir, "labels.npy")
 
     @property
+    def partition_path(self) -> str:
+        return os.path.join(self.round_dir, "partition.npy")
+
+    @property
+    def injection_paths(self) -> dict[str, str]:
+        return {
+            name: os.path.join(self.round_dir, f"injections_{name}.npy")
+            for name in self.array_paths
+        }
+
+    @property
     def done_path(self) -> str:
         return os.path.join(self.round_dir, f"round_{self.round_idx:02d}.done")
 
@@ -183,6 +195,24 @@ def _manifest_paths(paths: RoundDataPaths) -> dict[str, str]:
     }
 
 
+def v2_sidecar_hashes(paths: RoundDataPaths) -> dict[str, str]:
+    """Fingerprint the small, row-aligned provenance sidecars in full."""
+    sidecars = {
+        "labels": paths.labels_path,
+        "partition": paths.partition_path,
+        **{f"injections_{name}": path for name, path in paths.injection_paths.items()},
+    }
+    return {name: _file_digest(path) for name, path in sidecars.items()}
+
+
+def _file_digest(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
 def build_manifest(
     paths: RoundDataPaths,
     n_samples: int,
@@ -238,6 +268,7 @@ def validate_done_manifest(
     expected_array_dtype: str | None = None,
     *,
     expected_normalization: str,
+    expected_v2: dict | None = None,
 ) -> dict | None:
     """
     Validate a round dir's .done manifest against the arrays on disk. Returns the manifest
@@ -245,14 +276,9 @@ def validate_done_manifest(
     existence, shape, element count, and the sampled checksum values), else None.
     Older manifests carry the original legacy normalization at version 1.
 
-    NOTE: validation does NOT compare the manifest's snr_base/snr_range against what the caller
-    wants — it only proves the arrays match the manifest that was written with them. Reusing a
-    validated round dir is safe TODAY only because _setup_directories deletes every round dir
-    >= start_round before generation begins, so a reused dir is always one written earlier in
-    THIS run's curriculum. If cross-run round reuse is ever added (the obvious ~295 GB-saving
-    optimization), a dir generated under a different SNR curriculum would validate and be
-    silently trained on — add an expected_snr guard here (and at the _producer_main reuse
-    short-circuit) before relaxing the delete-on-startup policy.
+    For legacy rounds, validation does not compare the requested S/N range.
+    For v2 reuse, the expected request includes the range and other generation inputs.
+    Startup deletes rounds at or after the resume point for either generator.
     """
     try:
         if not os.path.isfile(paths.done_path):
@@ -260,6 +286,10 @@ def validate_done_manifest(
         with open(paths.done_path) as f:
             manifest = json.load(f)
 
+        generator = "legacy" if expected_v2 is None else "v2"
+        if manifest.get("generator", "legacy") != generator:
+            logger.warning(f"Manifest generator mismatch in {paths.done_path}; regenerating")
+            return None
         if manifest.get("round_idx") != paths.round_idx:
             logger.warning(f"Manifest round_idx mismatch in {paths.done_path}")
             return None
@@ -280,6 +310,21 @@ def validate_done_manifest(
                 f"in {paths.done_path}"
             )
             return None
+        if expected_v2 is not None:
+            for key, value in expected_v2.items():
+                if manifest.get(key) != value:
+                    logger.warning(f"Manifest {key} mismatch in {paths.done_path}; regenerating")
+                    return None
+            if not isinstance(manifest.get("round_seed"), int) or not isinstance(
+                manifest.get("generation_counts"), dict
+            ):
+                logger.warning(
+                    f"Manifest v2 generation metadata missing in {paths.done_path}; regenerating"
+                )
+                return None
+            if manifest.get("sidecar_hashes") != v2_sidecar_hashes(paths):
+                logger.warning(f"Manifest sidecar mismatch in {paths.done_path}; regenerating")
+                return None
         # Cadence-array dtype gate: a dir generated under a different round_array_dtype must
         # not be silently reused (a float16 round fed to a float32-config resume — or vice
         # versa — changes input numerics mid-run). Manifests predating the dtypes key are all
@@ -337,13 +382,16 @@ def load_round_arrays(paths: RoundDataPaths) -> dict[str, np.ndarray]:
     the main array's log-norm parameters ("lognorm", consumed by the latent-traversal plot)
     are small (~24 MB for the main array at full scale) and loaded eagerly.
     """
-    return {
+    arrays = {
         "concatenated": np.load(paths.main_path, mmap_mode="c"),
         "true": np.load(paths.true_path, mmap_mode="c"),
         "false": np.load(paths.false_path, mmap_mode="c"),
         "labels": np.load(paths.labels_path),
         "lognorm": np.load(paths.lognorm_paths["main"]),
     }
+    if os.path.isfile(paths.partition_path):
+        arrays["partition"] = np.load(paths.partition_path, mmap_mode="r", allow_pickle=False)
+    return arrays
 
 
 def _write_producer_record(base_dir: str, pid: int) -> None:
@@ -696,6 +744,7 @@ def prepare_round_data_dir(
     expected_array_dtype: str = "float32",
     *,
     expected_normalization: str,
+    expected_v2: bool = False,
 ) -> None:
     """
     Startup cleanup of a tag's round-data directory, mirroring checkpoint-archiving semantics
@@ -708,7 +757,7 @@ def prepare_round_data_dir(
       raises RuntimeError and deletes nothing,
     - round dirs with index >= start_round are deleted (regenerated by this run),
     - round dirs with index < start_round are kept only if their .done manifest validates
-      (reusable instead of regenerated). Dirs with missing or corrupt manifests or a
+      for inspection. Dirs with missing or corrupt manifests or a
       mismatched normalisation contract are deleted,
     - any non-round entry (e.g. a stale RF dataset dir) is deleted.
     """
@@ -733,6 +782,7 @@ def prepare_round_data_dir(
                 RoundDataPaths(entry_path, round_idx),
                 expected_array_dtype=expected_array_dtype,
                 expected_normalization=expected_normalization,
+                expected_v2={} if expected_v2 else None,
             )
             is None
         ):
@@ -753,6 +803,20 @@ _PRODUCER_POOL = None
 
 def _default_generate(paths, round_idx, snr_base, snr_range, pool, params, stats_cb, progress_cb):
     """Real generation entry point for the producer process (test hooks can replace it)."""
+    if (v2 := params.get("v2")) is not None:
+        from aetherscan.data_generation_v2 import generate_round_v2  # noqa: PLC0415
+
+        return generate_round_v2(
+            v2,
+            paths,
+            params["n_samples"],
+            snr_base,
+            snr_range,
+            round_idx,
+            pool=pool,
+            stats_cb=stats_cb,
+            progress_cb=progress_cb,
+        )
     # Deferred import: data_generation pulls in setigen/scipy, which the parent may not need
     # at round_data import time (cli.py must stay stdlib-importable via config/cli only).
     from aetherscan.data_generation import generate_round_to_memmap  # noqa: PLC0415
@@ -833,6 +897,10 @@ def _producer_main(
     if parent_pid is None:
         parent_pid = os.getppid()
 
+    # Files the worker pool reads at start-up; they must outlive the pool (a replaced worker
+    # reads them again) and are removed when it is torn down.
+    pool_files = contextlib.ExitStack()
+
     is_main_thread = threading.current_thread() is threading.main_thread()
     if is_main_thread:
         signal.signal(signal.SIGUSR2, signal.SIG_IGN)
@@ -847,6 +915,10 @@ def _producer_main(
         # needs the GIL, which may be held elsewhere, and a blocked handler deadlocks
         # termination (see data_generation.py's canonical worker handler).
         def _cleanup_on_sigterm(signum, frame):
+            # The spool first: its workers have loaded it, and a terminate() that does not
+            # return (#524) must not leave the file behind.
+            with contextlib.suppress(Exception):
+                pool_files.close()
             with contextlib.suppress(Exception):
                 if _PRODUCER_POOL is not None:
                     # Forward termination to the pool's children so they don't outlive us
@@ -875,21 +947,34 @@ def _producer_main(
     pool = None
     if generate_fn is None:
         generate_fn = _default_generate
-        # Deferred import (setigen/scipy) — only the real producer needs it.
-        from aetherscan.data_generation import _init_worker  # noqa: PLC0415
+        if (v2 := params.get("v2")) is not None:
+            from aetherscan.data_generation_v2 import (  # noqa: PLC0415
+                init_v2_worker,
+                spooled_background_pool,
+            )
 
-        # Plain fork-context Pool: this spawned process is single-threaded, so forking its
-        # workers is safe — and they attach to the parent-created background SHM by name.
-        pool = multiprocessing.Pool(
-            processes=max(1, params["n_processes"]),
-            initializer=_init_worker,
-            initargs=(
-                params["shm_name"],
-                tuple(params["background_shape"]),
-                np.dtype(params["background_dtype"]),
-                log_queue,
-            ),
-        )
+            if v2.workers > 1:
+                # A path, not the pool: large initializer arguments make a spawn-started
+                # pool start its workers one at a time (see spooled_background_pool).
+                spool = pool_files.enter_context(spooled_background_pool(v2.background))
+                pool = multiprocessing.Pool(
+                    processes=v2.workers,
+                    initializer=init_v2_worker,
+                    initargs=(spool, log_queue),
+                )
+        else:
+            from aetherscan.data_generation import _init_worker  # noqa: PLC0415
+
+            pool = multiprocessing.Pool(
+                processes=max(1, params["n_processes"]),
+                initializer=_init_worker,
+                initargs=(
+                    params["shm_name"],
+                    tuple(params["background_shape"]),
+                    np.dtype(params["background_dtype"]),
+                    log_queue,
+                ),
+            )
         _PRODUCER_POOL = pool
 
     logger.info(f"RoundDataProducer started (PID {os.getpid()})")
@@ -943,6 +1028,11 @@ def _producer_main(
                 expected_n_samples=n_samples,
                 expected_array_dtype=params.get("array_dtype", "float32"),
                 expected_normalization=params["normalization"],
+                expected_v2=(
+                    params["v2"].request(paths, snr_base, snr_range, round_idx)
+                    if params.get("v2") is not None
+                    else None
+                ),
             )
             if existing is not None:
                 logger.info(f"RoundDataProducer: reusing validated round {round_idx} data")
@@ -980,6 +1070,7 @@ def _producer_main(
             with contextlib.suppress(Exception):
                 pool.terminate()
                 pool.join()
+        pool_files.close()
 
 
 class RoundDataProducer:
@@ -998,7 +1089,7 @@ class RoundDataProducer:
         *,
         base_dir: str,
         n_samples: int,
-        shm_name: str,
+        shm_name: str | None,
         background_shape: tuple,
         background_dtype: str,
         n_processes: int,
@@ -1014,6 +1105,7 @@ class RoundDataProducer:
         seed: int | None = None,
         array_dtype: str = "float32",
         normalization: str,
+        v2=None,
     ):
         self._params = {
             "base_dir": base_dir,
@@ -1036,6 +1128,7 @@ class RoundDataProducer:
             # On-disk dtype for the cadence arrays (config.training.round_array_dtype)
             "array_dtype": str(array_dtype),
             "normalization": normalization,
+            "v2": v2,
         }
         self._db = db
         self._tag = tag
