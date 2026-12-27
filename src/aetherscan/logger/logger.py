@@ -149,12 +149,15 @@ class StreamToLogger:
     def _thread_state(self) -> _StreamState:
         state = getattr(self._local, "state", None)
         if state is None:
-            state = self._local.state = _StreamState()
+            state = _StreamState()
             # Register first, then read the flag. Shutdown sets the flag first, then reads
             # the registry. So a state that shutdown does not find is created closed here.
             self._states.append(state)
             if self._closed:
                 state.closed = True
+            # Last: an interruption before this line leaves a registered state nobody uses,
+            # never a used state that shutdown cannot see.
+            self._local.state = state
         return state
 
     def _write_stderr(self, state: _StreamState, text: str):
