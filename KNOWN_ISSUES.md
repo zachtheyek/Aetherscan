@@ -938,7 +938,8 @@ run manifest. For a file with 32 rows, inference reads only the first 16.
 
 ### Cause
 
-Inference expects 16 time rows per file.
+In v1.2.0, inference expects 16 time rows per file and keeps no record when a file has fewer.
+Master keeps the first-16-rows window as a stated policy.
 
 ### Impact
 
@@ -1127,8 +1128,9 @@ longer writes.
 ### Workaround
 
 At the v1.2.0 tag, run a small training job and then inference by hand in the release
-container using a valid tag and the model from that training run. The audit's hand-run
-training smoke took 17 min 47 s and used 144 GB peak memory.
+container using a valid tag and the model from that training run. The environment and inputs
+described in [Running the cluster smokes](docs/TESTING.md#running-the-cluster-smokes) still
+apply. The audit's hand-run training smoke took 17 min 47 s and used 144 GB peak memory.
 
 ### Status
 

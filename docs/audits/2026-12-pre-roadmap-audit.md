@@ -186,9 +186,10 @@ Injection pilot: 40,572 synthetic signals injected into real cadences in memory 
 locations (16 cadences; C 10, L 12, S 12, X 12) and traced through the deployed cascade. The
 harness reproduced the reviewed probe bit for bit with zero injection and reached a candidate
 verdict at the survey's NGC1172 candidate. Energy detection (k² > 2048) proposed **no injection
-below harness SNR 50, at any width, at any location** (0 of 10,120 grid injections, the five SNR
-levels below 50 of a grid arm of 18,216 ON-only injections at nine levels, and 0 of 11,040
-training-range injections at SNR <= 20). At SNR 50 it proposed 27% of 2.79 Hz tones,
+below harness SNR 50, at any width, at any location** (0 of the 10,120 grid injections below
+SNR 50 — five of the nine SNR levels in an 18,216-row ON-only grid arm — 0 of the 1,012
+all-six control injections below SNR 50, and 0 of 11,040 training-range injections at
+SNR <= 20). At SNR 50 it proposed 27% of 2.79 Hz tones,
 80–83% at 22–100 Hz and 98% at 250 Hz. Harness SNR is per-pixel at native resolution and its
 relation to training SNR depends on width: training-equivalent SNR is about 6.93 q S, where q is
 the share of the native peak left in the brightest pixel after the x8 averaging. For the broad
