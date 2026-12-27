@@ -697,11 +697,12 @@ export TF_USE_LEGACY_KERAS=1
 
 ### Symptom
 
-Clean ON-only signals can pass the deterministic screen and still fail the final candidate rule.
+With the published v1.2.0, clean ON-only signals can pass the deterministic screen and still
+fail the final candidate rule.
 
 ### Cause
 
-The final rule averages 32 Monte-Carlo scores and requires the mean to exceed 0.99.
+In v1.2.0, the final rule averages 32 Monte-Carlo scores and requires the mean to exceed 0.99.
 
 ### Impact
 
@@ -716,15 +717,21 @@ quiet-location pilot. Five of 187 locations tried exceeded the 0.5 screen thresh
 Pass `--classification-threshold 0.90` to keep the Monte-Carlo rule and lower its final cutoff.
 In the audit, this passed 72.8% of clean synthetic signals. The estimated review queue was a
 few thousand for the full survey, an order-of-magnitude estimate. The deterministic rule
-requires the code change in #447. v1.2.0 has no injection-recovery tool and saves only candidates
+is on master and not in v1.2.0. v1.2.0 has no injection-recovery tool and saves only candidates
 as per-snippet result rows.
 
 ### Status
 
-**Open.** Tracked in [#447](https://github.com/zachtheyek/Aetherscan/issues/447), with the
-training-time check in [#448](https://github.com/zachtheyek/Aetherscan/issues/448).
-The pure-noise screening result is tracked separately in
-[#445](https://github.com/zachtheyek/Aetherscan/issues/445).
+**Closed** for the decision rule: fixed by
+[#504](https://github.com/zachtheyek/Aetherscan/pull/504) (on master, unreleased), closing
+[#447](https://github.com/zachtheyek/Aetherscan/issues/447). On master `inference.decision_score`
+names the rule. The default, `deterministic`, compares the forest's calibrated probability on the
+encoder's mean latents with the classification threshold, and `--decision-score mc_mean` keeps
+the released rule. The new default changes verdicts for the released weights; see
+[Released weights use a new default decision rule](#released-weights-use-a-new-default-decision-rule-447-449).
+The workaround above applies to the published v1.2.0. Still **open**: the training-time check
+([#448](https://github.com/zachtheyek/Aetherscan/issues/448)) and the pure-noise screening result
+([#445](https://github.com/zachtheyek/Aetherscan/issues/445)).
 [Audit section 1.1](docs/audits/2026-12-pre-roadmap-audit.md#11-the-final-decision-rule-rejects-clean-signals-f-36--critical).
 [Audit section 1.4](docs/audits/2026-12-pre-roadmap-audit.md#14-end-to-end-recovery-on-real-data).
 
@@ -765,11 +772,12 @@ injection-recovery follow-up in [#452](https://github.com/zachtheyek/Aetherscan/
 
 ### Symptom
 
-Reordering or subsetting a catalog can change near-threshold candidate verdicts.
+In the published v1.2.0, reordering or subsetting a catalog can change near-threshold candidate
+verdicts.
 
 ### Cause
 
-The Monte-Carlo stream depends on each cadence's position in the catalog.
+In v1.2.0, the Monte-Carlo stream depends on each cadence's position in the catalog.
 
 ### Impact
 
@@ -786,7 +794,15 @@ for the effect of catalog order on cadence identifiers.
 
 ### Status
 
-**Open.** Tracked in [#449](https://github.com/zachtheyek/Aetherscan/issues/449).
+**Closed.** Fixed by [#504](https://github.com/zachtheyek/Aetherscan/pull/504) (on master,
+unreleased), closing [#449](https://github.com/zachtheyek/Aetherscan/issues/449). On master every
+random draw that affects a verdict is keyed on the cadence's content (the digest of its ordered
+observation paths) and on the stamp's start channel, and the encoder runs every step at one
+batch shape, so a verdict depends neither on catalog order, nor on which other cadences are in
+the run, nor on how many stamps a cadence has. On real data, reversing a three-cadence catalog
+left every result row identical under both decision rules. See
+[the inference pipeline](docs/INFERENCE_PIPELINE.md). The workaround above applies to the
+published v1.2.0.
 [Audit section 1.2](docs/audits/2026-12-pre-roadmap-audit.md#12-candidate-verdicts-near-the-threshold-are-not-reproducible-f-40--high).
 
 ---
@@ -1479,12 +1495,13 @@ without injections duplicated 1 of 98 distinct starts.
 ### Cause
 
 Overlap offsets can give different detection hits the same stamp start. The pipeline keeps
-both rows and draws Monte-Carlo samples separately for each row that passes the screen.
+both rows. In v1.2.0 it also draws Monte-Carlo samples separately for each row that passes the
+screen.
 
 ### Impact
 
-**Minor to moderate.** The same start can get another chance to pass the final threshold
-and appear more than once in the candidate list. See
+**Minor to moderate.** The same start can appear more than once in the candidate list, and
+in v1.2.0 it gets another chance to pass the final threshold. See
 [entry 22](#22-candidate-verdicts-can-change-when-a-catalog-is-reordered) for the separate
 effect of catalog order on the random draws.
 
@@ -1498,7 +1515,11 @@ Grouping the results leaves the extra scoring trials in the original run.
 
 ### Status
 
-**Open.** Tracked in [#481](https://github.com/zachtheyek/Aetherscan/issues/481).
+**Mitigated** on master by [#504](https://github.com/zachtheyek/Aetherscan/pull/504)
+(unreleased): the Monte-Carlo draws are keyed on the stamp's start channel, so rows with the same
+start get the same draws and the same verdict, and a duplicate is no longer a second chance at
+the threshold. The duplicate rows themselves are still emitted. Tracked in
+[#481](https://github.com/zachtheyek/Aetherscan/issues/481).
 [Audit section 1.3](docs/audits/2026-12-pre-roadmap-audit.md#13-energy-detection-passes-few-signals-in-the-training-brightness-range-f-46--high).
 
 ---

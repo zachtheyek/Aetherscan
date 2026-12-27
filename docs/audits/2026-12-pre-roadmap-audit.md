@@ -558,8 +558,10 @@ refuses mixed grids and states the time-row policy (#458, #459).
 [PR #499](https://github.com/zachtheyek/Aetherscan/pull/499) put training and inference on one
 normalisation module and saves the mode with the model; the released split stays the default
 (#453). [PR #496](https://github.com/zachtheyek/Aetherscan/pull/496) keeps each stamp's original row
-index through the load-time filter and records inputs that cannot be loaded (#461). All of these
-are on master and unreleased.
+index through the load-time filter and records inputs that cannot be loaded (#461).
+[PR #504](https://github.com/zachtheyek/Aetherscan/pull/504) names the decision rule, makes the
+forest's own probability the default and keys every random draw on stamp content (#447, #449).
+All of these are on master and unreleased.
 
 ## 8. Method and reproducibility
 
