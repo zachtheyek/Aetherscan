@@ -931,16 +931,29 @@ class _FakeReapChild:
         self.killed = True
 
 
+_SPAWN_CHILD = [
+    "python",
+    "-s",
+    "-c",
+    "from multiprocessing.spawn import spawn_main; spawn_main(tracker_fd=4, pipe_handle=6)",
+    "--multiprocessing-fork",
+]
+
+
 class _FakeReapProc:
-    def __init__(self, pid, create_time, children=()):
+    def __init__(self, pid, create_time, children=(), cmdline=_SPAWN_CHILD):
         self.pid = pid
         self._create_time = create_time
         self._children = list(children)
+        self._cmdline = list(cmdline)
         self.terminated = False
         self.killed = False
 
     def create_time(self):
         return self._create_time
+
+    def cmdline(self):
+        return self._cmdline
 
     def children(self, recursive=False):
         return self._children
@@ -1001,12 +1014,43 @@ class TestReapStaleProducer:
 
     def test_recycled_pid_is_left_alone(self, tmp_path, monkeypatch):
         path = self._write_pidfile(str(tmp_path))
-        # Created after the pidfile was written -> a PID recycled by an unrelated process.
-        proc = _FakeReapProc(424242, os.path.getmtime(path) + 60.0)
+        # Created well after the pidfile was written -> a PID recycled by an unrelated process.
+        proc = _FakeReapProc(424242, os.path.getmtime(path) + 600.0)
         self._patch_psutil(monkeypatch, lambda pid: proc)
         _reap_stale_producer(str(tmp_path))
         assert not proc.terminated and not proc.killed
         assert not os.path.exists(path)  # the stale pidfile is still cleared
+
+    def test_producer_is_reaped_when_the_file_servers_clock_is_behind(self, tmp_path, monkeypatch):
+        # #523: the pidfile's time is the file system's clock, the start time the node's. Half
+        # a minute of skew must not turn a live orphan into "not the recorded process": its
+        # round directories would then be deleted under it.
+        path = self._write_pidfile(str(tmp_path))
+        children = [_FakeReapChild()]
+        proc = _FakeReapProc(424242, os.path.getmtime(path) + 30.0, children=children)
+        self._patch_psutil(monkeypatch, lambda pid: proc)
+        _reap_stale_producer(str(tmp_path), term_timeout=0.1)
+        assert proc.terminated and proc.killed
+        assert all(child.killed for child in children)
+        assert not os.path.exists(path)
+
+    @pytest.mark.parametrize(
+        "cmdline",
+        [
+            ["sleep", "600"],
+            ["python", "-m", "aetherscan.main", "train"],
+            ["python", "-c", "spawn_main()"],
+            ["python", "--multiprocessing-fork"],
+        ],
+    )
+    def test_a_process_that_is_no_spawn_child_is_left_alone(self, tmp_path, monkeypatch, cmdline):
+        # The wider allowance is safe because the producer is also recognised by what it is.
+        path = self._write_pidfile(str(tmp_path))
+        proc = _FakeReapProc(424242, os.path.getmtime(path) - 60.0, cmdline=cmdline)
+        self._patch_psutil(monkeypatch, lambda pid: proc)
+        _reap_stale_producer(str(tmp_path))
+        assert not proc.terminated and not proc.killed
+        assert not os.path.exists(path)
 
 
 class _FakeProcess:

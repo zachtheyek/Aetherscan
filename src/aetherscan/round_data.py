@@ -68,6 +68,12 @@ _MANIFEST_SAMPLE_COUNT = 8
 # — this file is what lets utils/kill_pipeline.sh and _reap_stale_producer() find the tree.
 _PRODUCER_PIDFILE = "producer.pid"
 
+# How far a producer's start may lie after its pidfile's modification time and still be the
+# recorded producer. The two come from different clocks: the start is this node's, the file's
+# time is that of whatever holds the round-data directory (a file server, perhaps). A minute
+# survives ordinary skew; utils/kill_pipeline.sh allows the same (PIDFILE_CLOCK_SLACK).
+_PIDFILE_CLOCK_SLACK_S = 60.0
+
 # How long the producer's request loop waits on its queue before re-checking that the parent
 # process is still alive (see the ppid watch in _producer_main).
 _PARENT_POLL_INTERVAL_S = 5.0
@@ -330,6 +336,19 @@ def load_round_arrays(paths: RoundDataPaths) -> dict[str, np.ndarray]:
     }
 
 
+def _is_recorded_producer(proc: psutil.Process, pidfile: str) -> bool:
+    """
+    PID-reuse guard for a pidfile's process. The recorded producer was already running when
+    its pidfile was written, so a process created later than that (beyond the allowance for
+    two clocks) cannot be it; and the producer is a multiprocessing spawn child, which most
+    processes that could have taken its PID are not.
+    """
+    if proc.create_time() > os.path.getmtime(pidfile) + _PIDFILE_CLOCK_SLACK_S:
+        return False
+    cmdline = proc.cmdline()
+    return "--multiprocessing-fork" in cmdline and any("spawn_main(" in arg for arg in cmdline)
+
+
 def _reap_stale_producer(base_dir: str, term_timeout: float = 5.0) -> None:
     """
     Restart-race guard: a previous run's producer that survived an ungraceful main-process
@@ -352,9 +371,7 @@ def _reap_stale_producer(base_dir: str, term_timeout: float = 5.0) -> None:
     if pid is not None:
         try:
             proc = psutil.Process(pid)
-            # PID-reuse guard: the recorded producer was already alive when its pidfile was
-            # written, so a process created after the pidfile's mtime cannot be it.
-            if proc.create_time() <= os.path.getmtime(pidfile) + 1.0:
+            if _is_recorded_producer(proc, pidfile):
                 logger.warning(
                     f"Reaping orphaned RoundDataProducer (PID {pid}) recorded in {pidfile}"
                 )
