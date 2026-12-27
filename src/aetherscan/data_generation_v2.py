@@ -370,6 +370,8 @@ class GenerationV2:
         for name, rf in (("num_samples_beta_vae", False), ("num_samples_rf", True)):
             size = getattr(train, name)
             remainder = size % chunk_size
+            # alignment divides chunk_size (checked above), so this is the same test as
+            # size % alignment; the remainder is kept because the message reports it.
             if remainder % alignment:
                 nearby = max(alignment, (size + alignment // 2) // alignment * alignment)
                 raise ValueError(
@@ -444,7 +446,7 @@ class _PlateReader:
         shard = self._shards.pop(index, None)
         if shard is None:
             shard = np.load(self.paths[index], mmap_mode="r", allow_pickle=False)
-            if len(self._shards) == 8:
+            if len(self._shards) >= 8:
                 del self._shards[next(iter(self._shards))]
         self._shards[index] = shard
         return shard

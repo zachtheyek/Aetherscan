@@ -582,6 +582,8 @@ physical values, including the plate ID and native line power. v2 omits the lega
 and intercept fields and the corresponding plot panels, including the slope-clamping
 panel in the stability figure.
 
-RF evaluation joblibs store `val_partition.split_rule` beside the selection,
-calibration and test indices. The numeric `training_stats` lane records
-`split_rule_session_partition` or `split_rule_row_shuffle` with value 1 for the rule used.
+RF evaluation joblibs store `val_partition.split_rule` (`session_partition` or
+`row_shuffle`) beside the selection, calibration and test indices. The numeric
+`training_stats` lane records the same fact as one row, `split_by_session`: 1 when the
+evaluation rows come from held-out observing sessions (generator v2), 0 for the legacy
+row shuffle.

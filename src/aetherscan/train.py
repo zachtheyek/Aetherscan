@@ -3646,7 +3646,7 @@ class TrainingPipeline:
                 rf_metrics["classification_threshold"] = float(classification_threshold)
                 rf_metrics["screening_threshold"] = float(self.config.inference.screening_threshold)
                 rf_metrics["active_units"] = float(len(active_dims))
-                rf_metrics[f"split_rule_{split_rule}"] = 1.0
+                rf_metrics["split_by_session"] = float(split_rule == "session_partition")
                 rf_metrics.update({k: float(v) for k, v in release_metrics.items()})
                 rf_metrics.update({k: float(v) for k, v in screen_stats.items()})
                 for variant_name, metrics in variant_metrics.items():
