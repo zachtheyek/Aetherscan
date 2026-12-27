@@ -158,6 +158,16 @@ ends the worker whatever it is doing. The handlers that remain, the main process
 round-data producer's, **never log** (the queue handler's feeder thread needs the GIL, and a
 blocked handler deadlocks termination) and never take a lock or wait.
 
+**A log queue that a killed process left locked.** A worker that dies in the middle of
+writing a log record leaves the queue's write lock taken; nothing can be written to that
+queue afterwards, and `QueueListener.stop()`, which sends a sentinel through it and joins
+without a timeout, would wait for good. Both places that stop a listener go through
+`stop_listener_within()`: the main logger (30 s, generous for a healthy backlog; a line on
+the real stderr if it did not stop) and the round-data producer's relay (`shutdown()`'s
+timeout). It also cancels this process's own feeder join for that queue, which the
+interpreter would otherwise wait on at exit
+([#538](https://github.com/zachtheyek/Aetherscan/issues/538)).
+
 ### Signal handling
 
 The ResourceManager registers `cleanup_all` with `atexit` and handles SIGINT, SIGTERM,

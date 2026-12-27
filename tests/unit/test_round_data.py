@@ -2041,6 +2041,17 @@ class TestReapBarePidfile:
             reap_stale_producer(str(tmp_path))
 
 
+def test_a_bare_pidfile_is_not_judged_by_a_process_table_that_is_not_ours(tmp_path, monkeypatch):
+    """In a container that shows an outer namespace's /proc, a producer starts without a
+    record (its identity cannot be read), so a restart finds a bare pidfile. Looking that
+    PID up would find a stranger: the start is refused and nothing is touched."""
+    (tmp_path / "producer.pid").write_text(str(os.getpid()))
+    monkeypatch.setattr("aetherscan.round_data.process_table_is_ours", lambda: False)
+    with pytest.raises(RuntimeError, match="Could not establish"):
+        reap_stale_producer(str(tmp_path))
+    assert _producer_files(tmp_path) == ["producer.pid"]
+
+
 class TestGuardBeforeClearing:
     @pytest.mark.parametrize("refusal", ["live-run", "undecided", "survivor", "bare-pidfile"])
     def test_nothing_is_deleted_when_the_guard_refuses(self, tmp_path, monkeypatch, refusal):
@@ -2197,7 +2208,7 @@ class TestReapStaleProducerWithRealProcesses:
         # A process table that numbers processes differently from this process: the right
         # numbers would be a stranger's there, so nothing is signalled.
         with monkeypatch.context() as patched:
-            patched.setattr("aetherscan.owned_tmp._process_table_is_ours", lambda: False)
+            patched.setattr("aetherscan.owned_tmp.process_table_is_ours", lambda: False)
             assert RoundDataProducer._kill_children(stand_in) is False
         assert not _gone([child], 1)
         assert RoundDataProducer._kill_children(stand_in) is True
@@ -2978,38 +2989,51 @@ class TestProducerAndWorkersStopTogether:
             real_relay.stop()
 
 
-_RELAY_AT_EXIT = """
+_LISTENER_AT_EXIT = """
 import logging
+import sys
 from logging.handlers import QueueListener
+from types import SimpleNamespace
 
-from aetherscan.round_data import _MP_CONTEXT, _stop_log_relay
+from aetherscan.logger import logger as logger_module
+from aetherscan.round_data import _MP_CONTEXT
 
 if __name__ == "__main__":
     queue = _MP_CONTEXT.Queue()
-    relay = QueueListener(queue, logging.NullHandler())
-    relay.start()
+    listener = QueueListener(queue, logging.NullHandler())
+    listener.start()
     queue._wlock.acquire()  # what a process killed in the middle of a write leaves behind
-    print("stopped:", _stop_log_relay(relay, 0.5), flush=True)
+    if sys.argv[1] == "relay":
+        print("stopped:", logger_module.stop_listener_within(listener, 0.5), flush=True)
+    else:
+        # The main logger's own stop(), on the attributes it uses.
+        logger_module._LISTENER_STOP_TIMEOUT_S = 0.5
+        main_logger = SimpleNamespace(slack_handler=None, log_listener=listener, log_queue=queue)
+        logger_module.Logger.stop(main_logger)
+        print("stopped: returned", flush=True)
 """
 
 
-def test_a_log_queue_that_a_killed_writer_left_locked_does_not_hold_the_exit(tmp_path):
-    """The real queue and a real interpreter exit: the relay's stop is abandoned after its
-    timeout, and the exit does not join this process's feeder thread, which waits on the
-    same lock as the relay's sentinel."""
-    script = tmp_path / "relay_at_exit.py"
-    script.write_text(_RELAY_AT_EXIT)
+@pytest.mark.parametrize(
+    ("who", "said"), [("relay", "stopped: False"), ("main_logger", "stopped: returned")]
+)
+def test_a_log_queue_that_a_killed_writer_left_locked_does_not_hold_the_exit(tmp_path, who, said):
+    """The real queue and a real interpreter exit, for the producer's relay and for the main
+    logger (#538): the listener's stop is abandoned after its timeout, and the exit does not
+    join this process's feeder thread, which waits on the same lock as the sentinel."""
+    script = tmp_path / "listener_at_exit.py"
+    script.write_text(_LISTENER_AT_EXIT)
     environment = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
     process = subprocess.Popen(
-        [sys.executable, str(script)], env=environment, stdout=subprocess.PIPE, text=True
+        [sys.executable, str(script), who], env=environment, stdout=subprocess.PIPE, text=True
     )
     try:
         output, _ = process.communicate(timeout=60)
     except subprocess.TimeoutExpired:
         process.kill()
         process.communicate()
-        pytest.fail("the interpreter did not exit: it joined a feeder thread that cannot finish")
-    assert output.strip() == "stopped: False"
+        pytest.fail("the interpreter did not exit: it waited on a queue that cannot be written")
+    assert output.strip() == said
     assert process.returncode == 0
 
 

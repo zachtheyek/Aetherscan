@@ -30,6 +30,10 @@ _EXCEPTION_CHAIN = {
     "During handling of the above exception, another exception occurred:",
     "The above exception was the direct cause of the following exception:",
 }
+# How long the main logger waits for its own listener to stop. A healthy listener may still
+# be handing a backlog to slow handlers, so this is generous.
+_LISTENER_STOP_TIMEOUT_S = 30.0
+
 _STDERR_LINE_END = re.compile(r"\r\n|[\r\n]")
 _STDERR_PENDING_LIMIT = 8192
 _PYTHON_EXCEPTION = re.compile(
@@ -101,6 +105,29 @@ class _StreamState:
         self.line_follows_summary = False
         self.line_level: int | None = None
         self.line_has_whitespace_prefix = False
+
+
+def stop_listener_within(listener, timeout: float) -> bool:
+    """Stop a QueueListener within `timeout`; False if it has not stopped.
+
+    stop() sends the listener a sentinel through the queue and joins its thread without a
+    timeout. A process that was killed while it held the queue's write lock (in the middle
+    of writing a record) leaves that lock taken, the sentinel never arrives, and the caller
+    would wait for good. The sentinel is written by this process's feeder thread for that
+    queue, which would wait on the same lock; multiprocessing joins such a thread when the
+    interpreter exits, so that join is cancelled first.
+    """
+    with contextlib.suppress(Exception):
+        listener.queue.cancel_join_thread()
+
+    def _stop() -> None:
+        with contextlib.suppress(Exception):
+            listener.stop()
+
+    stopper = threading.Thread(target=_stop, name="LogListenerStop", daemon=True)
+    stopper.start()
+    stopper.join(timeout)
+    return not stopper.is_alive()
 
 
 class StreamToLogger:
@@ -556,10 +583,18 @@ class Logger:
         if self.slack_handler is not None:
             self.slack_handler.close()
 
-        if self.log_listener is not None:
-            self.log_listener.stop()
-            # Note, can't log after this point -- listener thread has stopped
-            # All subsequent logs will get queued but never logged
+        # Bounded (#538): a pool worker killed in the middle of writing a record leaves the
+        # queue's write lock taken, and stop() would wait for its sentinel for good.
+        if self.log_listener is not None and not stop_listener_within(
+            self.log_listener, _LISTENER_STOP_TIMEOUT_S
+        ):
+            with contextlib.suppress(Exception):
+                sys.__stderr__.write(
+                    "aetherscan: the log listener did not stop; the last records may be "
+                    "missing from the log\n"
+                )
+        # Note, can't log after this point -- listener thread has stopped
+        # All subsequent logs will get queued but never logged
 
         # Dispose of the multiprocessing.Queue's feeder thread. Once the listener (the
         # consumer) is stopped, a mp.Queue with buffered records left its feeder thread

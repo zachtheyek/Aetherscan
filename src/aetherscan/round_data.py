@@ -44,10 +44,16 @@ import psutil
 from aetherscan.benchmark import record_stage, round_stage_name
 from aetherscan.config import LEGACY_NORMALIZATION
 from aetherscan.logger import init_worker_logging
+from aetherscan.logger.logger import stop_listener_within
 from aetherscan.manager import get_manager
 from aetherscan.manager.manager import block_shutdown_retry_for_children
 from aetherscan.normalization import TRANSFORM_VERSIONS
-from aetherscan.owned_tmp import owner_scope, process_identity, process_is_live
+from aetherscan.owned_tmp import (
+    owner_scope,
+    process_identity,
+    process_is_live,
+    process_table_is_ours,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -655,6 +661,10 @@ def _settle_bare_pidfile(recorded: str, written: float, base_dir: str) -> str | 
     if not (re.fullmatch(r"[1-9][0-9]{0,9}", recorded) and int(recorded) <= 2**31 - 1):
         return None
     pid = int(recorded)
+    if not process_table_is_ours():
+        # The PID would be looked up among another namespace's processes: a stranger there
+        # that "cannot be the producer" would clear the way under a producer that is alive.
+        raise OSError("/proc belongs to another PID namespace; the pidfile cannot be judged")
     try:
         if not _may_be_producer(psutil.Process(pid), written):
             return None
@@ -891,29 +901,6 @@ def _tear_down_pool(pool, pool_files) -> None:
         # whatever is left of them without a timeout: leave the same way as at the deadline.
         _abandon_pool_teardown(pool_files)
     deadline.cancel()
-
-
-def _stop_log_relay(relay, timeout: float) -> bool:
-    """Stop a QueueListener within `timeout`; False if it has not stopped.
-
-    stop() sends the listener a sentinel through the queue and joins its thread without a
-    timeout. A producer or worker that was killed while it held the queue's write lock leaves
-    that lock taken, the sentinel never arrives, and the main process would wait here for
-    good with the producer's files still in place. The sentinel is this process's only write
-    to that queue, and its feeder thread would wait on the same lock; multiprocessing joins
-    such a thread when the interpreter exits, so that join is cancelled first.
-    """
-    with contextlib.suppress(Exception):
-        relay.queue.cancel_join_thread()
-
-    def _stop() -> None:
-        with contextlib.suppress(Exception):
-            relay.stop()
-
-    stopper = threading.Thread(target=_stop, name="RoundDataLogRelayStop", daemon=True)
-    stopper.start()
-    stopper.join(timeout)
-    return not stopper.is_alive()
 
 
 def _default_generate(paths, round_idx, snr_base, snr_range, pool, params, stats_cb, progress_cb):
@@ -1453,7 +1440,7 @@ class RoundDataProducer:
         if self._drainer is not None:
             self._drainer.join(timeout=timeout)
         if self._log_relay is not None:
-            if not _stop_log_relay(self._log_relay, timeout):
+            if not stop_listener_within(self._log_relay, timeout):
                 logger.warning("RoundDataProducer's log relay did not stop; it is abandoned")
             self._log_relay = None
         survived = self._process.is_alive()

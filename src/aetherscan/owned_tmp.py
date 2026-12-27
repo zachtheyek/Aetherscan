@@ -93,24 +93,33 @@ def _process_start(pid: int) -> int | None:
         return None
 
 
-def _process_table_is_ours() -> bool:
+def process_table_is_ours() -> bool:
     """
     Whether /proc numbers processes as this process does. A procfs that belongs to another
     PID namespace (an outer one, seen from inside a container that did not mount its own)
     shows OTHER processes under our PIDs, while a signal goes by our own numbering: an
-    identity read there would be a stranger's, twice over and consistently. /proc/self then
-    names this process by its number in that other namespace, or nothing at all.
+    identity read there would be a stranger's, twice over and consistently.
+
+    The kernel says so itself: the NStgid line of /proc/self/status lists this process's PID
+    in every namespace from the one that procfs belongs to down to our own. One entry, our
+    PID, means that procfs is our namespace's. (Comparing /proc/self with getpid() would be
+    fooled by the same number in two namespaces; it is only the fallback for a kernel
+    without that line, before 4.1.)
     """
     if not _USE_PROC_STAT:
         return True
+    pid = str(os.getpid())
     try:
-        return os.readlink("/proc/self") == str(os.getpid())
-    except OSError:
+        for line in Path("/proc/self/status").read_text(encoding="ascii").splitlines():
+            if line.startswith("NStgid:"):
+                return line.split()[1:] == [pid]
+        return os.readlink("/proc/self") == pid
+    except (OSError, UnicodeError):
         return False
 
 
 def _require_our_process_table() -> None:
-    if not _process_table_is_ours():
+    if not process_table_is_ours():
         raise OSError("/proc belongs to another PID namespace; a PID cannot be identified here")
 
 
@@ -119,7 +128,7 @@ def process_identity(pid: int) -> tuple[str, int] | None:
     (scope, start) of a live process: together with its PID they name that one process for as
     long as it exists, whatever takes the PID afterwards. None for a dead PID. A process table
     that cannot be read, or that numbers processes differently from this process (see
-    _process_table_is_ours), raises (OSError, psutil.Error, ValueError or IndexError).
+    process_table_is_ours), raises (OSError, psutil.Error, ValueError or IndexError).
     """
     _require_our_process_table()
     start = _process_start(pid)
