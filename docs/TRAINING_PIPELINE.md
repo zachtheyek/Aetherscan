@@ -230,19 +230,25 @@ prefetch/callback threads used to make round-2+ generation far slower than round
   identity once more immediately before each signal (the signal itself still
   goes by PID, as every signal does):
   - The recorded producer is gone, or another process holds its PID now:
-    nothing is signalled, both files are removed, the start goes on.
+    that process is not signalled. Processes that an earlier attempt set out
+    to stop (below) are signalled and checked again; then both files are
+    removed and the start goes on.
   - It is running and its parent is still the main that started it: a run with
     this tag is alive. Nothing is signalled and the start is refused with a
     `RuntimeError` that names both PIDs and the kill-script command. If that
     main is this very process, the producer is left from an earlier attempt
     and is stopped like an orphan.
-  - It is running without that main: an orphan. What is about to be stopped
-    (the producer and its workers, each with its start time) is written into
-    the record before the first signal. The producer gets SIGTERM and a grace
-    period, then SIGKILL goes to it and to every worker found before and after
-    the grace period (the producer first, so that its pool cannot replace a
-    worker that is killed). The files are removed once none of them is
-    running; a zombie counts as stopped.
+  - It is running without that main: an orphan. One rule orders the stop:
+    nothing is killed unless it is already in the record. The producer and
+    its workers, each with its start time, are written into the record before
+    the first signal. The producer gets SIGTERM and a grace period; workers it
+    started meanwhile are looked for and recorded too; then SIGKILL goes to
+    the producer first (so that its pool cannot replace a worker that is
+    killed) and to every recorded worker. If that second look or its record
+    fails, nothing more is signalled in this attempt, so the producer, through
+    which its workers can be found, is still there for the next one. The
+    files are removed once none of the recorded processes is running; a
+    zombie counts as stopped.
   - The record is from another host, PID namespace or boot: its PIDs name
     nothing that can be looked at from here, and it is dropped.
   - The pidfile names another PID than the record (the kill script removes a
@@ -267,19 +273,24 @@ prefetch/callback threads used to make round-2+ generation far slower than round
   orphan's tree still running after the kill. Because the tree is in the
   record, the next attempt signals and checks those processes again, even
   when the producer itself has gone by then or the earlier attempt was cut
-  short. From the first signal on, a failure no longer ends the attempt
-  early: what is known is still killed and checked, and the failure is
-  reported afterwards. An error is never read as an answer. A start refused
-  by the first check has touched nothing of the tag, and the training retry
-  loop repeats the check on each attempt.
+  short. A process that cannot be killed or inspected does not spare the
+  others, and the failure is reported afterwards. An error is never read as
+  an answer. A start refused by the first check has not touched the tag's
+  run manifest, database rows, checkpoints or round directories (it may have
+  stopped an orphan), and the training retry loop repeats the check on each
+  attempt.
 
   Limits ([#528](https://github.com/zachtheyek/Aetherscan/issues/528)): the
   kill script still goes by the pidfile and a time window; nothing holds a tag
   while its run is alive, so a second run of the same tag is not refused in
   the stages without a producer, and two starts racing each other can still
   interleave (the second check is there for a record that appears between the
-  two); a worker that a producer starts after the second look is not found;
-  and an orphan in another container's PID namespace cannot be seen from here.
+  two); a worker that a producer starts after the second look is not found,
+  nor one left behind when the manager had to kill the producer during
+  shutdown; a PID that changes hands within one of `psutil`'s own scans of
+  the process table, or between its identity check and the signal, is beyond
+  what a signal by PID can rule out; and an orphan in another container's PID
+  namespace cannot be seen from here.
 
 `--no-overlap-data-generation` falls back to sequential in-process generation (the debugging
 path, also used automatically when `manager.n_processes == 1`).

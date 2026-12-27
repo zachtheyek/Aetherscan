@@ -442,14 +442,17 @@ def _identities(processes: list[psutil.Process]) -> dict[int, int]:
     return found
 
 
-def _children(proc: psutil.Process) -> list[psutil.Process]:
+def _children(proc: psutil.Process, start: int) -> list[psutil.Process]:
     """
-    A process's descendants, listed between two looks at its handle: psutil checks the handle
-    before it scans the process table, and a PID that changed hands during the scan would
-    yield another process's children.
+    The descendants of the process `proc` that started at `start`. psutil checks the handle
+    and then scans the process table; if the PID is another process's by the end of the scan,
+    the scan may have listed that process's children, and NoSuchProcess is raised. A process
+    that merely exited during the scan still has its children returned: they are the ones
+    that have to be stopped.
     """
     children = proc.children(recursive=True)
-    if not proc.is_running():
+    identity = process_identity(proc.pid)
+    if identity is not None and identity[1] != start:
         raise psutil.NoSuchProcess(proc.pid)
     return children
 
@@ -459,6 +462,11 @@ def _settle_recorded_producer(record: dict, base_dir: str, term_timeout: float) 
     Decide by the producer record, which identifies its processes by PID and start time.
     Stops an orphaned producer's tree. Returns why the directory must not be cleared, or None
     once it is established that none of the recorded processes is running.
+
+    One rule orders the stop: no process is killed unless its identity is already in the
+    record on disk. An attempt that is cut short, by an error or together with this process,
+    therefore leaves the next attempt knowing every process that was killed, and able to find
+    the rest through the producer, which is not killed before its workers are in the record.
     """
     path = os.path.join(base_dir, _PRODUCER_RECORD)
     if record["scope"] != owner_scope():
@@ -467,10 +475,10 @@ def _settle_recorded_producer(record: dict, base_dir: str, term_timeout: float) 
         logger.info(f"Producer record {path} is from another host, container or boot; dropped")
         return None
 
-    pid, main_pid = record["pid"], record["main_pid"]
+    pid, start, main_pid = record["pid"], record["start"], record["main_pid"]
     # What an earlier attempt set out to stop and did not see go.
     targets = {entry[0]: entry[1] for entry in record["stopping"]}
-    proc = _exact_process(pid, record["start"])
+    proc = _exact_process(pid, start)
     if proc is not None:
         try:
             if (
@@ -490,57 +498,58 @@ def _settle_recorded_producer(record: dict, base_dir: str, term_timeout: float) 
             logger.warning(f"Reaping orphaned RoundDataProducer (PID {pid}) recorded in {path}")
             # Its workers are found while it is alive: once it dies they reparent and can no
             # longer be found through it. A PID found now is that process now, whatever an
-            # earlier attempt recorded for it. What is about to be stopped goes into the
-            # record before the first signal, so that an attempt that is cut short leaves
-            # the next one knowing of them.
-            found = _identities([proc, *_children(proc)])
+            # earlier attempt recorded for it.
+            found = _identities([proc, *_children(proc, start)])
             targets = found | {p: s for p, s in targets.items() if p not in found}
             record["stopping"] = [[p, s] for p, s in targets.items()]
             _save_producer_record(record, base_dir)
-        except psutil.NoSuchProcess:
-            proc = None  # it went while it was being looked at
-
-    # From the first signal on, a failure no longer ends the work: what is known is still
-    # killed and checked, and the failure is raised afterwards.
-    failure = None
-    if proc is not None:
-        try:
             # SIGTERM first, so that the producer's handler reaps its own pool.
             proc.terminate()
             with contextlib.suppress(psutil.TimeoutExpired):
                 proc.wait(timeout=term_timeout)
             # A producer that outlived the grace period may have started workers during it.
-            targets |= _identities(_children(proc))
+            # If this look or its record fails, nothing more is signalled: the producer,
+            # through which the rest can be found, is left for the next attempt.
+            late = _identities(_children(proc, start))
+            if late.items() - targets.items():
+                targets |= late
+                record["stopping"] = [[p, s] for p, s in targets.items()]
+                _save_producer_record(record, base_dir)
+        except psutil.NoSuchProcess:
+            pass  # it went while it was being handled; what was found of its tree is below
+
+    # SIGKILL for whatever of the recorded tree still runs, the producer first: once it is
+    # gone, its pool cannot replace a worker that is killed. One target that cannot be
+    # signalled or inspected does not spare the others.
+    errors = []
+    for target_pid, target_start in targets.items():
+        try:
+            target = _exact_process(target_pid, target_start)
+            if target is not None:
+                target.kill()
         except psutil.NoSuchProcess:
             pass
         except Exception as e:
-            failure = e
+            errors.append(e)
+    # A signal sent is not a process gone: wait until none of them runs.
     running = dict(targets)
-    try:
-        # SIGKILL for whatever of the tree still runs, the producer first: once it is gone,
-        # its pool cannot replace a worker that is killed.
-        for target_pid, target_start in targets.items():
-            target = _exact_process(target_pid, target_start)
-            if target is not None:
-                with contextlib.suppress(psutil.NoSuchProcess):
-                    target.kill()
-        # A signal sent is not a process gone: wait until none of them runs.
-        deadline = time.monotonic() + term_timeout
-        while True:
+    deadline = time.monotonic() + term_timeout
+    while not errors:
+        try:
             running = {p: s for p, s in targets.items() if _exact_process(p, s) is not None}
-            if not running or time.monotonic() >= deadline:
-                break
-            time.sleep(0.05)
-    except Exception as e:
-        failure = failure or e
-    if running or failure is not None:
-        # Best effort: the record written before the first signal is still there if this
-        # cannot be written.
+        except Exception as e:
+            errors.append(e)
+            break
+        if not running or time.monotonic() >= deadline:
+            break
+        time.sleep(0.05)
+    if running:
+        # Only to shorten the list: everything in it is in the record already.
         record["stopping"] = [[p, s] for p, s in running.items()]
         with contextlib.suppress(OSError):
             _save_producer_record(record, base_dir)
-    if failure is not None:
-        raise failure
+    if errors:
+        raise errors[0]
     if running:
         return (
             f"The producer recorded in {path} was signalled, but {len(running)} process(es) "

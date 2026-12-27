@@ -1053,6 +1053,7 @@ class _FakeReapProc:
         self._scan_replaced_by = spec.get("scan_replaced_by")
         self._on_terminate = spec.get("on_terminate")
         self._exits_on_term = spec.get("exits_on_term", False)
+        self._exits_after_scan = spec.get("exits_after_scan", False)
         self._terminate = spec.get("terminate")
         self._kill = spec.get("kill")
         self._cmdline = spec.get("cmdline", _SPAWN_CHILD)
@@ -1107,7 +1108,10 @@ class _FakeReapProc:
         found = list(self._children)
         if self.terminated:
             found += self._late_children
-        return [child for child in found if child.is_running()]
+        found = [child for child in found if child.is_running()]
+        if self._exits_after_scan:
+            del self._table.live[self.pid]
+        return found
 
     def terminate(self):
         self._guard()
@@ -1127,6 +1131,8 @@ class _FakeReapProc:
         self._guard()
         if self._kill is not None:
             raise self._kill
+        if self._table.before_kill is not None:
+            self._table.before_kill(self.pid)
         self.killed = True
         self._table.kills.append(self.pid)
         self._table.signals.append(("KILL", self.pid))
@@ -1149,6 +1155,7 @@ class _FakeProcessTable:
         self.replace_after_check = {}
         self.replace_after_identity = {}
         self.dying = {}
+        self.before_kill = None
         monkeypatch.setattr(
             "aetherscan.round_data.psutil",
             SimpleNamespace(
@@ -1378,22 +1385,107 @@ class TestReapRecordedProducer:
         reap_stale_producer(str(tmp_path), term_timeout=0.1)
         assert seen == [([[_PRODUCER, 7000], [1001, 7100]], [])]
 
-    def test_an_attempt_that_fails_after_signalling_leaves_the_next_one_to_finish(
-        self, tmp_path, monkeypatch
-    ):
-        # The worker cannot be killed this time. Whatever the error, the next attempt must
-        # still know of it although the producer is gone by then.
+    def test_a_process_that_cannot_be_killed_does_not_spare_the_others(self, tmp_path, monkeypatch):
+        # One worker cannot be signalled this time. The others are still killed, the attempt
+        # is not read as a success, and the next attempt still knows of the one left although
+        # the producer is gone by then.
         table = _FakeProcessTable(monkeypatch)
         _write_record(tmp_path)
-        worker = table.add(1001, 7100, kill=psutil.AccessDenied(1001))
-        table.add(_PRODUCER, 7000, children=[worker])
+        stubborn = table.add(1001, 7100, kill=psutil.AccessDenied(1001))
+        table.add(_PRODUCER, 7000, children=[stubborn, table.add(1002, 7101)])
         with pytest.raises(RuntimeError, match="Could not establish whether the producer"):
             reap_stale_producer(str(tmp_path), term_timeout=0.1)
-        assert _PRODUCER not in table.live and 1001 in table.live
+        assert table.kills == [_PRODUCER, 1002]
+        assert list(table.live) == [1001]
 
-        worker._kill = None
+        stubborn._kill = None
         reap_stale_producer(str(tmp_path), term_timeout=0.1)
-        assert table.kills == [_PRODUCER, 1001]
+        assert table.kills == [_PRODUCER, 1002, 1001]
+        assert _producer_files(tmp_path) == []
+
+    def test_nothing_is_killed_that_is_not_already_in_the_record(self, tmp_path, monkeypatch):
+        # The rule that makes a cut-short attempt safe to repeat: at every kill, the record on
+        # disk already names the process, workers found at the second look included.
+        table = _FakeProcessTable(monkeypatch)
+        path = _write_record(tmp_path)
+        table.add(
+            _PRODUCER,
+            7000,
+            children=[table.add(1001, 7100)],
+            late_children=[table.add(1002, 7900)],
+        )
+        on_disk = []
+
+        def _before_kill(pid):
+            with open(path) as f:
+                on_disk.append((pid, [entry[0] for entry in json.load(f)["stopping"]]))
+
+        table.before_kill = _before_kill
+        reap_stale_producer(str(tmp_path), term_timeout=0.1)
+        assert [pid for pid, _ in on_disk] == [_PRODUCER, 1001, 1002]
+        assert all(pid in recorded for pid, recorded in on_disk)
+
+    @pytest.mark.parametrize("failing", ["the-look", "its-record"])
+    def test_a_second_look_that_fails_ends_the_attempt_without_a_kill(
+        self, tmp_path, monkeypatch, failing
+    ):
+        # After the SIGTERM the tree is not known in full, or what was found could not be
+        # written down. Killing the producer now would orphan workers that nothing has seen:
+        # it is left, with its record, for the next attempt.
+        table = _FakeProcessTable(monkeypatch)
+        _write_record(tmp_path)
+        producer = table.add(
+            _PRODUCER,
+            7000,
+            children=[table.add(1001, 7100)],
+            late_children=[table.add(1002, 7900)],
+        )
+        if failing == "the-look":
+            looks = []
+            real_children = producer.children
+
+            def _children(recursive=False):
+                looks.append(len(looks))
+                if len(looks) == 2:
+                    raise psutil.AccessDenied(_PRODUCER)
+                return real_children(recursive)
+
+            producer.children = _children
+        else:
+            saves = []
+            real_replace = os.replace
+
+            def _replace(src, dst):
+                saves.append(dst)
+                if len(saves) == 2:
+                    raise OSError(5, "Input/output error")
+                real_replace(src, dst)
+
+            monkeypatch.setattr("aetherscan.round_data.os.replace", _replace)
+        with pytest.raises(RuntimeError, match="Could not establish whether the producer"):
+            reap_stale_producer(str(tmp_path), term_timeout=0.1)
+        assert table.signals == [("TERM", _PRODUCER)]
+        assert _producer_files(tmp_path)[:1] == ["producer.json"]
+
+        if failing == "the-look":
+            producer.children = real_children
+        else:
+            monkeypatch.setattr("aetherscan.round_data.os.replace", real_replace)
+        reap_stale_producer(str(tmp_path), term_timeout=0.1)
+        assert table.live == {}
+        assert _producer_files(tmp_path) == []
+
+    def test_workers_listed_just_before_the_producer_exits_are_still_stopped(
+        self, tmp_path, monkeypatch
+    ):
+        # The producer exits right after its workers were listed. Its PID is nobody's, so the
+        # list is its own, and the workers on it are the ones still writing.
+        table = _FakeProcessTable(monkeypatch)
+        _write_record(tmp_path)
+        workers = [table.add(1001, 7100), table.add(1002, 7101)]
+        table.add(_PRODUCER, 7000, children=workers, exits_after_scan=True)
+        reap_stale_producer(str(tmp_path), term_timeout=0.1)
+        assert table.kills == [1001, 1002]
         assert _producer_files(tmp_path) == []
 
     def test_nothing_is_signalled_when_the_record_cannot_be_updated(self, tmp_path, monkeypatch):
@@ -1474,6 +1566,21 @@ class TestReapRecordedProducer:
         assert worker.killed and table.live == {}
         assert _producer_files(tmp_path) == []
 
+    def test_a_recorded_pid_that_changes_hands_during_the_check_is_not_signalled(
+        self, tmp_path, monkeypatch
+    ):
+        # A worker recorded by an earlier attempt is seen running, exits, and another process
+        # holds its PID before the kill. The handle was taken first, so the kill does not go
+        # to that other process.
+        table = _FakeProcessTable(monkeypatch)
+        _write_record(tmp_path, stopping=[[1001, 7100]])
+        table.add(1001, 7100)
+        taker = _FakeReapProc(table, 1001, 7600)
+        table.replace_after_check[1001] = taker
+        reap_stale_producer(str(tmp_path), term_timeout=0.1)
+        assert table.signals == [] and table.live[1001] is taker
+        assert _producer_files(tmp_path) == []
+
     def test_a_recorded_process_whose_pid_is_held_by_another_is_not_signalled(
         self, tmp_path, monkeypatch
     ):
@@ -1520,29 +1627,6 @@ class TestReapRecordedProducer:
         )
         reap_stale_producer(str(tmp_path), term_timeout=0.1)
         assert newer.killed and table.live == {}
-        assert _producer_files(tmp_path) == []
-
-    def test_a_failure_after_the_first_signal_does_not_stop_the_kill(self, tmp_path, monkeypatch):
-        # The second look fails. What was found before is still killed and checked, and the
-        # failure is reported: the attempt is not read as a success.
-        table = _FakeProcessTable(monkeypatch)
-        _write_record(tmp_path)
-        producer = table.add(_PRODUCER, 7000, children=[table.add(1001, 7100)])
-        looks = []
-        real_children = producer.children
-
-        def _children(recursive=False):
-            looks.append(len(looks))
-            if len(looks) == 2:
-                raise psutil.AccessDenied(_PRODUCER)
-            return real_children(recursive)
-
-        producer.children = _children
-        with pytest.raises(RuntimeError, match="Could not establish whether the producer"):
-            reap_stale_producer(str(tmp_path), term_timeout=0.1)
-        assert table.kills == [_PRODUCER, 1001]
-
-        reap_stale_producer(str(tmp_path), term_timeout=0.1)
         assert _producer_files(tmp_path) == []
 
     @pytest.mark.parametrize("pidfile", ["", "777"], ids=["empty", "an-older-dead-pid"])
@@ -1653,9 +1737,7 @@ class TestReapRecordedProducer:
         table.add(_PRODUCER, producer.pop("start"), **producer)
         with pytest.raises(RuntimeError, match="Could not establish whether the producer"):
             reap_stale_producer(str(tmp_path), term_timeout=0.1)
-        # Before the first signal a failure ends the attempt; once a signal has been tried,
-        # what is known is still killed, and the failure is reported all the same.
-        assert table.kills == ([_PRODUCER] if "terminate" in producer else [])
+        assert table.kills == []
         assert _producer_files(tmp_path) == ["producer.json", "producer.pid"]
 
     @pytest.mark.parametrize("unreadable", ["producer.json", "producer.pid"])
