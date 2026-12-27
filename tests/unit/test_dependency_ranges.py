@@ -355,6 +355,33 @@ def test_image_build_pins_everything_it_installs():
     )
 
 
+def test_ruff_hook_and_dev_extra_pin_the_same_version():
+    # The lint gate (the pre-commit hook) and a contributor's own ruff (the dev extra) are held
+    # together by convention; bumping one alone makes them disagree about what passes (#516).
+    config = yaml.safe_load((_REPO_ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8"))
+    revs = [
+        repo["rev"]
+        for repo in config["repos"]
+        if repo["repo"].endswith("/astral-sh/ruff-pre-commit")
+    ]
+    assert len(revs) == 1, f"Expected one ruff-pre-commit entry: {revs}"
+    hook = Version(revs[0].removeprefix("v"))
+
+    pins = [
+        Requirement(raw)
+        for raw in _dependency_groups()["dev"]
+        if canonicalize_name(Requirement(raw).name) == "ruff"
+    ]
+    assert len(pins) == 1, f"Expected one ruff requirement in the dev extra: {pins}"
+    declared = pins[0].specifier
+    floor, _ = _bounds(declared)
+
+    assert declared.contains(hook) and floor == hook, (
+        f".pre-commit-config.yaml pins ruff {hook} and pyproject.toml's dev extra declares "
+        f"ruff{declared}: the hook's version must be the extra's lower bound"
+    )
+
+
 def test_bitshuffle_observation_round_trip(make_h5_observation):
     import h5py  # noqa: PLC0415
     import hdf5plugin  # noqa: PLC0415
