@@ -1817,6 +1817,10 @@ def test_revalidated_suggestions_property(suggestion_inputs, printed_suggestion_
                 unresolved
             ), argv
             assert ("partial, see below" in heading) == bool(unresolved), argv
+            if "These changes do not resolve every problem above." not in block:
+                # Independent of how "unresolved" is defined: nothing a proposer can still
+                # act on is left by a set that is not called partial.
+                assert [e for e in remaining if propose_simple_fix(e) is not None] == [], argv
             listed = [
                 line.strip().removeprefix("- ")
                 for line in block.splitlines()
@@ -1866,15 +1870,17 @@ def test_utility_suggestions_hold_for_every_requested_replica_count(
         if not tokens:
             continue
         fixed = parser.parse_args([*argv, *tokens])
+        remaining = [error for count in counts for error in collect_validation_errors(fixed, count)]
         unresolved = [
             error.message
-            for count in counts
-            for error in collect_validation_errors(fixed, count)
+            for error in remaining
             if propose_simple_fix(error) is not None
             or cli._should_solve_cross_replica([error], fixed, get_config().training)
             or (error.field, error.fix_kind, error.cli_flag) not in keys
         ]
         assert ("partial, see below" in heading) == bool(unresolved), (argv, counts)
+        if "partial, see below" not in heading:
+            assert [e for e in remaining if propose_simple_fix(e) is not None] == [], argv
         assert ("These changes do not resolve every problem above." in block) == bool(unresolved), (
             argv,
             counts,
@@ -1955,6 +1961,92 @@ def test_suggestion_round_applies_only_the_first_simple_proposal(monkeypatch):
     assert not result.complete
     (candidate, _), _ = recheck.call_args
     assert (candidate.n_processes, candidate.stamp_width) == (1, 0)
+
+
+def test_a_proposal_for_a_flag_the_subcommand_lacks_is_skipped():
+    # A check that names a flag its parser does not have must not turn the validation
+    # report into a KeyError: the proposal is not applied and the error stays unresolved.
+    args = _parse(["inference", "--n-processes", "1"])
+    error = cli.ValidationError("training.not_an_option", 0, "made up", "clamp_low", min_val=1)
+    assert error.cli_flag == "--not-an-option"
+    assert propose_simple_fix(error) == 1
+
+    result = cli.build_suggestion_set(args, [1], [error])
+
+    assert result.flags == {}
+    assert result.unresolved == [error]
+    assert result.status_lines() == []
+
+
+def test_a_coordinated_patch_with_an_unknown_flag_is_not_applied_in_part(monkeypatch):
+    args = _parse(["train", "--num-samples-rf", "100"])
+    error = cli.ValidationError(
+        "training.num_samples_rf", 100, "replica rule", "cross_param", extra={"cross_replica": True}
+    )
+    monkeypatch.setattr(cli, "collect_validation_errors", Mock(return_value=[error]))
+    monkeypatch.setattr(
+        cli,
+        "_solve_cross_param_constraints",
+        lambda base, counts: {
+            **base,
+            "num_samples_rf": 104,
+            "effective_batch_size": base["effective_batch_size"] * 2,
+        },
+    )
+    real_flag_for = cli.cli_flag_for
+    monkeypatch.setattr(
+        cli,
+        "cli_flag_for",
+        lambda field, flag=None: (
+            "--not-an-option" if field == "training.num_samples_rf" else real_flag_for(field, flag)
+        ),
+    )
+
+    result = cli.build_suggestion_set(args, [1], [error])
+
+    # Not the half of the patch whose flag the parser knows.
+    assert result.flags == {}
+    assert not result.coordinated
+    assert result.unresolved == [error]
+
+
+def test_coordinated_search_has_a_bound_of_its_own(monkeypatch):
+    # Every round moves a replica-coupled option, so every round offers the solver a new
+    # base. It is consulted for the first few only, and no note claims a search of the
+    # final base that never ran.
+    args = _parse(["train", "--num-samples-rf", "100"])
+
+    def collect(candidate, replicas):
+        value = candidate.num_samples_rf
+        return [
+            cli.ValidationError(
+                "training.num_samples_rf",
+                value,
+                f"replica rule at {value}",
+                "cross_param",
+                extra={"cross_replica": True},
+            ),
+            cli.ValidationError(
+                "training.num_samples_rf",
+                value,
+                f"simple rule at {value}",
+                "clamp_low",
+                min_val=value + 4,
+            ),
+        ]
+
+    errors = collect(args, 1)
+    monkeypatch.setattr(cli, "collect_validation_errors", Mock(side_effect=collect))
+    solver = Mock(return_value=None)
+    monkeypatch.setattr(cli, "_solve_cross_param_constraints", solver)
+
+    result = cli.build_suggestion_set(args, [1], errors)
+
+    assert solver.call_count == cli._MAX_SUGGESTION_SOLVES == 8
+    assert result.flags == {"--num-samples-rf": 100 + 4 * cli._MAX_SUGGESTION_ROUNDS}
+    assert not result.complete
+    assert result.searched
+    assert result.notes == []
 
 
 def test_suggestion_loop_stops_on_a_repeated_state(suggestion_inputs, monkeypatch):

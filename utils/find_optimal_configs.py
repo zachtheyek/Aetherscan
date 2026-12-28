@@ -40,8 +40,6 @@ from aetherscan.cli import (  # noqa: E402
     _collect_replica_errors,
     _cross_param_base,
     _format_proposal_value,
-    _format_suggestion_flag,
-    _suggestion_status_lines,
     apply_args_to_config,
     build_suggestion_set,
     cli_flag_for,
@@ -205,12 +203,11 @@ def main() -> int:
             print("\nProposed pipeline CLI flags to apply all fixes:")
         else:
             print("\nProposed pipeline CLI flags (partial, see below):")
-        flag_parts = [_format_suggestion_flag(flag, value) for flag, value in result.flags.items()]
-        print("  " + " \\\n  ".join(flag_parts))
+        print("  " + " \\\n  ".join(result.flag_strings()))
     else:
         print("\nNo automated fixes proposed (violations require manual resolution).")
 
-    for line in _suggestion_status_lines(result):
+    for line in result.status_lines():
         print(line)
 
     return 1

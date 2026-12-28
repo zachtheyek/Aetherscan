@@ -3628,6 +3628,10 @@ def _format_proposal_value(val: object) -> str:
 
 
 _MAX_SUGGESTION_ROUNDS = 64
+# The coordinated search is the expensive part of a round (about half a second when it
+# finds nothing), and every change to a replica-coupled option gives it a new base: its
+# calls get a bound of their own.
+_MAX_SUGGESTION_SOLVES = 8
 _PARTIAL_SUGGESTION = "These changes do not resolve every problem above."
 
 
@@ -3646,10 +3650,35 @@ class SuggestionResult:
     def complete(self) -> bool:
         return not self.unresolved
 
+    def flag_strings(self) -> list[str]:
+        """The proposed overrides as they are typed on a command line, one per option."""
+        strings = []
+        for flag, value in self.flags.items():
+            formatted = _format_proposal_value(value)
+            # argparse accepts negative scientific notation as a value in the --flag=value
+            # form only.
+            negative_exponent = (
+                isinstance(value, float) and formatted.startswith("-") and "e" in formatted
+            )
+            strings.append(f"{flag}{'=' if negative_exponent else ' '}{formatted}")
+        return strings
+
+    def status_lines(self) -> list[str]:
+        """What both surfaces print under the flags: the partial block, then the notes."""
+        lines = []
+        if self.flags and self.unresolved:
+            lines.append(_PARTIAL_SUGGESTION)
+            lines.extend(f"  - {error.message}" for error in self.unresolved[:3])
+            if (extra := len(self.unresolved) - 3) > 0:
+                lines.append(f"  - {extra} more problem(s) remain.")
+        lines.extend(self.notes)
+        return lines
+
 
 def _collect_replica_errors(
     args: argparse.Namespace, replica_counts: Sequence[int | None]
 ) -> list[ValidationError]:
+    """Every violation across the requested replica counts, deduped by message (first wins)."""
     by_message: dict[str, ValidationError] = {}
     for count in replica_counts:
         for error in collect_validation_errors(args, count):
@@ -3667,10 +3696,13 @@ def build_suggestion_set(
     An error is unresolved if a proposer addresses it or if its field, fix kind, and
     flag identify a new error. A complete set has no unresolved errors.
     """
-    training = get_config().training
+    config = get_config()
+    if config is None:
+        raise ValueError("get_config() returned None")
+    training = config.training
     solver_counts = [count for count in replica_counts if count is not None]
     command_parser = argparse.ArgumentParser(add_help=False)
-    if args.command == "train":
+    if getattr(args, "command", None) == "train":
         _add_train_flags_to(command_parser)
     else:
         _add_inference_flags_to(command_parser)
@@ -3692,7 +3724,13 @@ def build_suggestion_set(
         updated_flags = flags.copy()
         updated = argparse.Namespace(**vars(candidate))
         for option, proposal in proposals.items():
-            dest = options[option]
+            dest = options.get(option)
+            if dest is None:
+                # Not an option of this subcommand. The step is refused as a whole (a
+                # coordinated patch is not applied in part) and the error stays
+                # unresolved: the validation report must not end in a KeyError because
+                # a check named a flag its parser does not have.
+                return False
             # Recheck the value that is actually printed on the command line.
             value = (
                 float(_format_proposal_value(proposal)) if isinstance(proposal, float) else proposal
@@ -3721,9 +3759,9 @@ def build_suggestion_set(
         if solver_counts and _should_solve_cross_replica(errors, candidate, training):
             base = _cross_param_base(candidate, training)
             key = tuple(base.values())
-            if key not in solutions:
+            if key not in solutions and len(solutions) < _MAX_SUGGESTION_SOLVES:
                 solutions[key] = _solve_cross_param_constraints(base, solver_counts)
-            solution = solutions[key]
+            solution = solutions.get(key)
             if solution is not None:
                 took_step = take_step(
                     {
@@ -3768,26 +3806,6 @@ def build_suggestion_set(
     )
 
 
-def _format_suggestion_flag(flag: str, value: object) -> str:
-    formatted = _format_proposal_value(value)
-    # argparse accepts negative scientific notation as a value in the --flag=value form.
-    separator = (
-        "=" if isinstance(value, float) and formatted.startswith("-") and "e" in formatted else " "
-    )
-    return f"{flag}{separator}{formatted}"
-
-
-def _suggestion_status_lines(result: SuggestionResult) -> list[str]:
-    lines = []
-    if result.flags and result.unresolved:
-        lines.append(_PARTIAL_SUGGESTION)
-        lines.extend(f"  - {error.message}" for error in result.unresolved[:3])
-        if (extra := len(result.unresolved) - 3) > 0:
-            lines.append(f"  - {extra} more problem(s) remain.")
-    lines.extend(result.notes)
-    return lines
-
-
 def _build_suggestion_block(
     errors: list[ValidationError], num_replicas: int | None, args: argparse.Namespace
 ) -> str:
@@ -3797,14 +3815,12 @@ def _build_suggestion_block(
     partial set names unresolved errors below the proposed flags, when there are any.
     """
     result = build_suggestion_set(args, [num_replicas], errors)
-    lines = _suggestion_status_lines(result)
+    lines = result.status_lines()
     if result.flags:
-        flag_lines = [
-            f"      {_format_suggestion_flag(flag, value)}" for flag, value in result.flags.items()
-        ]
-        lines[:0] = [
+        lines = [
             "Suggested fixes (run `python utils/find_optimal_configs.py` for the full report):",
-            " \\\n".join(flag_lines),
+            " \\\n".join(f"      {flag}" for flag in result.flag_strings()),
+            *lines,
         ]
     return "\n\n" + "\n".join(lines) if lines else ""
 
