@@ -3,24 +3,25 @@
 from __future__ import annotations
 
 import json
+import re
+import shlex
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
-SCRIPT = Path(__file__).resolve().parents[2] / ".github/actions/report-refused-actions/report.sh"
-JQ = shutil.which("jq")
-if JQ is None:
-    pytest.skip("report.sh requires jq", allow_module_level=True)
-BASH = shutil.which("bash")
-if BASH is None:
-    pytest.skip("report.sh requires Bash", allow_module_level=True)
+GITHUB_DIR = Path(__file__).resolve().parents[2] / ".github"
+ACTION_DIR = GITHUB_DIR / "actions/report-refused-actions"
+SCRIPT = ACTION_DIR / "report.sh"
 
 MARKER = "<!-- aetherscan-update-docs week=2026-W53 -->"
 ISSUE_BODY = f"{MARKER}\n\nWeekly report.\n"
 RUN_URL = "https://github.com/example/aetherscan/actions/runs/123"
+UNKNOWN = "::warning::Refused actions unknown. See the job summary.\n"
+NO_FOOTER = "No open issue carries this week's marker, so no footer was added."
 FAKE_GH = """\
 import json
 import os
@@ -42,7 +43,10 @@ body = root / "issue-body"
 if args == ["issue", "list", "--state", "open", "--limit", "200", "--json", "number,body"]:
     print((root / "issues.json").read_text())
 elif args == ["issue", "view", "42", "--json", "body,state"]:
-    print(json.dumps({"body": body.read_text(), "state": (root / "issue-state").read_text()}))
+    if os.environ.get("FAKE_GH_FAIL") == "decision":
+        print(json.dumps({"body": 123, "state": "OPEN"}))
+    else:
+        print(json.dumps({"body": body.read_text(), "state": (root / "issue-state").read_text()}))
 elif args == ["issue", "edit", "42", "--body-file", "-"]:
     body.write_text(sys.stdin.read())
 else:
@@ -52,14 +56,20 @@ else:
 
 @pytest.fixture
 def report_env(tmp_path: Path) -> dict[str, str]:
+    jq = shutil.which("jq")
+    if jq is None:
+        pytest.skip("report.sh requires jq")
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("report.sh requires Bash")
     gh = tmp_path / "gh"
     gh.write_text(f"#!{sys.executable}\n{FAKE_GH}")
     gh.chmod(0o755)
     # The isolated PATH has no real gh to fall back to.
-    (tmp_path / "jq").symlink_to(JQ)
+    (tmp_path / "jq").symlink_to(jq)
     shell_env = {"PATH": str(tmp_path)}
     probe = subprocess.run(
-        [BASH, "-c", "type -t gh; type -P gh; gh --version"],
+        [bash, "-c", "type -t gh; type -P gh; gh --version"],
         env=shell_env,
         capture_output=True,
         text=True,
@@ -95,7 +105,6 @@ def _write_result(report_env: dict[str, str], *denials: dict[str, object]) -> No
     Path(report_env["EXECUTION_FILE"]).write_text(
         json.dumps(
             [
-                {"type": "result", "permission_denials": [{"tool_name": "EarlierResult"}]},
                 {"type": "result", "permission_denials": denials},
                 {"type": "assistant", "message": "Not a result"},
             ]
@@ -104,8 +113,10 @@ def _write_result(report_env: dict[str, str], *denials: dict[str, object]) -> No
 
 
 def _run_report(report_env: dict[str, str]) -> str:
+    bash = shutil.which("bash")
+    assert bash is not None
     result = subprocess.run(
-        [BASH, str(SCRIPT)], env=report_env, capture_output=True, text=True, timeout=10, check=False
+        [bash, str(SCRIPT)], env=report_env, capture_output=True, text=True, timeout=10, check=False
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert result.stderr == ""
@@ -146,6 +157,67 @@ def test_refusals_are_counted_and_identical_lines_collapsed(
     assert RUN_URL in body
 
 
+def test_json_lines_refusals_are_counted(tmp_path: Path, report_env: dict[str, str]) -> None:
+    messages = [
+        {"type": "assistant", "message": "Not a result"},
+        {
+            "type": "result",
+            "permission_denials": [
+                {"tool_name": "Read", "tool_input": {"path": "README.md"}},
+                {"tool_name": "Bash", "tool_input": {"command": "echo two"}},
+            ],
+        },
+    ]
+    Path(report_env["EXECUTION_FILE"]).write_text("".join(f"{json.dumps(m)}\n" for m in messages))
+
+    assert _run_report(report_env) == (
+        "::warning::2 assistant actions refused by the allow-list. See the job summary.\n"
+    )
+    assert (tmp_path / "summary").read_text().splitlines() == [
+        "### Refused actions (2)",
+        "",
+        "    Bash: echo two (1x)",
+        "    Read: path (1x)",
+    ]
+    body = (tmp_path / "issue-body").read_text()
+    assert body.count("**Refused actions:**") == 1
+    assert "allow-list refused 2 of the run’s actions." in body
+    assert RUN_URL in body
+
+
+@pytest.mark.parametrize(
+    ("earlier_id", "later_id", "later_command", "expected"),
+    [
+        ("a", "b", "echo second", 2),
+        ("a", "a", "echo second", 1),
+        (None, None, "echo second", 2),
+        (None, None, "echo first", 1),
+    ],
+    ids=["distinct-ids", "repeated-id", "distinct-entries-without-ids", "repeat-without-id"],
+)
+def test_merges_result_lists(
+    tmp_path: Path,
+    report_env: dict[str, str],
+    earlier_id: str | None,
+    later_id: str | None,
+    later_command: str,
+    expected: int,
+) -> None:
+    messages: list[object] = [None]
+    for command, tool_id in [("echo first", earlier_id), (later_command, later_id)]:
+        refusal: dict[str, object] = {"tool_name": "Bash", "tool_input": {"command": command}}
+        if tool_id is not None:
+            refusal["tool_use_id"] = tool_id
+        messages.append({"type": "result", "permission_denials": [refusal]})
+    Path(report_env["EXECUTION_FILE"]).write_text(json.dumps(messages))
+
+    assert _run_report(report_env).startswith(f"::warning::{expected} assistant action")
+    summary = (tmp_path / "summary").read_text()
+    assert summary.splitlines()[0] == f"### Refused actions ({expected})"
+    assert summary.count("Bash: echo") == expected
+    assert f"allow-list refused {expected}" in (tmp_path / "issue-body").read_text()
+
+
 def test_run_twice_adds_one_footer(tmp_path: Path, report_env: dict[str, str]) -> None:
     _write_result(report_env, {"tool_name": "Read", "tool_input": {"file_path": "README.md"}})
 
@@ -166,8 +238,12 @@ def test_no_open_issue_with_marker(tmp_path: Path, report_env: dict[str, str], s
         (tmp_path / "issue-state").write_text("CLOSED")
     _write_result(report_env, {"tool_name": "Read", "tool_input": {"file_path": "README.md"}})
 
-    assert _run_report(report_env).startswith("::warning::1 assistant action refused")
-    assert "Read: file_path (1x)" in (tmp_path / "summary").read_text()
+    assert _run_report(report_env) == (
+        "::warning::1 assistant action refused by the allow-list. See the job summary.\n"
+    )
+    summary = (tmp_path / "summary").read_text()
+    assert "Read: file_path (1x)" in summary
+    assert summary.splitlines().count(NO_FOOTER) == 1
     assert '"edit"' not in (tmp_path / "gh.log").read_text()
     assert (tmp_path / "issue-body").read_text() == ISSUE_BODY
 
@@ -178,6 +254,7 @@ def test_no_open_issue_with_marker(tmp_path: Path, report_env: dict[str, str], s
         ("list", "Could not list open issues for the refused-actions footer."),
         ("parse", "Could not parse the open issue list for the refused-actions footer."),
         ("view", "Could not read the issue for the refused-actions footer."),
+        ("decision", "Could not determine whether to append the refused-actions footer."),
         ("edit", "Could not append the refused-actions footer to the issue."),
     ],
 )
@@ -199,15 +276,116 @@ def test_issue_footer_failures_keep_refusal_summary(
 
 
 @pytest.mark.parametrize(
-    "contents", [None, '[{"type":"assistant"}]', '[{"type":"result"}]', "invalid JSON"]
+    ("contents", "reason", "structure"),
+    [
+        (None, "The execution file does not exist or cannot be read.", None),
+        ("", "The execution file is not valid JSON.", None),
+        ("invalid JSON", "The execution file is not valid JSON.", None),
+        (
+            '{"type":"result","permission_denials":[{}]}\n{"type":"result"',
+            "The execution file is not valid JSON.",
+            None,
+        ),
+        ("null", "The execution file is not the expected list of messages.", "JSON type: null"),
+        (
+            '{"transcript\\nkey\\u2028x\\u2029y":"hidden-value"}',
+            "The execution file is not the expected list of messages.",
+            "JSON type: object; keys: [transcript key x y]",
+        ),
+        (
+            '[{"type":"result","permission_denials":[{}]}]\n' * 2,
+            "No result message carries a list of refused actions.",
+            "JSON type: array; entries: 2; message types: [non-object=2]; result keys: []",
+        ),
+        (
+            '[{"type":"result","permission_denials":null},123]',
+            "No result message carries a list of refused actions.",
+            "JSON type: array; entries: 2; message types: [non-object=1, result=1]; "
+            "result keys: [permission_denials, type]",
+        ),
+        (
+            '[{"type":"assistant"},{"type":"assistant"},{"type":"hidden-value"}]',
+            "No result message carries a list of refused actions.",
+            "JSON type: array; entries: 3; message types: [assistant=2, other=1]; result keys: []",
+        ),
+        (
+            '[{"type":"result","cost":"hidden-value"},{"type":"result","permission_denials":null}]',
+            "No result message carries a list of refused actions.",
+            "JSON type: array; entries: 2; message types: [result=2]; "
+            "result keys: [cost, permission_denials, type]",
+        ),
+    ],
 )
-def test_unknown_refusals(tmp_path: Path, report_env: dict[str, str], contents: str | None) -> None:
+def test_unknown_refusals(
+    tmp_path: Path,
+    report_env: dict[str, str],
+    contents: str | None,
+    reason: str,
+    structure: str | None,
+) -> None:
     if contents is not None:
         Path(report_env["EXECUTION_FILE"]).write_text(contents)
 
-    assert _run_report(report_env).startswith("::warning::Refused actions unknown")
-    assert not (tmp_path / "summary").exists()
+    assert _run_report(report_env) == UNKNOWN
+    expected = f"### Refused actions: unknown\n\n{reason}\n"
+    if structure is not None:
+        expected += f"\n    {structure}\n"
+    assert (tmp_path / "summary").read_text() == expected
     assert (tmp_path / "gh.log").read_text() == ""
+
+
+def test_structure_is_capped(tmp_path: Path, report_env: dict[str, str]) -> None:
+    Path(report_env["EXECUTION_FILE"]).write_text(json.dumps({"x" * 600: "hidden-value"}))
+
+    assert _run_report(report_env) == UNKNOWN
+    structure = (tmp_path / "summary").read_text().splitlines()[-1].removeprefix("    ")
+    assert structure == ("JSON type: object; keys: [" + "x" * 600)[:500]
+
+
+def test_no_execution_file_path(tmp_path: Path, report_env: dict[str, str]) -> None:
+    report_env["EXECUTION_FILE"] = ""
+
+    assert _run_report(report_env) == UNKNOWN
+    assert (tmp_path / "summary").read_text() == (
+        "### Refused actions: unknown\n\nThe assistant step gave no execution file path.\n"
+    )
+    assert (tmp_path / "gh.log").read_text() == ""
+
+
+@pytest.mark.parametrize("marker", ["", " \t\n"])
+def test_blank_marker_skips_gh(tmp_path: Path, report_env: dict[str, str], marker: str) -> None:
+    report_env["ISSUE_MARKER"] = marker
+    _write_result(report_env, {"tool_name": "Read", "tool_input": {"path": "README.md"}})
+
+    output = _run_report(report_env)
+    assert "::warning::The weekly issue marker is blank." in output
+    assert "Read: path (1x)" in (tmp_path / "summary").read_text()
+    assert (tmp_path / "gh.log").read_text() == ""
+
+
+def test_summary_path_is_optional(tmp_path: Path, report_env: dict[str, str]) -> None:
+    del report_env["GITHUB_STEP_SUMMARY"]
+    _write_result(report_env, {"tool_name": "Read", "tool_input": {"path": "README.md"}})
+
+    assert _run_report(report_env).startswith("::warning::1 assistant action refused")
+    assert not (tmp_path / "summary").exists()
+    assert RUN_URL in (tmp_path / "issue-body").read_text()
+
+
+@pytest.mark.parametrize(
+    "summary_path", ["missing/summary", "."], ids=["missing-parent", "directory"]
+)
+def test_unwritable_summary_still_appends_footer(
+    tmp_path: Path, report_env: dict[str, str], summary_path: str
+) -> None:
+    report_env["GITHUB_STEP_SUMMARY"] = str(tmp_path / summary_path)
+    _write_result(report_env, {"tool_name": "Read", "tool_input": {"path": "README.md"}})
+
+    assert _run_report(report_env) == (
+        "::warning::1 assistant action refused by the allow-list. See the job summary.\n"
+    )
+    assert '"edit"' in (tmp_path / "gh.log").read_text()
+    assert RUN_URL in (tmp_path / "issue-body").read_text()
 
 
 def test_bash_is_truncated_and_other_inputs_are_redacted(
@@ -224,12 +402,24 @@ def test_bash_is_truncated_and_other_inputs_are_redacted(
     output = _run_report(report_env)
     summary = (tmp_path / "summary").read_text()
     assert summary.splitlines()[2:] == [
-        f"    Bash: echo {'x' * 195} (1x)",
+        f"    Bash: echo {'x' * 195} [truncated] (1x)",
         "    WebFetch: url (1x)",
     ]
     gh_received = (tmp_path / "gh.log").read_text() + (tmp_path / "issue-body").read_text()
     for private in (secret, "never-show-command-tail"):
         assert private not in output + summary + gh_received
+
+
+@pytest.mark.parametrize(("length", "suffix"), [(200, ""), (201, " [truncated]")])
+def test_bash_truncation_boundary(
+    tmp_path: Path, report_env: dict[str, str], length: int, suffix: str
+) -> None:
+    _write_result(report_env, {"tool_name": "Bash", "tool_input": {"command": "x" * length}})
+
+    _run_report(report_env)
+    assert (tmp_path / "summary").read_text().splitlines()[
+        2
+    ] == f"    Bash: {'x' * 200}{suffix} (1x)"
 
 
 def test_malformed_refusal_keeps_other_details(tmp_path: Path, report_env: dict[str, str]) -> None:
@@ -248,3 +438,54 @@ def test_malformed_refusal_keeps_other_details(tmp_path: Path, report_env: dict[
         "    Edit: (details unavailable) (1x)",
         "    Read: file_path (1x)",
     ]
+
+
+@pytest.mark.parametrize(
+    "name", ["claude-dependency-check", "claude-flaky-test-tracker", "claude-update-docs"]
+)
+def test_weekly_reporter_wiring(name: str) -> None:
+    workflow = yaml.safe_load((GITHUB_DIR / "workflows" / f"{name}.yml").read_text())
+    job = workflow["jobs"][name]
+    steps = job["steps"]
+    (assistant,) = [step for step in steps if step.get("id") == "claude"]
+    assert assistant["uses"].startswith("anthropics/claude-code-action@")
+    args = assistant["with"]["claude_args"].splitlines()
+    (allowed_at,) = [i for i, line in enumerate(args) if line.startswith("--allowedTools ")]
+    assert args[allowed_at - 1 : allowed_at] == ["--permission-mode default"]
+    _, allow_list = shlex.split(args[allowed_at])
+    tools = {tool.strip() for tool in allow_list.split(",")}
+    file_writers = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
+    assert file_writers.isdisjoint(tool.partition("(")[0] for tool in tools)
+    assert tools.isdisjoint({"Bash", "Bash(*)", "Bash(:*)"})
+    (reporter,) = [step for step in steps if step.get("name") == "Report refused actions"]
+    assert steps.index(assistant) < steps.index(reporter)
+    assert reporter["uses"] == "./.github/actions/report-refused-actions"
+    assert reporter["if"] == "${{ !cancelled() && steps.claude.conclusion != 'skipped' }}"
+    assert reporter["with"]["execution_file"] == "${{ steps.claude.outputs.execution_file }}"
+    assert reporter["with"]["github_token"] == "${{ github.token }}"
+    assert job["permissions"]["issues"] == "write"
+
+    (checkout,) = [step for step in steps if step.get("uses", "").startswith("actions/checkout@")]
+    assert steps.index(checkout) < steps.index(assistant)
+    assert checkout["if"] == assistant["if"]
+    assert {"path", "sparse-checkout"}.isdisjoint(checkout.get("with", {}))
+
+    (guard,) = [step["run"] for step in steps if step.get("id") == "guard"]
+    (guard_marker,) = re.findall(r'^MARKER="(<!-- .*? -->)"$', guard, re.MULTILINE)
+    assert 'grep -qF "$MARKER"' in guard
+    week_expression = "${{ steps.guard.outputs.week }}"
+    marker = reporter["with"]["issue_marker"].replace(week_expression, "<WEEK>")
+    prompt = assistant["with"]["prompt"].replace(week_expression, "<WEEK>")
+    assert week_expression in reporter["with"]["issue_marker"]
+    assert marker == guard_marker.replace("$WEEK", "<WEEK>")
+    assert f"`{marker}`" in prompt
+
+
+def test_composite_passes_inputs_to_script() -> None:
+    action = yaml.safe_load((ACTION_DIR / "action.yml").read_text())
+    assert action["runs"]["using"] == "composite"
+    (step,) = action["runs"]["steps"]
+    assert step["run"] == 'bash "$GITHUB_ACTION_PATH/report.sh"'
+    assert step["env"]["EXECUTION_FILE"] == "${{ inputs.execution_file }}"
+    assert step["env"]["ISSUE_MARKER"] == "${{ inputs.issue_marker }}"
+    assert step["env"]["GH_TOKEN"] == "${{ inputs.github_token }}"

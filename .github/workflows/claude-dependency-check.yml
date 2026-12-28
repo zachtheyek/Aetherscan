@@ -199,7 +199,10 @@ jobs:
             - Reference CLAUDE.md for repository conventions.
             - Your only responsibility is this weekly dependency audit. Do not do anything outside that scope.
 
+          # Keep the allow-list strict regardless of the action's default permission mode.
+          # The reporter below relies on that restriction to trust the checked-out script.
           claude_args: |
+            --permission-mode default
             --allowedTools "Bash(gh api:*),Bash(gh label list:*),Bash(gh issue list:*),Bash(gh issue create:*),WebFetch,WebSearch,Read,Glob,Grep"
             --model opus
 
@@ -208,9 +211,9 @@ jobs:
       # and 26 (docs) refusals. Report without failing for one more weekly run to see what
       # was refused.
       # Checkout and Claude share the week guard, so the local action is present whenever
-      # Claude produces an execution file.
+      # Claude runs.
       - name: Report refused actions
-        if: ${{ !cancelled() && steps.claude.outputs.execution_file != '' }}
+        if: ${{ !cancelled() && steps.claude.conclusion != 'skipped' }}
         uses: ./.github/actions/report-refused-actions
         with:
           execution_file: ${{ steps.claude.outputs.execution_file }}

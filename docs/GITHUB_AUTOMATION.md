@@ -124,11 +124,31 @@ line per remaining finding, and say what detail was left out.
 The docs audit also asks the follow-up assistant to comment on the issue with its blocker
 if it cannot open the requested PR.
 
-After a weekly run, check the job summary for refused actions. The shared reporting step
-lists the tool name and a truncated Bash command or the other tool's input keys, and
-annotates the run with the refusal count. If it cannot determine the count, it emits a
-`Refused actions unknown` warning. With zero refusals, the job summary gets one line,
-`no refused actions`. If the week's issue is open, its footer gives the count, flags
+After a weekly run, check the job summary for refused actions. Unless the job was canceled,
+the reporter runs whenever the assistant step ran, including after a failure or when the
+execution path is missing. It reads a JSON Lines execution file as a list of its documents.
+It merges refusal lists from all result messages and counts each action once by tool use
+ID, or by the whole entry when an ID is unavailable.
+The summary lists tool names with input key names or a one-line Bash command. Commands
+cut at 200 characters end with `[truncated]`. The run annotation gives the count.
+If the count is unknown, the annotation reads `Refused actions unknown. See the job summary.`
+The summary gives the reason and, when the JSON has an unexpected shape or lacks a result
+with a refusal list, describes its structure without printing the transcript. With zero
+refusals, the summary gets one line, `no refused actions`.
+
+The reporter needs `jq` and `gh`, which GitHub's runners carry. The script's unit tests
+skip without `jq`.
+
+The reporter runs from the checked-out tree after the assistant step, with the workflow
+token. Each weekly workflow sets `--permission-mode default` so calls outside its
+allow-list are refused regardless of the action's default. Newer versions of the action
+default to auto mode, where workspace file edits run without asking. The three allow-lists
+contain no file-writing tools. Adding `Edit`, `Write`, `MultiEdit`, `NotebookEdit`, or a
+Bash rule that can write files (such as `gh run download`, `gh pr checkout`, or
+`git checkout`) would let the assistant change the script that reports on it. The unit
+tests pin default permission mode and the exclusion of the named file-writing tools.
+
+If the week's issue is open, its footer gives the count, flags
 potentially incomplete coverage, and links to the run. The reporter must use `GITHUB_TOKEN`
 because GitHub suppresses workflow runs caused by issue edits with that token, and an
 app or personal token would summon the assistant again by editing a documentation issue

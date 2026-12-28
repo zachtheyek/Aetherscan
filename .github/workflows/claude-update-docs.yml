@@ -329,7 +329,10 @@ jobs:
             - If you create an issue, its body's FIRST line must be the `<!-- aetherscan-update-docs week=${{ steps.guard.outputs.week }} -->` marker — the deterministic guard relies on it to skip re-runs.
             - Your only responsibilities are to determine whether any documentation needs to be updated after the window's merged PRs. Do not do anything that is not within this job scope.
 
+          # Keep the allow-list strict regardless of the action's default permission mode.
+          # The reporter below relies on that restriction to trust the checked-out script.
           claude_args: |
+            --permission-mode default
             --allowedTools "Bash(gh pr diff:*),Bash(gh pr view:*),Bash(gh pr list:*),Bash(gh issue list:*),Bash(gh issue create:*),Read,Glob,Grep"
             --model opus
 
@@ -338,9 +341,9 @@ jobs:
       # and 26 (docs) refusals. Report without failing for one more weekly run to see what
       # was refused.
       # Checkout and Claude share the week and PR-count guards, so the local action is present
-      # whenever Claude produces an execution file.
+      # whenever Claude runs.
       - name: Report refused actions
-        if: ${{ !cancelled() && steps.claude.outputs.execution_file != '' }}
+        if: ${{ !cancelled() && steps.claude.conclusion != 'skipped' }}
         uses: ./.github/actions/report-refused-actions
         with:
           execution_file: ${{ steps.claude.outputs.execution_file }}
