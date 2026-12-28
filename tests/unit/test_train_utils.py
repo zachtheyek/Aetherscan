@@ -255,6 +255,21 @@ class TestResumeLoadPlan:
         pipeline = self._pipeline(tmp_path, load_tag=tag, completed_rounds=[1], final_on_disk=True)
         assert pipeline._init_run_state() == (tag, None)
 
+    def test_resume_in_place_with_empty_manifest_ignores_final_weights(self, tmp_path, caplog):
+        tag = "train_20260101_120000"
+        pipeline = self._pipeline(tmp_path, load_tag=tag, completed_rounds=[], final_on_disk=True)
+
+        with caplog.at_level(logging.INFO, logger="aetherscan.train"):
+            plan = pipeline._init_run_state()
+
+        assert plan is None
+        assert pipeline._start_round == 1
+        assert (
+            "aetherscan.train",
+            logging.INFO,
+            f"Resuming run {tag!r} in place, starting round 1 with fresh weights",
+        ) in caplog.record_tuples
+
     def test_fresh_run_returns_none(self, tmp_path):
         pipeline = self._pipeline(tmp_path, load_tag=None)
         assert pipeline._init_run_state() is None
@@ -473,6 +488,14 @@ def test_resume_plan_restarts_round_one_from_own_empty_manifest(
     ] == [
         f"Resuming run {config.checkpoint.save_tag!r} in place, starting round 1 with fresh weights"
     ]
+    assert [
+        record.message
+        for record in caplog.records
+        if record.levelno == logging.INFO and "--start-round" in record.message
+    ] == [
+        f"--start-round 3 has no effect for run {config.checkpoint.save_tag!r} "
+        "because it has no completed round to start from."
+    ]
 
 
 def _snapshot_tree(root):
@@ -519,8 +542,10 @@ def test_missing_resume_manifest_preserves_artifacts(
     assert _snapshot_tree(tmp_path) == before
     assert config.checkpoint.load_tag == tag
     assert "Resetting config.checkpoint" not in caplog.text
-    assert "--load-tag" in str(refused.value)
-    assert "manifest exists" in str(refused.value)
+    message = str(refused.value)
+    assert "Start a new run without --load-tag" in message
+    assert "readable manifest" in message
+    assert "--load-dir checkpoints --load-tag round_XX" in message
 
 
 @pytest.mark.parametrize(
@@ -566,7 +591,9 @@ def test_cli_checks_resume_manifest_at_selected_output_path(
         init_logger.assert_called_once_with(save_tag=tag)
     else:
         init_logger.assert_not_called()
-        assert "manifest exists" in capsys.readouterr().err
+        message = capsys.readouterr().err
+        assert "readable manifest" in message
+        assert "--load-dir checkpoints --load-tag round_XX" in message
 
 
 def test_train_command_does_not_retry_refused_resume(monkeypatch, caplog):

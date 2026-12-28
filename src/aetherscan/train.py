@@ -275,8 +275,9 @@ def load_training_resume_manifest(path: str, tag: str) -> TrainingRunState:
     if state is None or state.tag != tag:
         raise ResumeRefusedError(
             f"Cannot resume run {tag!r}: no usable manifest for this run at {path}. "
-            f"Start a new run without --load-tag, or give the tag of a run whose "
-            f"manifest exists."
+            f"Start a new run without --load-tag, supply the tag of a run with a readable "
+            f"manifest, or seed a new run from a per-round checkpoint with "
+            f"--load-dir checkpoints --load-tag round_XX."
         )
     return state
 
@@ -1509,7 +1510,15 @@ class TrainingPipeline:
         # (the VAE didn't finish before the interruption), only the run's own completed rounds
         # can supply a fallback checkpoint.
         resume_in_place = load_tag is not None and load_tag == save_tag
+        # A configuration change (#531) can reset the manifest while an earlier attempt's
+        # final weights remain on disk. An empty manifest starts with fresh weights.
         if resume_in_place and manifest is not None and not manifest.completed_rounds:
+            start_round = self.config.checkpoint.start_round
+            if start_round > 1:
+                logger.info(
+                    f"--start-round {start_round} has no effect for run {load_tag!r} "
+                    f"because it has no completed round to start from."
+                )
             logger.info(f"Resuming run {load_tag!r} in place, starting round 1 with fresh weights")
             return None
         if resume_in_place and not _model_pair_exists(self.config.model_path, load_tag):
@@ -2279,7 +2288,8 @@ class TrainingPipeline:
             )
 
             # Give the writer a chance to commit the queued epoch stats before checkpointing.
-            # Leave row-loss reporting to the plots' strict flushes.
+            # This non-strict flush leaves row-loss reporting to the plots' strict flushes
+            # when they run. A shutdown before then relies on the DB's own loss accounting.
             if not self.db.flush():
                 self.db.raise_if_failed()
                 logger.warning(

@@ -796,8 +796,9 @@ the manifest before opening the run's log. The constructor checks for a stale ro
 producer before updating the run's state.
 
 If the manifest records no completed rounds, training restarts at round 1 with fresh weights
-under the same tag. Otherwise the pipeline loads the run's final weights when available or
-falls back to the last completed round for a matching training configuration.
+under the same tag. In this case, `--start-round` has no effect because the run has no
+completed round to start from. Otherwise the pipeline loads the run's final weights when
+available or falls back to the last completed round for a matching training configuration.
 
 ### Retry semantics
 

@@ -517,7 +517,7 @@ def train_command():
             sys.exit(1)
 
         except ResumeRefusedError as e:
-            logger.error(f"{e}")
+            logger.error(str(e))
             sys.exit(1)
 
         except Exception as e:
