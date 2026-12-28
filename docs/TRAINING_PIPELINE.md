@@ -742,7 +742,7 @@ Both `seed` and `tf_deterministic_ops` are emitted by `Config.to_dict()["reprodu
 fingerprint: a tag started before these fields existed — or under a different seed — cannot
 resume across the change under the same `--save-tag`; the guard downgrades to a fresh run with
 a loud warning. See [`CONFIG_AND_CLI.md`](CONFIG_AND_CLI.md) for the config/CLI plumbing and
-the [CLI Reference](../README.md#cli-reference) for the exact flag help.
+the [CLI Reference](../README.md#cli-reference) for commands that print the flag help.
 
 ## Checkpointing, the run manifest, and retries
 

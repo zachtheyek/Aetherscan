@@ -38,7 +38,7 @@ tests/
 ├── unit/                        # fast, hardware-independent; the CI surface
 │   ├── test_config.py               # singleton semantics, to_dict round-trip
 │   ├── test_cli_validation.py       # tag pattern, divisibility, saved config, active inference inputs
-│   ├── test_cli_help_sync.py        # README CLI Reference vs generated help drift guard
+│   ├── test_print_cli_help.py       # Standalone help output and target validation
 │   ├── test_headless_backend.py     # fresh interpreter: Agg default, explicit MPLBACKEND preserved
 │   ├── test_tag_guards.py           # save-tag dedup matrix: local/HF collisions, --force-tag
 │   ├── test_data_generation.py      # log_norm, create_* shapes/labels, intersection checks,
