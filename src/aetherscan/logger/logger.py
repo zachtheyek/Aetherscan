@@ -142,6 +142,52 @@ def stop_listener_within(listener, timeout: float) -> bool:
     return True
 
 
+class _StartupQueueListener(QueueListener):
+    """Hold queued records until startup can commit their output."""
+
+    def __init__(self, queue, *handlers):
+        super().__init__(queue, *handlers, respect_handler_level=True)
+        self.ready = threading.Event()
+        self._aborted = False
+
+    def _monitor(self):
+        self.ready.wait()
+        if self._aborted:
+            try:
+                while self.dequeue(True) is not self._sentinel:
+                    pass
+            except (EOFError, OSError, ValueError):
+                pass
+            except TypeError:
+                # CPython can reach the read after close has cleared the pipe's handle.
+                if not getattr(self.queue, "_closed", False):
+                    raise
+        else:
+            super()._monitor()
+
+    def abort_start(self):
+        self._aborted = True
+        self.ready.set()  # Let the drain free a slot before waiting to put the sentinel.
+        thread = self._thread
+        # Start the feeder even if the listener never started. Queue.close() then lets
+        # the feeder close both pipe ends asynchronously.
+        # A producer that keeps writing after the sentinel can still strand the feeder.
+        with contextlib.suppress(Exception):
+            if thread is not None and thread.is_alive():
+                self.queue.put(self._sentinel, timeout=_LISTENER_STOP_TIMEOUT_S)
+            else:
+                self.enqueue_sentinel()
+        if thread is not None and thread.is_alive():
+            thread.join(_LISTENER_STOP_TIMEOUT_S)
+            if thread.is_alive():
+                with contextlib.suppress(Exception):
+                    sys.__stderr__.write(
+                        "aetherscan: the log listener did not stop after startup failed\n"
+                    )
+                return
+        self._thread = None
+
+
 class StreamToLogger:
     """Redirect a stream to a fixed level or classify its text by line."""
 
@@ -377,6 +423,8 @@ class Logger:
     """
 
     _instance = None  # Stores singleton instance
+    # Deliberately non-reentrant: nothing reached from _start constructs or resets a Logger.
+    # A nested call would wait forever instead of getting the half-built object as before.
     _lock = threading.Lock()  # Ensures thread safety on object initialization
 
     # __new__ allocates the object in memory (constructor at the object-creation level)
@@ -387,20 +435,25 @@ class Logger:
     def __new__(cls, *args, **kwargs):
         # *args/**kwargs are accepted (and ignored here) so the constructor can forward
         # __init__ arguments like save_tag; object.__new__ takes no extra args itself.
+        # Keep the observed object even if startup fails and clears the class reference
+        # before this caller reaches __init__.
         # Double-checked locking pattern:
         # First check if _instance is None, without lock (for performance)
-        if cls._instance is None:
+        instance = cls._instance
+        if instance is None:
             # If None, acquire the lock to serialize the initialization path,
             # preventing race conditions (2 threads violating singleton semantics)
             with cls._lock:
                 # Check if _instance is None again inside the lock
                 # (since multiple threads can be calling simultaneously)
-                if cls._instance is None:
+                instance = cls._instance
+                if instance is None:
                     # If still None, only then we construct the singleton instance
-                    cls._instance = super().__new__(cls)
-                    cls._instance._initialized = False  # Mark as not initialized (for __init__)
-        # Return the same instance for all subsequent constructor calls
-        return cls._instance
+                    instance = super().__new__(cls)
+                    instance._initialized = False  # Mark as not initialized (for __init__)
+                    instance._startup_error = None
+                    cls._instance = instance
+        return instance
 
     def __init__(
         self, save_tag: str | None = None, *, log_path: str | None = None, append: bool = False
@@ -413,15 +466,44 @@ class Logger:
         {config.output_path}/logs/aetherscan_{display tag}.log, with `save_tag` (falling back to
         config.checkpoint.save_tag) as the tag. `append` continues the log of a tag this run
         adopts instead of truncating it.
+
+        An interrupt during Slack's final `start_run()` rolls back startup after the fresh log
+        has been emptied or the continuation marker written, and the summary may already be
+        posted because file I/O deliberately comes first.
+        Records queued by other threads are held until the listener is released and dropped
+        if startup fails before release.
         """
-        # Note, __init__ is triggered every time the class's constructor is called,
-        # even if __new__ returned the existing singleton instance
-        # Hence, we use the _initialized flag to make sure __init__ only runs once
-        if self._initialized:
-            return
+        cls = type(self)
+        with cls._lock:
+            if self._startup_error is not None:
+                raise RuntimeError("Concurrent logger startup failed") from self._startup_error
+            # Note, __init__ is triggered every time the class's constructor is called,
+            # even if __new__ returned the existing singleton instance
+            # Hence, we use the _initialized flag to make sure __init__ only runs once
+            if self._initialized:
+                return
+            if self is not cls._instance:
+                raise RuntimeError("Logger was reset during construction")
+            try:
+                with contextlib.ExitStack() as rollback:
+                    rollback.callback(setattr, self, "_initialized", False)
+                    self._start(save_tag, log_path, append, rollback)
+                    self._initialized = True
+                    self.log_listener.ready.set()
+                    rollback.pop_all()
+            except BaseException as error:
+                if not self._initialized:
+                    self._startup_error = error
+                    cls._instance = None
+                raise
 
-        self._initialized = True
-
+    def _start(
+        self,
+        save_tag: str | None,
+        log_path: str | None,
+        append: bool,
+        rollback: contextlib.ExitStack,
+    ):
         self.config = get_config()
         if self.config is None:
             raise ValueError("get_config() returned None")
@@ -457,14 +539,6 @@ class Logger:
             os.path.realpath(log_dir, strict=True), os.path.basename(log_path)
         )
 
-        # Create queue for worker processes (no size limit)
-        self.log_queue = Queue(-1)
-
-        # Setup root logger - set to DEBUG to let handlers filter
-        root_logger = logging.getLogger()
-        root_logger.setLevel(logging.DEBUG)
-        root_logger.handlers.clear()  # Clear existing handlers
-
         # Create formatter
         formatter = logging.Formatter("%(asctime)s | %(name)s | %(levelname)s | %(message)s")
 
@@ -473,14 +547,14 @@ class Logger:
         # descriptor, so the lines of a process that adopts this tag while this one still runs
         # (a relaunch that is then refused) are not overwritten by this one's later writes.
         file_handler = logging.FileHandler(physical_path, mode="a")
+        rollback.callback(file_handler.close)
         stream = file_handler.stream
         # A log that is not a regular file (a link to a pipe or a device) has nothing to empty
         # and no end to continue from.
         regular = stat.S_ISREG(os.fstat(stream.fileno()).st_mode)
-        if regular and not append:
-            stream.truncate(0)
         file_handler.setLevel(_parse_level(self.config.logger.file_level))
         file_handler.setFormatter(formatter)
+        append_marker = None
         if regular and append and stream.tell():
             # The earlier attempt may have stopped mid-line. Keep the marker on its own line.
             # Looking at the last byte only spares a blank line, so no error here stops the run.
@@ -491,12 +565,14 @@ class Logger:
                     separator = ""
             message = f"--- New process continues this run's log (PID {os.getpid()}) ---"
             marker = logging.LogRecord(logger.name, logging.INFO, __file__, 0, message, (), None)
-            # Write before the listener starts, even if the configured file level excludes INFO.
-            stream.write(f"{separator}{formatter.format(marker)}\n")
-            stream.flush()
+            append_marker = f"{separator}{formatter.format(marker)}\n"
+
+        # Import before changing process logging. Kept lazy for callers that only derive paths.
+        import tensorflow as tf  # noqa: PLC0415
 
         # Setup stream handler (only used by main process via listener)
         stream_handler = logging.StreamHandler(sys.stdout)
+        rollback.callback(stream_handler.close)
         stream_handler.setLevel(_parse_level(self.config.logger.console_level))
         stream_handler.setFormatter(formatter)
 
@@ -537,6 +613,7 @@ class Logger:
                         flush_interval=self.config.logger.slack_flush_interval,
                         broadcast_level=_parse_level(self.config.logger.slack_broadcast_level),
                     )
+                    rollback.callback(self.slack_handler.close)
                     self.slack_handler.setLevel(_parse_level(self.config.logger.slack_level))
                     slack_formatter = logging.Formatter("%(message)s")
                     self.slack_handler.setFormatter(slack_formatter)
@@ -547,49 +624,92 @@ class Logger:
                     slack_init_message = f"Failed to initialize Slack handler: {e}"
                     slack_init_level = logging.WARNING
 
-        # Create queue listener - runs in background thread, writes logs from queue
-        self.log_listener = QueueListener(self.log_queue, *handlers, respect_handler_level=True)
+        # Create queue for worker processes (no size limit on Linux; macOS caps a queue at
+        # 32,767 waiting items). On failure, stop the consumer before closing the queue,
+        # and cancel the feeder's exit-time join.
+        self.log_queue = Queue(-1)
+        rollback.callback(self.log_queue.close)
+        rollback.callback(self.log_queue.cancel_join_thread)
+        self.log_listener = _StartupQueueListener(self.log_queue, *handlers)
+        rollback.callback(self.log_listener.abort_start)
         self.log_listener.start()
 
-        # Add queue handler to root logger (both main and workers use this); shutdown-safe
-        # so post-stop() records are dropped instead of raising through handleError (#281)
+        # Set the root to DEBUG to let handlers filter. The queue handler drops post-stop()
+        # records instead of raising through handleError (#281).
         queue_handler = ShutdownSafeQueueHandler(self.log_queue)
+        rollback.callback(queue_handler.close)
+        root_logger = logging.getLogger()
+        rollback.callback(root_logger.setLevel, root_logger.level)
+        rollback.callback(root_logger.handlers.__setitem__, slice(None), root_logger.handlers[:])
+        root_logger.setLevel(logging.DEBUG)
+        root_logger.handlers.clear()
         root_logger.addHandler(queue_handler)
 
-        # Start the Slack run thread FIRST (posts run summary, all logs become replies)
-        # This must happen before any log messages so they appear in the thread
-        if self.slack_handler is not None:
-            self.slack_handler.start_run()
-
-        # Now that logging infrastructure is ready, log Slack initialization status
+        # The listener holds these records until startup succeeds.
         if slack_init_message:
             logger.log(slack_init_level, slack_init_message)
 
-        # Redirect TensorFlow logs to Python logging. Lazy import: TF is only needed for this
-        # one call, and log_path_for_tag (and this class's non-TF behavior) stay importable
-        # without pulling in the full TF stack — e.g. from a fast, TF-free test/tooling context.
-        import tensorflow as tf  # noqa: PLC0415
-
+        # Redirect TensorFlow logs to Python logging.
+        tf_cpp_level = os.environ.get("TF_CPP_MIN_LOG_LEVEL")
+        if tf_cpp_level is None:
+            rollback.callback(os.environ.pop, "TF_CPP_MIN_LOG_LEVEL", None)
+        else:
+            rollback.callback(os.environ.__setitem__, "TF_CPP_MIN_LOG_LEVEL", tf_cpp_level)
         os.environ["TF_CPP_MIN_LOG_LEVEL"] = "0"  # Show all TF logs
-        tf.get_logger().setLevel(logging.INFO)
         tf_logger = tf.get_logger()
+        rollback.callback(tf_logger.setLevel, tf_logger.level)
+        rollback.callback(setattr, tf_logger, "handlers", tf_logger.handlers)
+        rollback.callback(setattr, tf_logger, "propagate", tf_logger.propagate)
+        tf_logger.setLevel(logging.INFO)
         tf_logger.handlers = []  # Remove TF's default handlers
         tf_logger.propagate = True  # Use root logger handlers
 
         # Capture Python warnings module output
-        logging.captureWarnings(True)
         warnings_logger = logging.getLogger("py.warnings")
+        rollback.callback(warnings_logger.setLevel, warnings_logger.level)
+        rollback.callback(
+            warnings_logger.handlers.__setitem__, slice(None), warnings_logger.handlers[:]
+        )
+        rollback.callback(logging.captureWarnings, logging._warnings_showwarning is not None)
+        logging.captureWarnings(True)
         warnings_logger.setLevel(logging.WARNING)
 
         # Redirect stdout and stderr to logging
         # This captures writes to Python's streams.
         # Note that workers will reset these with init_worker_logging to avoid inheritance issues
+        rollback.callback(setattr, sys, "stdout", sys.stdout)
+        rollback.callback(setattr, sys, "stderr", sys.stderr)
         sys.stdout = StreamToLogger(logging.getLogger("STDOUT"), logging.INFO)
         self._stderr = sys.stderr = StreamToLogger(
             logging.getLogger("STDERR"), logging.ERROR, classify=True
         )
 
         logger.info(f"Logger initialized at: {self.log_path}")
+
+        # Commit the file only after startup setup has succeeded.
+        if regular and not append:
+            stream.truncate(0)
+        elif append_marker is not None:
+            # Write before releasing the listener, even if the file level excludes INFO.
+            stream.write(append_marker)
+            stream.flush()
+
+        # Slack is best effort. Post last so earlier failures have no external side effects,
+        # and open the run thread before releasing any queued records to Slack.
+        if self.slack_handler is not None:
+            try:
+                started = self.slack_handler.start_run()
+            except Exception as e:
+                started = False
+                detail = f" ({type(e).__name__}: {e})"
+            else:
+                detail = ""
+            if not started:
+                logger.warning(
+                    f"The Slack run summary was not posted{detail}; "
+                    "this run's Slack messages, if Slack can be reached, go to the channel "
+                    "without a thread."
+                )
 
     @classmethod
     def _reset(cls):
