@@ -36,8 +36,9 @@ thread that drains it into the real handlers, each with its own configured level
   otherwise under the configured output path. A fresh tag starts from an empty file. A training
   relaunch that adopts a full `--load-tag` continues the same log. When that log has content,
   the new process writes a continuation line with its timestamp and PID before starting the
-  queue listener. Every writer appends (a fresh tag's file is opened in append mode and
-  emptied), so if a relaunch adopts the tag of a run that is still alive, neither process
+  queue listener; that line is written whatever the configured file level. Every writer
+  appends (a fresh tag's file is opened in append mode and emptied), so if a relaunch adopts
+  the tag of a run that is still alive, neither process
   writes over the other's lines. That holds between processes of a version with this
   behaviour: a run started by an earlier version opened its log without append mode and can
   still write over what a relaunch appends. A run that an earlier version started with

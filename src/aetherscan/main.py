@@ -48,8 +48,7 @@ from aetherscan.inference import (
     validate_stamp_frequency_count,
 )
 from aetherscan.inference_viz import InferenceVizCollector, render_inference_visualizations
-from aetherscan.logger import get_logger, init_logger
-from aetherscan.logger.logger import log_path_for_tag
+from aetherscan.logger import get_logger, init_logger, log_path_for_tag
 from aetherscan.manager import get_manager, init_manager, register_logger
 from aetherscan.manager.manager import (
     ShutdownRequested,

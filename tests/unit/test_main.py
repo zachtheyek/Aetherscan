@@ -235,13 +235,16 @@ def test_log_follows_an_output_path_through_a_symlink(
 
     try:
         main.main()
-        log_path = Path(get_logger().log_path)
+        reported = get_logger().log_path
     finally:
         shutdown_logger()
 
-    assert log_path == (tmp_path / "real" / "out" / "logs" / f"aetherscan_{file_tag}.log").resolve()
-    assert "Logger initialized at" in log_path.read_text()
+    physical = tmp_path / "real" / "out" / "logs" / f"aetherscan_{file_tag}.log"
+    assert "Logger initialized at" in physical.read_text()
     assert not (tmp_path / "out").exists()
+    # The run reports the path it was given, which names that same file.
+    assert reported == f"{given}/logs/aetherscan_{file_tag}.log"
+    assert os.path.samefile(reported, physical)
 
 
 def test_an_output_path_that_is_not_a_directory_touches_no_other_log(
@@ -284,17 +287,35 @@ def test_log_that_is_a_pipe_is_opened_as_before(monkeypatch, startup_without_pip
         )
         argv += ["--load-tag", tag]
     monkeypatch.setattr(sys, "argv", argv)
-    # A reader that is already there, so that the logger's open does not wait for one.
+    # A reader that is already there, so that the logger's open does not wait for one, and a
+    # writer of the test's own, so that the reader sees the end only when the test says so.
+    # The reader drains while the run writes: a full pipe would block the logger's flush.
+    chunks: list[bytes] = []
     reader = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
     try:
+        keepalive = os.open(path, os.O_WRONLY)
         try:
-            main.main()
+            os.set_blocking(reader, True)
+
+            def drain():
+                while chunk := os.read(reader, 1 << 16):
+                    chunks.append(chunk)
+
+            drainer = threading.Thread(target=drain, daemon=True)
+            drainer.start()
+            try:
+                main.main()
+            finally:
+                shutdown_logger()
         finally:
-            shutdown_logger()
-        written = os.read(reader, 1 << 20)
+            # The end of the pipe for the reader, once the logger's descriptor is closed too.
+            os.close(keepalive)
+        drainer.join(timeout=10)
     finally:
         os.close(reader)
 
+    written = b"".join(chunks)
+    assert not drainer.is_alive()
     assert b"Logger initialized at" in written
     assert b"New process continues" not in written
 

@@ -445,12 +445,17 @@ class Logger:
         # The directory is created through the path as given, so the operating system decides
         # what that path means: a root through a symlink and then ".." lands where a plain
         # open() would, and a root that is not a directory fails here, before any file is
-        # touched. The file is then addressed through that directory's physical path, because
-        # logging.FileHandler normalises the path it is given without looking at symlinks and
-        # would otherwise open a different file from the one the given path reaches.
-        log_dir, log_name = os.path.split(log_path)
+        # touched. The handler is then given the file through that directory's physical path,
+        # because logging.FileHandler normalises the path it is given without looking at
+        # symlinks and would otherwise open a different file from the one the given path
+        # reaches. log_path stays the path as given: it is what the run reports, and it names
+        # the same file.
+        self.log_path = log_path
+        log_dir = os.path.dirname(log_path) or "."
         os.makedirs(log_dir, exist_ok=True)  # Create dir if it doesn't exist
-        self.log_path = os.path.join(os.path.realpath(log_dir, strict=True), log_name)
+        physical_path = os.path.join(
+            os.path.realpath(log_dir, strict=True), os.path.basename(log_path)
+        )
 
         # Create queue for worker processes (no size limit)
         self.log_queue = Queue(-1)
@@ -467,7 +472,7 @@ class Logger:
         # appends: a fresh tag's file is opened like an adopted one and emptied through the same
         # descriptor, so the lines of a process that adopts this tag while this one still runs
         # (a relaunch that is then refused) are not overwritten by this one's later writes.
-        file_handler = logging.FileHandler(self.log_path, mode="a")
+        file_handler = logging.FileHandler(physical_path, mode="a")
         stream = file_handler.stream
         # A log that is not a regular file (a link to a pipe or a device) has nothing to empty
         # and no end to continue from.
@@ -480,7 +485,7 @@ class Logger:
             # The earlier attempt may have stopped mid-line. Keep the marker on its own line.
             # Looking at the last byte only spares a blank line, so no error here stops the run.
             separator = "\n"
-            with contextlib.suppress(OSError), open(self.log_path, "rb") as previous_log:
+            with contextlib.suppress(OSError), open(physical_path, "rb") as previous_log:
                 previous_log.seek(-1, os.SEEK_END)
                 if previous_log.read(1) == b"\n":
                     separator = ""
