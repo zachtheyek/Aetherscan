@@ -1,0 +1,25 @@
+name: Report refused assistant actions
+description: Report allow-list refusals from the weekly assistant run
+inputs:
+  execution_file:
+    description: Path to the assistant's execution JSON
+    required: true
+  issue_marker:
+    description: Hidden marker identifying this week's issue
+    required: true
+  # Must be the workflow's own token (github.token). An issue edit made with it creates no
+  # workflow run; an edit made with an app or personal token would start the assistant again
+  # on an issue whose body carries the assistant's handle, as the documentation issue's does.
+  github_token:
+    description: Workflow token used to update the issue body
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        EXECUTION_FILE: ${{ inputs.execution_file }}
+        ISSUE_MARKER: ${{ inputs.issue_marker }}
+        GH_TOKEN: ${{ inputs.github_token }}
+        GH_REPO: ${{ github.repository }}
+      run: bash "$GITHUB_ACTION_PATH/report.sh"

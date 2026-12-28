@@ -243,7 +243,10 @@ Aetherscan/
 │   ├── start_tmux_session.sh        # tmux session template helper
 │   └── verify_train_test_files.py   # Data sanity check helper
 ├── .claude/                    # Claude Code config + on-demand skills (skills/aetherscan-repo-context/SKILL.md)
-├── .github/                    # CI/CD workflows, issue templates, etc.
+├── .github/                    # CI/CD workflows, local actions, issue templates, etc.
+│   ├── actions/                     # Local composite actions, including report-refused-actions/
+│   ├── ISSUE_TEMPLATE/              # Issue templates
+│   └── workflows/                   # CI/CD and assistant workflows
 ├── .gitignore                  # Local gitignore
 ├── .pre-commit-config.yaml     # Pre-commit hook configuration
 ├── aetherscan.def              # Apptainer/SingularityCE build recipe (NGC container)

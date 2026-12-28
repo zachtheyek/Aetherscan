@@ -65,6 +65,7 @@ jobs:
           fetch-depth: 1
 
       - name: Run Claude Flaky Test Tracker
+        id: claude
         if: steps.guard.outputs.already_filed != 'true'
         uses: anthropics/claude-code-action@be7b93b1907a4abad570368f3c74b6fe3807510b # v1.0.183
         with:
@@ -127,6 +128,10 @@ jobs:
                  Then: a one-line note that this is a routine automated weekly CI check; a ranked
                  table of the flaky tests; per-test detail (Task 4); the newly-flaky-vs-last-week
                  delta (Task 5); and the proposed fix + root-cause for the #1 offender (Task 6).
+                 Put the full report in this body. Do not post issue comments or edit the
+                 issue after filing. Keep the body under 60,000 characters (GitHub's limit is
+                 65,536). If the detail does not fit, keep full detail for tests or code that
+                 need changes, give one line per remaining finding, and say what detail you omitted.
                - **If test runs were scanned but none were flaky**, still open the issue but keep it
                  brief: confirm no flaky tests and state the total number of test runs scanned.
                - Try your best to apply the appropriate labels; never apply the `claude` label
@@ -159,3 +164,17 @@ jobs:
           claude_args: |
             --allowedTools "Bash(gh run list:*),Bash(gh run view:*),Bash(gh api:*),Bash(gh label list:*),Bash(gh issue list:*),Bash(gh issue create:*),Read,Glob,Grep"
             --model opus
+
+      # Surface refused actions in the job summary and the weekly issue's footer.
+      # The 2026-12-28 weekly runs succeeded with 13 (dependencies), 12 (flaky tests),
+      # and 26 (docs) refusals. Report without failing for one more weekly run to see what
+      # was refused.
+      # Checkout and Claude share the week guard, so the local action is present whenever
+      # Claude produces an execution file.
+      - name: Report refused actions
+        if: ${{ !cancelled() && steps.claude.outputs.execution_file != '' }}
+        uses: ./.github/actions/report-refused-actions
+        with:
+          execution_file: ${{ steps.claude.outputs.execution_file }}
+          issue_marker: "<!-- aetherscan-flaky-test-tracker week=${{ steps.guard.outputs.week }} -->"
+          github_token: ${{ github.token }}

@@ -115,6 +115,28 @@ the guard step greps existing issues/comments for the marker (`gh ... --json bod
 `grep`), and the prompt instructs the assistant to put the marker as the **first line** of
 anything it posts — deterministic idempotence without trusting the model to check.
 
+Each weekly audit puts its entire report in one issue body. The dependency and flaky-test
+prompts prohibit comments and edits after filing, even though their `gh api` access can
+perform both. The docs audit's allow-list permits issue creation and has no tool for
+posting comments or editing issues. Keep the body under 60,000 characters (GitHub allows
+65,536). If detail exceeds that budget, retain full detail for required changes, give one
+line per remaining finding, and say what detail was left out.
+The docs audit also asks the follow-up assistant to comment on the issue with its blocker
+if it cannot open the requested PR.
+
+After a weekly run, check the job summary for refused actions. The shared reporting step
+lists the tool name and a truncated Bash command or the other tool's input keys, and
+annotates the run with the refusal count. If it cannot determine the count, it emits a
+`Refused actions unknown` warning. With zero refusals, the job summary gets one line,
+`no refused actions`. If the week's issue is open, its footer gives the count, flags
+potentially incomplete coverage, and links to the run. The reporter must use `GITHUB_TOKEN`
+because GitHub suppresses workflow runs caused by issue edits with that token, and an
+app or personal token would summon the assistant again by editing a documentation issue
+whose body contains the assistant's handle. On 2026-12-28, the dependency, flaky-test, and
+docs runs succeeded with 13, 12, and 26 refusals respectively, and their logs showed only
+the counts. The reporter leaves the run's result alone for one more weekly run so
+maintainers can see which actions were refused before making refusals fail a run.
+
 Two more conventions ride on the weekly trio (#413). **Staggered crons**: the three weeklies
 run an hour apart (dependency-check 01:00 → flaky-test-tracker 02:00 → update-docs 03:00 UTC
 Mondays) so they don't wake simultaneously and compete for runners/API capacity; keep any new

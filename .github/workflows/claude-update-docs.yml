@@ -147,6 +147,7 @@ jobs:
           fetch-depth: 1
 
       - name: Run Claude Documentation Analysis
+        id: claude
         if: steps.guard.outputs.already_filed != 'true' && steps.window.outputs.count != '0'
         uses: anthropics/claude-code-action@be7b93b1907a4abad570368f3c74b6fe3807510b # v1.0.183
         with:
@@ -254,7 +255,11 @@ jobs:
                - If no existing issue covers the same updates, create ONE new GitHub issue with
                  the label "documentation" covering every gap found across the window
                - Title: "[DOCUMENTATION]: <brief description of the week's gaps>"
-               - Body should include:
+               - Put the whole report in the issue body. You cannot post issue comments or edit
+                 the issue after filing. Keep the body under 60,000 characters (GitHub's limit is
+                 65,536). If the detail does not fit, keep full detail for required documentation
+                 edits, give one line per remaining finding, and say what detail was left out.
+                 The body should include:
                  - As the FIRST line, the hidden marker (invisible when rendered) so the
                    deterministic guard can dedupe re-runs of this week:
                    `<!-- aetherscan-update-docs week=${{ steps.guard.outputs.week }} -->`
@@ -264,6 +269,8 @@ jobs:
                  - Specific files that need updates
                  - Suggested changes or additions
                  - Tag @claude with instructions to open a PR linking to this issue with the specified updates
+                   and to comment on this issue if it cannot open the PR, naming what stopped it
+                   (for example, a required action it did not have permission to take).
                  - If the changes touched any canonical doc in the contract above
                    (README.md, CONTRIBUTING.md, SECURITY.md, KNOWN_ISSUES.md, or docs/*),
                    split the reconciliation by writability (see the write-access
@@ -325,3 +332,17 @@ jobs:
           claude_args: |
             --allowedTools "Bash(gh pr diff:*),Bash(gh pr view:*),Bash(gh pr list:*),Bash(gh issue list:*),Bash(gh issue create:*),Read,Glob,Grep"
             --model opus
+
+      # Surface refused actions in the job summary and the weekly issue's footer.
+      # The 2026-12-28 weekly runs succeeded with 13 (dependencies), 12 (flaky tests),
+      # and 26 (docs) refusals. Report without failing for one more weekly run to see what
+      # was refused.
+      # Checkout and Claude share the week and PR-count guards, so the local action is present
+      # whenever Claude produces an execution file.
+      - name: Report refused actions
+        if: ${{ !cancelled() && steps.claude.outputs.execution_file != '' }}
+        uses: ./.github/actions/report-refused-actions
+        with:
+          execution_file: ${{ steps.claude.outputs.execution_file }}
+          issue_marker: "<!-- aetherscan-update-docs week=${{ steps.guard.outputs.week }} -->"
+          github_token: ${{ github.token }}
