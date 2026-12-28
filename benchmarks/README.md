@@ -572,7 +572,7 @@ digest `sha256:a9c108d2011b5ba507895a4757c242f4c67f2b82527fbafd46ee9badd8c038ff`
 for the measured inputs are `4f8e17b0fd0e` (module) and `7ccf477e2ec3` (benchmark before
 the table printer); the summary's is `fb5258f4e949cf43`.
 
-The measured file was method version 3. The module as committed is version 4. Since the
+The measured file was method version 3. The module as committed is version 5. Since the
 measurement, the three `on_only` gates and the requirement of a measured power in every
 ON member fail closed on a missing or non-finite quantity; a channel with a sample above
 the largest finite float32 number in magnitude (about 3.4e38) or a time mean below the
@@ -580,7 +580,7 @@ smallest normal one (about 1.2e-38) is unusable, and so is a row with a gain-cor
 residual above the former; quantities in thermal units need a finite positive thermal
 error; control minima above the cap and a search reach that is not finite are refused;
 an unused parameter (`chance_max`) is gone from the parameter record; and some reasons
-are worded differently. **The tables below have not been re-measured on version 4.**
+are worded differently. **The tables below have not been re-measured on version 5.**
 Two facts about this run bear on the difference: none of its 30,951 `on_only` events
 rests on a missing or non-finite gate quantity, and none of its 30,954 `on_only` tracks
 has an ON member without a measured power.

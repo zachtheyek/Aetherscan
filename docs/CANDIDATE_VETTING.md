@@ -39,7 +39,7 @@ the order shown by `on_only`, `off_counterpart`, `on_only_incomplete`, `no_track
 A different family can therefore set the event tier. All families remain available in
 `tracks`; `in_search` marks those whose reference frequency lies inside the search.
 
-Every event record carries `method_version` (now 4). It is raised by any change to the
+Every event record carries `method_version` (now 5). It is raised by any change to the
 module that can alter a record for some input: a tier or a status, a measured quantity, the
 wording of a reason, or the parameter record. Records with different versions are not
 comparable field by field; the benchmark guide names the version its tables were measured
@@ -50,23 +50,26 @@ with.
 **Flattening.** Each observation excludes masked channels and channels with invalid or
 nonpositive time means. For either dtype a channel is also excluded if one of its samples
 has a magnitude above the largest finite float32 number (about 3.4e38), or if its time
-mean is below the smallest normal float32 number (about 1.2e-38); the reason that counts
-an observation's unusable channels says how many each of these two limits excluded (a
-zeroed channel counts under the second). The bandpass uses medians in
-64-channel blocks, smoothed across nine blocks and interpolated. After dividing by the
-bandpass, each row's gain is a clipped mean. Rows need finite positive gain and scatter,
-and no gain-corrected residual above the largest finite float32 number in magnitude. By
-default three quarters of the rows must survive.
+mean is below the smallest normal float32 number (about 1.2e-38). The reason that counts
+an observation's unusable channels names three kinds among them: a sample above that
+range, a time mean that is not positive (a zeroed channel, for one), and a positive time
+mean below that floor; masked channels and channels with a non-finite sample are in the
+total only. The bandpass uses medians in 64-channel blocks, smoothed across nine blocks
+and interpolated. After dividing by the bandpass, each row's gain is a clipped mean. Rows
+need finite positive gain and scatter, and no gain-corrected residual above the largest
+finite float32 number in magnitude. By default three quarters of the rows must survive.
+A noise map over overlapping 256-channel blocks is also computed; it enters no statistic,
+but an observation without a positive local noise scale is unusable.
 
 These limits keep data that cannot be power spectra away from the arithmetic. They are
 not a proof against overflow: a cadence built to combine both ends of that range in one
 observation, or extreme observation times, can still make `vet_event` raise an arithmetic
 error instead of returning a record (#577). The reach that sizes the slice is checked: if
 the drift range, the curvature factor and the observation times give one that is not
-finite, the call is refused like a slice too small for it.
-A noise map over overlapping 256-channel blocks is also computed; it enters no statistic,
-but an observation without a positive local noise scale is unusable. For local evidence
-the module restores the bandpass to the gain-corrected samples,
+finite, the call is refused like a slice too small for it. Later steps are not covered
+by that check.
+
+For local evidence the module restores the bandpass to the gain-corrected samples,
 aligns rows at each trial drift, and collapses each channel in time with a mean winsorized
 at its quartile-based fences. Comparisons across frequency are scaled by each channel's
 temporal scatter (a scaled MAD, median-filtered over 33 channels).

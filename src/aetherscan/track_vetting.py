@@ -242,7 +242,7 @@ class EventVetting:
     strongest_excess: tuple[SeedExcess, ...] = ()
     n_passes: int = 0
     stopped_because: str = "unusable_observations"
-    method_version: int = 4
+    method_version: int = 5
     candidate: Candidate | None = None
     matched_track: int | None = None
 
@@ -324,17 +324,20 @@ def _flatten(raw: NDArray, masked: NDArray, p: VettingParams) -> _Panel:
         spec = raw.mean(axis=0, dtype=np.float64)
     peak = np.abs(raw).max(axis=0)
     usable = ~masked & np.isfinite(spec) & (spec >= _SAMPLE_TINY) & (peak <= _SAMPLE_MAX)
-    # The reason says how many channels each of the two scale limits excluded, apart
-    # from masks and gaps (a channel beyond both counts as a sample above the range).
-    scale = (
+    # The reason names three kinds among the unusable channels; masked channels and
+    # those with a non-finite sample are in the total only, and a channel with a
+    # sample above the range is counted there whatever its mean.
+    in_range = ~masked & (peak <= _SAMPLE_MAX)
+    kinds = (
         (~masked & np.isfinite(peak) & (peak > _SAMPLE_MAX), "a sample above the float32 range"),
+        (in_range & (spec <= 0), "a time mean that is not positive"),
         (
-            ~masked & (peak <= _SAMPLE_MAX) & (spec < _SAMPLE_TINY),
-            "a time mean below the smallest normal float32 number",
+            in_range & (spec > 0) & (spec < _SAMPLE_TINY),
+            "a positive time mean below the smallest normal float32 number",
         ),
     )
-    detail = ", ".join(f"{np.count_nonzero(m)} with {what}" for m, what in scale if m.any())
-    detail = f" ({detail})" if detail else ""
+    detail = ", ".join(f"{np.count_nonzero(m)} with {what}" for m, what in kinds if m.any())
+    detail = f" (including {detail})" if detail else ""
     if not usable.any():
         raise ValueError(f"all {raw.shape[1]} channels are unusable{detail}")
     shape = _bandpass(np.where(usable, spec, np.nan), usable, p)
@@ -1656,7 +1659,7 @@ def vet_event(
         curve = params.position_slack_channels + 0.5 * jerk * max_time**2 / df
     if not (math.isfinite(reach) and math.isfinite(curve)):
         raise ValueError(
-            "Provide a drift range, a curvature factor and observation times with a finite reach"
+            "Provide a drift range, curvature factor and cadence whose slice reach is finite"
         )
     required = (
         search[1] - search[0] + 2 * (math.ceil(reach) + math.ceil(curve) + max(params.widths))

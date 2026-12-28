@@ -65,7 +65,7 @@ def test_noise_stops_after_one_pass():
     assert result.tier == "no_track"
     assert result.tracks == ()
     assert {seed.observation for seed in result.strongest_excess} == set(_ON)
-    assert result.method_version == 4 and result.n_passes == 1
+    assert result.method_version == 5 and result.n_passes == 1
 
 
 @pytest.mark.parametrize(("drift", "width"), [(0, 1), (0.03, 30)])
@@ -233,7 +233,10 @@ def test_damage_and_mask():
     result = _run(geom, data * gains, _small())
     assert result.tier in ("on_only", "on_only_incomplete")
     assert [result.tracks[0].observations[k].status for k in _ON].count("absent") == 0
-    assert "2000 unusable channels" in " ".join(result.reasons)
+    assert (
+        "Observation 1 (ON): 2000 unusable channels "
+        "(including 2000 with a time mean that is not positive)." in result.reasons
+    )
     assert "Unusable rows (1-based): 4" in " ".join(result.reasons)
     data[2, 6:12] = 0
     result = _run(geom, data * gains, _small())
@@ -887,7 +890,8 @@ def test_samples_beyond_float32_are_missing(observation, offsets, factor):
         results = [json.dumps(_run(geom, cadence, p).to_dict()) for cadence in (huge, missing)]
     # The same record, except that the reason says which limit excluded the channels.
     said = (
-        f"{len(offsets)} unusable channels ({len(offsets)} with a sample above the float32 range)."
+        f"{len(offsets)} unusable channels "
+        f"(including {len(offsets)} with a sample above the float32 range)."
     )
     plain = f"{len(offsets)} unusable channels."
     assert said in results[0] and plain in results[1]
@@ -909,8 +913,8 @@ def test_residual_beyond_float32_makes_its_row_unusable():
 @pytest.mark.parametrize(
     ("scale", "limit"),
     [
-        (1e-300, "a time mean below the smallest normal float32 number"),
-        (2e-322, "a time mean below the smallest normal float32 number"),
+        (1e-300, "a positive time mean below the smallest normal float32 number"),
+        (2e-322, "a positive time mean below the smallest normal float32 number"),
         (1e300, "a sample above the float32 range"),
         (None, "a sample above the float32 range"),
     ],
@@ -924,7 +928,9 @@ def test_power_scale_outside_float32_makes_an_observation_unusable(scale, limit)
     with np.errstate(over="raise"):
         result = _run(geom, data, replace(_small((1,)), max_passes=1))
     n = geom.n_chan
-    reason = f"Observation 2 (OFF) unusable: all {n} channels are unusable ({n} with {limit})"
+    reason = (
+        f"Observation 2 (OFF) unusable: all {n} channels are unusable (including {n} with {limit})"
+    )
     assert reason in result.reasons
     assert result.tracks[0].observations[1].status == "unusable"
     assert result.tier == "on_only_incomplete"
@@ -943,34 +949,48 @@ def test_tiny_scale_beside_an_ordinary_channel_does_not_overflow():
     assert any(reason.startswith("Observation 1 (ON) unusable:") for reason in result.reasons)
 
 
-def test_reach_that_is_not_finite_is_refused():
+def test_slice_reach_that_is_not_finite_is_refused():
     geom, data = _cadence()
-    for absurd in ({"curvature_factor": 1e308}, {"max_drift_hz_s": 1e308}):
-        with pytest.raises(ValueError, match="finite reach"):
-            _run(geom, data, replace(_small((1,)), **absurd))
-    far = replace(geom, obs_start_s=tuple(k * 1e155 for k in range(6)))
-    with pytest.raises(ValueError, match="finite reach"):
-        _run(far, data, _small((1,)))
+
+    def starting(step):
+        return replace(geom, obs_start_s=tuple(k * step for k in range(6)))
+
+    cases = (
+        (geom, {"max_drift_hz_s": 1e308}),  # The drift term alone.
+        # The curvature term, far past the ceiling.
+        (starting(1e8), {"curvature_factor": 1e308}),
+        (starting(1e155), {}),  # Observation times alone.
+    )
+    for cadence_geometry, changes in cases:
+        with pytest.raises(ValueError, match="slice reach is finite"):
+            _run(cadence_geometry, data, replace(_small((1,)), **changes))
 
 
-def test_unusable_channel_reason_counts_each_scale_limit_once():
+def test_unusable_channel_reason_names_three_kinds():
     geom, data = _cadence()
     raw = data[1].copy()
     masked = np.zeros(geom.n_chan, dtype=bool)
     c = 5000
     raw[2, c] = -1e300  # A negative sample beyond the range.
     raw[:, c + 1] = 0.0  # A zeroed channel.
+    # Beyond the sample range with a tiny positive mean: counted once, as a sample above it.
     raw[:, c + 2] = 1e-300
-    raw[0, c + 2] = 1e300  # Beyond both limits: counted once, as a sample above the range.
-    raw[3, c + 3] = np.inf  # Not finite: neither count.
+    raw[0, c + 2], raw[1, c + 2] = 1e300, -1e300
+    raw[3, c + 3] = np.inf  # Not finite: in the total only.
     raw[4, c + 4] = np.nan
-    raw[:, c + 5] = 1e300  # Masked: not counted.
-    masked[c + 5] = True
+    raw[:, c + 5] = 1e300  # Masked channels of each kind: in the total only.
+    raw[:, c + 6] = 0.0
+    raw[:, c + 7] = 1e-300
+    masked[c + 5 : c + 8] = True
+    raw[:, c + 8] = 1e-300  # Positive, below the floor.
+    raw[:, c + 9] = -5.0  # A negative mean.
+    assert 0 < raw[:, c + 2].mean() < np.finfo(np.float32).tiny
     panel = tv._flatten(raw, masked, tv.VettingParams())
-    assert not panel.usable[c : c + 6].any() and panel.usable.sum() == geom.n_chan - 6
+    assert not panel.usable[c : c + 10].any() and panel.usable.sum() == geom.n_chan - 10
     assert panel.reasons[0] == (
-        "6 unusable channels (2 with a sample above the float32 range, "
-        "1 with a time mean below the smallest normal float32 number)."
+        "10 unusable channels (including 2 with a sample above the float32 range, "
+        "2 with a time mean that is not positive, "
+        "1 with a positive time mean below the smallest normal float32 number)."
     )
 
 
