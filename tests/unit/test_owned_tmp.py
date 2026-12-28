@@ -50,7 +50,7 @@ def test_unreadable_own_start_falls_back_to_a_name_without_owner(tmp_path, monke
     monkeypatch.setattr(owned_tmp, "_process_start", unreadable)
     path = Path(owned_tmp.build_tmp_path(str(tmp_path / "cadence.npy"), npy_suffix=True))
 
-    assert re.fullmatch(rf"cadence\.{os.getpid()}\.[0-9a-f]{{32}}\.tmp\.npy", path.name)
+    assert re.fullmatch(rf"cadence\.unowned\.{os.getpid()}\.[0-9a-f]{{32}}\.tmp\.npy", path.name)
     assert owned_tmp.parse_tmp_owner(str(path)) is None
     path.touch()
     owned_tmp.sweep_abandoned_tmps(str(tmp_path))
@@ -83,6 +83,8 @@ def test_proc_stat_parses_parentheses_and_matches_ticks_exactly(tmp_path, monkey
     monkeypatch.setattr(owned_tmp, "_USE_PROC_STAT", True)
 
     def read_stat(path):
+        if path == Path("/proc/self/status"):  # whose process table this is: ours
+            return f"Name:\tpython\nNStgid:\t{os.getpid()}\n".encode()
         assert path == Path(f"/proc/{os.getpid()}/stat")
         return b"42 (radio ) ( worker) R" + b" 0" * 18 + b" 12345 999"
 
@@ -249,6 +251,92 @@ def test_exited_owner_is_removed_while_young(tmp_path, caplog):
             f"Removed abandoned temporary {path} (4 bytes): its owner process is gone",
         )
     ]
+
+
+def test_no_owner_is_written_under_a_process_table_that_is_not_ours(tmp_path, monkeypatch):
+    """Under a /proc of another PID namespace the entry under our PID is a stranger's: its
+    start time must not go into the name (#539). The name without an owner is used, as when
+    the entry cannot be read at all."""
+    target = str(tmp_path / "cadence.npy")
+    looked_up = []
+
+    def strangers_start(pid):  # what a foreign table answers under our PID
+        looked_up.append(pid)
+        return 4242
+
+    monkeypatch.setattr(owned_tmp, "_process_start", strangers_start)
+    monkeypatch.setattr(owned_tmp, "process_table_is_ours", lambda: True)
+    scope, pid, start = owned_tmp.parse_tmp_owner(owned_tmp.build_tmp_path(target, npy_suffix=True))
+    assert (pid, start) == (os.getpid(), 4242)
+
+    looked_up.clear()
+    monkeypatch.setattr(owned_tmp, "process_table_is_ours", lambda: False)
+    name = owned_tmp.build_tmp_path(target, npy_suffix=True)
+    assert owned_tmp.parse_tmp_owner(name) is None
+    assert owned_tmp._LEGACY_NAME.search(name)
+    assert looked_up == []
+
+
+@pytest.mark.parametrize(
+    "target",
+    ["cadence.npy", "cadence.node-ns1-b12345678.1.npy", "cadence.1.2.npy", "a.b.c.7.npy"],
+)
+def test_a_name_without_an_owner_is_never_read_as_one_with_an_owner(tmp_path, monkeypatch, target):
+    """Whatever the target is called. Without the marker, the tail of a target such as
+    "x.<a scope>.1" read as scope and PID, and the writer's PID as a start time: a sweep with
+    a matching scope then judged a live writer's temporary by PID 1 and removed it."""
+    monkeypatch.setattr(owned_tmp, "process_table_is_ours", lambda: False)
+    for npy_suffix in (True, False):
+        name = owned_tmp.build_tmp_path(str(tmp_path / target), npy_suffix=npy_suffix)
+        assert owned_tmp.parse_tmp_owner(name) is None, name
+        assert owned_tmp._LEGACY_NAME.search(Path(name).name), name
+
+
+@pytest.mark.parametrize("old", [False, True])
+def test_owners_are_judged_by_age_alone_under_a_process_table_that_is_not_ours(
+    tmp_path, monkeypatch, caplog, old
+):
+    """A live writer's PID is a stranger's, or nobody's, in a /proc that numbers processes
+    differently: "its owner process is gone" would remove a temporary that is being filled
+    (#539). Its age decides there, as for every owner that cannot be judged."""
+    path = tmp_path / f"cadence.{owned_tmp.owner_scope()}.{os.getpid()}.7.{_HEX}.tmp.npy"
+    path.write_bytes(b"1234")  # the writer is this process, alive; the table shows another
+    if old:
+        os.utime(path, (time.time() - 2 * 86400,) * 2)
+    monkeypatch.setattr(owned_tmp, "process_table_is_ours", lambda: False)
+    looked_up = []
+
+    def strangers_start(pid):
+        looked_up.append(pid)
+        return 4242  # not the 7 in the name: read as "the owner is gone" if it were used
+
+    monkeypatch.setattr(owned_tmp, "_process_start", strangers_start)
+
+    owned_tmp.sweep_abandoned_tmps(str(tmp_path))
+
+    assert looked_up == []  # no PID is looked up there
+    assert path.exists() is not old
+    assert [r.message for r in caplog.records] == (
+        [f"Removed abandoned temporary {path} (4 bytes): older than 24 hours"] if old else []
+    )
+
+
+def test_a_writer_that_could_not_name_itself_is_judged_by_age_where_the_table_is_ours(
+    tmp_path, monkeypatch, caplog
+):
+    """The two views can differ within one scope: the writer saw a /proc that was not its
+    own and wrote no owner; the sweeper sees its own. The fresh file of the live writer
+    stays, because nothing in its name can be looked up."""
+    monkeypatch.setattr(owned_tmp, "process_table_is_ours", lambda: False)
+    path = Path(owned_tmp.build_tmp_path(str(tmp_path / "cadence.npy"), npy_suffix=True))
+    path.write_bytes(b"1234")
+    monkeypatch.setattr(owned_tmp, "process_table_is_ours", lambda: True)
+    monkeypatch.setattr(owned_tmp, "_process_start", lambda pid: pytest.fail(f"looked up {pid}"))
+
+    owned_tmp.sweep_abandoned_tmps(str(tmp_path))
+
+    assert path.exists()
+    assert not caplog.records
 
 
 def test_reused_pid_is_removed_while_young(tmp_path, live_tmp):
