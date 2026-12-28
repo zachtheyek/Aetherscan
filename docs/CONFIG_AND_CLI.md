@@ -353,6 +353,8 @@ developer accidentally writing `config.inference.X` instead of `config.training.
 `validate_args` runs **before** `apply_args_to_config`. It reads `args` and merges with
 config defaults via the `_resolve(args, arg_name, default)` helper, so checks see the
 effective value the pipeline would use even when a flag is omitted.
+Both `train` and `inference` reject non-finite float option values (`nan`, `inf`, and `-inf`),
+including individual entries in options that take multiple values.
 
 In `inference` mode, `apply_saved_config(args.config_path)` runs immediately
 after `parse_args` and before `validate_args` — so by the time validation kicks in,

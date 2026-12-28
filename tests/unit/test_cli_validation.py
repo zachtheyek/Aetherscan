@@ -92,7 +92,7 @@ def test_validation_error_flags_match_their_subcommand_and_destination():
     If this fails after adding a check: give the error extra={"flag": "<the real option>"}
     when the option's name differs from the field's, and list the destination in
     renamed_destinations below. A field built dynamically must come from a literal tuple in
-    a for loop, or from the require_positive helper, for the walk to resolve it.
+    a for loop, or from a validation helper's call sites, for the walk to resolve it.
     """
     tree = ast.parse(Path(cli.__file__).read_text(encoding="utf-8"))
     validator = next(
@@ -144,13 +144,6 @@ def test_validation_error_flags_match_their_subcommand_and_destination():
             for row in rows.elts
         ]
 
-    positive_checks = [
-        (node, next((kw.value for kw in node.keywords if kw.arg == "flag"), ast.Constant(None)))
-        for node in ast.walk(validator)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id == "require_positive"
-    ]
     subparsers = next(
         action.choices
         for action in setup_argument_parser()._actions
@@ -164,6 +157,8 @@ def test_validation_error_flags_match_their_subcommand_and_destination():
     }
     # Config field names with intentionally different argparse destinations.
     renamed_destinations = {
+        "beta_vae.alpha": "vae_alpha",
+        "beta_vae.beta": "vae_beta",
         "beta_vae.dense_layer_size": "vae_dense_layer_size",
         "beta_vae.kernel_size": "vae_kernel_size",
         "beta_vae.latent_dim": "vae_latent_dim",
@@ -175,18 +170,32 @@ def test_validation_error_flags_match_their_subcommand_and_destination():
         "rf.seed": "rf_seed",
         "training.reduction_factor": "lr_reduction_factor",
     }
+
+    def commands_for(statement):
+        if isinstance(statement, ast.If):
+            for command in subparsers:
+                if ast.unparse(statement.test) == f"cmd == {command!r}":
+                    return (command,)
+        return tuple(subparsers)
+
+    helper_checks = collections.defaultdict(list)
+    for statement in validator.body:
+        for node in ast.walk(statement):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id in ("require_positive", "require_finite")
+            ):
+                flag = next(
+                    (kw.value for kw in node.keywords if kw.arg == "flag"), ast.Constant(None)
+                )
+                for field in field_values(node, node.args[0]):
+                    helper_checks[node.func.id].append(
+                        (field, ast.literal_eval(flag), commands_for(statement))
+                    )
+
     issues = []
     for statement in validator.body:
-        commands = tuple(subparsers)
-        if isinstance(statement, ast.If):
-            commands = (
-                tuple(
-                    command
-                    for command in subparsers
-                    if ast.unparse(statement.test) == f"cmd == {command!r}"
-                )
-                or commands
-            )
         for node in ast.walk(statement):
             if node not in remaining:
                 continue
@@ -194,23 +203,18 @@ def test_validation_error_flags_match_their_subcommand_and_destination():
             kwargs = {kw.arg: kw.value for kw in node.keywords}
             extra = kwargs.get("extra", ast.Dict(keys=[], values=[]))
             if isinstance(extra, ast.Name):
-                # The positivity helper: its field and flag are those of its call sites.
+                # A helper's field, flag and subcommand come from its call sites.
                 helper = parents[node]
                 while not isinstance(helper, ast.FunctionDef):
                     helper = parents[helper]
-                assert helper.name == "require_positive"
+                assert helper.name in helper_checks
                 assert ast.unparse(kwargs["field"]) == "field_name"
                 assert any(
                     ast.unparse(line) == "extra: dict[str, Any] = {'flag': flag} if flag else {}"
                     for line in ast.walk(helper)
                     if isinstance(line, ast.AnnAssign)
-                ), "require_positive no longer builds its flag override from its flag parameter"
-                cases = [
-                    (field, ast.literal_eval(flag))
-                    for call, flag in positive_checks
-                    for field in field_values(call, call.args[0])
-                ]
-                assert cases
+                ), f"{helper.name} no longer builds its flag override from its flag parameter"
+                cases = helper_checks[helper.name]
             else:
                 assert isinstance(extra, ast.Dict)
                 flag = next(
@@ -221,8 +225,11 @@ def test_validation_error_flags_match_their_subcommand_and_destination():
                     ),
                     None,
                 )
-                cases = [(field, flag) for field in field_values(node, kwargs["field"])]
-            for field, flag in cases:
+                cases = [
+                    (field, flag, commands_for(statement))
+                    for field in field_values(node, kwargs["field"])
+                ]
+            for field, flag, commands in cases:
                 error = cli.ValidationError(
                     field, None, "", "", extra={"flag": flag} if flag else {}
                 )
@@ -258,6 +265,168 @@ def test_cli_flag_falls_back_to_the_field_name_when_no_flag_is_given():
     assert cli.cli_flag_for("rf.seed", "rf-seed") == "--rf-seed"
     for extra in ({}, {"flag": None}, {"flag": ""}):
         assert cli.ValidationError("rf.n_jobs", 0, "", "format", extra=extra).cli_flag == "--n-jobs"
+
+
+def _float_option_cases():
+    subparsers = next(
+        action.choices
+        for action in setup_argument_parser()._actions
+        if isinstance(action, argparse._SubParsersAction)
+    )
+    for command, parser in subparsers.items():
+        for action in parser._actions:
+            if action.type is not float:
+                continue
+            flag = action.option_strings[0]
+            count = 2 if action.nargs in ("+", "*") else action.nargs
+            for index in range(count) if isinstance(count, int) else (None,):
+                suffix = "" if index is None else f"[{index}]"
+                yield pytest.param(command, action, count, index, id=f"{command}-{flag}{suffix}")
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "-inf"])
+@pytest.mark.parametrize("command,action,count,index", _float_option_cases())
+def test_nonfinite_float_options(command, action, count, index, value):
+    flag = action.option_strings[0]
+    if index is None:
+        args = _parse([command, f"{flag}={value}"])
+    else:
+        values = [str((i + 1) / (count + 1)) for i in range(count)]
+        args = _parse([command, flag, *values])
+        # Argparse sees a separate '-inf' token as option-like. Test the validator with
+        # the parsed list shape so every position still exercises all three values.
+        parsed = getattr(args, action.dest)
+        if isinstance(action, argparse._AppendAction):
+            parsed = parsed[0]
+        parsed[index] = float(value)
+    [error] = [e for e in collect_validation_errors(args, 4) if flag in e.message]
+    assert value in error.message
+
+
+@pytest.mark.parametrize("generator", ["legacy", "v2"])
+@pytest.mark.parametrize("value", ["nan", "inf", "-inf"])
+def test_nonfinite_train_val_split(generator, value, monkeypatch):
+    monkeypatch.setattr(cli, "_resolve_num_replicas", lambda args: 4)
+    args = _parse(
+        ["train", "--generator", generator, f"--train-val-split={value}", "--epochs-per-round=0"]
+    )
+    message = f"--train-val-split must satisfy 0 <= split <= 1, got {value}"
+    errors = collect_validation_errors(args, 4)
+    [split_error] = [e for e in errors if e.field == "training.train_val_split"]
+    assert split_error.message == message
+    assert split_error.fix_kind == "range"
+    assert propose_simple_fix(split_error) is None
+    assert any(e.field == "training.epochs_per_round" for e in errors)
+    assert not any(e.extra.get("cross_replica") for e in errors)
+    with pytest.raises(ValueError, match="^Invalid arguments detected:") as exc_info:
+        cli.validate_args(args)
+    assert f"  - {message}" in str(exc_info.value).splitlines()
+    suggestions = str(exc_info.value).partition("\n\nSuggested fixes")[2]
+    assert "--epochs-per-round 1" in suggestions
+    assert "--train-val-split" not in suggestions
+    assert (
+        _solve_cross_param_constraints(cli._cross_param_base(args, get_config().training), [4])
+        is None
+    )
+
+
+def test_finite_out_of_range_train_val_split_still_gets_a_clamped_fix():
+    args = _parse(["train", "--train-val-split=1.5"])
+    [error] = [e for e in collect_validation_errors(args, 4) if e.cli_flag == "--train-val-split"]
+    assert propose_simple_fix(error) == 1.0
+
+
+@pytest.mark.parametrize(
+    "fix_kind,current,details",
+    [
+        ("clamp_low", float("-inf"), {"min_val": 0.0}),
+        ("clamp_high", float("inf"), {"max_val": 1.0}),
+        ("clamp_low", 0.0, {"min_val": float("inf")}),
+        ("clamp_high", 2.0, {"max_val": float("-inf")}),
+        ("range", 2.0, {"min_val": float("nan"), "max_val": 1.0}),
+        ("enum", "invalid", {"allowed": (float("nan"),)}),
+        ("divisibility", 1, {"divisor": float("inf")}),
+    ],
+)
+def test_simple_fix_rejects_nonfinite_current_or_suggestion(fix_kind, current, details):
+    error = cli.ValidationError("training.train_val_split", current, "", fix_kind, **details)
+    assert propose_simple_fix(error) is None
+
+
+@pytest.mark.parametrize(
+    "command,flag,field",
+    [
+        ("train", "--vae-beta", "beta_vae.beta"),
+        ("train", "--vae-alpha", "beta_vae.alpha"),
+        ("train", "--freq-resolution", "data.freq_resolution"),
+        ("train", "--time-resolution", "data.time_resolution"),
+        (
+            "train",
+            "--plot-injection-outlier-percentile",
+            "training.plot_injection_outlier_percentile",
+        ),
+        ("train", "--latent-traversal-max-sigma", "training.latent_traversal_max_sigma"),
+        ("train", "--exponential-decay-rate", "training.exponential_decay_rate"),
+        ("train", "--base-learning-rate", "training.base_learning_rate"),
+        ("train", "--min-learning-rate", "training.min_learning_rate"),
+        ("train", "--min-pct-improvement", "training.min_pct_improvement"),
+        ("inference", "--stat-threshold", "inference.stat_threshold"),
+    ],
+)
+def test_new_nonfinite_error_message(command, flag, field):
+    [error] = [
+        e for e in collect_validation_errors(_parse([command, flag, "nan"]), 4) if e.field == field
+    ]
+    assert error.cli_flag == flag
+    assert error.fix_kind == "format"
+    assert error.message == f"{flag} must be a finite number, got nan"
+
+
+@pytest.mark.parametrize(
+    "base_rate,expected",
+    [
+        (
+            "0.001",
+            [("--min-learning-rate", "--min-learning-rate must be a finite number, got inf")],
+        ),
+        (
+            "-inf",
+            [
+                ("--base-learning-rate", "--base-learning-rate must be a finite number, got -inf"),
+                ("--min-learning-rate", "--min-learning-rate must be a finite number, got inf"),
+            ],
+        ),
+    ],
+)
+def test_nonfinite_learning_rates_are_reported_individually(base_rate, expected):
+    args = _parse(["train", f"--base-learning-rate={base_rate}", "--min-learning-rate=inf"])
+    assert [
+        (e.cli_flag, e.message)
+        for e in collect_validation_errors(args, 4)
+        if "learning-rate" in e.message
+    ] == expected
+
+
+def test_finite_learning_rates_are_compared():
+    args = _parse(["train", "--base-learning-rate=0.001", "--min-learning-rate=0.01"])
+    [error] = [e for e in collect_validation_errors(args, 4) if "learning-rate" in e.message]
+    assert error.cli_flag == "--base-learning-rate"
+    assert error.message == "--base-learning-rate (0.001) must be >= --min-learning-rate (0.01)"
+    assert propose_simple_fix(error) == 0.01
+
+
+@pytest.mark.parametrize("decision_score", ["mc_mean", "deterministic"])
+def test_nonfinite_classification_threshold_is_not_compared(decision_score, caplog):
+    args = _parse(
+        ["inference", f"--decision-score={decision_score}", "--classification-threshold=-inf"]
+    )
+    with caplog.at_level(logging.WARNING, logger="aetherscan.cli"):
+        errors = collect_validation_errors(args, 4)
+    [error] = [
+        e for e in errors if e.cli_flag in ("--classification-threshold", "--screening-threshold")
+    ]
+    assert error.message == "--classification-threshold must satisfy 0 <= threshold <= 1, got -inf"
+    assert "exceeds the classification threshold" not in caplog.text
 
 
 class TestTagPattern:
