@@ -97,7 +97,7 @@ Run it from the repository root, with `SLACK_BOT_TOKEN` and `SLACK_CHANNEL` expo
 - `conversations.list` is the listing the pipeline uses to find the channel's ID from its name, before it uploads a plot (`channels:read`, `groups:read`). The pipeline skips it when `SLACK_CHANNEL` is already an ID; the check makes the request either way, because step 5 asks for both scopes.
 - `chat.postMessage` posts one line to the channel under the pipeline's default `username`, the call the pipeline's run summary makes (`chat:write`, and the app being a member of the channel).
 
-A request that fails raises `SlackApiError` with Slack's error code (`missing_scope`, `not_in_channel`, `channel_not_found`, ...), and the final line is not printed. The check does not exercise `files:write`; the first plot a run uploads does. Printing the CLI help, which this step used to suggest, sends nothing to Slack and succeeds with any token.
+A request that fails raises `SlackApiError` with Slack's error code (`missing_scope`, `not_in_channel`, `channel_not_found`, ...), and the final line is not printed. Two scopes of step 5 go unexercised: `files:write` (the first plot a run uploads covers it) and `incoming-webhook` ([#570](https://github.com/zachtheyek/Aetherscan/issues/570) asks whether anything still needs it). Printing the CLI help, which this step used to suggest, sends nothing to Slack and succeeds with any token.
 
 ---
 

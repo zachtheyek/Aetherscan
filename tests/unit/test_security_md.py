@@ -8,6 +8,7 @@ Python refuses) and name requests that the pinned Slack client has.
 from __future__ import annotations
 
 import ast
+import re
 import shlex
 from pathlib import Path
 
@@ -27,16 +28,34 @@ def _slack_check_program() -> str:
     return argv[3]
 
 
-def test_slack_token_check_pastes_from_the_raw_file():
+def _slack_requests() -> set[str]:
     tree = ast.parse(_slack_check_program())
-    called = {
+    return {
         node.func.attr
         for node in ast.walk(tree)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "client"
     }
-    assert called >= _REQUESTS
+
+
+def test_slack_token_check_pastes_from_the_raw_file():
+    assert _slack_requests() == _REQUESTS
 
 
 def test_slack_token_check_uses_requests_the_client_has():
     web_client = pytest.importorskip("slack_sdk").WebClient
-    assert all(callable(getattr(web_client, name, None)) for name in _REQUESTS)
+    missing = sorted(n for n in _slack_requests() if not callable(getattr(web_client, n, None)))
+    assert not missing, f"not on the pinned WebClient: {missing}"
+
+
+def test_scopes_named_in_the_check_come_from_the_reinstall_step():
+    """Step 7's text names scopes; step 5 is the list they come from. Keep the two in step."""
+    text = _SECURITY.read_text(encoding="utf-8")
+    reinstall = next(line for line in text.splitlines() if line.startswith("5. Reinstall the "))
+    granted = set(re.findall(r"`([a-z:.-]+)`", reinstall))
+    start = text.index("7. Verify the new token by asking Slack")
+    scope = r"`((?:channels|chat|files|groups):[a-z.]+|incoming-webhook)`"
+    named = set(re.findall(scope, text[start : text.index("\n---\n", start)]))
+    assert {"channels:read", "chat:write", "groups:read"} <= named <= granted
