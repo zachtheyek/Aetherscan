@@ -578,7 +578,8 @@ power ratio 0.1 (S/N 3). Clean cells also include ratios 0.05 and 0.2. â€œEmptyâ
 to the injected counterpart: stationary structure or other lines can still supply OFF power.
 The search covers 129 of 8,192 channels with widths 1/2/4, maximum drift 0.04 Hz/s and
 up to three passes, with a candidate supplied for every event. **These are not the module's
-defaults** (widths 1 to 64, 4 Hz/s, ten passes): no rate below was measured with the defaults.
+defaults** (widths 1 to 64, 4 Hz/s, ten passes): no rate below was measured with the defaults
+(#574).
 
 - Bumps and dips begin 4, 8 or 16 channels above the track, with widths 10, 30 or 100
   channels and gain changes of 5%, 10% or 20%. Single 10% or 20% rises begin at 0, 4 or 8.

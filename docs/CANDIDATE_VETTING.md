@@ -146,7 +146,8 @@ Every number in this section comes from one matrix of synthetic cadences, descri
 [What the matrix does not show](#what-the-matrix-does-not-show). It was run with a reduced
 search (widths 1, 2 and 4 channels, drifts within 0.04 Hz/s, at most three passes, a
 candidate supplied each time), **not with the `VettingParams` defaults** (widths 1 to 64,
-4 Hz/s, ten passes). No rate here was measured with the defaults.
+4 Hz/s, ten passes). No rate here was measured with the defaults
+([#574](https://github.com/zachtheyek/Aetherscan/issues/574)).
 
 **Clean background.** Of 500 truly ON-only cadences, 455 retained the tier (91.0%), 45
 were incomplete and none claimed a counterpart. At injected ratios 0.05, 0.1 and 0.2,
