@@ -110,12 +110,21 @@ response cache. It also runs for a cadence's own temporaries before writing its 
 - A file whose writer cannot be judged from here is reclaimed after 24 hours. This includes
   other boots, machines, or PID namespaces, owners hidden from the lookup, and untagged
   legacy names. A process that reports an access error is treated as alive.
+- Where it cannot be verified that `/proc` numbers processes as the pipeline does (a
+  container with its own PID namespace that shows an outer `/proc`, a kernel older than 4.1,
+  which cannot say, or a `/proc/self/status` that cannot be read), no owner can be looked
+  up: temporaries are written without an owner there, and a sweep there judges every
+  temporary by its age alone
+  ([#539](https://github.com/zachtheyek/Aetherscan/issues/539)). A file that an older
+  version wrote in such a place can still carry a stranger's start time, and an older
+  version's owner-less name can read as an owner when the target's own name ends like a
+  scope and a PID; a sweep with a matching `/proc` then reads either as abandoned.
 
-The sweep matches `<target>.<scope>.<pid>.<start>.<hex>.tmp` and the legacy
-`<target>.<pid>.<hex>.tmp`, with `.tmp.npy` for stamp arrays in both forms and a 32-digit
-hex string. The scope includes the host name, PID namespace, and the first eight hex digits
-of the boot ID where available. The start token uses ticks since boot on Linux and
-centiseconds on systems without procfs.
+The sweep matches `<target>.<scope>.<pid>.<start>.<hex>.tmp`, the owner-less
+`<target>.unowned.<pid>.<hex>.tmp` and the legacy `<target>.<pid>.<hex>.tmp`, with
+`.tmp.npy` for stamp arrays in every form and a 32-digit hex string. The scope includes the
+host name, PID namespace, and the first eight hex digits of the boot ID where available. The
+start token uses ticks since boot on Linux and centiseconds on systems without procfs.
 
 A writer in its own PID namespace, as with Docker by default, cannot be judged from another
 container, so its leftovers wait 24 hours. The Apptainer launch used here shares the host's

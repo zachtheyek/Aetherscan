@@ -10,16 +10,18 @@ is still filling from one that a dead run left behind:
     <target>.<scope>.<pid>.<start>.<hex>.tmp      (.tmp.npy for the stamp array)
 
 `scope` includes the host name, PID namespace and boot ID where available. The writer's
-start time lets a sweep tell whether a PID has been reused.
+start time lets a sweep tell whether a PID has been reused. A writer that cannot name
+itself writes `<target>.unowned.<pid>.<hex>.tmp`: the word in front of the PID is not a
+number, so whatever the target is called, that name can never be read as one with an owner.
 
 A writer removes its own temporary when the write raises. Run cleanup removes registered
 temporaries after the pools stop. A sweep reclaims what a hard kill left behind: immediately
 when the owner is known to be gone and the file belongs to this user, and after 24 hours when
-the owner cannot be judged from here (another host or PID namespace, another user's file, or a
-name from before this scheme). A local owner whose
-process exists but cannot be inspected counts as alive: its file is kept whatever its age, and
-a later sweep reclaims it once that process is gone. The sweep matches only the file name
-formats written by this cache code.
+the owner cannot be judged from here (another host or PID namespace, another user's file, a
+name from before this scheme, or a /proc that does not number processes as this process
+does, #539). A local owner whose process exists but cannot be inspected counts as alive: its
+file is kept whatever its age, and a later sweep reclaims it once that process is gone. The
+sweep matches only the file name formats written by this cache code.
 """
 
 from __future__ import annotations
@@ -45,8 +47,10 @@ _STALE_TMP_MAX_AGE_S = 24 * 3600
 _OWNER_TOKEN = re.compile(
     r"\.([A-Za-z0-9-]+)\.([1-9][0-9]*)\.([0-9]+)\.[0-9a-f]{32}\.tmp(?:\.npy)?\Z"
 )
-# The format before the owner token: <target>.<pid>.<hex>.tmp
+# The format before the owner token, <target>.<pid>.<hex>.tmp, and the one a writer that
+# cannot name itself uses now, <target>.unowned.<pid>.<hex>.tmp (see build_tmp_path).
 _LEGACY_NAME = re.compile(r"\.[1-9][0-9]*\.[0-9a-f]{32}\.tmp(?:\.npy)?\Z")
+_UNOWNED = "unowned"
 _USE_PROC_STAT = Path("/proc/self/stat").is_file()
 _live_tmps: set[str] = set()
 _live_tmps_lock = threading.Lock()
@@ -154,14 +158,18 @@ def build_tmp_path(target: str, *, npy_suffix: bool = False) -> str:
     suffix = ".tmp.npy" if npy_suffix else ".tmp"
     pid = os.getpid()
     try:
-        start = _process_start(pid)
+        # Under a /proc that numbers processes differently the entry under our PID is
+        # another process's, or nobody's (#539): no owner is written then.
+        start = _process_start(pid) if process_table_is_ours() else None
     except (OSError, psutil.Error, ValueError, IndexError):
         start = None
     if start is None:
-        # This process cannot read its own entry in the process table (a /proc that belongs
-        # to another PID namespace, say). A write must not fail for that: use the name
-        # without an owner, which a sweep judges by age alone.
-        return f"{stem}.{pid}.{uuid.uuid4().hex}{suffix}"
+        # This process cannot read its own entry in the process table. A write must not
+        # fail for that: use a name without an owner, which a sweep judges by age alone.
+        # The marker keeps the owner pattern from matching whatever the target is called:
+        # with a target such as "x.<a scope>.1.npy" the bare "<stem>.<pid>.<hex>" would read
+        # as scope, PID 1 and this PID as a start time, and a sweep would judge it by PID 1.
+        return f"{stem}.{_UNOWNED}.{pid}.{uuid.uuid4().hex}{suffix}"
     return f"{stem}.{owner_scope()}.{pid}.{start}.{uuid.uuid4().hex}{suffix}"
 
 
@@ -214,9 +222,13 @@ def remove_live_tmps() -> int:
     return removed
 
 
-def _abandonment_reason(path: str, info: os.stat_result, cutoff: float, scope: str) -> str | None:
+def _abandonment_reason(
+    path: str, info: os.stat_result, cutoff: float, scope: str, table_is_ours: bool
+) -> str | None:
     owner = parse_tmp_owner(path)
-    if owner is not None and owner[0] == scope:
+    # The owner's PID is looked up in /proc. Where /proc numbers processes differently, a
+    # live writer's PID is a stranger's there, or nobody's: it would be judged gone (#539).
+    if owner is not None and owner[0] == scope and table_is_ours:
         _, pid, start = owner
         try:
             live_start = _process_start(pid)
@@ -242,13 +254,14 @@ def sweep_abandoned_tmps(directory: str, *, stem: str | None = None, context: st
     prefix = os.path.join(glob.escape(directory or "."), pattern)
     cutoff = time.time() - _STALE_TMP_MAX_AGE_S
     scope = owner_scope()  # the same for every file of this sweep
+    table_is_ours = process_table_is_ours()
     for path in glob.glob(f"{prefix}.tmp.npy") + glob.glob(f"{prefix}.tmp"):
         name = os.path.basename(path)
         if _OWNER_TOKEN.search(name) is None and _LEGACY_NAME.search(name) is None:
             continue  # not a temporary this code wrote
         try:
             info = os.stat(path)
-            reason = _abandonment_reason(path, info, cutoff, scope)
+            reason = _abandonment_reason(path, info, cutoff, scope, table_is_ours)
             if reason is None:
                 continue
             os.remove(path)

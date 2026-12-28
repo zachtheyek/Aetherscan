@@ -19,6 +19,15 @@ from aetherscan import owned_tmp
 from aetherscan.candidate_figures import write_candidate_snippet_sidecar
 
 _HEX = "0123456789abcdef0123456789abcdef"
+_REAL_TABLE_CHECK = owned_tmp.process_table_is_ours
+
+
+@pytest.fixture(autouse=True)
+def _the_process_table_is_ours(monkeypatch):
+    """The tests of names and sweeps are about owners, so the process table they read is taken
+    to be ours unless a test says otherwise. Run where /proc is not ours (the configuration
+    #539 is about), only the tests of the check itself then fail, and they say why."""
+    monkeypatch.setattr(owned_tmp, "process_table_is_ours", lambda: True)
 
 
 @pytest.mark.parametrize("npy_suffix", [True, False])
@@ -50,7 +59,7 @@ def test_unreadable_own_start_falls_back_to_a_name_without_owner(tmp_path, monke
     monkeypatch.setattr(owned_tmp, "_process_start", unreadable)
     path = Path(owned_tmp.build_tmp_path(str(tmp_path / "cadence.npy"), npy_suffix=True))
 
-    assert re.fullmatch(rf"cadence\.{os.getpid()}\.[0-9a-f]{{32}}\.tmp\.npy", path.name)
+    assert re.fullmatch(rf"cadence\.unowned\.{os.getpid()}\.[0-9a-f]{{32}}\.tmp\.npy", path.name)
     assert owned_tmp.parse_tmp_owner(str(path)) is None
     path.touch()
     owned_tmp.sweep_abandoned_tmps(str(tmp_path))
@@ -251,6 +260,92 @@ def test_exited_owner_is_removed_while_young(tmp_path, caplog):
     ]
 
 
+def test_no_owner_is_written_under_a_process_table_that_is_not_ours(tmp_path, monkeypatch):
+    """Under a /proc of another PID namespace the entry under our PID is a stranger's: its
+    start time must not go into the name (#539). The name without an owner is used, as when
+    the entry cannot be read at all."""
+    target = str(tmp_path / "cadence.npy")
+    looked_up = []
+
+    def strangers_start(pid):  # what a foreign table answers under our PID
+        looked_up.append(pid)
+        return 4242
+
+    monkeypatch.setattr(owned_tmp, "_process_start", strangers_start)
+    monkeypatch.setattr(owned_tmp, "process_table_is_ours", lambda: True)
+    scope, pid, start = owned_tmp.parse_tmp_owner(owned_tmp.build_tmp_path(target, npy_suffix=True))
+    assert (pid, start) == (os.getpid(), 4242)
+
+    looked_up.clear()
+    monkeypatch.setattr(owned_tmp, "process_table_is_ours", lambda: False)
+    name = owned_tmp.build_tmp_path(target, npy_suffix=True)
+    assert owned_tmp.parse_tmp_owner(name) is None
+    assert owned_tmp._LEGACY_NAME.search(name)
+    assert looked_up == []
+
+
+@pytest.mark.parametrize(
+    "target",
+    ["cadence.npy", "cadence.node-ns1-b12345678.1.npy", "cadence.1.2.npy", "a.b.c.7.npy"],
+)
+def test_a_name_without_an_owner_is_never_read_as_one_with_an_owner(tmp_path, monkeypatch, target):
+    """Whatever the target is called. Without the marker, the tail of a target such as
+    "x.<a scope>.1" read as scope and PID, and the writer's PID as a start time: a sweep with
+    a matching scope then judged a live writer's temporary by PID 1 and removed it."""
+    monkeypatch.setattr(owned_tmp, "process_table_is_ours", lambda: False)
+    for npy_suffix in (True, False):
+        name = owned_tmp.build_tmp_path(str(tmp_path / target), npy_suffix=npy_suffix)
+        assert owned_tmp.parse_tmp_owner(name) is None, name
+        assert owned_tmp._LEGACY_NAME.search(Path(name).name), name
+
+
+@pytest.mark.parametrize("old", [False, True])
+def test_owners_are_judged_by_age_alone_under_a_process_table_that_is_not_ours(
+    tmp_path, monkeypatch, caplog, old
+):
+    """A live writer's PID is a stranger's, or nobody's, in a /proc that numbers processes
+    differently: "its owner process is gone" would remove a temporary that is being filled
+    (#539). Its age decides there, as for every owner that cannot be judged."""
+    path = tmp_path / f"cadence.{owned_tmp.owner_scope()}.{os.getpid()}.7.{_HEX}.tmp.npy"
+    path.write_bytes(b"1234")  # the writer is this process, alive; the table shows another
+    if old:
+        os.utime(path, (time.time() - 2 * 86400,) * 2)
+    monkeypatch.setattr(owned_tmp, "process_table_is_ours", lambda: False)
+    looked_up = []
+
+    def strangers_start(pid):
+        looked_up.append(pid)
+        return 4242  # not the 7 in the name: read as "the owner is gone" if it were used
+
+    monkeypatch.setattr(owned_tmp, "_process_start", strangers_start)
+
+    owned_tmp.sweep_abandoned_tmps(str(tmp_path))
+
+    assert looked_up == []  # no PID is looked up there
+    assert path.exists() is not old
+    assert [r.message for r in caplog.records] == (
+        [f"Removed abandoned temporary {path} (4 bytes): older than 24 hours"] if old else []
+    )
+
+
+def test_a_writer_that_could_not_name_itself_is_judged_by_age_where_the_table_is_ours(
+    tmp_path, monkeypatch, caplog
+):
+    """The two views can differ within one scope: the writer saw a /proc that was not its
+    own and wrote no owner; the sweeper sees its own. The fresh file of the live writer
+    stays, because nothing in its name can be looked up."""
+    monkeypatch.setattr(owned_tmp, "process_table_is_ours", lambda: False)
+    path = Path(owned_tmp.build_tmp_path(str(tmp_path / "cadence.npy"), npy_suffix=True))
+    path.write_bytes(b"1234")
+    monkeypatch.setattr(owned_tmp, "process_table_is_ours", lambda: True)
+    monkeypatch.setattr(owned_tmp, "_process_start", lambda pid: pytest.fail(f"looked up {pid}"))
+
+    owned_tmp.sweep_abandoned_tmps(str(tmp_path))
+
+    assert path.exists()
+    assert not caplog.records
+
+
 def test_reused_pid_is_removed_while_young(tmp_path, live_tmp):
     _, pid, start = owned_tmp.parse_tmp_owner(str(live_tmp))
     stale = live_tmp.with_name(live_tmp.name.replace(f".{pid}.{start}.", f".{pid}.{start - 300}."))
@@ -446,6 +541,7 @@ def test_identities_are_refused_when_proc_numbers_processes_differently(monkeypa
     table is ours. No identity may be read otherwise, so that nothing is signalled on the
     strength of one."""
     pid = os.getpid()
+    monkeypatch.setattr(owned_tmp, "process_table_is_ours", _REAL_TABLE_CHECK)
     monkeypatch.setattr(owned_tmp, "_USE_PROC_STAT", True)
     monkeypatch.setattr(owned_tmp, "_process_start", lambda _pid: 4242)
 
@@ -490,7 +586,9 @@ def test_identities_are_refused_when_proc_numbers_processes_differently(monkeypa
 
 
 @pytest.mark.skipif(not Path("/proc/self/status").is_file(), reason="needs procfs")
-def test_the_real_process_table_is_ours():
-    """On the real /proc of the test machine (and of the release container)."""
+def test_the_real_process_table_is_ours(monkeypatch):
+    """On the real /proc of the test machine (and of the release container). If this fails,
+    the machine shows a /proc that is not its own, and that is the finding."""
+    monkeypatch.setattr(owned_tmp, "process_table_is_ours", _REAL_TABLE_CHECK)
     assert owned_tmp.process_table_is_ours()
     assert owned_tmp.process_identity(os.getpid()) is not None
