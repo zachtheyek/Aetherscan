@@ -808,7 +808,10 @@ def startup_logging(monkeypatch):
             root.level,
             sys.stdout,
             sys.stderr,
+            # The list object (start-up must put the same one back) and its contents (it
+            # must not have been mutated in place).
             tf_logger.handlers,
+            tuple(tf_logger.handlers),
             tf_logger.level,
             tf_logger.propagate,
             tuple(warnings_logger.handlers),
