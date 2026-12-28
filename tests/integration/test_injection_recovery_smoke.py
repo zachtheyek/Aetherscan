@@ -84,7 +84,7 @@ def build_fixture(root, config):
         else:
             pytest.fail(f"Synthetic track placement failed in channel {index}: {reason}")
     reader = recovery.InjectingReader(
-        context.reader, source_paths, (item.overlay for item in injections)
+        context.reader, source_paths, (item.render() for item in injections)
     )
     pixels = reader.read_span(source_paths, 16, 0, nchans)
     for path, data in zip(injected_paths, pixels, strict=True):

@@ -7,10 +7,12 @@ import json
 import pickle
 import runpy
 import shutil
+import weakref
 from dataclasses import asdict, replace
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import h5py
 import numpy as np
@@ -119,6 +121,12 @@ def test_injecting_reads_match_across_boundary(dtype, tmp_path):
     assert span[1].tobytes() == array.tobytes()
 
 
+@pytest.mark.parametrize("dtype", ["uint8", "float32"])
+def test_add_power_rejects_negative_delta(dtype):
+    with pytest.raises(ValueError, match="non-negative"):
+        recovery._add_power(np.array([3, 3], dtype=dtype), np.array([0.2, -0.2]))
+
+
 def test_zero_amplitude_probe_parity(arrays_context, monkeypatch):
     context, time = arrays_context
     request = recovery.Request(recovery.Cell("eti", 30, (0, 0), (2, 5)), 0)
@@ -126,7 +134,7 @@ def test_zero_amplitude_probe_parity(arrays_context, monkeypatch):
         context, time, InjectionSpec(matched_downsample=1), request, np.random.default_rng(52)
     )
     assert item is not None, reason
-    item = replace(item, overlay=replace(item.overlay, power=np.zeros_like(item.overlay.power)))
+    item = replace(item, line_power=0.0)
     with recovery.energy_pool(context, workers=1) as execute:
         blocks, cache = recovery.collect_hits(context, execute, None, {item.channel})
         context.energy_cache.update(cache)
@@ -373,6 +381,86 @@ def test_results_stable_across_batch_sizes_order_and_resume(arrays_context, tmp_
                 interrupted, {"seed": 43}, cadences, partial(measure, batch_size=1)
             )
         )
+
+
+def test_pass_local_rendering_matches_eager_records_and_bounds_overlays(
+    arrays_context, monkeypatch
+):
+    context, time = arrays_context
+    cadence = recovery.Cadence("L", {"target": "SYNTHETIC"}, tuple(context.h5_paths))
+    cell = recovery.Cell("eti", 80, (0, 0), (2, 5))
+    requests = [recovery.Request(cell, index) for index in range(8)]
+    spec = InjectionSpec(matched_downsample=1)
+    pass_size = 2
+
+    def measure():
+        outcome = recovery.measure_cadence(
+            cadence,
+            replace(context, energy_cache={}),
+            time,
+            requests,
+            spec,
+            42,
+            1,
+            pass_size,
+            _fake_scorer,
+            4,
+        )
+        assert not outcome["misses"]
+        assert len(outcome["records"]) == len(requests)
+        assert len({row["pass"] for row in outcome["records"]}) > 1
+        return b"".join(recovery.json_line(row).encode() for row in outcome["records"])
+
+    place = recovery.place_injection
+    eager = {}
+
+    def place_and_render(*args):
+        item, reason = place(*args)
+        if item is not None:
+            plate = replace(time, n_chan=context.config.inference.stamp_width)
+            power = render_signal(item.params, plate, item.line_power)[:, :, item.lo : item.hi]
+            eager[item.request.trial] = recovery.Overlay(item.plate_start + item.lo, power.copy())
+        return item, reason
+
+    with monkeypatch.context() as patch:
+        patch.setattr(recovery, "place_injection", place_and_render)
+        patch.setattr(recovery.Injection, "render", lambda item: eager[item.request.trial])
+        expected = measure()
+        assert len(eager) > pass_size
+    eager.clear()
+
+    render = recovery.Injection.render
+    rendered = []
+
+    def track_overlay(item):
+        overlay = render(item)
+        assert overlay.power.dtype == np.float64
+        rendered.append(weakref.ref(overlay.power))
+        assert sum(ref() is not None for ref in rendered) <= pass_size
+        return overlay
+
+    monkeypatch.setattr(recovery.Injection, "render", track_overlay)
+    assert measure() == expected
+    assert len(rendered) == len(requests)
+    assert all(ref() is None for ref in rendered)
+
+
+def test_parallel_energy_pool_uses_spawn_and_closes_workers(arrays_context, monkeypatch):
+    context, _ = arrays_context
+    pool = Mock()
+    pool.imap.return_value = iter([([], None)])
+    spawn = Mock()
+    spawn.Pool.return_value = pool
+    get_context = Mock(return_value=spawn)
+    monkeypatch.setattr(recovery.multiprocessing, "get_context", get_context)
+
+    tasks = [(context.h5_paths[0], 0, None, False)]
+    with recovery.energy_pool(context, workers=2) as execute:
+        assert list(execute(tasks)) == [([], None)]
+    get_context.assert_called_once_with("spawn")
+    spawn.Pool.assert_called_once_with(2, initializer=recovery._init_worker, initargs=(context,))
+    pool.imap.assert_called_once_with(recovery._worker_hits, tasks, chunksize=1)
+    assert pool.method_calls[-2:] == [("terminate", (), {}), ("join", (), {})]
 
 
 def test_summary_empty_partial_intervals_and_baseline():
@@ -667,7 +755,7 @@ def test_physical_cadence_parity(arrays_context, tmp_path, dtype, step, method):
         actual = np.stack([probe.extract_stamp(tool_context, s, s + width) for s in tool_starts])
         np.testing.assert_array_equal(actual, expected)
 
-    overlays = {item.channel: item.overlay for item in items}
+    overlays = {item.channel: item.render() for item in items}
     with recovery.energy_pool(context, workers=1) as execute:
         baseline_hits, cache = recovery.collect_hits(context, execute, None, overlays)
         baseline = recovery.placed_starts(context, baseline_hits)
@@ -689,9 +777,10 @@ def test_physical_cadence_parity(arrays_context, tmp_path, dtype, step, method):
         assert output["injected"]["covering_starts"] == [
             start for start in isolated if start <= item.reference < start + width
         ]
-        reader = recovery.InjectingReader(context.reader, paths, [item.overlay])
+        overlay = overlays[item.channel]
+        reader = recovery.InjectingReader(context.reader, paths, [overlay])
         compare_with_files(
-            f"isolated_{item.channel}", replace(context, reader=reader), isolated, [item.overlay]
+            f"isolated_{item.channel}", replace(context, reader=reader), isolated, [overlay]
         )
 
 
@@ -705,6 +794,16 @@ def test_invalid_covering_stamp_attribution(arrays_context):
     assert invalid["proposed"] and not invalid["candidate"]
     assert invalid["attribution"] == "invalid_stamp"
     assert recovery.verdict(raw, [0, 512], scores)["attribution"] != "invalid_stamp"
+    assert scores[0].keys() == scores[512].keys()
+    assert scores[0]["error"] and scores[512]["error"] is None
+    for key in (
+        "raw_rf_probability",
+        "screening_probability",
+        "mc_mean",
+        "mc_std",
+        "decision_probability",
+    ):
+        assert scores[0][key] is None
 
 
 def _parse_recovery(config_path, *options):

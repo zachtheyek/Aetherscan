@@ -10,11 +10,11 @@ import os
 import signal
 import tempfile
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from itertools import pairwise, product
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -37,8 +37,17 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from aetherscan.config import Config
+    from aetherscan.inference import StampScores
 
-VERSION = 2
+    HitTask = tuple[str, int, "Overlay | None", bool]
+    HitResult = tuple[list[tuple], np.ndarray | None]
+    HitExecutor = Callable[[list[HitTask]], Iterator[HitResult]]
+    HitBlocks = dict[tuple[str, int], list[tuple]]
+    StampScorer = Callable[
+        [np.ndarray, list[int], Config, list[str]], tuple[StampScores, np.ndarray]
+    ]
+
+VERSION = 3
 ON = (0, 2, 4)
 
 
@@ -49,7 +58,7 @@ class InvalidCadenceError(ValueError):
 class ObservationReadError(OSError):
     """A path-qualified input error that can cross a multiprocessing boundary."""
 
-    def __init__(self, path: str, detail: str):
+    def __init__(self, path: str, detail: str) -> None:
         super().__init__(path, detail)
         self.path = path
         self.detail = detail
@@ -61,10 +70,12 @@ class ObservationReadError(OSError):
 class CheckedReader:
     """Attach the observation path even when an underlying reader omits it."""
 
-    def __init__(self, reader: probe.LocationReader):
+    def __init__(self, reader: probe.LocationReader) -> None:
         self.reader = reader
 
-    def read_coarse_channel(self, path, time_bins, coarse_channel, coarse_width):
+    def read_coarse_channel(
+        self, path: str, time_bins: int, coarse_channel: int, coarse_width: int
+    ) -> np.ndarray:
         try:
             data = self.reader.read_coarse_channel(path, time_bins, coarse_channel, coarse_width)
         except (OSError, KeyError) as exc:
@@ -73,7 +84,9 @@ class CheckedReader:
             raise ObservationReadError(path, f"short coarse-channel read with shape {data.shape}")
         return data
 
-    def read_span(self, paths, time_bins, start, end):
+    def read_span(
+        self, paths: list[str], time_bins: int, start: int, end: int
+    ) -> Iterator[np.ndarray]:
         spans = iter(self.reader.read_span(paths, time_bins, start, end))
         for path in paths:
             try:
@@ -92,6 +105,9 @@ class Overlay:
 
 
 def _add_power(raw: np.ndarray, delta: np.ndarray) -> np.ndarray:
+    """Add non-negative power and round or saturate to the native dtype."""
+    if np.any(delta < 0):
+        raise ValueError("Injected power must be non-negative")
     if not np.issubdtype(raw.dtype, np.integer):
         return (raw + delta).astype(raw.dtype)
     # Use exact integer addition even for 64-bit input. In unsigned coordinates
@@ -121,7 +137,9 @@ def _add_power(raw: np.ndarray, delta: np.ndarray) -> np.ndarray:
 class InjectingReader:
     """Apply the same native-dtype overlay independently of the read interval."""
 
-    def __init__(self, reader: probe.LocationReader, paths: list[str], overlays: Iterable[Overlay]):
+    def __init__(
+        self, reader: probe.LocationReader, paths: list[str], overlays: Iterable[Overlay]
+    ) -> None:
         self.reader = reader
         self.observation = {path: index for index, path in enumerate(paths)}
         self.overlays = tuple(overlays)
@@ -144,11 +162,15 @@ class InjectingReader:
             region[changed] = _add_power(region[changed], delta[changed])
         return output
 
-    def read_coarse_channel(self, path, time_bins, coarse_channel, coarse_width):
+    def read_coarse_channel(
+        self, path: str, time_bins: int, coarse_channel: int, coarse_width: int
+    ) -> np.ndarray:
         raw = self.reader.read_coarse_channel(path, time_bins, coarse_channel, coarse_width)
         return self._apply(path, raw, coarse_channel * coarse_width)
 
-    def read_span(self, paths, time_bins, start, end):
+    def read_span(
+        self, paths: list[str], time_bins: int, start: int, end: int
+    ) -> Iterator[np.ndarray]:
         spans = self.reader.read_span(paths, time_bins, start, end)
         for path, raw in zip(paths, spans, strict=True):
             yield self._apply(path, raw, start)
@@ -188,10 +210,23 @@ class Injection:
     plate_start: int
     noise_ref: float
     line_power: float
-    overlay: Overlay
+    geometry: StampGeometry
+    lo: int
+    hi: int
+
+    def render(self) -> Overlay:
+        """Render this placement when its pass is ready for energy detection."""
+        power = render_signal(self.params, self.geometry, self.line_power)
+        return Overlay(self.plate_start + self.lo, power[:, :, self.lo : self.hi].copy())
 
 
-def grid(spec: InjectionSpec, snrs, drift_edges, width_edges, kinds) -> list[Cell]:
+def grid(
+    spec: InjectionSpec,
+    snrs: Sequence[float],
+    drift_edges: Sequence[float],
+    width_edges: Sequence[float],
+    kinds: Sequence[str],
+) -> list[Cell]:
     """Use signed drift cells, keeping exactly zero in its own cell."""
     bound = max(abs(edge) for _, low, high in spec.drift_mixture for edge in (low, high))
     if (
@@ -230,7 +265,9 @@ def rng_for(seed: int, *key: object) -> np.random.Generator:
     return np.random.default_rng(np.random.SeedSequence(seed, spawn_key=tuple(digest)))
 
 
-def schedule(cadences: list[Cadence], cells: list[Cell], count: int, seed: int):
+def schedule(
+    cadences: list[Cadence], cells: list[Cell], count: int, seed: int
+) -> dict[str, list[Request]]:
     """Allocate exactly count requests per cell and band before attempting any reads."""
     by_band = defaultdict(list)
     for cadence in sorted(cadences, key=lambda item: item.identity):
@@ -373,7 +410,6 @@ def place_injection(
             continue
         noise_ref = float(np.median(noise))
         line_power = line_power_for_snr(params.snr, noise_ref, time.n_rows)
-        power = render_signal(params, plate, line_power)[:, :, lo:hi].copy()
         return Injection(
             request,
             channel,
@@ -382,7 +418,9 @@ def place_injection(
             start,
             noise_ref,
             line_power,
-            Overlay(start + lo, power),
+            plate,
+            lo,
+            hi,
         ), ""
     return None, reason
 
@@ -397,7 +435,7 @@ def pack_passes(injections: list[Injection], channels_per_pass: int) -> Iterator
             yield level[start : start + channels_per_pass]
 
 
-def _channel_hits(context, task):
+def _channel_hits(context: probe.ProbeContext, task: HitTask) -> HitResult:
     from aetherscan.preprocessing import hits_from_k2  # noqa: PLC0415
 
     path, channel, overlay, keep_k2 = task
@@ -419,45 +457,42 @@ def _channel_hits(context, task):
     )
 
 
-_worker_context: probe.ProbeContext | None = None
+_worker_context: probe.ProbeContext
 
 
-def _init_worker(context):
+def _init_worker(context: probe.ProbeContext) -> None:
     global _worker_context  # noqa: PLW0603
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
     _worker_context = context
 
 
-def _worker_hits(task):
+def _worker_hits(task: HitTask) -> HitResult:
     return _channel_hits(_worker_context, task)
 
 
 @contextmanager
-def energy_pool(context: probe.ProbeContext, workers: int):
+def energy_pool(context: probe.ProbeContext, workers: int) -> Iterator[HitExecutor]:
     if workers == 1:
         yield lambda tasks: (_channel_hits(context, task) for task in tasks)
         return
 
-    from aetherscan.manager import get_manager  # noqa: PLC0415
-
-    manager = get_manager()
-    if manager is not None:
-        pool = manager.create_pool(workers, "injection_recovery", _init_worker, (context,))
-    else:
-        pool = multiprocessing.get_context("spawn").Pool(
-            workers, initializer=_init_worker, initargs=(context,)
-        )
+    # The encoder can initialize CUDA before a later cadence opens its pool.
+    pool = multiprocessing.get_context("spawn").Pool(
+        workers, initializer=_init_worker, initargs=(context,)
+    )
     try:
         yield lambda tasks: pool.imap(_worker_hits, tasks, chunksize=1)
     finally:
-        if manager is not None:
-            manager.close_pool(pool)
-        else:
-            pool.terminate()
-            pool.join()
+        pool.terminate()
+        pool.join()
 
 
-def collect_hits(context, execute, overlays, keep_channels):
+def collect_hits(
+    context: probe.ProbeContext,
+    execute: HitExecutor,
+    overlays: dict[int, Overlay] | None,
+    keep_channels: Collection[int],
+) -> tuple[HitBlocks, dict[tuple[str, int], np.ndarray]]:
     """Collect ordered file-major hit blocks, and k² only for requested diagnostics."""
     channels = range(context.axis.n_coarse_channels) if overlays is None else sorted(overlays)
     tasks = [
@@ -478,7 +513,9 @@ def collect_hits(context, execute, overlays, keep_channels):
     return blocks, cache
 
 
-def placed_starts(context, baseline_hits, changed_hits=None) -> list[int]:
+def placed_starts(
+    context: probe.ProbeContext, baseline_hits: HitBlocks, changed_hits: HitBlocks | None = None
+) -> list[int]:
     from aetherscan.preprocessing import DataPreprocessor, stamp_starts_from_hits  # noqa: PLC0415
 
     replacements = changed_hits or {}
@@ -503,7 +540,9 @@ def covering_starts(starts: list[int], reference: int, width: int) -> list[int]:
     return starts[bisect_left(starts, reference - width + 1) : bisect_right(starts, reference)]
 
 
-def stamp_scores(context, starts, scorer, batch_size) -> dict[int, dict]:
+def stamp_scores(
+    context: probe.ProbeContext, starts: Iterable[int], scorer: StampScorer, batch_size: int
+) -> dict[int, dict[str, Any]]:
     """Score every distinct requested start; duplicate production rows share their score/key."""
     unique = sorted(set(starts))
     width = context.config.inference.stamp_width
@@ -518,6 +557,10 @@ def stamp_scores(context, starts, scorer, batch_size) -> dict[int, dict]:
                     "start": start,
                     "valid": False,
                     "error": str(exc),
+                    "raw_rf_probability": None,
+                    "screening_probability": None,
+                    "mc_mean": None,
+                    "mc_std": None,
                     "screen_pass": False,
                     "mc_pass": False,
                     "decision_probability": None,
@@ -533,6 +576,7 @@ def stamp_scores(context, starts, scorer, batch_size) -> dict[int, dict]:
             results[start] = {
                 "start": start,
                 "valid": True,
+                "error": None,
                 "raw_rf_probability": finite(scores.raw[index]),
                 "screening_probability": finite(scores.screening[index]),
                 "screen_pass": bool(scores.screened[index]),
@@ -545,11 +589,13 @@ def stamp_scores(context, starts, scorer, batch_size) -> dict[int, dict]:
     return results
 
 
-def finite(value) -> float | None:
+def finite(value: float | np.floating) -> float | None:
     return float(value) if math.isfinite(value) else None
 
 
-def verdict(raw, starts, scores) -> dict:
+def verdict(
+    raw: probe.ProbeResult, starts: list[int], scores: dict[int, dict[str, Any]]
+) -> dict[str, Any]:
     stamps = [scores[start] for start in starts]
     candidate = any(stamp["is_candidate"] for stamp in stamps)
     if candidate:
@@ -573,9 +619,17 @@ def verdict(raw, starts, scores) -> dict:
     }
 
 
-def measure_pass(context, execute, baseline_hits, baseline_starts, injections, scorer, batch_size):
+def measure_pass(
+    context: probe.ProbeContext,
+    execute: HitExecutor,
+    baseline_hits: HitBlocks,
+    baseline_starts: list[int],
+    injections: list[Injection],
+    scorer: StampScorer,
+    batch_size: int,
+) -> tuple[list[dict[str, Any]], list[int], probe.ProbeContext]:
     """Return isolated curves and the joint pass for a physical-file cross-check."""
-    overlays = {item.channel: item.overlay for item in injections}
+    overlays = {item.channel: item.render() for item in injections}
     if len(overlays) != len(injections):
         raise ValueError("Each injection in a pass must occupy a different coarse channel")
     changes, cache = collect_hits(context, execute, overlays, overlays)
@@ -624,8 +678,17 @@ def measure_pass(context, execute, baseline_hits, baseline_starts, injections, s
 
 
 def measure_cadence(
-    cadence, context, time, requests, spec, seed, workers, max_channels, scorer, batch_size
-):
+    cadence: Cadence,
+    context: probe.ProbeContext,
+    time: StampGeometry,
+    requests: Iterable[Request],
+    spec: InjectionSpec,
+    seed: int,
+    workers: int,
+    max_channels: int,
+    scorer: StampScorer,
+    batch_size: int,
+) -> dict[str, Any]:
     placements, misses = [], []
     for request in requests:
         rng = rng_for(seed, cadence.identity, asdict(request))
@@ -642,9 +705,10 @@ def measure_cadence(
             context.energy_cache.update(cache)
             baseline_starts = placed_starts(context, blocks)
             for pass_index, injections in enumerate(pack_passes(placements, max_channels)):
-                results, _, _ = measure_pass(
+                # Keep only the records so the injecting reader dies before the next pass.
+                results = measure_pass(
                     context, execute, blocks, baseline_starts, injections, scorer, batch_size
-                )
+                )[0]
                 for item, result in zip(injections, results, strict=True):
                     records.append(
                         {
@@ -663,9 +727,7 @@ def measure_cadence(
                             "signal": item.params.to_dict(),
                             "noise_ref": item.noise_ref,
                             "line_power": item.line_power,
-                            "geometry": asdict(
-                                replace(time, n_chan=context.config.inference.stamp_width)
-                            ),
+                            "geometry": asdict(item.geometry),
                             "bandpass": context.bandpass_method,
                             **result,
                         }
@@ -673,7 +735,7 @@ def measure_cadence(
     return {"records": records, "misses": misses, "skip": None}
 
 
-def json_line(value) -> str:
+def json_line(value: object) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n"
 
 
@@ -693,7 +755,12 @@ def atomic_lines(path: Path, lines: Iterable[str]) -> None:
                 os.unlink(temporary)
 
 
-def checkpointed(output: Path, provenance: dict, cadences: list[Cadence], measure: Callable):
+def checkpointed(
+    output: Path,
+    provenance: dict[str, Any],
+    cadences: list[Cadence],
+    measure: Callable[[Cadence], dict[str, Any]],
+) -> Iterator[tuple[Cadence, dict[str, Any]]]:
     """Persist complete cadence results and yield them in canonical output order."""
     directory = output / "checkpoints"
     directory.mkdir(parents=True, exist_ok=True)
@@ -732,7 +799,7 @@ def checkpointed(output: Path, provenance: dict, cadences: list[Cadence], measur
             yield cadence, json.loads(path.read_text(encoding="utf-8"))
 
 
-def interval(hits: int, total: int) -> dict:
+def interval(hits: int, total: int) -> dict[str, Any]:
     from scipy.stats import binomtest  # noqa: PLC0415
 
     limits = binomtest(hits, total).proportion_ci(method="exact") if total else (None, None)
@@ -744,7 +811,16 @@ def interval(hits: int, total: int) -> dict:
     }
 
 
-def summarize(records, bands, cells, requested, provenance, skips, misses, not_sampled=()) -> dict:
+def summarize(
+    records: Iterable[dict[str, Any]],
+    bands: Iterable[str],
+    cells: Iterable[Cell],
+    requested: int,
+    provenance: dict[str, Any],
+    skips: list[dict[str, Any]],
+    misses: list[dict[str, Any]],
+    not_sampled: Iterable[dict[str, Any]] = (),
+) -> dict[str, Any]:
     by_cell = defaultdict(list)
     for record in records:
         by_cell[record["band"], json_line(record["cell"])].append(record)

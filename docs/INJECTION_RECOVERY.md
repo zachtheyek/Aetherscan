@@ -76,7 +76,17 @@ at most one injection per coarse channel and reruns energy detection only in the
 channels. It reuses the baseline energy hits elsewhere. `--channels-per-pass` defaults to
 eight to bound the amount of scoring work and overlays per pass while retaining parallel
 channel work. `--workers` defaults to one and processes observation/channel reads
-independently. Raw samples are read from the original files and overlays exist in memory.
+independently. Raw samples are read from the original files and overlays are rendered in
+memory for the current pass.
+
+Each injection reruns energy detection in the three ON observations. The decompressed
+read volume for those passes is about three times the injection count times the size of
+a coarse-channel slice, regardless of `--channels-per-pass`. Every injection placed in the
+same coarse channel re-reads that channel. One measured run of 168 injections on one
+cadence took 28 minutes with eight workers on blpc3 (GlusterFS). Extrapolating from that
+single measurement, the default grid averages about 1,260 injections per cadence and
+would take about three to four hours per cadence, or roughly half a day per band at four
+cadences per band.
 
 Each curve uses the verdict with that injection alone. The tool replaces its channel's
 hit lists in the clean cadence and runs the full merge. Separate coarse channels cannot
@@ -105,7 +115,8 @@ tests exercise staging order and size with synthetic arrays and do not test GPU 
   baseline, and joint stage values. Attributes distinguish `no_raw_hit`, `absorbed`,
   `invalid_stamp`, `screened_out`, `failed_decision`, and `candidate`. The S/N cell
   denotes the requested value. The signal's `f0_hz` is relative to the recorded
-  `plate_start_bin`.
+  `plate_start_bin`. Every stamp has the same keys. Unavailable scores are JSON `null`,
+  and `error` is `null` for a valid stamp.
 - **`summary.json`** gives counts and exact 95% binomial intervals for proposals, raw
   candidates, candidates given a proposal, baseline candidates, and net candidates.
   Net candidates are injected candidates whose matching baseline is clear, divided by
