@@ -46,6 +46,7 @@ tests/
 │   ├── test_backgrounds.py          # compiler sampling, shard metadata, session splits, PFB cache, resume
 │   ├── test_data_generation_v2.py   # native-shard replay, session isolation, worker-independent bytes and training dispatch
 │   ├── test_signal_model.py         # native line rendering, power conservation, S/N and seeded draws
+│   ├── test_track_vetting.py        # track families, the eight background estimates, gates and tiers on constructed cadences
 │   ├── test_round_data.py           # paths/manifest protocol, reuse/delete semantics, producer
 │   ├── test_seeding.py              # root-seed stream derivation (reproducible runs)
 │   ├── test_run_state.py            # manifest round-trip, stage machine transitions
@@ -84,6 +85,7 @@ tests/
 │   ├── test_monitor.py              # get_process_tree_stats cache: reuse/eviction/PSS, RAM-only path, outer guard
 │   ├── test_benchmark.py            # stage_timer nesting/failures, report tree math + suggestions
 │   ├── test_bench_common.py         # benchmarks/_common.py default_bench_data_dir: env-var + fallback parity with config.data_path
+│   ├── test_bench_track_vetting.py  # the vetting benchmark's class map and table arithmetic
 │   ├── test_display_tag.py          # display_tag derivation: {command}_{machine}_{datetime} from the DB tag, pure/TF-free
 │   ├── test_perband_report.py       # per-band plot: umbrella-vs-child span isolation, catalog
 │   │                                #   join + count-guard skip, per-band stats, non-empty PNG
