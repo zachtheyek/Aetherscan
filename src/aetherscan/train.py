@@ -1535,7 +1535,8 @@ class TrainingPipeline:
                     f"run has no completed round or final weights of its own. "
                     f"A full-tag relaunch cannot identify an explicit encoder checkpoint, so "
                     f"start a new run with the same explicit checkpoint options "
-                    f"(--load-dir checkpoints --load-tag round_XX)."
+                    f"(--load-dir checkpoints --load-tag round_XX). "
+                    f"The run's manifest is {self._run_state_path}."
                 )
             if self._resumed and self._start_round > 1:
                 resume_tag = f"round_{self._start_round - 1:02d}"

@@ -295,6 +295,7 @@ class TestResumeLoadPlan:
             "start a new run with the same explicit checkpoint options "
             "(--load-dir checkpoints --load-tag round_XX)."
         ) in message
+        assert run_state_path(config.output_path, file_tag) in message
         assert _snapshot_tree(tmp_path) == before
 
     def test_seeded_resume_with_final_weights_loads_final(self, tmp_path):
