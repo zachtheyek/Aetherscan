@@ -44,10 +44,16 @@ import psutil
 from aetherscan.benchmark import record_stage, round_stage_name
 from aetherscan.config import LEGACY_NORMALIZATION
 from aetherscan.logger import init_worker_logging
+from aetherscan.logger.logger import stop_listener_within
 from aetherscan.manager import get_manager
 from aetherscan.manager.manager import block_shutdown_retry_for_children
 from aetherscan.normalization import TRANSFORM_VERSIONS
-from aetherscan.owned_tmp import owner_scope, process_identity, process_is_live
+from aetherscan.owned_tmp import (
+    owner_scope,
+    process_identity,
+    process_is_live,
+    process_table_is_ours,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -701,6 +707,20 @@ def reap_stale_producer(base_dir: str, term_timeout: float = 5.0) -> None:
             f"Could not read the producer's files in {base_dir}: {e!r}. Not clearing the "
             f"directory under a producer that may be alive."
         ) from e
+    if (record is not None or recorded is not None) and not process_table_is_ours():
+        # Either file would be judged by PIDs looked up among another namespace's processes:
+        # a PID that is missing there, or a stranger that "cannot be the producer", would
+        # clear the way under a producer that is alive.
+        raise RuntimeError(
+            f"Cannot tell whether the producer recorded in {base_dir} is still running: /proc "
+            f"cannot be matched to this process's PIDs (it belongs to another PID namespace, "
+            f"or the kernel is older than 4.1), so the PIDs in {pidfile} and "
+            f"{_PRODUCER_RECORD} cannot be looked up from here. Not clearing the directory "
+            f"under a producer that may be alive. Make sure from the host, or from a shell "
+            f"whose /proc matches, that no producer of this tag is running; then remove both "
+            f"files and start again. Running where /proc belongs to the process's own PID "
+            f"namespace avoids this."
+        )
     refusal = None
     try:
         if record is not None:
@@ -796,9 +816,134 @@ def prepare_round_data_dir(
 # RoundDataProducer — background generation process
 # ---------------------------------------------------------------------------
 
-# Producer-process-local handle to its worker pool, so the SIGTERM handler can
-# terminate the pool's children before the producer itself dies.
-_PRODUCER_POOL = None
+_PR_SET_PDEATHSIG = 1  # linux/prctl.h
+
+# How long the producer gives its pool's own teardown before it ends the workers and itself
+# without it. Shorter than shutdown()'s default join, so that a producer that can still act
+# settles this itself.
+_POOL_TEARDOWN_GRACE_S = 5.0
+
+# How long await_round() gives the drainer to finish reading after the producer has died.
+_DEAD_PRODUCER_GRACE_S = 10.0
+
+
+def _kill_pool_workers() -> None:
+    """SIGKILL every multiprocessing child of this process: the producer's pool workers.
+
+    Written for the producer's SIGTERM handler, so it takes no lock, logs nothing and waits
+    for nothing. Pool.terminate() does all three: it takes the task queue's read lock and
+    keeps it, signals the workers, and joins each one without a timeout, so one worker that
+    does not die holds the producer for good (#524). The workers need no exit path of their
+    own: their mappings and descriptors go with the process, and a round that was being
+    written has no `.done`.
+
+    This is the second cover, for a worker that cannot run its own watch (stopped, say). It
+    works from a snapshot, so a worker the pool starts at this very moment can be missed:
+    that one ends through the watch (_init_producer_worker). Process.kill() and not a signal
+    to the bare PID: it sends nothing once the pool's own thread has reaped that worker.
+    """
+    for worker in multiprocessing.active_children():
+        with contextlib.suppress(Exception):
+            worker.kill()
+
+
+def _exit_when_producer_dies(alive) -> None:
+    """Thread body in a pool worker: wait on a pipe that nobody writes to; leave at EOF."""
+    with contextlib.suppress(Exception):
+        alive.recv_bytes()
+    os._exit(1)
+
+
+def _init_producer_worker(alive, initializer, *initargs) -> None:
+    """Initializer of the producer's pool workers: die with the producer, then `initializer`.
+
+    A worker waits for work on the task queue's read lock, a semaphore. Once a producer that
+    holds it is gone (it takes it in Pool.terminate()), the worker's main thread sleeps for
+    good, and nothing signals it: this is the worker that #524 found three hours after a
+    passing test. So every worker gets `alive`, the read end of a pipe whose only write end
+    the producer holds and never uses, and a thread that waits on it: when the producer
+    dies, whatever kills it, the pipe closes and the thread ends the process. That does not
+    depend on the platform, on which thread of the producer started the worker (a kernel
+    parent-death signal follows the starting thread, and the pool starts replacements from a
+    thread that ends before the workers do), or on the main thread, as long as the process
+    runs and the main thread lets other threads run, which one asleep on a lock does. A
+    STOPPED worker cannot run its watch: it ends when it is continued, or through the
+    producer's handler and deadline and shutdown()'s sweep, all of which kill it directly.
+
+    The pool is a spawn pool (_MP_CONTEXT), so a worker inherits only what it is given: the
+    read end, never the write end. SIGTERM is set to the default action here, before anything
+    else: nothing to do under spawn, and it means that no worker can ever run the producer's
+    handler (which removes the spool that its siblings load), whatever starts the workers.
+    """
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    threading.Thread(
+        target=_exit_when_producer_dies, args=(alive,), name="ProducerDeathWatch", daemon=True
+    ).start()
+    initializer(*initargs)
+
+
+def _remove_spool_within(pool_files, seconds: float = 1.0) -> None:
+    """Remove the v2 spool on a thread of its own, waiting at most `seconds` for it: a file
+    system that does not answer must not hold the deadline's way out. Not for the SIGTERM
+    handler: starting a thread there re-enters whatever thread-start code the interrupted
+    frame was in (an audit hook that holds a lock, for one), and can wait for good."""
+    with contextlib.suppress(Exception):
+        remover = threading.Thread(target=pool_files.close, daemon=True)
+        remover.start()
+        remover.join(seconds)
+
+
+def _die_on_sigterm(pool_files) -> None:
+    """The producer's SIGTERM handler: end the workers, remove the spool, die by the signal.
+
+    DO NOT LOG ANYTHING HERE: the log QueueHandler's feeder thread needs the GIL, which may
+    be held elsewhere, and a blocked handler deadlocks termination. Nothing here may take a
+    lock, start a thread or wait, either: the handler runs on top of whatever the main thread
+    was doing, the pool's own teardown included. The one exception is the removal of the v2
+    spool, a single unlink in the system's temporary directory, which waits for that file
+    system (as on the ordinary way out); it comes after the workers have been sent SIGKILL
+    (the handler does not wait for them to be gone).
+    """
+    # The workers directly, never Pool.terminate() (see _kill_pool_workers), and before
+    # anything that touches a file system.
+    with contextlib.suppress(Exception):
+        _kill_pool_workers()
+    # The spool: its workers have loaded it, and nothing else removes it.
+    with contextlib.suppress(Exception):
+        pool_files.close()
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    os.kill(os.getpid(), signal.SIGTERM)
+
+
+def _abandon_pool_teardown(pool_files) -> None:
+    """Timer body: the pool's teardown has not returned within its grace.
+
+    Pool.terminate() waits for good on a worker that does not die, or on the task queue's
+    lock when a worker died holding it. End the workers and this process without going back
+    through the pool: a normal exit would wait on the same things again. The workers first;
+    the spool's removal gets a moment on a thread of its own, so that a file system that
+    does not answer cannot hold the exit.
+    """
+    with contextlib.suppress(Exception):
+        _kill_pool_workers()
+    _remove_spool_within(pool_files)
+    os._exit(1)
+
+
+def _tear_down_pool(pool, pool_files) -> None:
+    """The pool's own teardown, under a deadline of its own (see _abandon_pool_teardown):
+    nobody may be left to send this process a signal."""
+    deadline = threading.Timer(_POOL_TEARDOWN_GRACE_S, _abandon_pool_teardown, (pool_files,))
+    deadline.daemon = True
+    deadline.start()
+    try:
+        pool.terminate()
+        pool.join()
+    except Exception:
+        # Nothing may have signalled the workers, and the interpreter's exit would join
+        # whatever is left of them without a timeout: leave the same way as at the deadline.
+        _abandon_pool_teardown(pool_files)
+    deadline.cancel()
 
 
 def _default_generate(paths, round_idx, snr_base, snr_range, pool, params, stats_cb, progress_cb):
@@ -892,8 +1037,6 @@ def _producer_main(
     reparents this process, and the watch terminates the pool and exits instead of leaving
     an orphan generating at full CPU and pinning the background SHM forever.
     """
-    global _PRODUCER_POOL
-
     if parent_pid is None:
         parent_pid = os.getppid()
 
@@ -910,43 +1053,30 @@ def _producer_main(
         # Ignore SIGINT: the main process's ResourceManager coordinates Ctrl-C cleanup.
         signal.signal(signal.SIGINT, signal.SIG_IGN)
 
-        # SIGTERM handler mirrors data_generation._init_worker's:
-        # WARN: DO NOT LOG ANYTHING IN THIS HANDLER — the log QueueHandler's feeder thread
-        # needs the GIL, which may be held elsewhere, and a blocked handler deadlocks
-        # termination (see data_generation.py's canonical worker handler).
-        def _cleanup_on_sigterm(signum, frame):
-            # The spool first: its workers have loaded it, and a terminate() that does not
-            # return (#524) must not leave the file behind.
-            with contextlib.suppress(Exception):
-                pool_files.close()
-            with contextlib.suppress(Exception):
-                if _PRODUCER_POOL is not None:
-                    # Forward termination to the pool's children so they don't outlive us
-                    # (SIGKILL on this process would otherwise orphan them).
-                    _PRODUCER_POOL.terminate()
-            signal.signal(signal.SIGTERM, signal.SIG_DFL)
-            os.kill(os.getpid(), signal.SIGTERM)
-
-        signal.signal(signal.SIGTERM, _cleanup_on_sigterm)
+        # WARN: DO NOT LOG ANYTHING IN THIS HANDLER, and nothing in it may take a lock,
+        # start a thread or wait (see _die_on_sigterm).
+        signal.signal(signal.SIGTERM, lambda signum, frame: _die_on_sigterm(pool_files))
 
         if sys.platform == "linux":
             # Belt-and-braces (Linux only): ask the kernel to SIGTERM this process the moment
             # its parent dies — covers mid-generation parent death, when the request-loop
             # ppid watch below isn't polling. PR_SET_PDEATHSIG is set here in the child's
-            # main entry (it fires on exit of the *thread* that set it, and is cleared
-            # across this process's own fork() — the pool workers don't inherit it, but the
-            # SIGTERM handler above terminates the pool for them).
+            # main entry (it fires when the thread that started this process ends, and it
+            # is not passed on to this process's children: the pool workers have their own
+            # watch, see _init_producer_worker).
             with contextlib.suppress(Exception):
                 import ctypes  # noqa: PLC0415
 
-                _pr_set_pdeathsig = 1  # linux/prctl.h
                 ctypes.CDLL("libc.so.6", use_errno=True).prctl(
-                    _pr_set_pdeathsig, signal.SIGTERM, 0, 0, 0
+                    _PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0
                 )
 
     pool = None
     if generate_fn is None:
         generate_fn = _default_generate
+        # The workers' death watch (_init_producer_worker): each gets the read end; the
+        # write end stays here, unused, for as long as this process lives.
+        alive_reader, alive_writer = _MP_CONTEXT.Pipe(duplex=False)
         if (v2 := params.get("v2")) is not None:
             from aetherscan.data_generation_v2 import (  # noqa: PLC0415
                 init_v2_worker,
@@ -957,25 +1087,26 @@ def _producer_main(
                 # A path, not the pool: large initializer arguments make a spawn-started
                 # pool start its workers one at a time (see spooled_background_pool).
                 spool = pool_files.enter_context(spooled_background_pool(v2.background))
-                pool = multiprocessing.Pool(
+                pool = _MP_CONTEXT.Pool(
                     processes=v2.workers,
-                    initializer=init_v2_worker,
-                    initargs=(spool, log_queue),
+                    initializer=_init_producer_worker,
+                    initargs=(alive_reader, init_v2_worker, spool, log_queue),
                 )
         else:
             from aetherscan.data_generation import _init_worker  # noqa: PLC0415
 
-            pool = multiprocessing.Pool(
+            pool = _MP_CONTEXT.Pool(
                 processes=max(1, params["n_processes"]),
-                initializer=_init_worker,
+                initializer=_init_producer_worker,
                 initargs=(
+                    alive_reader,
+                    _init_worker,
                     params["shm_name"],
                     tuple(params["background_shape"]),
                     np.dtype(params["background_dtype"]),
                     log_queue,
                 ),
             )
-        _PRODUCER_POOL = pool
 
     logger.info(f"RoundDataProducer started (PID {os.getpid()})")
 
@@ -1065,11 +1196,9 @@ def _producer_main(
             except Exception:
                 result_queue.put(("error", round_idx, traceback.format_exc()))
     finally:
-        _PRODUCER_POOL = None
         if pool is not None:
-            with contextlib.suppress(Exception):
-                pool.terminate()
-                pool.join()
+            # The handler above does not depend on this teardown either.
+            _tear_down_pool(pool, pool_files)
         pool_files.close()
 
 
@@ -1142,6 +1271,7 @@ class RoundDataProducer:
             self._producer_log_queue: multiprocessing.Queue = _MP_CONTEXT.Queue()
         self._log_relay: QueueListener | None = None
         self._process: multiprocessing.Process | None = None
+        self._identity: tuple[str, int] | None = None
         self._drainer: threading.Thread | None = None
         self._drainer_done = False
         self._results: dict[int, tuple[str, object]] = {}
@@ -1206,6 +1336,11 @@ class RoundDataProducer:
         with contextlib.suppress(OSError):
             os.makedirs(self._params["base_dir"], exist_ok=True)
         # Each on its own: a record that cannot be written must not cost the pidfile.
+        # Who the producer is, for shutdown(): a PID with its start time names one process.
+        try:
+            self._identity = process_identity(self._process.pid)
+        except (OSError, psutil.Error, ValueError, IndexError):
+            self._identity = None
         try:
             _write_producer_record(self._params["base_dir"], self._process.pid)
         except OSError as e:
@@ -1262,6 +1397,10 @@ class RoundDataProducer:
         success, raise RuntimeError (carrying the producer traceback) on generation failure
         or if the producer died without answering.
         """
+        # This wait's own handle: shutdown() clears self._process, and the wait must still
+        # be able to see that the producer is gone.
+        process = self._process
+        dead_since = None
         while True:
             with self._condition:
                 if round_idx in self._results:
@@ -1271,6 +1410,17 @@ class RoundDataProducer:
                     raise RuntimeError(
                         f"RoundDataProducer exited before producing round {round_idx} data"
                     )
+                # The drainer notices a dead producer when its queue is empty. A producer
+                # that died in the middle of writing a message leaves part of a frame
+                # instead, and the drainer in a read that never completes (#537): give it
+                # time for what was written whole, then stop waiting. Only here, after the
+                # look at the results above, so that a result that has just arrived wins.
+                if process is not None and not process.is_alive():
+                    dead_since = dead_since or time.monotonic()
+                    if time.monotonic() - dead_since > _DEAD_PRODUCER_GRACE_S:
+                        raise RuntimeError(
+                            f"RoundDataProducer died before producing round {round_idx} data"
+                        )
                 # NOTE: the drainer's notify_all() wakes this immediately on done/error; the
                 # 1 s timeout is not a polling latency, just a liveness re-check so a drainer
                 # that died without notifying can't strand this wait forever
@@ -1283,41 +1433,90 @@ class RoundDataProducer:
         return payload
 
     def shutdown(self, timeout: float = 10.0) -> None:
-        """Request a graceful producer exit, escalating to terminate/kill via the manager's
-        ManagedProcess if the producer doesn't wind down in time (e.g. mid-generation)."""
+        """Request a graceful producer exit, escalating to terminate and then kill (through
+        the manager's ManagedProcess when there is one) if the producer doesn't wind down in
+        time (e.g. mid-generation). Without a manager each of the three steps waits up to
+        `timeout`."""
         if self._process is None:
             return
 
         with contextlib.suppress(Exception):
             self._request_queue.put(("shutdown",))
         self._process.join(timeout)
+        # Whether it ended by itself: if not, the signal that ends it below is this method's.
+        reacted = not self._process.is_alive()
 
         manager = get_manager()
         if manager is not None:
             # No-op join if already exited; terminate -> join -> kill escalation otherwise.
             manager.close_process(self._process)
         elif self._process.is_alive():
+            # The same escalation as the manager's. A producer that does not act on SIGTERM
+            # (stopped, or stuck) cannot end its workers, and one that is stopped itself
+            # cannot run its watch: they go first, while the producer still identifies them.
             self._process.terminate()
             self._process.join(timeout)
+            if self._process.is_alive():
+                if self._kill_children():
+                    self._process.kill()
+                    self._process.join(timeout)
+                else:
+                    # Killing it now would orphan whatever it still holds, and its files
+                    # would go: it stays, with its files, for the next start or the kill
+                    # script.
+                    logger.error(
+                        "RoundDataProducer does not react and its children could not be "
+                        "inspected; it is left running"
+                    )
 
         if self._drainer is not None:
             self._drainer.join(timeout=timeout)
         if self._log_relay is not None:
-            with contextlib.suppress(Exception):
-                self._log_relay.stop()
+            if not stop_listener_within(self._log_relay, timeout):
+                logger.warning("RoundDataProducer's log relay did not stop; it is abandoned")
             self._log_relay = None
         survived = self._process.is_alive()
+        exitcode = None if survived else self._process.exitcode
         self._process = None
         if survived:
-            # Not even the kill took effect. The pidfile and the record stay, so that the
-            # next start (of this process or another) still knows of it.
+            # It is still there: the kill had no effect, or it was not killed. The pidfile and
+            # the record stay, so that the next start (of this process or another) still
+            # knows of it.
             logger.error("RoundDataProducer did not stop; its pidfile and record are kept")
             return
         # Graceful shutdown: the pidfile and the record only exist to mark an orphan candidate.
         for path in (self._pidfile, os.path.join(self._params["base_dir"], _PRODUCER_RECORD)):
             with contextlib.suppress(OSError):
                 os.remove(path)
+        if exitcode not in (0, None) and (reacted or exitcode > 0):
+            # The producer cannot say so itself: nothing on its way out may touch the log
+            # queue. 1 is what its own teardown deadline leaves behind (#524). A signal
+            # that this method sent itself, in an escalation, is no news; one that it did
+            # not send is.
+            logger.warning(
+                f"RoundDataProducer ended with exit status {exitcode} (1: it failed or "
+                f"abandoned its own pool teardown; negative: ended by that signal)"
+            )
         logger.info("RoundDataProducer shut down")
+
+    def _kill_children(self) -> bool:
+        """Kill the descendants of the producer that start() recorded, and of no other process:
+        the handle is tied to the PID and its start time (see _exact_process), so a PID that
+        has changed hands by now yields nothing. True if the sweep was carried out: the
+        producer was identified, its descendants were listed, and each was killed or already
+        gone."""
+        if self._identity is None:
+            return False
+        try:
+            producer = _exact_process(self._process.pid, self._identity[1])
+            if producer is None:
+                return False
+            for child in _children(producer, self._identity[1]):
+                with contextlib.suppress(psutil.NoSuchProcess):
+                    child.kill()
+        except (psutil.Error, OSError, ValueError, IndexError):
+            return False
+        return True
 
     def _handle_message(self, message: tuple) -> None:
         """Dispatch one producer message (runs on the drainer thread)."""

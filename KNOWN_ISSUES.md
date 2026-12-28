@@ -315,10 +315,19 @@ workers still look like main processes: the same command line, and no Python
 parent any more. They finish what they are doing and exit on their own
 (measured on a real extraction pool of eight: one left after 2 s, none after
 30 s), so in that window automatic selection can list them or pick one. A
-training run's producer can outlive its main: in the run measured here it was
-still generating, with its eight workers, ten seconds after the main was
-killed ([#524](https://github.com/zachtheyek/Aetherscan/issues/524)). It is
-the orphan that the sweep, or `--tag`, reaps.
+training run's producer ends when its main dies
+([#524](https://github.com/zachtheyek/Aetherscan/issues/524)): the kernel
+signals it (Linux), its handler kills its pool workers and it exits; without
+that signal, or if it is not acted on at once, the request loop's five-second
+check of its parent ends it while it waits for a request, and the five-second
+deadline of its pool's teardown once it has left that loop. Each worker also
+watches its producer and ends itself when the producer dies, whatever killed
+it, provided the worker itself is running (one that is stopped ends when it
+is continued). Before the fix, one or two workers stayed for good in 2 of 30 kills of the
+main of a generating producer with eight workers (blpc3), and a producer could
+wait in its pool's teardown until it was signalled again. What the sweep, or
+`--tag`, reaps is an orphan from an older version, or a producer that was
+stopped (SIGSTOP) when its main died.
 A training start with the same tag stops such an orphan itself, first of all,
 before it touches anything of the tag. It knows the producer by the record
 that the producer's start leaves next to the pidfile (`producer.json`: the PID

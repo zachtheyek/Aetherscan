@@ -250,7 +250,7 @@ prefetch/callback threads used to make round-2+ generation far slower than round
   holds locks a forked child can inherit mid-acquisition and deadlock on). The producer owns
   a private worker pool. Legacy workers attach to the background-plate shared memory
   created by the main process. v2 workers open the spooled background-pool file by path.
-  The producer removes the spool after pool teardown, including on SIGTERM.
+  The producer removes the spool after pool teardown, and first of all on SIGTERM.
 - Protocol over two spawn-context queues: main sends `("generate", round_idx, snr_base,
   snr_range[, overrides])` / `("shutdown",)`; the producer streams back `stats` (per
   class-segment injection statistics), `progress`, and terminal `done`/`error` messages.
@@ -273,13 +273,77 @@ prefetch/callback threads used to make round-2+ generation far slower than round
   handlers by a `QueueListener`; `CUDA_VISIBLE_DEVICES` is blanked during the spawn so the
   child's TF import can never initialize CUDA.
 - Registered with the ResourceManager (`ManagedProcess`), so cleanup escalates
-  terminate → join → kill.
+  terminate → join → kill. `shutdown()` escalates the same way when there is no manager.
 - **Parent-death watch.** The request loop's `get(timeout=5)` doubles as a
   heartbeat: each timeout re-checks `os.getppid()`, and if the parent PID has
   changed (reparented to init/systemd after an ungraceful main-process death),
   the producer terminates its pool and exits — no `shutdown_ack` is sent. On
   Linux, `prctl(PR_SET_PDEATHSIG, SIGTERM)` provides immediate coverage for
   mid-generation parent death via the existing SIGTERM handler.
+- **The producer and its workers stop together**
+  ([#524](https://github.com/zachtheyek/Aetherscan/issues/524)).
+  - The workers take SIGTERM with the default action (see
+    [RUNTIME_SERVICES.md](RUNTIME_SERVICES.md)), so the pool's own teardown cannot be held by
+    a worker that lost its signal.
+  - Every worker watches its producer: it holds the read end of a pipe whose only write end
+    the producer keeps and never uses, and a thread that waits on it. When the producer dies,
+    whatever kills it, the pipe closes and the worker ends itself, on every platform. A worker
+    asleep on the task queue's lock, which a dead producer held, would otherwise sleep for
+    good. The watch needs the worker to be running: a worker that is stopped (SIGSTOP) ends
+    when it is continued, and one in a long native call when that call returns. The kernel's
+    parent-death signal (`PR_SET_PDEATHSIG`) is not used for the workers, and must not be:
+    it follows the *thread* that started the child, and the pool starts replacement workers
+    from a thread that it ends at the start of its own teardown, so the signal would reach a
+    replacement in the middle of the teardown, possibly while it holds the task queue's lock.
+    Each worker also sets SIGTERM to the default action before anything else, so that none
+    can ever run the producer's handler.
+  - The producer's SIGTERM handler sends SIGKILL straight to its pool workers (which also
+    ends one that cannot run its watch), removes the v2 spool and dies by the signal. It
+    never calls `Pool.terminate()`, which takes the task queue's lock, signals the workers
+    and joins each one without a timeout. A pool that was still running may replace a
+    killed worker in that moment; the replacement ends through its watch.
+  - On a graceful exit the pool's own teardown gets five seconds. After that the producer
+    kills its workers and leaves without it, so it does not depend on anyone being left to
+    signal it. A teardown that is merely slow, or that raises, is treated the same way. The
+    producer leaves with exit status 1 then and can log nothing on the way; `shutdown()`
+    logs a warning for any exit status other than 0, which is the trace this leaves in the
+    run's log.
+  - `shutdown()` ends with a kill with or without a manager. Without one it first kills the
+    children of a producer that does not react, found through the producer's PID and start
+    time, so that a PID in other hands yields nothing. If the children cannot be inspected
+    the producer is not killed: it stays, with its files, and the error says so.
+  - `shutdown()` stops waiting for the log relay after its timeout, and the main process does
+    not wait at exit for its own write to that queue: a process killed while it held the log
+    queue's write lock would otherwise hold the main process in either place.
+  - `await_round()` gives up ten seconds after the producer has died if the drainer has not
+    finished by then: a producer that died in the middle of writing a message leaves the
+    drainer in a read that never completes
+    ([#537](https://github.com/zachtheyek/Aetherscan/issues/537)).
+  - What is left:
+    - A producer that is stopped when its main dies can run nothing, and its workers stay
+      with it. The restart-race guard below and the kill script find that tree through the
+      producer's files.
+    - A worker that is stopped when its producer is killed outright with SIGKILL stays until
+      it is continued. Nothing in the pipeline finds it: it was never recorded, and both
+      the guard and the kill script start from a producer that is still there.
+    - The removal of the v2 spool (one unlink in the system's temporary directory) is
+      bounded only on the deadline's way out. In the SIGTERM handler and on the ordinary
+      way out it waits for that file system, as it always did: a signal handler cannot
+      safely start the thread that a bound needs. The workers have been sent SIGKILL by
+      then (the handler does not wait for them to be gone); a producer held there is found
+      through its files.
+    - Older than this fix and unchanged by it: the producer's own kernel death signal is
+      not checked when it is registered, and while the producer is generating (outside its
+      request loop and its teardown) only that signal tells it that its main has died; the
+      manager's sweep of a producer's children goes by the PID alone
+      ([#528](https://github.com/zachtheyek/Aetherscan/issues/528)).
+  - A producer's PID with its start time is only trusted where `/proc` numbers processes as
+    the pipeline does (the kernel's `NStgid` line for this process has one entry, its own
+    PID). In a container that shows an outer namespace's `/proc`, and on a kernel older
+    than 4.1 (which has no such line; the supported systems are far newer), no identity is
+    read: no record is written, the restart-race guard refuses a start whenever a producer
+    file is there (a record or a bare pidfile), and `shutdown()` does not kill a producer
+    that does not react.
 - **Pidfile (`producer.pid`) and producer record (`producer.json`).**
   `start()` writes both into `{round_data_root}/{tag}/`; `shutdown()` removes
   them on graceful exit, and leaves them if the producer did not stop. The
@@ -369,11 +433,9 @@ prefetch/callback threads used to make round-2+ generation far slower than round
   while its run is alive, so a second run of the same tag is not refused in
   the stages without a producer, and two starts racing each other can still
   interleave (the second check is there for a record that appears between the
-  two); workers are only found through a producer that is still there, so
-  those of a producer that has already gone (before the guard runs, between
-  its looks, or when the manager had to kill it during shutdown) are not
-  stopped: a pool worker without its parent finishes the task in hand and
-  exits when it cannot report it; a PID that changes hands within one of
+  two); workers are only found through a producer that is still there, which
+  leaves none behind since #524: each worker ends itself when its producer
+  dies (a stopped worker when it is continued); a PID that changes hands within one of
   `psutil`'s own scans of the process table, or between its identity check
   and the signal, is beyond what a signal by PID can rule out; and an orphan
   in another container's PID namespace cannot be seen from here.

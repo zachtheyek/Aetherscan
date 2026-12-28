@@ -224,6 +224,28 @@ def test_workers_get_the_pool_by_path(prepared):
     assert not Path(spool).exists()
 
 
+def test_v2_worker_leaves_sigterm_to_the_kernel(prepared, monkeypatch):
+    """The default action, also in a worker forked from a process with a Python-level handler:
+    such a handler can be lost by a thread about to sleep on the task queue's lock (#524)."""
+    import signal  # noqa: PLC0415
+
+    import aetherscan.data_generation_v2 as generation  # noqa: PLC0415
+
+    _, settings = prepared
+    monkeypatch.setattr(generation, "_reader", None)  # the initializer sets it; undone after
+    before = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
+    signal.signal(signal.SIGTERM, lambda signum, frame: None)  # what a fork inherits
+    try:
+        with spooled_background_pool(settings.background) as spool:
+            init_v2_worker(spool)
+        assert signal.getsignal(signal.SIGTERM) is signal.SIG_DFL
+        assert signal.getsignal(signal.SIGINT) is signal.SIG_IGN
+    finally:
+        for sig, handler in before.items():
+            # getsignal() gives None for a handler that was not set from Python.
+            signal.signal(sig, handler if handler is not None else signal.SIG_DFL)
+
+
 def test_injection_replay_and_calibration(prepared, tmp_path):
     config, settings = prepared
     paths = RoundDataPaths(str(tmp_path / "round"), 1)

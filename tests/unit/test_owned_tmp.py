@@ -423,3 +423,74 @@ def test_process_identity_of_a_dead_pid():
     assert owned_tmp.process_identity(child.pid) is None
     if start is not None:
         assert not owned_tmp.process_is_live(child.pid, start)
+
+
+def _proc_status(monkeypatch, content):
+    """Make /proc/self/status read as `content` (None: the file cannot be read)."""
+    real = Path.read_bytes
+
+    def _read_bytes(self):
+        if str(self) == "/proc/self/status":
+            if content is None:
+                raise FileNotFoundError(str(self))
+            return content
+        return real(self)
+
+    monkeypatch.setattr(owned_tmp.Path, "read_bytes", _read_bytes)
+
+
+def test_identities_are_refused_when_proc_numbers_processes_differently(monkeypatch):
+    """A /proc that belongs to another PID namespace shows other processes under our PIDs,
+    while a signal goes by our own numbering. The kernel lists this process's PID in every
+    namespace from that of the procfs down to our own (NStgid): one entry, ours, means the
+    table is ours. No identity may be read otherwise, so that nothing is signalled on the
+    strength of one."""
+    pid = os.getpid()
+    monkeypatch.setattr(owned_tmp, "_USE_PROC_STAT", True)
+    monkeypatch.setattr(owned_tmp, "_process_start", lambda _pid: 4242)
+
+    def status(*numbers, name=b"python"):
+        entries = b"\t".join(str(number).encode() for number in numbers)
+        return b"Name:\t" + name + b"\nNStgid:\t" + entries + b"\nNSpid:\t" + entries + b"\n"
+
+    _proc_status(monkeypatch, status(pid))
+    assert owned_tmp.process_table_is_ours()
+    assert owned_tmp.process_identity(pid) == (owned_tmp.owner_scope(), 4242)
+    assert owned_tmp.process_is_live(pid, 4242)
+
+    # A process name that is not ASCII does not make the table foreign.
+    _proc_status(monkeypatch, status(pid, name="détecteur".encode()))
+    assert owned_tmp.process_table_is_ours()
+
+    # An outer procfs: our number there first, our own last.
+    _proc_status(monkeypatch, status(pid + 1000, pid))
+    assert not owned_tmp.process_table_is_ours()
+    with pytest.raises(OSError, match="another PID namespace"):
+        owned_tmp.process_identity(pid)
+    with pytest.raises(OSError, match="another PID namespace"):
+        owned_tmp.process_is_live(pid, 4242)
+
+    # The same number in both namespaces: equal numbers are not the same namespace.
+    _proc_status(monkeypatch, status(pid, pid))
+    assert not owned_tmp.process_table_is_ours()
+
+    # The file cannot be read at all.
+    _proc_status(monkeypatch, None)
+    assert not owned_tmp.process_table_is_ours()
+
+    # A kernel without the line (before 4.1): it cannot be established, so the answer is no,
+    # also when /proc/self happens to carry our number.
+    _proc_status(monkeypatch, b"Name:\tpython\n")
+    monkeypatch.setattr(owned_tmp.os, "readlink", lambda path: str(pid))
+    assert not owned_tmp.process_table_is_ours()
+
+    # Without procfs (psutil asks the kernel directly) there is nothing to compare.
+    monkeypatch.setattr(owned_tmp, "_USE_PROC_STAT", False)
+    assert owned_tmp.process_identity(pid) == (owned_tmp.owner_scope(), 4242)
+
+
+@pytest.mark.skipif(not Path("/proc/self/status").is_file(), reason="needs procfs")
+def test_the_real_process_table_is_ours():
+    """On the real /proc of the test machine (and of the release container)."""
+    assert owned_tmp.process_table_is_ours()
+    assert owned_tmp.process_identity(os.getpid()) is not None

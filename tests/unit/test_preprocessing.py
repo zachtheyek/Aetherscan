@@ -2445,3 +2445,31 @@ class TestValidityRejectionWarning:
         assert "rejected 12 of 12 loaded row(s)" in warning
         assert "(file rows 0–11)" in warning
         assert "original rows [0, 1, 2, 3, 4, 5, 6, 7, 8, 9] (first 10 shown)" in warning
+
+
+def test_init_worker_leaves_sigterm_to_the_kernel():
+    """As for the training-data workers (#524): the default action, set explicitly, because a
+    Python-level handler can be lost by a thread about to sleep on the task queue's lock."""
+    import contextlib  # noqa: PLC0415
+    import signal  # noqa: PLC0415
+    from multiprocessing.shared_memory import SharedMemory  # noqa: PLC0415
+
+    chunk = np.zeros((6, 4, 8), dtype=np.float32)
+    shm = SharedMemory(create=True, size=chunk.nbytes)
+    before = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
+    signal.signal(signal.SIGTERM, lambda signum, frame: None)  # what a fork inherits
+    try:
+        preprocessing._init_worker(shm.name, chunk.shape, chunk.dtype)
+        assert signal.getsignal(signal.SIGTERM) is signal.SIG_DFL
+        assert signal.getsignal(signal.SIGINT) is signal.SIG_IGN
+    finally:
+        for sig, handler in before.items():
+            # getsignal() gives None for a handler that was not set from Python.
+            signal.signal(sig, handler if handler is not None else signal.SIG_DFL)
+        with contextlib.suppress(Exception):
+            preprocessing._GLOBAL_SHM.close()
+        shm.close()
+        shm.unlink()
+        # No later test may index a view over the unlinked block.
+        preprocessing._GLOBAL_CHUNK_DATA = None
+        preprocessing._GLOBAL_SHM = None

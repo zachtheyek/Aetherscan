@@ -127,7 +127,7 @@ def _park_main_thread(mode, manager, tmp_path):
                 continue
     elif mode == "park-round":
         producer = SimpleNamespace(
-            _condition=threading.Condition(), _results={}, _drainer_done=False
+            _condition=threading.Condition(), _results={}, _drainer_done=False, _process=None
         )
         RoundDataProducer.await_round(producer, 0)
     elif mode == "park-event":
@@ -1408,3 +1408,19 @@ if __name__ == "__main__":
             stop_dumping.set()
             diagnostic.join()
             faulthandler.disable()
+
+
+def test_managed_pool_workers_leave_sigterm_to_the_kernel():
+    """Every managed pool starts its workers through this wrapper, also with no initializer
+    of their own: a forked worker must not keep the main process's Python-level handler,
+    which a thread about to sleep on the task queue's lock can lose (#524)."""
+    before = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGUSR2)}
+    signal.signal(signal.SIGTERM, lambda signum, frame: None)  # what a fork inherits
+    try:
+        init_shutdown_neutral_worker(None)
+        assert signal.getsignal(signal.SIGTERM) is signal.SIG_DFL
+        assert signal.getsignal(signal.SIGUSR2) is signal.SIG_IGN
+    finally:
+        for sig, handler in before.items():
+            # getsignal() gives None for a handler that was not set from Python.
+            signal.signal(sig, handler if handler is not None else signal.SIG_DFL)

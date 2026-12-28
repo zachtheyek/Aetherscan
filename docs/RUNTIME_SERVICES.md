@@ -137,11 +137,43 @@ resources — they go through the manager so cleanup is centralized and ordered.
 | `ManagedSharedMemory` | `create_shared_memory(size, name)` | `close()` + `unlink()` in the creator, then a verification probe (`_check_unlinked`) that re-attaches by name to confirm the segment is really gone — leaked `/dev/shm` blocks survive process death and eat node RAM. |
 
 The **creator-unlinks rule** ([`CLAUDE.md`](../CLAUDE.md)): workers attaching to a shared
-block only ever `close()` their own mapping (their SIGTERM handlers do exactly that — and
-**never log**, because the queue handler's feeder thread needs the GIL and a blocked handler
-deadlocks termination; see the canonical worker handler in
-[`data_generation.py`](../src/aetherscan/data_generation.py)`:_init_worker`). Only the main
-process, via the manager, unlinks.
+block never unlink it; their mapping goes when the worker ends. Only the main process, via
+the manager, unlinks.
+
+**Pool workers take SIGTERM with the default action.** A forked worker inherits its parent's
+handler, so the default is set explicitly, and where every worker of a pool starts, not
+left to an initializer: in `init_shutdown_neutral_worker`, through which every managed pool
+starts its workers, and in `round_data._init_producer_worker`, through which the round-data
+producer's own pool starts its (those are spawn-started and have the default anyway; the
+line makes it hold whatever starts them, because a worker that ran the producer's handler
+would remove the spool its siblings load). The four worker initializers set it again
+themselves (`data_generation._init_worker`, `data_generation_v2.init_v2_worker`, and
+`preprocessing`'s `_init_worker` and `_init_plain_worker`), since they are also used
+outside the manager. The forkserver plot workers are forked from a server that never had a
+handler.
+A handler written in Python runs only
+when the main thread returns to the interpreter, and a worker that is about to sleep on the
+task queue's lock looks at signals only if that sleep is interrupted: a SIGTERM that lands just
+before it is recorded and never acted on, and `Pool.terminate()` then waits for that worker
+without a timeout ([#524](https://github.com/zachtheyek/Aetherscan/issues/524): 2 of 1,500
+producer shutdowns on blpc3, each leaving a worker behind). With the default action the kernel
+ends the worker whatever it is doing. The handlers that remain, the main process's and the
+round-data producer's, **never log** (the queue handler's feeder thread needs the GIL, and a
+blocked handler deadlocks termination) and never take a lock or wait.
+
+**A log queue that a killed process left locked.** A worker that dies in the middle of
+writing a log record leaves the queue's write lock taken; nothing can be written to that
+queue afterwards, and `QueueListener.stop()`, which sends a sentinel through it and joins
+without a timeout, would wait for good. Both places that stop a listener go through
+`stop_listener_within()`: the main logger (30 s, generous for a healthy backlog; a line on
+the real stderr if it did not stop) and the round-data producer's relay (`shutdown()`'s
+timeout). It is the listener's own stop with a timeout on the join. It starts no thread,
+because it also runs while the interpreter shuts down, when none can be started; a sentinel
+that cannot be handed to the queue then counts as "did not stop". The timeout bounds the
+wait for the listener: handing over the sentinel does not wait for the pipe, only for the
+queue's lock inside this process. It also cancels this process's own feeder join for that
+queue, which the interpreter would otherwise wait on at exit
+([#538](https://github.com/zachtheyek/Aetherscan/issues/538)).
 
 ### Signal handling
 
@@ -225,9 +257,10 @@ and SIGUSR2 in both commands (#463):
   its context from `plot_worker_context()`, which starts the server with SIGUSR2 blocked.
   The mask on the SHAP compute thread protects child bootstrap. The watchdog still targets
   the main thread. Worker initializers ignore SIGUSR2. Managed preprocessing and
-  data-generation worker initializers ignore SIGINT. Plain energy-detection and stamp-extraction
-  workers restore default SIGTERM. Workers attached to shared memory install a SIGTERM handler
-  to close their mapping. The forkserver plot-pool initializers leave SIGINT at its default.
+  data-generation worker initializers ignore SIGINT. No pool worker handles SIGTERM in Python:
+  the managed pools and the producer's pool set the default action where their workers
+  start, and the forkserver plot workers start with it (see the paragraph on pool workers
+  above). The forkserver plot-pool initializers leave SIGINT at its default.
 - **Group signals and plotting**. A process-group SIGTERM, such as a scheduler cancellation,
   can kill idle pool workers holding the input queue lock. Pool termination and join can
   then each wait for the full configured timeout (20 seconds total observed with the
