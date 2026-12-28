@@ -116,8 +116,9 @@ response cache. It also runs for a cadence's own temporaries before writing its 
   up: temporaries are written without an owner there, and a sweep there judges every
   temporary by its age alone
   ([#539](https://github.com/zachtheyek/Aetherscan/issues/539)). A file that an older
-  version wrote in such a place can still carry a stranger's start time; a sweep with a
-  matching `/proc` then reads it as abandoned.
+  version wrote in such a place can still carry a stranger's start time, and an older
+  version's owner-less name can read as an owner when the target's own name ends like a
+  scope and a PID; a sweep with a matching `/proc` then reads either as abandoned.
 
 The sweep matches `<target>.<scope>.<pid>.<start>.<hex>.tmp`, the owner-less
 `<target>.unowned.<pid>.<hex>.tmp` and the legacy `<target>.<pid>.<hex>.tmp`, with

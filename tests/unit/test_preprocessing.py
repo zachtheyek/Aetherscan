@@ -1632,7 +1632,7 @@ class TestResumeProvenanceGuard:
         assert preprocessor._resume_provenance_ok(group, npy_path, metadata_path, 1)
 
     def test_run_sweeps_next_to_completed_cadence_once(
-        self, tmp_path, initialized_runtime, make_inference_csv, caplog
+        self, tmp_path, initialized_runtime, make_inference_csv, caplog, monkeypatch
     ):
         config = get_config()
         group, _, _ = self._group_with_real_files(tmp_path)
@@ -1647,6 +1647,9 @@ class TestResumeProvenanceGuard:
             h5_file_stats=self._stats_for(group.h5_paths),
         )
 
+        # The sweep is to judge owners here: the process table is taken to be ours, wherever
+        # the tests run (under a /proc that is not, no owner is written or looked up, #539).
+        monkeypatch.setattr("aetherscan.owned_tmp.process_table_is_ours", lambda: True)
         live = Path(build_tmp_path(unit.npy_path, npy_suffix=True))
         host, _, _ = parse_tmp_owner(str(live))
         live.touch()
