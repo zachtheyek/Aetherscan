@@ -738,7 +738,9 @@ def _energy_detect_channel_worker(args: tuple) -> tuple[list[tuple], np.ndarray,
     return hits_from_k2(k2, start, step_size, stat_threshold), stat_hist, integrated
 
 
-def hits_from_k2(k2: np.ndarray, start: int, step_size: int, stat_threshold: float) -> list[tuple]:
+def hits_from_k2(
+    k2: np.ndarray, start: int, step_size: int, stat_threshold: float
+) -> list[tuple[int, float, float]]:
     """Convert above-threshold energy windows to production hit tuples."""
     hit_windows = np.nonzero(k2 > stat_threshold)[0]
     if hit_windows.size == 0:
@@ -753,12 +755,12 @@ def hits_from_k2(k2: np.ndarray, start: int, step_size: int, stat_threshold: flo
 
 
 def stamp_starts_from_hits(
-    merged_hits: list[tuple],
+    merged_hits: list[tuple[int, float, float]],
     stamp_width: int,
     overlap_search: bool,
     overlap_fraction: float,
     n_chans: int,
-) -> list[tuple]:
+) -> list[tuple[int, float, float]]:
     """Place in-bounds production stamps in extraction order."""
     # Build the stamp centers (optionally including overlap offsets)
     stamp_centers: list[tuple[int, float, float]] = []
