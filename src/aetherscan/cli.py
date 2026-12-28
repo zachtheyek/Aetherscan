@@ -96,6 +96,11 @@ _BANDPASS_METHODS = {"pfb", "spline"}
 _HF_REPO_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]+$")
 
 
+def cli_flag_for(field_name: str, flag: str | None = None) -> str:
+    """The option of a dotted config field: the given name, else the field's own in kebab case."""
+    return f"--{flag or field_name.split('.', 1)[-1].replace('_', '-')}"
+
+
 @dataclass
 class ValidationError:
     """A single validation failure with enough structure for utility scripts to propose fixes."""
@@ -112,8 +117,7 @@ class ValidationError:
 
     @property
     def cli_flag(self) -> str:
-        short = self.field.split(".", 1)[-1].replace("_", "-")
-        return f"--{self.extra.get('flag', short)}"
+        return cli_flag_for(self.field, self.extra.get("flag"))
 
 
 def _resolve(args: argparse.Namespace, arg_name: str, default: Any) -> Any:
@@ -1802,18 +1806,22 @@ def collect_validation_errors(
         training_defaults = TrainingConfig()
 
         def require_positive(
-            field: str, value: int | None, *, flag: str | None = None, suggestion: int = 1
+            field_name: str, value: int | None, *, flag: str | None = None, suggestion: int = 1
         ) -> None:
             if value is not None and value < 1:
-                name = flag or field.rsplit(".", 1)[1].replace("_", "-")
+                extra: dict[str, Any] = {"flag": flag} if flag else {}
+                if suggestion != 1:
+                    # 1 meets this bound but fails the checks that couple the size to
+                    # others, so the proposed fix is another value (see propose_simple_fix).
+                    extra["suggested"] = suggestion
                 errors.append(
                     ValidationError(
-                        field=field,
+                        field=field_name,
                         current=value,
-                        message=f"--{name} must be >= 1, got {value}",
+                        message=f"{cli_flag_for(field_name, flag)} must be >= 1, got {value}",
                         fix_kind="clamp_low",
-                        min_val=suggestion,
-                        extra={"flag": flag} if flag else {},
+                        min_val=1,
+                        extra=extra,
                     )
                 )
 
@@ -1847,6 +1855,8 @@ def collect_validation_errors(
             suggestion=frame_width or BetaVAEConfig().dense_layer_size,
         )
         if frame_width == 0:
+            # NOTE: the field is the frame's numerator by convention, not the option at fault
+            # (either may be). Choose between them before giving this an automatic fix.
             errors.append(
                 ValidationError(
                     field="data.width_bin",
@@ -1904,7 +1914,7 @@ def collect_validation_errors(
                 ValidationError(
                     field="rf.n_jobs",
                     current=rfj,
-                    message=f"--rf-n-jobs must satisfy -1 <= n_jobs <= cpu_count ({n_cores}), got {rfj}",
+                    message=f"--rf-n-jobs must be -1 or between 1 and cpu_count ({n_cores}), got {rfj}",
                     fix_kind="range",
                     min_val=-1,
                     max_val=n_cores,
@@ -2127,6 +2137,32 @@ def collect_validation_errors(
             fit_max,
             suggestion=training_defaults.latent_viz_umap_fit_max_samples,
         )
+        # umap-learn refuses these when the first latent plot fits, which is after a round
+        # has trained (n_neighbors < 2; min_dist below 0 or above its spread, left at 1).
+        umap_neighbors = _resolve(
+            args, "latent_viz_umap_n_neighbors", config.training.latent_viz_umap_n_neighbors
+        )
+        if umap_neighbors is not None and any(count < 2 for count in umap_neighbors):
+            errors.append(
+                ValidationError(
+                    field="training.latent_viz_umap_n_neighbors",
+                    current=umap_neighbors,
+                    message=f"--latent-viz-umap-n-neighbors entries must be >= 2, got {umap_neighbors}",
+                    fix_kind="format",
+                )
+            )
+        umap_min_dist = _resolve(
+            args, "latent_viz_umap_min_dist", config.training.latent_viz_umap_min_dist
+        )
+        if umap_min_dist is not None and not all(0 <= dist <= 1 for dist in umap_min_dist):
+            errors.append(
+                ValidationError(
+                    field="training.latent_viz_umap_min_dist",
+                    current=umap_min_dist,
+                    message=f"--latent-viz-umap-min-dist entries must be between 0 and 1, got {umap_min_dist}",
+                    fix_kind="format",
+                )
+            )
 
         # Latent traversal: odd step count >= 3 (so the center column is the unperturbed
         # class-mean decode) and a strictly positive sigma range. No upper step bound:
@@ -3370,7 +3406,8 @@ def propose_simple_fix(err: ValidationError) -> object | None:
     """Suggest a single replacement value for a non-cross-param violation. Returns None when
     a violation cannot be auto-fixed (e.g. a missing file)."""
     if err.fix_kind == "clamp_low" and err.min_val is not None:
-        return err.min_val
+        # min_val is the bound; a check may name a better value to propose than the bound.
+        return err.extra.get("suggested", err.min_val)
     if err.fix_kind == "clamp_high" and err.max_val is not None:
         return err.max_val
     if err.fix_kind == "range" and err.min_val is not None and err.max_val is not None:
@@ -3429,8 +3466,11 @@ def _build_suggestion_block(errors: list[ValidationError], num_replicas: int | N
         if solution is not None:
             for f_name in _CROSS_PARAM_FIELDS + ("train_val_split",):
                 if solution[f_name] != base[f_name]:
-                    flag = "--" + f_name.replace("_", "-")
-                    proposals[(f"training.{f_name}", "cross_param")] = (flag, solution[f_name])
+                    field_name = f"training.{f_name}"
+                    proposals[(field_name, "cross_param")] = (
+                        cli_flag_for(field_name),
+                        solution[f_name],
+                    )
 
     if not proposals:
         return ""

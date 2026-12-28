@@ -36,6 +36,7 @@ from aetherscan.cli import (  # noqa: E402
     _add_train_flags_to,
     _solve_cross_param_constraints,
     apply_args_to_config,
+    cli_flag_for,
     collect_validation_errors,
     propose_simple_fix,
 )
@@ -219,8 +220,7 @@ def main() -> int:
                 marker = "  " if cur == new else " *"
                 print(f"  {field:<35} {cur_s:<15} {new_s:<15} {delta}{marker}")
                 if cur != new:
-                    flag = "--" + field.replace("_", "-")
-                    proposals[f"training.{field}"] = (flag, new)
+                    proposals[f"training.{field}"] = (cli_flag_for(f"training.{field}"), new)
 
     print(f"\n{_RULE}")
     if proposals:

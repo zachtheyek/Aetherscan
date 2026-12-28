@@ -190,10 +190,18 @@ def test_validation_error_flags_match_their_subcommand_and_destination():
             remaining.remove(node)
             kwargs = {kw.arg: kw.value for kw in node.keywords}
             extra = kwargs.get("extra", ast.Dict(keys=[], values=[]))
-            if isinstance(extra, ast.IfExp):
-                # The positivity helper forwards the literal flag supplied at its call sites.
-                assert ast.unparse(extra) == "{'flag': flag} if flag else {}"
-                assert ast.unparse(kwargs["field"]) == "field"
+            if isinstance(extra, ast.Name):
+                # The positivity helper: its field and flag are those of its call sites.
+                helper = parents[node]
+                while not isinstance(helper, ast.FunctionDef):
+                    helper = parents[helper]
+                assert helper.name == "require_positive"
+                assert ast.unparse(kwargs["field"]) == "field_name"
+                assert any(
+                    ast.unparse(line) == "extra: dict[str, Any] = {'flag': flag} if flag else {}"
+                    for line in ast.walk(helper)
+                    if isinstance(line, ast.AnnAssign)
+                ), "require_positive no longer builds its flag override from its flag parameter"
                 cases = [
                     (field, ast.literal_eval(flag))
                     for call, flag in positive_checks
@@ -230,8 +238,23 @@ def test_validation_error_flags_match_their_subcommand_and_destination():
                         issues.append(
                             f"{command}:{field} uses {error.cli_flag} ({actual}), expected {dest}"
                         )
+    # The solver's proposals are not built from an error. cli_flag_for must give each of its
+    # names a real option; that both emitters print what it gives is checked by
+    # test_solver_proposals_name_real_options_on_both_surfaces.
+    for name in (*cli._CROSS_PARAM_FIELDS, "train_val_split"):
+        flag = cli.cli_flag_for(f"training.{name}")
+        actual = destinations["train"].get(flag)
+        if actual != name:
+            issues.append(f"train:training.{name} (solver) uses {flag} ({actual}), expected {name}")
     assert not remaining, "ValidationError calls outside the audited validator"
     assert not issues, "\n".join(issues)
+
+
+def test_cli_flag_falls_back_to_the_field_name_when_no_flag_is_given():
+    assert cli.cli_flag_for("training.effective_batch_size") == "--effective-batch-size"
+    assert cli.cli_flag_for("rf.seed", "rf-seed") == "--rf-seed"
+    for extra in ({}, {"flag": None}, {"flag": ""}):
+        assert cli.ValidationError("rf.n_jobs", 0, "", "format", extra=extra).cli_flag == "--n-jobs"
 
 
 class TestTagPattern:
@@ -342,9 +365,12 @@ class TestCrossReplicaDivisibilityMatrix:
             "per_replica_val_batch_size": 64,
         }
         base[field] = 0
-        solution = _solve_cross_param_constraints(base, [4], max_candidates=1)
+        # The guard: a zero size is not a candidate (and is never taken modulo anything).
+        assert cli._check_cross_constraints(**base, num_replicas_list=[4]) is False
+        solution = _solve_cross_param_constraints(base, [4])
         assert solution is not None
         assert solution[field] > 0
+        assert cli._check_cross_constraints(**solution, num_replicas_list=[4]) is True
 
 
 class TestRfTrainSplitFloor:
@@ -452,8 +478,9 @@ class TestTrainingSizeValidation:
         field_errors = [e for e in errors if e.field == field]
         assert len(field_errors) == 1
         error = field_errors[0]
+        assert error.cli_flag == flag
         assert error.message == f"{flag} must be >= 1, got {value}"
-        assert error.fix_kind == "clamp_low"
+        assert (error.fix_kind, error.min_val) == ("clamp_low", 1)
         assert propose_simple_fix(error) == suggestion
         assert f"      {flag} {suggestion}" in _build_suggestion_block(field_errors, num_replicas)
         assert (
@@ -530,6 +557,56 @@ class TestTrainingSizeValidation:
     def test_zero_rejected_for_nonzero_settings(self, flag, field):
         errors = collect_validation_errors(_parse(["train", flag, "0"]), None)
         assert any(e.field == field and e.fix_kind == "clamp_low" for e in errors)
+
+    def test_rf_jobs_range_message_does_not_offer_zero(self, monkeypatch):
+        monkeypatch.setattr(cli.os, "cpu_count", lambda: 4)
+        errors = collect_validation_errors(_parse(["train", "--rf-n-jobs", "-2"]), 4)
+        assert [e.message for e in errors if e.field == "rf.n_jobs"] == [
+            "--rf-n-jobs must be -1 or between 1 and cpu_count (4), got -2"
+        ]
+
+    @pytest.mark.parametrize(
+        ("argv", "field", "message"),
+        [
+            (
+                ["--latent-viz-umap-n-neighbors", "1", "15"],
+                "training.latent_viz_umap_n_neighbors",
+                "--latent-viz-umap-n-neighbors entries must be >= 2, got [1, 15]",
+            ),
+            (
+                ["--latent-viz-umap-n-neighbors", "0"],
+                "training.latent_viz_umap_n_neighbors",
+                "--latent-viz-umap-n-neighbors entries must be >= 2, got [0]",
+            ),
+            (
+                ["--latent-viz-umap-min-dist", "-0.1", "0.5"],
+                "training.latent_viz_umap_min_dist",
+                "--latent-viz-umap-min-dist entries must be between 0 and 1, got [-0.1, 0.5]",
+            ),
+            (
+                ["--latent-viz-umap-min-dist", "1.01"],
+                "training.latent_viz_umap_min_dist",
+                "--latent-viz-umap-min-dist entries must be between 0 and 1, got [1.01]",
+            ),
+        ],
+    )
+    def test_umap_sweep_values_umap_would_refuse_are_rejected(self, argv, field, message):
+        # umap-learn raises for these when the first latent plot fits, after a round trained.
+        errors = collect_validation_errors(_parse(["train", *argv]), 4)
+        assert [(e.message, e.fix_kind) for e in errors if e.field == field] == [
+            (message, "format")
+        ]
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["--latent-viz-umap-n-neighbors", "2", "500"],
+            ["--latent-viz-umap-min-dist", "0", "1"],
+        ],
+    )
+    def test_umap_sweep_values_at_the_bounds_are_accepted(self, argv):
+        errors = collect_validation_errors(_parse(["train", *argv]), 4)
+        assert not [e for e in errors if e.field.startswith("training.latent_viz_umap")]
 
     @pytest.mark.parametrize("schedule", ["exponential", "step"])
     def test_zero_rounds_reported_against_total(self, schedule, monkeypatch):
@@ -653,6 +730,9 @@ def test_custom_suggestion_flags_match_utility_output(argv, field, kind, fix, mo
     args = _parse(["train", *argv])
     errors = collect_validation_errors(args, 1)
     assert [(e.field, e.fix_kind) for e in errors] == [(field, kind)]
+    # The message and the suggestion name the same option.
+    assert errors[0].cli_flag == fix.split()[0]
+    assert errors[0].cli_flag in errors[0].message
     with pytest.raises(ValueError) as exc:
         cli.validate_args(args)
     assert str(exc.value).split("report):\n", 1)[1].splitlines() == [f"      {fix}"]
@@ -666,6 +746,49 @@ def test_custom_suggestion_flags_match_utility_output(argv, field, kind, fix, mo
         "Proposed pipeline CLI flags to apply all fixes:\n", 1
     )[1]
     assert suggestions.splitlines() == [f"  {fix}"]
+
+
+def test_solver_proposals_name_real_options_on_both_surfaces(monkeypatch, capsys):
+    """A cross-replica violation: each emitter prints the solver's fix under options that exist."""
+    config = get_config()
+    for name in config.data.train_files:
+        Path(config.get_training_file_path(name)).touch()
+    argv = ["train", *_SMOKE_FLAGS_5_REPLICAS]  # valid on five replicas, not on four
+    args = _parse(argv)
+    # The standalone utility applies overrides before asking for suggestions.
+    apply_args_to_config(args)
+    errors = collect_validation_errors(args, 4)
+    assert errors and all(e.fix_kind == "cross_param" for e in errors)
+    train = next(
+        action.choices
+        for action in setup_argument_parser()._actions
+        if isinstance(action, argparse._SubParsersAction)
+    )["train"]
+    destinations = {
+        option: action.dest for action in train._actions for option in action.option_strings
+    }
+    solver_fields = {*cli._CROSS_PARAM_FIELDS, "train_val_split"}
+
+    def proposals(lines):
+        # One "--flag value" per line; every line but the last ends in a continuation.
+        return sorted(tuple(line.split()[:2]) for line in lines)
+
+    inline = proposals(_build_suggestion_block(errors, 4).split("report):\n", 1)[1].splitlines())
+    script = Path(__file__).resolve().parents[2] / "utils" / "find_optimal_configs.py"
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setattr(sys, "argv", [str(script), "--num-gpus", "4", *argv])
+    assert runpy.run_path(str(script))["main"]() == 1
+    printed = capsys.readouterr().out.split("Proposed pipeline CLI flags to apply all fixes:\n", 1)[
+        1
+    ]
+    utility = proposals(printed.splitlines())
+    # The same options with the same values on both surfaces, each a solver field's own
+    # option, and together a fix: applied to the command line they leave no violation.
+    assert inline and inline == utility
+    for flag, _ in inline:
+        assert destinations.get(flag) in solver_fields, flag
+    fixed = _parse([*argv, *(part for pair in inline for part in pair)])
+    assert collect_validation_errors(fixed, 4) == []
 
 
 class TestSemanticChecks:
