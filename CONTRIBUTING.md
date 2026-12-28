@@ -188,6 +188,7 @@ Aetherscan/
 │   ├── data_generation.py      # Synthetic signal injection
 │   ├── data_generation_v2.py   # Physical injection into native background shards
 │   ├── signal_model.py         # Physical narrowband model and native-resolution renderer
+│   ├── track_vetting.py        # Native-resolution candidate track families and ON/OFF measurements
 │   ├── seeding.py              # Root-seed stream derivation (reproducible train + inference runs)
 │   ├── benchmark.py            # Always-on stage timing → pipeline_stages table
 │   ├── dashboard.py            # Streamlit live-monitoring dashboard (DB-driven)
