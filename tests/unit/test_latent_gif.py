@@ -179,6 +179,10 @@ def test_umap_fit_pool_skip_message_suggests_cap_when_enough_latents_are_availab
         "Raise --latent-viz-umap-fit-max-samples (4 latents were available before sampling)."
         in message
     )
+    # Three strata and a cap of 4 or 5 still give one latent each, a pool of three.
+    assert message.endswith(
+        "The sampler divides the cap across the strata, so a small raise may not be enough."
+    )
     assert "snapshots" not in message and "cadences-per-type" not in message
 
 

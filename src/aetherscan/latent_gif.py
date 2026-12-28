@@ -90,7 +90,8 @@ def umap_fit_pool_skip_message(size: int, level: str, *, available: int) -> str 
         # the pool keeps them all.
         advice = (
             f"Raise --latent-viz-umap-fit-max-samples ({available} latents were available "
-            "before sampling)."
+            "before sampling). The sampler divides the cap across the strata, so a small "
+            "raise may not be enough."
         )
     else:
         advice = (
