@@ -121,11 +121,9 @@ jobs:
           PR_LIST="$(gh pr list --state merged --base master --limit "$LIMIT" \
                        --search "merged:>=$SINCE" --json number,title,mergedAt \
                        --jq 'sort_by(.mergedAt) | .[] | "#\(.number) \(.title) (merged \(.mergedAt))"')"
-          PR_NUMBERS="$(gh pr list --state merged --base master --limit "$LIMIT" \
-                          --search "merged:>=$SINCE" --json number,mergedAt \
-                          --jq 'sort_by(.mergedAt) | .[].number')"
+          # One line per PR (a title cannot contain a newline), so the count is the line count.
           COUNT=0
-          [[ -n "$PR_NUMBERS" ]] && COUNT="$(wc -l <<< "$PR_NUMBERS" | tr -d ' ')"
+          [[ -n "$PR_LIST" ]] && COUNT="$(wc -l <<< "$PR_LIST" | tr -d ' ')"
           if [[ "$COUNT" -ge "$LIMIT" ]]; then
             echo "::warning::Hit the --limit cap ($COUNT PRs) — the window may be truncated."
           fi
@@ -200,55 +198,55 @@ jobs:
                Known canonical ↔ derived doc contract (treat as a single staleness signal):
 
                README.md + CONTRIBUTING.md + SECURITY.md + KNOWN_ISSUES.md + docs/* ↔ CLAUDE.md +
-                   .claude/skills/aetherscan-repo-context/SKILL.md.
-                   CLAUDE.md (lean, always-on operating rules) and the SKILL.md skill
-                   (on-demand deep-dive) are both DERIVED, hand-maintained summaries of
-                   the project's canonical docs — they restate the install paths, entry
-                   point / run commands, project structure, config & CLI system, code
-                   style and naming conventions, contribution workflow, security
-                   practices, and known limitations, plus pointers (file paths / section
-                   anchors) into all of those docs. The canonical docs always win;
-                   CLAUDE.md and the SKILL.md skill must follow them.
+               .claude/skills/aetherscan-repo-context/SKILL.md.
+               CLAUDE.md (lean, always-on operating rules) and the SKILL.md skill
+               (on-demand deep-dive) are both DERIVED, hand-maintained summaries of
+               the project's canonical docs — they restate the install paths, entry
+               point / run commands, project structure, config & CLI system, code
+               style and naming conventions, contribution workflow, security
+               practices, and known limitations, plus pointers (file paths / section
+               anchors) into all of those docs. The canonical docs always win;
+               CLAUDE.md and the SKILL.md skill must follow them.
 
-                   Division of labor — keep this split sharp when reconciling: CLAUDE.md
-                   is loaded in full into EVERY Claude Code session, so it must stay
-                   lean — target < 200 lines, carrying only bare-essentials always-on
-                   rules (hard rules, core conventions, one-line run/lint commands, and
-                   pointers into the canonical docs). The SKILL.md skill loads ON DEMAND,
-                   so every multi-step procedure (full build/run recipes, token-rotation
-                   steps, regeneration commands, etc.) and any part-specific /
-                   subsystem-specific detail belongs there, NOT in CLAUDE.md. When a fact
-                   must be restated, prefer a terse pointer in CLAUDE.md plus the full
-                   detail in the skill over growing CLAUDE.md past its budget.
+               Division of labor — keep this split sharp when reconciling: CLAUDE.md
+               is loaded in full into EVERY Claude Code session, so it must stay
+               lean — target < 200 lines, carrying only bare-essentials always-on
+               rules (hard rules, core conventions, one-line run/lint commands, and
+               pointers into the canonical docs). The SKILL.md skill loads ON DEMAND,
+               so every multi-step procedure (full build/run recipes, token-rotation
+               steps, regeneration commands, etc.) and any part-specific /
+               subsystem-specific detail belongs there, NOT in CLAUDE.md. When a fact
+               must be restated, prefer a terse pointer in CLAUDE.md plus the full
+               detail in the skill over growing CLAUDE.md past its budget.
 
-                   If any PR in this window changed README.md, CONTRIBUTING.md, SECURITY.md,
-                   KNOWN_ISSUES.md, or anything under docs/ in any way that alters facts
-                   those two files restate or point to — e.g. install/setup steps,
-                   supported GPUs or runtimes, how the pipeline is invoked (entry point,
-                   wrapper scripts, flags), project structure / module responsibilities,
-                   config or env-var resolution, ruff/style or naming rules, comment
-                   markers, branch-prefix or PR/GPG/pre-commit workflow, branch-protection
-                   rules, secrets-management / token-rotation / vulnerability-reporting
-                   guidance, known issues / limitations / workarounds, or the
-                   existence / location / section anchors of any doc they link to — then
-                   CLAUDE.md and the SKILL.md skill have very likely drifted. BOTH files
-                   must then be reconciled against the updated canonical docs — updating
-                   the affected lines (keeping CLAUDE.md lean — < 200 lines, essentials
-                   only — and putting any multi-step or part-specific detail in the
-                   on-demand SKILL.md skill), without introducing facts that contradict
-                   the canonical docs. HOW each reconciliation is applied differs by
-                   writability — see the write-access constraint below. A change confined
-                   entirely to source code (no edit to any canonical doc) does not trigger
-                   this contract on its own — but if it makes a statement in either file
-                   factually wrong, flag that too.
+               If any PR in this window changed README.md, CONTRIBUTING.md, SECURITY.md,
+               KNOWN_ISSUES.md, or anything under docs/ in any way that alters facts
+               those two files restate or point to — e.g. install/setup steps,
+               supported GPUs or runtimes, how the pipeline is invoked (entry point,
+               wrapper scripts, flags), project structure / module responsibilities,
+               config or env-var resolution, ruff/style or naming rules, comment
+               markers, branch-prefix or PR/GPG/pre-commit workflow, branch-protection
+               rules, secrets-management / token-rotation / vulnerability-reporting
+               guidance, known issues / limitations / workarounds, or the
+               existence / location / section anchors of any doc they link to — then
+               CLAUDE.md and the SKILL.md skill have very likely drifted. BOTH files
+               must then be reconciled against the updated canonical docs — updating
+               the affected lines (keeping CLAUDE.md lean — < 200 lines, essentials
+               only — and putting any multi-step or part-specific detail in the
+               on-demand SKILL.md skill), without introducing facts that contradict
+               the canonical docs. HOW each reconciliation is applied differs by
+               writability — see the write-access constraint below. A change confined
+               entirely to source code (no edit to any canonical doc) does not trigger
+               this contract on its own — but if it makes a statement in either file
+               factually wrong, flag that too.
 
-                   Write-access constraint (drives HOW Task step 4 routes the two files):
-                   CLAUDE.md sits at the repo root and is writable, but the SKILL.md skill
-                   lives under .claude/, which Claude Code's security model makes read-only
-                   in CI — so the follow-up @claude PR can reconcile CLAUDE.md directly but
-                   CANNOT write SKILL.md. Step 4 therefore routes SKILL.md changes to a
-                   human: the issue must spell out the exact SKILL.md edits, and the
-                   follow-up PR carries them verbatim for the code owner to apply locally.
+               Write-access constraint (drives HOW Task step 4 routes the two files):
+               CLAUDE.md sits at the repo root and is writable, but the SKILL.md skill
+               lives under .claude/, which Claude Code's security model makes read-only
+               in CI — so the follow-up @claude PR can reconcile CLAUDE.md directly but
+               CANNOT write SKILL.md. Step 4 therefore routes SKILL.md changes to a
+               human: the issue must spell out the exact SKILL.md edits, and the
+               follow-up PR carries them verbatim for the code owner to apply locally.
 
             4. If documentation updates are needed:
                - A deterministic pre-step already confirmed no doc issue exists for THIS week

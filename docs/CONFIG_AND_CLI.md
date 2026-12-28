@@ -491,9 +491,8 @@ When adding `--my-new-flag`:
    args+default value. Emit a `ValidationError` with an appropriate `fix_kind` so
    `find_optimal_configs.py` can propose a fix.
 5. **Read the field** in the pipeline via `config.<section>.my_new_field`.
-
-> [!NOTE]
-> See the [CLI Reference](../README.md#cli-reference) for commands that print the updated help.
+6. **Check the help**: the flag and its description appear in `--help` (the
+   [CLI Reference](../README.md#cli-reference) lists the commands that print it).
 
 ## Diagnosing config issues with `find_optimal_configs.py`
 

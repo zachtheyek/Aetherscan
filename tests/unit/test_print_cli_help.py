@@ -1,3 +1,6 @@
+"""Unit tests for utils/print_cli_help.py: per-target output against the live argparse
+parser, the default 80-column width, and rejection of an unknown target."""
+
 from __future__ import annotations
 
 import argparse
@@ -49,16 +52,40 @@ def test_print_cli_help_matches_parser(
 
     monkeypatch.setattr(sys, "argv", [str(_SCRIPT), target])
     print_cli_help.main()
-    assert capsys.readouterr().out == expected
+    out = capsys.readouterr().out
+    assert out == expected
+    # Anchors that do not come from the code under test.
+    if target in ("train", "inference"):
+        assert out.startswith(f"usage: {target} [-h]")
+    else:
+        assert out.startswith("usage: [-h]")
+        assert "{train,inference}" in out
 
 
-def test_print_cli_help_defaults_to_80_columns(monkeypatch: pytest.MonkeyPatch) -> None:
-    # argparse reads COLUMNS when it formats; the script sets it only when it is unset.
-    monkeypatch.delenv("COLUMNS", raising=False)
-    spec = importlib.util.spec_from_file_location("print_cli_help_default_width", _SCRIPT)
+def _train_help_at(
+    columns: str | None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> str:
+    """The script's `train` output with COLUMNS unset (None) or set, loaded afresh each time."""
+    if columns is None:
+        monkeypatch.delenv("COLUMNS", raising=False)
+    else:
+        monkeypatch.setenv("COLUMNS", columns)
+    spec = importlib.util.spec_from_file_location("print_cli_help_width", _SCRIPT)
     assert spec is not None and spec.loader is not None
-    spec.loader.exec_module(importlib.util.module_from_spec(spec))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setattr(sys, "argv", [str(_SCRIPT), "train"])
+    module.main()
+    return capsys.readouterr().out
+
+
+def test_print_cli_help_wraps_at_80_columns_unless_told_otherwise(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    by_default = _train_help_at(None, monkeypatch, capsys)
     assert os.environ["COLUMNS"] == "80"
+    assert by_default == _train_help_at("80", monkeypatch, capsys)
+    assert by_default != _train_help_at("200", monkeypatch, capsys)
 
 
 def test_print_cli_help_rejects_unknown_target(
