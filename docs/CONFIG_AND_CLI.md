@@ -416,14 +416,14 @@ Three things to know:
 
    These bounds hold for every training run, including one that would not reach the code
    an option feeds (a run seeded past its last round skips the VAE stage and its latent
-   plots): a value its consumer would refuse is refused here. Two options are exceptions.
-   `--gpu-memory-limit-mb` is passed to TensorFlow as given, and zero fails at the first
-   GPU operation, at start-up. `--latent-viz-umap-fit-max-samples` is held to 1, which is
-   not the floor of a given run: the fit pool takes the cap divided by the number of
-   strata present in the latent snapshots (up to eight: four signal types, ON and OFF)
-   from each stratum, so a cap below that number leaves the pool empty and the latent
-   plots fail after a round has trained. The number depends on the data, so it is not
-   checked here
+   plots): a value its consumer would refuse is refused here.
+   The sole exception is `--gpu-memory-limit-mb`, which is passed to TensorFlow as given.
+   Zero fails at the first GPU operation, at startup.
+   `--latent-viz-umap-fit-max-samples` must be at least 1.
+   When the cap is below the number of strata present in a fit pool, the sampler takes
+   one latent per stratum and logs a warning. If either the observation-level or
+   cadence-level fit pool has fewer than four latents, the latent GIF stage is skipped
+   with a warning
    ([#557](https://github.com/zachtheyek/Aetherscan/issues/557)).
 
 2. **`num_replicas` is resolved ahead of time** by `_resolve_num_replicas(args)`, in

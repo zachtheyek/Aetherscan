@@ -4,8 +4,12 @@ per-snapshot splits. TF-free by design — the module mirrors shap_parallel's is
 
 from __future__ import annotations
 
+import ast
+import logging
 import os
-from unittest.mock import patch
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import joblib
 import numpy as np
@@ -18,7 +22,153 @@ from aetherscan.latent_gif import (
     categories_for_mode,
     render_latent_gif_frames,
     run_umap_gif_sweep,
+    stratified_fit_indices,
+    umap_fit_pool_skip_message,
 )
+from aetherscan.seeding import STREAM_UMAP
+
+
+@pytest.fixture(scope="module")
+def plot_latent_space_gif_node():
+    path = Path(__file__).resolve().parents[2] / "src/aetherscan/train.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    return next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "plot_latent_space_gif"
+    )
+
+
+@pytest.fixture(scope="module")
+def build_stratified_fit_pool_node(plot_latent_space_gif_node):
+    return next(
+        node
+        for node in plot_latent_space_gif_node.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_build_stratified_fit_pool"
+    )
+
+
+def test_stratified_fit_indices_match_previous_sampler():
+    strata = np.array(list("cbcacbcbccbb"))
+    cap = 9
+    reference_rng = np.random.default_rng(17)
+    unique_classes = np.unique(strata)
+    per_class = cap // len(unique_classes)
+    expected = []
+    for cls in unique_classes:
+        cls_idx = np.nonzero(strata == cls)[0]
+        n_take = min(per_class, len(cls_idx))
+        expected.append(reference_rng.choice(cls_idx, size=n_take, replace=False))
+    rng = np.random.default_rng(17)
+
+    np.testing.assert_array_equal(
+        stratified_fit_indices(strata, cap, rng), np.concatenate(expected)
+    )
+    assert rng.bit_generator.state == reference_rng.bit_generator.state
+
+
+def _run_fit_pool_sampler(node, strata, cap, level):
+    # Execute the production sampler in isolation without importing train.
+    derive_rng = Mock(side_effect=lambda seed, *_: np.random.default_rng(seed))
+    namespace = {
+        "np": np,
+        "stratified_fit_indices": stratified_fit_indices,
+        "logger": logging.getLogger(__name__),
+        "umap_fit_max": cap,
+        "derive_rng": derive_rng,
+        "STREAM_UMAP": STREAM_UMAP,
+        "self": SimpleNamespace(config=SimpleNamespace(reproducibility=SimpleNamespace(seed=17))),
+    }
+    sampler = ast.Module(body=[node], type_ignores=[])
+    exec(compile(sampler, "train.py", "exec"), namespace)
+    coords = np.arange(len(strata)).reshape(-1, 1)
+    return namespace[node.name]([coords], [strata], level), derive_rng
+
+
+@pytest.mark.parametrize(("level", "subkey"), [("obs-level", 10), ("cadence-level", 11)])
+def test_fit_pool_sampler_preserves_ordinary_logs_and_subkeys(
+    level, subkey, caplog, build_stratified_fit_pool_node
+):
+    strata = np.array(list("cbcacbcbccbb"))
+    with caplog.at_level(logging.INFO, logger=__name__):
+        _, derive_rng = _run_fit_pool_sampler(build_stratified_fit_pool_node, strata, 9, level)
+
+    derive_rng.assert_called_once_with(17, STREAM_UMAP, subkey)
+    assert [(record.levelname, record.getMessage()) for record in caplog.records] == [
+        ("INFO", f"Pooled 12 {level} latent vectors from 1 snapshots for UMAP fitting"),
+        ("WARNING", f"Only 1 {level} latents for a (requested 3), using all available"),
+        (
+            "INFO",
+            f"Stratified subsampled 7 / 12 {level} latent vectors for UMAP fit "
+            "(3 classes, ~3 per class)",
+        ),
+    ]
+
+
+@pytest.mark.parametrize("cap", range(1, 9))
+def test_stratified_fit_indices_take_one_per_stratum_when_cap_is_too_low(
+    cap, caplog, build_stratified_fit_pool_node
+):
+    classes = np.array(list("abcdefgh"))
+    strata = np.tile(classes, 3)
+    indices = stratified_fit_indices(strata, cap, np.random.default_rng(17))
+    np.testing.assert_array_equal(strata[indices], classes)
+
+    fit_pool, derive_rng = _run_fit_pool_sampler(
+        build_stratified_fit_pool_node, strata, cap, "obs-level"
+    )
+    derive_rng.assert_called_once_with(17, STREAM_UMAP, 10)
+    np.testing.assert_array_equal(fit_pool[:, 0], indices)
+    warnings = [
+        record.getMessage() for record in caplog.records if record.levelno == logging.WARNING
+    ]
+    # A cap equal to the number of strata is not below it: one each, and no warning.
+    assert warnings == [
+        f"--latent-viz-umap-fit-max-samples={cap} is below the "
+        "8 obs-level strata present. Taking one latent per stratum."
+    ] * (cap < 8)
+
+
+@pytest.mark.parametrize("size", range(6))
+def test_umap_fit_pool_skip_message(size):
+    message = umap_fit_pool_skip_message(size, "cadence-level", available=size)
+    if size >= 4:
+        assert message is None
+        return
+    assert message is not None
+    noun = "latent" if size == 1 else "latents"
+    assert f"cadence-level UMAP fit pool has {size} {noun} and needs" in message
+    assert "at least 4" in message
+    assert "--latent-viz-umap-fit-max-samples" not in message
+    assert "more latent snapshots" in message
+    assert "more epochs or a smaller --latent-viz-step-interval" in message
+    assert "--latent-viz-num-cadences-per-type" in message
+
+
+def test_umap_fit_pool_skip_message_suggests_cap_when_enough_latents_are_available():
+    message = umap_fit_pool_skip_message(3, "obs-level", available=4)
+    assert message is not None
+    assert (
+        "Raise --latent-viz-umap-fit-max-samples (4 latents were available before sampling)."
+        in message
+    )
+    assert "snapshots" not in message and "cadences-per-type" not in message
+
+
+def test_train_calls_fit_pool_helpers(plot_latent_space_gif_node, build_stratified_fit_pool_node):
+    assert any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "stratified_fit_indices"
+        for node in ast.walk(build_stratified_fit_pool_node)
+    )
+    assert any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "umap_fit_pool_skip_message"
+        for node in ast.walk(plot_latent_space_gif_node)
+    )
+
 
 _CATEGORIES = [
     FrameCategory("false_no_signal", "ON", "#1565C0", "^", "No Signal (ON)"),

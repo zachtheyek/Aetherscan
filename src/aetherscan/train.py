@@ -53,7 +53,11 @@ from aetherscan.data_generation_v2 import TEST, TRAIN, VALIDATION, DataGenerator
 from aetherscan.db import get_db, get_machine_name
 from aetherscan.display_tag import display_tag
 from aetherscan.hf_hub import upload_run_to_hf
-from aetherscan.latent_gif import run_umap_gif_sweep
+from aetherscan.latent_gif import (
+    run_umap_gif_sweep,
+    stratified_fit_indices,
+    umap_fit_pool_skip_message,
+)
 from aetherscan.latent_variants import (
     VARIANT_ORDER,
     active_latent_dims,
@@ -5926,25 +5930,30 @@ class TrainingPipeline:
                 STREAM_UMAP,
                 10 if mode_label.startswith("obs") else 11,
             )
-            unique_classes = np.unique(strata)
-            per_class = umap_fit_max // len(unique_classes)
-            fit_indices = []
-            for cls in unique_classes:
-                cls_idx = np.nonzero(strata == cls)[0]
-                n_take = min(per_class, len(cls_idx))
+            fit_indices = stratified_fit_indices(strata, umap_fit_max, rng)
+            sampled_classes, counts = np.unique(strata[fit_indices], return_counts=True)
+            del strata
+
+            # The sampler represents every stratum, so its counts also give the shortfalls.
+            n_strata = len(sampled_classes)
+            # The input exceeds the cap, so at least one stratum fills its share.
+            per_class = counts.max()
+            if umap_fit_max < n_strata:
+                logger.warning(
+                    f"--latent-viz-umap-fit-max-samples={umap_fit_max} is below the "
+                    f"{n_strata} {mode_label} strata present. Taking one latent per stratum."
+                )
+            for cls, n_take in zip(sampled_classes, counts, strict=True):
                 if n_take < per_class:
                     logger.warning(
                         f"Only {n_take} {mode_label} latents for {cls} "
                         f"(requested {per_class}), using all available"
                     )
-                fit_indices.append(rng.choice(cls_idx, size=n_take, replace=False))
-            fit_indices = np.concatenate(fit_indices)
-            del strata
 
             fit_pool = pooled[fit_indices]
             logger.info(
                 f"Stratified subsampled {fit_pool.shape[0]} / {pooled.shape[0]} "
-                f"{mode_label} latent vectors for UMAP fit ({len(unique_classes)} classes, "
+                f"{mode_label} latent vectors for UMAP fit ({n_strata} classes, "
                 f"~{per_class} per class)"
             )
             del pooled, fit_indices
@@ -5965,6 +5974,17 @@ class TrainingPipeline:
         fit_pool_cadence = _build_stratified_fit_pool(
             all_coords_cadence, all_snapshot_labels_cadence, "cadence-level"
         )
+
+        skip_gifs = False
+        for size, available, level in (
+            (len(fit_pool_obs), sum(map(len, all_coords_obs)), "obs-level"),
+            (len(fit_pool_cadence), sum(map(len, all_coords_cadence)), "cadence-level"),
+        ):
+            if message := umap_fit_pool_skip_message(size, level, available=available):
+                logger.warning(message)
+                skip_gifs = True
+        if skip_gifs:
+            return
 
         # Compute consistent axis limits with 5% padding (streaming min/max to avoid concat)
         # NOTE: instead of temp_dir, save frames in persistent dir. update dir archiving to handle

@@ -937,6 +937,10 @@ UMAP animations of latent-space evolution over training, one GIF per
 - **cadence-level**: each point is a cadence's 48-dim concatenated latent, 4 classes — the
   RF's view.
 
+When `--latent-viz-umap-fit-max-samples` is below the number of strata present in a fit
+pool, the sampler takes one latent per stratum and logs a warning. If either fit pool has
+fewer than four latents, the latent GIF stage is skipped with a warning.
+
 What to look for: over the animation, true-class ON points should drift away from OFF/false
 points (the clustering loss doing its job); by the final frames the cadence-level view should
 show 4 separable — not necessarily linearly — clusters. Classes collapsing back together in

@@ -2198,8 +2198,8 @@ def collect_validation_errors(
         fit_max = _resolve(
             args, "latent_viz_umap_fit_max_samples", config.training.latent_viz_umap_fit_max_samples
         )
-        # NOTE: 1 is the bound for every run, not the floor of a given one. The sampler takes
-        # cap // strata latents per stratum, and the number of strata depends on the data (#557).
+        # The sampler takes at least one latent per stratum. A fit pool below four latents
+        # skips the latent GIFs with a warning (#557).
         require_positive(
             "training.latent_viz_umap_fit_max_samples",
             fit_max,
