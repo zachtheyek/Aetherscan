@@ -393,7 +393,9 @@ Three things to know:
    between 1 and the host CPU count. The two UMAP sweeps are held to what umap-learn
    accepts, since it would otherwise refuse them at the first latent plot, after a round
    has trained: every `--latent-viz-umap-n-neighbors` entry at least 2, every
-   `--latent-viz-umap-min-dist` entry between 0 and 1. The starting, easy, and hard round
+   `--latent-viz-umap-min-dist` entry between 0 and 1. Inference needs neither: it only
+   projects through the models that training fitted and saved. The starting, easy, and
+   hard round
    checks are skipped until `--num-training-rounds` is valid. Cross-replica batch and
    sample checks are skipped until the sizes they use are positive.
 
@@ -408,9 +410,15 @@ Three things to know:
 
    These bounds hold for every training run, including one that would not reach the code
    an option feeds (a run seeded past its last round skips the VAE stage and its latent
-   plots): a value its consumer would refuse is refused here. `--gpu-memory-limit-mb` is
-   the exception: it is passed to TensorFlow as given, and zero fails at the first GPU
-   operation, at start-up.
+   plots): a value its consumer would refuse is refused here. Two options are exceptions.
+   `--gpu-memory-limit-mb` is passed to TensorFlow as given, and zero fails at the first
+   GPU operation, at start-up. `--latent-viz-umap-fit-max-samples` is held to 1, which is
+   not the floor of a given run: the fit pool takes the cap divided by the number of
+   strata present in the latent snapshots (up to eight: four signal types, ON and OFF)
+   from each stratum, so a cap below that number leaves the pool empty and the latent
+   plots fail after a round has trained. The number depends on the data, so it is not
+   checked here
+   ([#557](https://github.com/zachtheyek/Aetherscan/issues/557)).
 
 2. **`num_replicas` is resolved ahead of time** by `_resolve_num_replicas(args)`, in
    priority order: `args.num_replicas` if the user passed `--num-replicas`, else

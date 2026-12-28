@@ -31,6 +31,7 @@ _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(_SCRIPT_DIR), "src"))
 
 from aetherscan.cli import (  # noqa: E402
+    _CROSS_PARAM_FIELDS,
     ValidationError,
     _add_inference_flags_to,
     _add_train_flags_to,
@@ -201,14 +202,8 @@ def main() -> int:
             print(f"\n  {_RULE}")
             print(f"  {'Parameter':<35} {'Current':<15} {'Proposed':<15} {'Delta'}")
             print(f"  {_RULE}")
-            for field in (
-                "num_samples_beta_vae",
-                "num_samples_rf",
-                "train_val_split",
-                "per_replica_batch_size",
-                "effective_batch_size",
-                "per_replica_val_batch_size",
-            ):
+            # The same fields, from the same tuple, as the validator's inline suggestions.
+            for field in (*_CROSS_PARAM_FIELDS, "train_val_split"):
                 cur = base[field]
                 new = solution[field]
                 if field == "train_val_split":

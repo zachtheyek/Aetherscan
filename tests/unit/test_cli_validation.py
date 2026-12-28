@@ -558,6 +558,13 @@ class TestTrainingSizeValidation:
         errors = collect_validation_errors(_parse(["train", flag, "0"]), None)
         assert any(e.field == field and e.fix_kind == "clamp_low" for e in errors)
 
+    def test_dense_layer_suggestion_is_the_frame_width_when_there_is_one(self):
+        # 2048 // 8 = 256: not the default (512), which the default-width case cannot tell apart.
+        argv = ["train", "--width-bin", "2048", "--vae-dense-layer-size", "0"]
+        errors = collect_validation_errors(_parse(argv), 4)
+        (error,) = [e for e in errors if e.field == "beta_vae.dense_layer_size"]
+        assert (error.fix_kind, error.min_val, propose_simple_fix(error)) == ("clamp_low", 1, 256)
+
     def test_rf_jobs_range_message_does_not_offer_zero(self, monkeypatch):
         monkeypatch.setattr(cli.os, "cpu_count", lambda: 4)
         errors = collect_validation_errors(_parse(["train", "--rf-n-jobs", "-2"]), 4)
