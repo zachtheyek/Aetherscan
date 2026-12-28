@@ -53,16 +53,18 @@ startup. If you omit the generator and both v2-only options, startup uses the le
 generator. If legacy startup succeeds, the fingerprint changes. The outcome of a full-tag
 relaunch with a changed fingerprint depends on the manifest and checkpoints:
 
-- With no completed rounds, training restarts at round 1 with fresh weights under the same tag.
-- With completed rounds and no final weights, training refuses to resume. The earlier attempt's
-  manifest, database training rows, checkpoints, plots, and round data are preserved.
+- With no completed rounds and the VAE stage still unfinished, training restarts at round 1
+  with fresh weights under the same tag.
+- If the manifest records a completed round or the VAE stage is marked done, training refuses
+  to resume when final weights are missing. The earlier attempt's manifest, database training
+  rows, checkpoints, plots, and round data are preserved.
   The CLI opens the tag's log in truncating mode before constructing the pipeline, overwriting
   the earlier attempt's log. The stale-producer guard has already run by the time the
   fingerprint check refuses the relaunch.
   [#548](https://github.com/zachtheyek/Aetherscan/issues/548)
-- With completed rounds and final weights, training loads the final weights and starts from
-  the configured starting round (round 1 by default). It resets the manifest and overwrites
-  the earlier attempt's output under the same tag.
+- If the manifest records a completed round or the VAE stage is marked done, and final weights
+  exist, training loads those weights and starts from the configured starting round (round 1 by
+  default). It resets the manifest and overwrites the earlier attempt's output under the same tag.
   [#531](https://github.com/zachtheyek/Aetherscan/issues/531)
 
 The [background compiler and loader](TRAINING_DATA.md) retain raw power. v2 checks the
@@ -795,10 +797,18 @@ without `--load-tag` or supply a tag with a readable manifest on this host. The 
 the manifest before opening the run's log. The constructor checks for a stale round-data
 producer before updating the run's state.
 
-If the manifest records no completed rounds, training restarts at round 1 with fresh weights
-under the same tag. In this case, `--start-round` has no effect because the run has no
-completed round to start from. Otherwise the pipeline loads the run's final weights when
-available or falls back to the last completed round for a matching training configuration.
+While the VAE stage is still unfinished, a manifest with no completed rounds restarts training
+at round 1 with fresh weights under the same tag. In this case, `--start-round` has no effect
+because the run has no completed round to start from. Otherwise the pipeline loads the run's
+final weights when available or falls back to its last completed round for a matching
+training configuration.
+
+A run seeded past the last VAE round with an explicit checkpoint can record the VAE stage as
+done with zero completed rounds of its own. With a matching configuration and the run's own
+final weights, a full-tag relaunch loads those weights and continues with the remaining stages.
+If the run was interrupted before it wrote final weights, the full-tag relaunch refuses because
+it cannot identify the original checkpoint. Start a new run with the same explicit checkpoint
+options.
 
 ### Retry semantics
 

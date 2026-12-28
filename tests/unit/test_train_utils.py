@@ -214,7 +214,9 @@ class TestResumeInPlace:
 class TestResumeLoadPlan:
     """Decide what to load from a persisted manifest without building a TF graph."""
 
-    def _pipeline(self, tmp_path, *, load_tag, completed_rounds=None, final_on_disk=False):
+    def _pipeline(
+        self, tmp_path, *, load_tag, completed_rounds=None, stages_done=(), final_on_disk=False
+    ):
         config = get_config()
         config.model_path = str(tmp_path)
         config.checkpoint.load_tag = load_tag
@@ -230,6 +232,7 @@ class TestResumeLoadPlan:
                     run_start_time=1.0,
                     config_fingerprint=config_fingerprint(config.to_dict()),
                     completed_rounds=completed_rounds,
+                    stages_done=list(stages_done),
                 ),
                 run_state_path(config.output_path, display_tag(tag, get_machine_name())),
             )
@@ -254,6 +257,49 @@ class TestResumeLoadPlan:
         tag = "train_20260101_120000"
         pipeline = self._pipeline(tmp_path, load_tag=tag, completed_rounds=[1], final_on_disk=True)
         assert pipeline._init_run_state() == (tag, None)
+
+    def test_seeded_resume_without_final_weights_preserves_artifacts(
+        self, tmp_path, round_pipeline
+    ):
+        tag = "train_20260101_120000"
+        pipeline = self._pipeline(
+            tmp_path, load_tag=tag, completed_rounds=[], stages_done=[STAGE_VAE_ROUNDS]
+        )
+        config = pipeline.config
+        config.checkpoint.start_round = 2
+        file_tag = display_tag(tag, get_machine_name())
+        round_dir = Path(config.training.round_data_dir) / file_tag / "round_01"
+        plots = Path(config.output_path) / "plots" / "training" / file_tag / "checkpoints"
+        for directory, filename in ((round_dir, "data.npy"), (plots, "loss_round_01.png")):
+            directory.mkdir(parents=True)
+            (directory / filename).write_bytes(b"previous output")
+        before = _snapshot_tree(tmp_path)
+
+        with pytest.raises(ResumeRefusedError) as refused:
+            round_pipeline()
+
+        message = str(refused.value)
+        assert (
+            "the VAE stage is recorded as done, and the run has no completed round "
+            "or final weights of its own."
+        ) in message
+        assert "start a new run with the same explicit checkpoint options." in message
+        assert _snapshot_tree(tmp_path) == before
+
+    def test_seeded_resume_with_final_weights_loads_final(self, tmp_path):
+        tag = "train_20260101_120000"
+        pipeline = self._pipeline(
+            tmp_path,
+            load_tag=tag,
+            completed_rounds=[],
+            stages_done=[STAGE_VAE_ROUNDS],
+            final_on_disk=True,
+        )
+        pipeline.config.checkpoint.start_round = 2
+
+        assert pipeline._init_run_state() == (tag, None)
+        assert pipeline._start_round == 2
+        assert pipeline.run_state.is_stage_done(STAGE_VAE_ROUNDS)
 
     def test_resume_in_place_with_empty_manifest_ignores_final_weights(self, tmp_path, caplog):
         tag = "train_20260101_120000"

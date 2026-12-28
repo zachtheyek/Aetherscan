@@ -1498,21 +1498,26 @@ class TrainingPipeline:
     ) -> tuple[str | None, str | None] | None:
         """Choose which checkpoint to load using the manifest as it existed on disk.
 
-        Raise ResumeRefusedError when a full-tag relaunch has completed rounds under a different
-        training configuration and no final weights. The caller checks for the manifest first.
+        Raise ResumeRefusedError when a full-tag relaunch lacks final weights and the manifest
+        has only a completed VAE stage or has rounds from a different training configuration.
+        The caller checks for the manifest first.
         """
         load_tag = self.config.checkpoint.load_tag
         load_dir = self.config.checkpoint.load_dir
         save_tag = self.config.checkpoint.save_tag
         # Resume-in-place: a full-tag --load-tag that equals this run's save-tag (the tag was
         # adopted by resolve_save_tag, which never adopts a round_XX load-tag — so load_tag here is
-        # always a full {prefix}_{datetime} tag). If the run's final weights aren't on disk yet
-        # (the VAE didn't finish before the interruption), only the run's own completed rounds
-        # can supply a fallback checkpoint.
+        # always a full {prefix}_{datetime} tag). If the run's final weights aren't on disk yet,
+        # only the run's own completed rounds can supply a fallback checkpoint.
         resume_in_place = load_tag is not None and load_tag == save_tag
         # A configuration change (#531) can reset the manifest while an earlier attempt's
-        # final weights remain on disk. An empty manifest starts with fresh weights.
-        if resume_in_place and manifest is not None and not manifest.completed_rounds:
+        # final weights remain on disk. A run with no rounds and an unfinished VAE starts fresh.
+        if (
+            resume_in_place
+            and manifest is not None
+            and not manifest.completed_rounds
+            and not manifest.is_stage_done(STAGE_VAE_ROUNDS)
+        ):
             start_round = self.config.checkpoint.start_round
             if start_round > 1:
                 logger.info(
@@ -1522,6 +1527,13 @@ class TrainingPipeline:
             logger.info(f"Resuming run {load_tag!r} in place, starting round 1 with fresh weights")
             return None
         if resume_in_place and not _model_pair_exists(self.config.model_path, load_tag):
+            if manifest is not None and not manifest.completed_rounds:
+                raise ResumeRefusedError(
+                    f"Cannot resume run {load_tag!r}: the VAE stage is recorded as done, and the "
+                    f"run has no completed round or final weights of its own. "
+                    f"A full-tag relaunch cannot identify an explicit encoder checkpoint, so "
+                    f"start a new run with the same explicit checkpoint options."
+                )
             if self._resumed and self._start_round > 1:
                 resume_tag = f"round_{self._start_round - 1:02d}"
                 logger.info(
@@ -1593,7 +1605,12 @@ class TrainingPipeline:
             self._start_round = self.config.checkpoint.start_round
         elif state is not None and state.completed_rounds:
             self._start_round = state.resume_round
-        elif resume_in_place and manifest is not None and not manifest.completed_rounds:
+        elif (
+            resume_in_place
+            and manifest is not None
+            and not manifest.completed_rounds
+            and not manifest.is_stage_done(STAGE_VAE_ROUNDS)
+        ):
             self._start_round = 1
         else:
             self._start_round = self.config.checkpoint.start_round
