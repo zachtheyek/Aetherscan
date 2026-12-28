@@ -22,6 +22,10 @@ AETHERSCAN_EXTRA_BINDS=/datag ./utils/run_container.sh python utils/injection_re
   --seed 11 --workers 8 --output-dir /path/to/recovery
 ```
 
+The example asks for eight detection workers, which is what the measurements under
+[What a run costs](#what-a-run-costs) used. `--workers` defaults to one, the
+conservative choice on a shared node.
+
 The three model files are local. Calibration, when active, loads the matching
 `rf_calibrator_TAG.joblib` next to the forest. Target exclusions ignore case, whitespace,
 underscores and hyphens. Group exclusions are case-insensitive and use the `Session` column
@@ -93,39 +97,43 @@ What that costs was measured on blpc3 on one L-band cadence (512 coarse channels
 48 GB files on GlusterFS, release container, the released model), with 168 injections,
 while the machine carried a load of about 22:
 
-| stage | one worker | eight workers |
-|---|---|---|
-| whole run, files in the page cache | 742 s | 439 s |
-| opening the cadence: the PFB response, once per process and geometry | 180 s | 188 s |
-| baseline detection, 1,536 channel slices | 312 s | 80 s |
-| the 23 injection passes | 208 s | 125 s |
-| of which detection in the changed channels, 504 slices | 118 s | 34 s |
-| of which stamp extraction and scoring | 80 s | 80 s |
-| placing the 168 injections (their background plates) | 38 s | 38 s |
+| Stage | One worker | Eight workers |
+| --- | --- | --- |
+| Whole run, files in the page cache | 742 s | 439 s |
+| Opening the cadence: the PFB response, once per geometry, in the parent | 180 s | 188 s |
+| Baseline detection, 1,536 channel slices | 312 s | 80 s |
+| The 23 injection passes | 208 s | 125 s |
+| Of which detection in the changed channels, 504 slices | 118 s | 34 s |
+| Of which stamp extraction and scoring | 80 s | 80 s |
+| Placing the 168 injections (their background plates) | 38 s | 38 s |
 
 - **Reading is cheap once the files are in the page cache and dominant when they are
   not.** One coarse-channel slice (64 MB of float32, about 48 MB stored) took 0.065 s to
   read and decompress warm and about 1.5 s cold, which is about 30 MB/s from the archive
-  for a single reader. With one worker, a run that found the files cold took 3,025 s and
-  later runs of the same grid 742 to 925 s. A cold run reads the 16 time rows it uses
-  from every coarse channel of the three ON files (about 73 GB here) and three OFF slices
-  per injected channel.
+  for a single reader taking channels in scattered order. With one worker, a run that
+  found the files cold took 3,025 s and later runs of the same grid 742 to 925 s. A cold
+  run reads the 16 time rows it uses from every coarse channel of the three ON files
+  (about 73 GB here) and three OFF slices per injected channel; it takes the channels in
+  file order, and the time it lost to a warm run comes to about 1.1 s a slice.
 - **`--workers` parallelises detection**, which is the baseline pass and the changed
   channels of each pass: about four times faster with eight workers on a busy machine. It
   defaults to one. The PFB response, the plates, the stamps and the scoring run in the
   parent either way.
 - **Keeping decompressed slices does not pay.** A read cache in the parent (tried for
   [#542](https://github.com/zachtheyek/Aetherscan/issues/542), up to 8 GiB, records
-  byte-identical) took 821 s and 925 s against 791 s without it under the same
-  conditions: the operating system already keeps the stored bytes, a warm slice costs a
-  few hundredths of a second to decompress, and holding slices in the parent means
-  detection cannot use the pool.
+  byte-identical) took 821 s against 791 s without it with the files equally warm, and
+  925 s on a run that still found part of them cold: the operating system already keeps
+  the stored bytes, a warm slice costs a few hundredths of a second to decompress, and
+  holding slices in the parent means detection cannot use the pool.
 
-The default grid averages about 1,260 injections per cadence. From the per-injection cost
-above (about 1.0 s with eight workers, 1.5 s with one), that is about 25 minutes per
-cadence with eight workers and 40 with one when the files are cached, plus the first
-read of the files when they are not. A checkpoint is written per completed cadence, so
-an interruption costs at most one cadence.
+The default grid averages about 1,260 injections per cadence. Each injection costs about
+1.0 s with eight workers and 1.5 s with one (the run above less the PFB response and the
+baseline pass, divided by 168). On top of that each cadence pays its baseline pass, and
+the first cadence of a geometry in a run pays the PFB response, which is kept for the
+rest of the process. With the files cached that comes to about 22 minutes per cadence
+with eight workers and 36 with one, and three minutes more for the first; the first read
+of the files, when they are not cached, comes on top. A checkpoint is written per
+completed cadence, so an interruption costs at most one cadence.
 
 Each curve uses the verdict with that injection alone. The tool replaces its channel's
 hit lists in the clean cadence and runs the full merge. Separate coarse channels cannot
@@ -172,7 +180,7 @@ tests exercise staging order and size with synthetic arrays and do not test GPU 
 - **`checkpoints/`** holds the fingerprinted run manifest and one atomic checkpoint per
   completed cadence. The checkpoint unit is the whole cadence: an interruption or a
   read error partway through one discards that cadence's completed passes, and the
-  resume measures it again from its first injection. A default cadence takes 25 to 40
+  resume measures it again from its first injection. A default cadence takes 20 to 40
   minutes with its files cached and longer on a first read (see "What a run costs"),
   which is worth knowing before a run on a shared node. Read errors are
   reported in the current summary and retried on resume. Re-run the command against
