@@ -1764,8 +1764,13 @@ class TestComputeOrLoadShapValuesCacheGuard:
                 cached["shap_values_summary"], result["shap_values_summary"]
             )
         warnings = [r.message for r in caplog.records if r.name == "aetherscan.train"]
-        detail = "PermissionError: [Errno 13] Permission denied" if contents is None else "EOFError"
-        assert warnings == [f"Cached SHAP values at {shap_path} cannot be read ({detail})"]
+        prefix = f"Cached SHAP values at {shap_path} cannot be read ("
+        if contents is None:
+            assert warnings == [f"{prefix}PermissionError: [Errno 13] Permission denied)"]
+        else:
+            # The type only: whether an EOFError carries a message depends on the unpickler.
+            assert len(warnings) == 1
+            assert warnings[0].startswith(f"{prefix}EOFError")
 
     @pytest.mark.parametrize("artifact", ["shap", "forest"])
     @pytest.mark.parametrize("has_previous", [True, False], ids=["previous", "absent"])
@@ -2057,10 +2062,16 @@ class TestShapClusteringCacheGuard:
             shap_data["shap_values_summary"]
         )
         warnings = [r.message for r in caplog.records if r.name == "aetherscan.train"]
-        detail = "PermissionError: [Errno 13] Permission denied" if contents is None else "EOFError"
-        assert warnings == [
-            f"Cached SHAP clustering at {clustering_path} cannot be read ({detail}) — refitting"
-        ]
+        prefix = f"Cached SHAP clustering at {clustering_path} cannot be read ("
+        if contents is None:
+            assert warnings == [
+                f"{prefix}PermissionError: [Errno 13] Permission denied) — refitting"
+            ]
+        else:
+            # The type only: whether an EOFError carries a message depends on the unpickler.
+            assert len(warnings) == 1
+            assert warnings[0].startswith(f"{prefix}EOFError")
+            assert warnings[0].endswith(" — refitting")
 
     @pytest.mark.parametrize(
         "scalar_fields",

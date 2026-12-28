@@ -7298,8 +7298,10 @@ class TrainingPipeline:
                 # (same seed + same n_val reproduce identical draws even when the matrix contents
                 # changed — e.g. a different latent variant winning the #282 sweep under a reused
                 # tag), so the cache persists a content fingerprint of the exact SHAP matrix it
-                # was fit on and must match it. Total over junk/older-schema payloads: any
-                # malformed cache is simply refit (which also self-heals pre-fingerprint caches).
+                # was fit on and must match it. Total over junk/older-schema payloads and over
+                # anything an interrupted write can leave: any such cache is simply refit (which
+                # also self-heals pre-fingerprint caches). A hand-built payload can still raise
+                # out of the guard — e.g. an array-valued shap_fingerprint.
                 # The dump below overwrites the stale file.
                 if (
                     isinstance(cached, dict)
