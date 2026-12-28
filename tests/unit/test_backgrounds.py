@@ -1396,7 +1396,7 @@ def test_a_shard_replaced_after_loading_is_refused_when_opened(tmp_path):
     np.save(tmp_path / "shard_001.npy", np.zeros((3, 3), dtype=np.float32))
     np.testing.assert_array_equal(arrays[0], np.zeros((2, 3), dtype=np.float32))
     with pytest.raises(
-        ValueError, match=r"shard_001\.npy has 3 rows where the loaded compile had 2"
+        ValueError, match=r"shard_001\.npy has a row count of 3 where the loaded compile had 2"
     ):
         arrays[1]
     with pytest.raises(ValueError, match="changed while it was in use"):

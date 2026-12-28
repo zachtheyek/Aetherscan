@@ -1202,10 +1202,12 @@ class ShardArrays:
 
     Every index is a fresh map (``shards[i] is shards[i]`` is false), so hold on to the one
     in use; for repeated random access keep a few open, as the generation workers do
-    (``_PlateReader`` in ``data_generation_v2``). Each open checks that the shard still has
-    the number of rows it had when the compile was loaded, because rows are matched to the
-    metadata table by position: a compile is expected not to change while it is in use, and
-    a shard that was replaced by one of another length is refused instead of misread.
+    (``_PlateReader`` in ``data_generation_v2``). Each open THROUGH THIS OBJECT checks that
+    the shard still has the number of rows it had when the compile was loaded, because rows
+    are matched to the metadata table by position: a shard that was replaced by one of
+    another length is refused instead of misread. Readers that open shards by path, the
+    workers among them, have no such check; a compile is expected not to change while it
+    is in use.
 
     Supports ``len()``, integer and slice indexing, and iteration. Membership and search
     are not defined for arrays.
@@ -1231,8 +1233,8 @@ class ShardArrays:
             # Released before raising: a kept traceback would otherwise keep the map open.
             del array
             raise ValueError(
-                f"Background shard {path.name} has {found} rows where the loaded compile "
-                f"had {rows}: the directory changed while it was in use"
+                f"Background shard {path.name} has a row count of {found} where the loaded "
+                f"compile had {rows}: the directory changed while it was in use"
             )
         return array
 

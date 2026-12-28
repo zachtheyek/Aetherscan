@@ -915,7 +915,7 @@ def test_startup_refuses_a_shard_replaced_after_its_rows_were_counted(tmp_path, 
 
     monkeypatch.setattr(generation_v2, "load_background_shards", replace_one_after_loading)
     with pytest.raises(
-        ValueError, match=r"session_3\.npy has 1 rows where the loaded compile had 2"
+        ValueError, match=r"session_3\.npy has a row count of 1 where the loaded compile had 2"
     ):
         open_background_pool(str(directory), 8, 4096)
 
