@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import csv
+import importlib
 import json
 import multiprocessing
 import os
@@ -19,6 +20,7 @@ import numpy as np
 import pytest
 from skimage.transform import downscale_local_mean
 
+import aetherscan.data_generation_v2 as generation_v2
 from aetherscan.backgrounds import TOOL_VERSION, assign_partitions, load_background_shards
 from aetherscan.config import get_config
 from aetherscan.data_generation_v2 import (
@@ -873,22 +875,49 @@ def test_trusted_compiler_shards_still_require_shape_and_dtype(prepared, width, 
 
 def test_a_set_with_more_shards_than_the_file_limit_opens(tmp_path):
     """#552: start-up held every shard open at once, and the first full-size set (1,200
-    shards) met the default limit of 1,024 open files. Here the limit leaves room for 16."""
+    shards) met the default limit of 1,024 open files. Here the limit leaves room for about
+    ten descriptors and the set has 24 shards."""
     resource = pytest.importorskip("resource")
-    shards = 40
+    listing = next((path for path in ("/proc/self/fd", "/dev/fd") if os.path.isdir(path)), None)
+    if listing is None:
+        pytest.skip("no descriptor listing on this platform")
+    importlib.import_module("pandas")  # the loader imports it lazily; not under the lowered limit
+    shards = 24
     directory = tmp_path / "many"
     write_shards(directory, n_sessions=shards, n_per_session=1)
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    # The limit is on descriptor NUMBERS: choose it so that exactly 16 numbers below it are free.
-    taken = sorted(int(name) for name in os.listdir("/dev/fd") if name.isdigit())
-    limit = next(n for n in range(16, 65536) if n - sum(fd < n for fd in taken) == 16)
-    resource.setrlimit(resource.RLIMIT_NOFILE, (limit, hard))
+    # The limit is on descriptor NUMBERS: choose it so that ten numbers below it are free
+    # (eleven, in fact: the listing counts its own descriptor, which is closed by now).
+    taken = sorted(int(name) for name in os.listdir(listing) if name.isdigit())
+    limit = next(n for n in range(10, 65536) if n - sum(fd < n for fd in taken) == 10)
     try:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (limit, hard))
         background = open_background_pool(str(directory), 8, 4096)
     finally:
         resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
     assert len(background.paths) == shards
     assert sum(len(plates) for plates in background.indices.values()) == shards
+
+
+def test_startup_refuses_a_shard_replaced_after_its_rows_were_counted(tmp_path, monkeypatch):
+    """Start-up counts each shard's rows in the loader and opens the shard again to read it.
+    A shard swapped in between for one of another length would pair pixels with the wrong
+    metadata rows; it is refused."""
+    directory = tmp_path / "set"
+    write_shards(directory, n_sessions=6, n_per_session=2)
+    loader = generation_v2.load_background_shards
+
+    def replace_one_after_loading(root):
+        result = loader(root)
+        victim = Path(root) / "session_3.npy"
+        np.save(victim, np.load(victim)[:1])
+        return result
+
+    monkeypatch.setattr(generation_v2, "load_background_shards", replace_one_after_loading)
+    with pytest.raises(
+        ValueError, match=r"session_3\.npy has 1 rows where the loaded compile had 2"
+    ):
+        open_background_pool(str(directory), 8, 4096)
 
 
 def test_startup_has_at_most_two_shards_open_at_once(tmp_path, monkeypatch):

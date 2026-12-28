@@ -17,7 +17,7 @@ import subprocess
 import sys
 from bisect import bisect_right
 from collections import Counter, defaultdict, deque
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager, suppress
 from multiprocessing.connection import Connection
@@ -1193,24 +1193,52 @@ def compile_backgrounds(
         return _run_compile(catalog, out_dir, args, settings)
 
 
-class ShardArrays(Sequence):
+class ShardArrays:
     """The arrays of a completed compile in manifest order, each opened when it is used.
 
     Indexing or iterating memory-maps that shard read-only. Nothing is kept open here: a
     live map holds a file descriptor, a compile of a full catalog has more shards than a
     process may have files open (1,024 by default), and no reader needs them together.
+
+    Every index is a fresh map (``shards[i] is shards[i]`` is false), so hold on to the one
+    in use; for repeated random access keep a few open, as the generation workers do
+    (``_PlateReader`` in ``data_generation_v2``). Each open checks that the shard still has
+    the number of rows it had when the compile was loaded, because rows are matched to the
+    metadata table by position: a compile is expected not to change while it is in use, and
+    a shard that was replaced by one of another length is refused instead of misread.
+
+    Supports ``len()``, integer and slice indexing, and iteration. Membership and search
+    are not defined for arrays.
     """
 
-    def __init__(self, paths: Iterable[str | Path]) -> None:
-        self._paths = tuple(Path(path) for path in paths)
+    def __init__(self, paths: Iterable[str | Path], rows: Iterable[int]) -> None:
+        # Absolute, so that a result loaded from a relative directory survives a chdir.
+        self._paths = tuple(Path(path).absolute() for path in paths)
+        self._rows = tuple(int(count) for count in rows)
+        if len(self._paths) != len(self._rows):
+            raise ValueError("ShardArrays needs one row count per shard")
 
     def __len__(self) -> int:
         return len(self._paths)
 
     def __getitem__(self, index: int | slice) -> np.memmap | ShardArrays:
         if isinstance(index, slice):
-            return ShardArrays(self._paths[index])
-        return np.load(self._paths[index], mmap_mode="r", allow_pickle=False)
+            return ShardArrays(self._paths[index], self._rows[index])
+        path, rows = self._paths[index], self._rows[index]
+        array = np.load(path, mmap_mode="r", allow_pickle=False)
+        if len(array) != rows:
+            raise ValueError(
+                f"Background shard {path.name} has {len(array)} rows where the loaded compile "
+                f"had {rows}: the directory changed while it was in use"
+            )
+        return array
+
+    def __iter__(self) -> Iterator[np.memmap]:
+        for index in range(len(self)):
+            yield self[index]
+
+    def __contains__(self, item: object) -> bool:
+        raise TypeError("ShardArrays holds arrays: membership is not defined; compare shard paths")
 
 
 def load_background_shards(out_dir: str | Path) -> tuple[ShardArrays, pd.DataFrame]:
@@ -1232,7 +1260,7 @@ def load_background_shards(out_dir: str | Path) -> tuple[ShardArrays, pd.DataFra
             f"{'shard' if count == 1 else 'shards'}. "
             "Run the compiler again with the same arguments to resume."
         )
-    paths, tables = [], []
+    paths, counts, tables = [], [], []
     dtype = dict.fromkeys(
         ("plate_id", "source_id", "partition_group", "partition_stratum", *_CATALOG_FIELDS),
         str,
@@ -1257,6 +1285,7 @@ def load_background_shards(out_dir: str | Path) -> tuple[ShardArrays, pd.DataFra
         if rows != len(table):
             raise ValueError(f"Data and metadata row counts differ for {shard['npy']}")
         paths.append(path)
+        counts.append(rows)
         tables.append(table)
     metadata = pd.concat(tables, ignore_index=True) if tables else pd.DataFrame(columns=_FIELDS)
-    return ShardArrays(paths), metadata
+    return ShardArrays(paths, counts), metadata

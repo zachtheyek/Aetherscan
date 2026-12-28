@@ -1369,8 +1369,39 @@ def test_load_background_shards_keeps_no_shard_open(tmp_path, monkeypatch):
     assert [int(array[0, 0]) for array in arrays[1:3]] == [1, 2]
     with pytest.raises(IndexError):
         arrays[5]
+    assert arrays[1] is not arrays[1], "every index is a fresh map"
+    with pytest.raises(TypeError, match="membership is not defined"):
+        third in arrays  # noqa: B015
     del third
     assert all(alive() is None for alive in opened), "a map lives only as long as its user holds it"
+
+
+def test_loaded_shards_survive_a_change_of_working_directory(tmp_path, monkeypatch):
+    compile_dir = tmp_path / "compile"
+    compile_dir.mkdir()
+    _tiny_compile(compile_dir, 2)
+    monkeypatch.chdir(tmp_path)
+    arrays, _ = backgrounds.load_background_shards("compile")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    np.testing.assert_array_equal(arrays[1], np.full((2, 3), 1, dtype=np.float32))
+
+
+def test_a_shard_replaced_after_loading_is_refused_when_opened(tmp_path):
+    """Rows are matched to the metadata table by position, so a shard that no longer has
+    the rows it was loaded with must not be read as if nothing had happened."""
+    _tiny_compile(tmp_path, 3)
+    arrays, _ = backgrounds.load_background_shards(tmp_path)
+    np.save(tmp_path / "shard_001.npy", np.zeros((3, 3), dtype=np.float32))
+    np.testing.assert_array_equal(arrays[0], np.zeros((2, 3), dtype=np.float32))
+    with pytest.raises(
+        ValueError, match=r"shard_001\.npy has 3 rows where the loaded compile had 2"
+    ):
+        arrays[1]
+    with pytest.raises(ValueError, match="changed while it was in use"):
+        list(arrays)
+    assert len(arrays[2]) == 2
 
 
 @pytest.mark.parametrize("delta", [-1, 1])
