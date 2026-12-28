@@ -188,7 +188,8 @@ Two further gaps are accepted as-is (neither affects pipeline correctness):
 - **End-to-end training-loop resume after SIGTERM/SIGINT** remains a cluster coverage gap.
   `test_signal_shutdown.py` exercises real signals and cleanup in subprocesses, and
   `test_run_state.py` covers manifest resume. A full training run that is interrupted and
-  restarted from its persisted checkpoint and manifest still has no automated test.
+  restarted from its persisted checkpoint and manifest still has no automated test. This
+  is the standing TODO at the top of [`tests/conftest.py`](../tests/conftest.py).
 
 ## Markers
 
@@ -197,7 +198,7 @@ Two further gaps are accepted as-is (neither affects pipeline correctness):
 | `slow` | Slower CPU tests (e.g. builds real TF graphs) | **Yes** — CI runs them |
 | `gpu` | Needs one or more physical GPUs | No |
 | `cluster` | Needs cluster-resident data/models (blpc3/bla0 paths) | No |
-| `integration` | Pipeline smokes and runtime checks that **skip the isolation fixture** | No — also `gpu`+`cluster`; CI excludes by marker too as a leak-guard |
+| `integration` | End-to-end pipeline runs; **skips the isolation fixture** | No — also `gpu`+`cluster`; CI excludes by marker too as a leak-guard |
 
 `--strict-markers` rejects anything not declared in `pyproject.toml` — add new markers there
 first.
