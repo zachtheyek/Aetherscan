@@ -277,6 +277,8 @@ See the [Usage Examples](#usage-examples) section below for further ways to invo
 > [!NOTE]
 > `main.py` is the designated pipeline entry point.
 > Non-development workflows should avoid directly calling other scripts/modules.
+> The standalone tools under `utils/` shown below (background compilation, injection
+> recovery, diagnostics) are the exception.
 
 > [!NOTE]
 > Each scenario below is shown twice — first with the container wrapper (canonical), then with the conda-env source invocation (alternative). CLI flags are identical between the two; only the launcher differs.
@@ -373,6 +375,40 @@ For a saved run, `aetherscan-dashboard --db-path /path/to/aetherscan.db --tag <r
 to `127.0.0.1` by default. To override the manual bind address, pass `--server.address <address>`
 before any `--` separator.
 
+#### Training with generator v2
+
+`--generator v2` injects physical narrowband signals into native-resolution backgrounds from
+real cadences before downsampling and normalization. `legacy` remains the default and writes
+byte-identical training arrays for the same seeded inputs with the default `legacy_split`
+normalization.
+
+Compile backgrounds from an inference-format catalog, then pass the compiled directory and an
+explicit shared normalization to training:
+
+```bash
+# Container (the catalog's HDF5 files live under /datag, which is not bound by default)
+AETHERSCAN_EXTRA_BINDS=/datag ./utils/run_container.sh python utils/compile_backgrounds.py \
+    --catalog complete_cadences_catalog.csv --out-dir /path/to/backgrounds \
+    --cadences-per-band 2 --channels-per-cadence 2 --random-per-channel 5 --hits-per-channel 5
+./utils/run_container.sh python -m aetherscan.main train \
+    --generator v2 --background-dir /path/to/backgrounds --normalization observation_robust_log
+
+# Source
+PYTHONPATH=src python utils/compile_backgrounds.py \
+    --catalog complete_cadences_catalog.csv --out-dir /path/to/backgrounds \
+    --cadences-per-band 2 --channels-per-cadence 2 --random-per-channel 5 --hits-per-channel 5
+PYTHONPATH=src python -m aetherscan.main train \
+    --generator v2 --background-dir /path/to/backgrounds --normalization observation_robust_log
+```
+
+Keep `/path/to/backgrounds` outside the checkout (compiled shards are large and only `outputs/`
+is gitignored). For the container it must be under a path the wrapper binds: the data, model
+or output path, or one named in `AETHERSCAN_EXTRA_BINDS` (pass that prefix on the training
+command too). The compiled set needs usable plates in all three session partitions. Use
+`--injection-spec` with a JSON file to override the v2 injection defaults. See
+[Compiling training backgrounds](docs/TRAINING_DATA.md) and
+[Generator v2](docs/TRAINING_PIPELINE.md#generator-v2).
+
 ### Inference
 
 > [!TIP]
@@ -448,6 +484,9 @@ PYTHONPATH=src python -m aetherscan.main inference \
 - [`utils/probe_candidate_location.py`](utils/probe_candidate_location.py) is the command line
   for `aetherscan.location_probe`. It traces a cadence frequency through energy detection, stamp
   preprocessing, and scoring. [Location probe documentation](docs/BENCHMARKING.md#the-cascade-location-probe-utilsprobe_candidate_locationpy).
+- [`utils/injection_recovery.py`](utils/injection_recovery.py) measures recovery of injected
+  signals on held-out cadences through the inference cascade.
+  [Injection recovery documentation](docs/INJECTION_RECOVERY.md).
 
 ---
 

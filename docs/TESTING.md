@@ -37,11 +37,15 @@ tests/
 │                                #   equivalence gate runs against real data, not just synthetic
 ├── unit/                        # fast, hardware-independent; the CI surface
 │   ├── test_config.py               # singleton semantics, to_dict round-trip
-│   ├── test_cli_validation.py       # tag pattern, divisibility matrix, saved-config precedence
+│   ├── test_cli_validation.py       # tag pattern, divisibility, saved config, active inference inputs
 │   ├── test_cli_help_sync.py        # README CLI Reference vs generated help drift guard
+│   ├── test_headless_backend.py     # fresh interpreter: Agg default, explicit MPLBACKEND preserved
 │   ├── test_tag_guards.py           # save-tag dedup matrix: local/HF collisions, --force-tag
 │   ├── test_data_generation.py      # log_norm, create_* shapes/labels, intersection checks,
 │   │                                #   chunk segments / batched task partitioning
+│   ├── test_backgrounds.py          # compiler sampling, shard metadata, session splits, PFB cache, resume
+│   ├── test_data_generation_v2.py   # native-shard replay, session isolation, worker-independent bytes and training dispatch
+│   ├── test_signal_model.py         # native line rendering, power conservation, S/N and seeded draws
 │   ├── test_round_data.py           # paths/manifest protocol, reuse/delete semantics, producer
 │   ├── test_seeding.py              # root-seed stream derivation (reproducible runs)
 │   ├── test_run_state.py            # manifest round-trip, stage machine transitions
@@ -61,13 +65,19 @@ tests/
 │   ├── test_rf_metrics.py           # pure RF eval-metric helper: AUC/AP/Brier/confusion/quantile hand-computed cases, degenerate single-class split
 │   ├── test_shap_parallel.py        # positive-class shape normalization + MP-vs-single-process byte-identity (all three passes)
 │   ├── test_preprocessing.py        # k² equivalence gates, dedup, grouping, DC spike, spline
+│   ├── test_preprocessing_geometry.py # HDF5 grid and time rows, cache fingerprints, skip provenance
+│   ├── test_normalization.py        # transform and inverse parity, scratch bounds, training/inference parity
 │   ├── test_pfb.py                  # response shape/symmetry/flatness, C++ sinc cross-check
 │   ├── test_inference.py            # padding fix, provenance mapping, confidence summaries
+│   ├── test_inference_decision.py   # both rules, float32 cutoff and stamp-keyed MC/reference-cloud stability
 │   ├── test_inference_viz.py        # every figure smoke-tested against tiny synthetic inputs
 │   ├── test_main.py                 # streaming-loop resume/containment with stubbed stages
 │   ├── test_hf_hub.py               # revision resolution, artifact download, upload staging, card
 │   ├── test_db.py                   # writer thread, flush/supersede sentinels, migrations, queries
 │   ├── test_manager.py              # pool/SHM tracking and cleanup idempotence
+│   ├── test_owned_tmp.py            # owner identity, namespace checks, write cleanup, abandoned-file sweeps
+│   ├── test_plot_worker_pool.py     # ordered drain, cancellation, worker escalation and cleanup races
+│   ├── test_signal_shutdown.py      # POSIX signal exit status, lock handoffs, bounded cleanup and escalation
 │   ├── test_kill_pipeline.py        # utils/kill_pipeline.sh against small real process trees:
 │   │                                #   selection, orphans, escalation (scoped; see Isolation)
 │   ├── test_monitor.py              # get_process_tree_stats cache: reuse/eviction/PSS, RAM-only path, outer guard
@@ -88,6 +98,7 @@ tests/
 │   ├── test_dashboard_launcher.py   # dashboard launcher argv builder + guard paths
 │   ├── test_logger.py               # StreamToLogger redirect probes + log_path_for_tag / tagged FileHandler
 │   ├── test_legacy_keras_env.py     # TF_USE_LEGACY_KERAS default: import sets it, explicit value kept, tf.keras == tf_keras
+│   ├── test_dependency_ranges.py    # runtime pin and CI ranges, Ruff coupling, Bitshuffle HDF5 round-trip
 │   └── test_release_metadata.py     # CITATION.cff version tracks pyproject.toml (release-PR coupling)
 └── integration/                 # marked integration+gpu+cluster: needs real GPUs + cluster data
     ├── conftest.py                  # repo-root launcher + cluster path resolution
@@ -95,7 +106,7 @@ tests/
     ├── test_injection_recovery_smoke.py # synthetic HDF5 overlay vs. ordinary GPU inference
     ├── test_inference_smoke.py      # subset CSV inference against cluster-resident .h5 data
     ├── test_model_behavior.py       # SNR→confidence monotonicity gate vs the persisted VAE+RF
-    └── test_seeding_determinism.py  # end-to-end determinism smoke: seed + op-determinism → byte-identical weights
+    └── test_seeding_determinism.py  # byte-identical encoder weights after one step, repeatable multi-GPU sampling
 ```
 
 ## Coverage and deliberate gaps
@@ -174,10 +185,12 @@ Two further gaps are accepted as-is (neither affects pipeline correctness):
   that posts records to Slack), so its absence never affects pipeline results. Its network-free
   helpers — the consecutive-failure cooldown, exponential backoff, and level-to-color coding —
   would be cheap to unit-test in isolation if the module is ever hardened.
-- **End-to-end training-loop resume and clean SIGTERM/SIGINT shutdown mid-run** are exercised
-  only by real cluster runs: nothing today asserts that a mid-run interrupt tears down resources
-  cleanly and resumes from the persisted checkpoint/manifest. This promotes the standing
-  [`tests/conftest.py`](../tests/conftest.py) TODO into the visible gaps list.
+- **End-to-end training-loop resume after SIGTERM/SIGINT** remains a cluster coverage gap.
+  `test_signal_shutdown.py` exercises real signals and cleanup in subprocesses, and
+  `test_run_state.py` covers manifest resume. A full training run that is interrupted and
+  restarted from its persisted checkpoint and manifest still has no automated test. The
+  standing TODO at the top of [`tests/conftest.py`](../tests/conftest.py) still covers this
+  area.
 
 ## Markers
 
@@ -186,7 +199,7 @@ Two further gaps are accepted as-is (neither affects pipeline correctness):
 | `slow` | Slower CPU tests (e.g. builds real TF graphs) | **Yes** — CI runs them |
 | `gpu` | Needs one or more physical GPUs | No |
 | `cluster` | Needs cluster-resident data/models (blpc3/bla0 paths) | No |
-| `integration` | End-to-end subprocess runs; **skips the isolation fixture** | No — also `gpu`+`cluster`; CI excludes by marker too as a leak-guard |
+| `integration` | End-to-end pipeline runs; **skips the isolation fixture** | No — also `gpu`+`cluster`; CI excludes by marker too as a leak-guard |
 
 `--strict-markers` rejects anything not declared in `pyproject.toml` — add new markers there
 first.
@@ -230,9 +243,9 @@ Consequences worth knowing:
   filesystem that allows execution; on a shared machine also give it a private PID namespace
   (with SingularityCE: `SINGULARITY_PID=1 ./utils/run_container.sh python -m pytest
   tests/unit/test_kill_pipeline.py --basetemp=<dir>`).
-- Singleton imports inside the fixture are deferred so **integration runs never import
-  TensorFlow into the pytest parent process** — the integration tests exercise the pipeline
-  as a subprocess and inherit the real environment instead.
+- Singleton imports inside the fixture are deferred so the fixture leaves TensorFlow imports
+  to the integration modules. Training and inference smokes use subprocesses, while model
+  behavior, seeding determinism, and recovery replay also exercise TensorFlow in-process.
 
 ## Synthetic data factories
 
@@ -302,7 +315,7 @@ workflow feeds the weekly flaky-test tracker.
 
 ## Running the cluster smokes
 
-The two end-to-end smokes launch `python -m aetherscan.main ...` as a subprocess from the
+The training and inference smokes launch `python -m aetherscan.main ...` as a subprocess from the
 repo root (their conftest prepends `<repo>/src` to `PYTHONPATH`) with the known-good smoke
 configs. They inherit the cluster environment and check return codes and artifacts.
 `test_model_behavior.py` generates and scores synthetic cadences in-process against the
@@ -325,9 +338,10 @@ behavior test reports the model tag and mean RF P(true) at each tested SNR. In t
 integration suite, seeding determinism runs after model behavior because it changes
 TensorFlow's process-wide determinism setting.
 
-Both consumers first use the bundle produced by a successful training smoke in the same
-pytest session. The selection message names any `AETHERSCAN_SMOKE_MODEL_TAG` value it
-shadows. If the session's training smoke fails, both consumers skip and report the failure.
+The inference, model-behavior, and recovery smokes first use the bundle produced by a
+successful training smoke in the same pytest session. The selection message names any
+`AETHERSCAN_SMOKE_MODEL_TAG` value it shadows. If the session's training smoke fails, consumers
+that run after it skip and report the failure.
 If training was skipped or omitted, the consumers use a nonempty `AETHERSCAN_SMOKE_MODEL_TAG`
 value when set. With the variable unset or empty, they search for `test_<machine>_<datetime>`
 tags, newest first on the current machine, then newest first across the other machines.
@@ -341,6 +355,10 @@ The model behavior gate uses the saved frequency and time resolutions and scores
 raw probabilities using the same latent features as inference's deterministic screen. Run
 `test_train_smoke.py` by itself with the wrapper above to produce a bundle for standalone
 consumer runs. The `AETHERSCAN_*` path variables override the wrapper's cluster defaults.
+
+`test_seeding_determinism.py` exercises training and sampling in-process with deterministic ops.
+It checks byte-identical encoder weights and repeatable multi-GPU sampling. The full-suite
+command in [TL;DR](#tldr) includes it.
 
 Be a good citizen: check `nvidia-smi`/`htop` for other users' jobs first, and clean up
 `/dev/shm` and scratch artifacts afterwards.

@@ -186,6 +186,7 @@ Aetherscan/
 │   ├── owned_tmp.py            # Owner-tagged cache temporaries and abandoned-file cleanup
 │   ├── pfb.py                  # PFB static passband equalization
 │   ├── data_generation.py      # Synthetic signal injection
+│   ├── data_generation_v2.py   # Physical injection into native background shards
 │   ├── signal_model.py         # Physical narrowband model and native-resolution renderer
 │   ├── seeding.py              # Root-seed stream derivation (reproducible train + inference runs)
 │   ├── benchmark.py            # Always-on stage timing → pipeline_stages table
@@ -274,13 +275,18 @@ Aetherscan/
 | `run_state.py`            | Persisted training-run manifest driving stage-aware resume             |
 | `inference.py`            | Model inference, candidate detection                                   |
 | `location_probe.py`       | Preprocessing and scoring at one cadence frequency. `utils/probe_candidate_location.py` is its command line. |
+| `injection_recovery.py`   | Physical injections and isolated/joint cascade replay                  |
 | `inference_viz.py`        | End-of-run inference visualization suite                               |
 | `candidate_figures.py`    | Per-candidate figure rendering (TF-free; forkserver + empty preload; called by `inference_viz.py`) |
 | `candidate_triage.py`     | Report-time candidate triage: frequency-exclusion partitioning for tallies/Slack surfaces and Mahalanobis OOD scores for review ordering (TF-free; stdlib-only at import so `cli.py` can import its validator) |
 | `normalization.py`        | Shared model input transforms and display inversion                   |
 | `preprocessing.py`        | Data loading / downsampling / log-normalization + energy detection     |
+| `backgrounds.py`          | Compile native background shards and assign session partitions         |
+| `owned_tmp.py`            | Owner-tagged cache temporaries and abandoned-file cleanup              |
 | `pfb.py`                  | Polyphase-filterbank static passband response (bandpass flattening)    |
 | `data_generation.py`      | Synthetic signal injection using setigen                               |
+| `data_generation_v2.py`   | Physical injection, session splits, and round-data provenance          |
+| `signal_model.py`         | Physical narrowband model and native-resolution renderer               |
 | `seeding.py`              | Root-seed stream derivation (reproducible train + inference runs)      |
 | `benchmark.py`            | Always-on stage timing (`stage_timer`/`record_stage`) to `pipeline_stages` |
 | `dashboard.py`            | Streamlit live-monitoring dashboard read from the run SQLite DB        |
@@ -535,7 +541,7 @@ train_files: list[str] = ["real_filtered_LARGE_HIP110750.npy", ...]
 
 #### Retry / error-handling pattern
 
-Pipeline retry loops follow a consistent shape: catch `KeyboardInterrupt` separately and re-raise so traceback propagates, log the exception with `logger.error`, decide whether to retry or `sys.exit(1)`, and `time.sleep(retry_delay)` before the next attempt. The pattern lives in `train_command` and `inference_command` if you need a reference.
+Pipeline retry loops follow a consistent shape: catch `KeyboardInterrupt` separately and re-raise so traceback propagates, log the exception with `logger.error`, decide whether to retry or `sys.exit(1)`, and `time.sleep(retry_delay)` before the next attempt. The pattern lives in `train_command` and `inference_command` if you need a reference. The first statement after `except Exception as e` on a retry or best-effort path is `raise_if_shutdown_requested(e)`, before logging or retrying, so that a requested stop is never retried.
 
 ```python
 for attempt in range(max_retries):
@@ -545,6 +551,7 @@ for attempt in range(max_retries):
         logger.info("Interrupted by user")
         raise
     except Exception as e:
+        raise_if_shutdown_requested(e)
         logger.error(f"Attempt {attempt + 1} failed: {e}")
         if attempt < max_retries - 1:
             time.sleep(retry_delay)
@@ -605,7 +612,7 @@ pytest tests/unit/test_db.py::TestFlushSentinel -q
 
 - Every non-integration test runs isolated: `tests/conftest.py` points `AETHERSCAN_{DATA,MODEL,OUTPUT}_PATH` at a pytest `tmp_path`, resets all singletons (`Config`, `ResourceManager`, `Database`, `Logger`, `ResourceMonitor`) via their `_reset()` hooks, and re-runs `init_config()` — so tests never touch real data or leak state into each other.
 - Synthetic data factories are provided as fixtures: `make_background_npy` (tiny background plates), `make_h5_observation` (tiny filterbank-style `.h5` files), and `make_inference_csv` (tiny cadence-grouping CSVs).
-- CI (`.github/workflows/tests.yml`) runs the default selection on Ubuntu with `tensorflow-cpu==2.17.*` + the pins from `requirements-container.txt`, on Python 3.10, 3.11, and 3.12 (3.10 and 3.12 being the conda and container runtimes respectively, 3.11 the in-between version `requires-python` permits). A few tests assert Linux-only behavior (e.g. PSS-based memory accounting) and self-skip elsewhere.
+- CI (`.github/workflows/tests.yml`) runs the default selection on Ubuntu with `tensorflow-cpu==2.17.*`, the image-build pins from `requirements-container.txt`, and runtime pins for the conda (Python 3.10), declared-range (3.11), and container (3.12) jobs. A few tests assert Linux-only behavior (e.g. PSS-based memory accounting) and self-skip elsewhere.
 
 ### Writing tests
 
