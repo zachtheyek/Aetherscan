@@ -265,6 +265,22 @@ def _model_pair_exists(base_dir: str, tag: str) -> bool:
     )
 
 
+class ResumeRefusedError(FileNotFoundError):
+    """A full-tag training relaunch cannot safely resume."""
+
+
+def load_training_resume_manifest(path: str, tag: str) -> TrainingRunState:
+    """Read the manifest required for a full-tag training relaunch."""
+    state = load_run_state(path)
+    if state is None or state.tag != tag:
+        raise ResumeRefusedError(
+            f"Cannot resume run {tag!r}: no usable manifest for this run at {path}. "
+            f"Start a new run without --load-tag, or give the tag of a run whose "
+            f"manifest exists."
+        )
+    return state
+
+
 def _resolve_load_tag(base_dir: str, tag: str | None) -> str:
     """
     Resolve the tag load_models() should load from base_dir.
@@ -1358,12 +1374,9 @@ class TrainingPipeline:
         self._round_data_base_dir = self._resolve_round_data_base_dir()
         reap_stale_producer(self._round_data_base_dir)
 
-        # Load (or create) the persisted run manifest for this tag. This resolves
-        # self.start_time (wall clock of attempt 1 — used by every DB query/plot, so retries
-        # see the whole run), self._start_round (where the beta-VAE loop resumes), and marks
-        # stale DB rows from a previously failed attempt as superseded.
+        # Generator v2's background identity is part of the manifest fingerprint.
         self._v2_generation = background_data if isinstance(background_data, GenerationV2) else None
-        self._init_run_state()
+        plan = self._init_run_state()
 
         # Initialize data generator
         self.data_generator = (
@@ -1451,11 +1464,6 @@ class TrainingPipeline:
         self._rf_shap_cache: dict[str, dict] = {}
 
         try:
-            # Load models from checkpoints per the resume plan (explicit user flags win;
-            # otherwise a manifest-driven resume reloads the last completed round's checkpoint).
-            # The decision is factored into _resume_load_plan() so it stays unit-testable
-            # without building the TF graph.
-            plan = self._resume_load_plan()
             if plan is not None:
                 self.load_models(tag=plan[0], dir=plan[1])
 
@@ -1484,14 +1492,13 @@ class TrainingPipeline:
     #     if hasattr(self, "val_writer"):
     #         self.val_writer.close()
 
-    def _resume_load_plan(self) -> tuple[str | None, str | None] | None:
-        """Decide which checkpoint ``(tag, dir)`` __init__ should load, or ``None`` for a fresh
-        run (no load).
+    def _resume_load_plan(
+        self, manifest: TrainingRunState | None
+    ) -> tuple[str | None, str | None] | None:
+        """Choose which checkpoint to load using the manifest as it existed on disk.
 
-        Raises ``FileNotFoundError`` when a resume-in-place run has neither its own final weights
-        nor a completed round to fall back to. This is a pure decision — its only I/O is the
-        on-disk model-pair existence check — so the resume logic is unit-testable without building
-        the TF graph.
+        Raise ResumeRefusedError when a full-tag relaunch has completed rounds under a different
+        training configuration and no final weights. The caller checks for the manifest first.
         """
         load_tag = self.config.checkpoint.load_tag
         load_dir = self.config.checkpoint.load_dir
@@ -1499,20 +1506,25 @@ class TrainingPipeline:
         # Resume-in-place: a full-tag --load-tag that equals this run's save-tag (the tag was
         # adopted by resolve_save_tag, which never adopts a round_XX load-tag — so load_tag here is
         # always a full {prefix}_{datetime} tag). If the run's final weights aren't on disk yet
-        # (the VAE didn't finish before the interruption), fall back to the manifest's last
-        # completed round for THIS tag — never another run's checkpoints; fail loudly if neither.
+        # (the VAE didn't finish before the interruption), only the run's own completed rounds
+        # can supply a fallback checkpoint.
         resume_in_place = load_tag is not None and load_tag == save_tag
+        if resume_in_place and manifest is not None and not manifest.completed_rounds:
+            logger.info(f"Resuming run {load_tag!r} in place, starting round 1 with fresh weights")
+            return None
         if resume_in_place and not _model_pair_exists(self.config.model_path, load_tag):
-            if self._start_round > 1:
+            if self._resumed and self._start_round > 1:
                 resume_tag = f"round_{self._start_round - 1:02d}"
                 logger.info(
                     f"No final weights for run {load_tag!r} yet; resuming from {resume_tag} "
                     f"(this run's last completed round, per manifest)"
                 )
                 return resume_tag, "checkpoints"
-            raise FileNotFoundError(
-                f"Cannot resume run {load_tag!r}: no final weights on disk and no completed "
-                f"rounds recorded in its manifest. Refusing to load another run's checkpoints."
+            raise ResumeRefusedError(
+                f"Cannot resume run {load_tag!r}: no final weights on disk and the completed "
+                f"rounds in its manifest require the original training configuration. "
+                f"Restore those options, start a new run without --load-tag, or give the tag "
+                f"of a run whose manifest exists and matches its training configuration."
             )
         if load_tag or load_dir:
             logger.info("Resuming from checkpoint")
@@ -1523,10 +1535,10 @@ class TrainingPipeline:
             return resume_tag, "checkpoints"
         return None
 
-    def _init_run_state(self):
+    def _init_run_state(self) -> tuple[str | None, str | None] | None:
         """
         Load or create the persisted run manifest (run_state_{save_tag}.json) and derive all
-        resume state from it:
+        resume state from it. Choose the checkpoint before updating the manifest or DB:
 
         - self.start_time: the manifest's run_start_time (wall clock of attempt 1). Setting it
           here — unconditionally, before any training/plotting can run — fixes the old bug
@@ -1549,30 +1561,46 @@ class TrainingPipeline:
             self.config.output_path, display_tag(tag, get_machine_name())
         )
 
-        state = load_run_state(self._run_state_path)
-
-        # Config-drift guard: if the manifest was written under a different result-affecting
-        # config (reused --save-tag with changed hyperparameters, or a manifest that predates
-        # fingerprinting), do NOT silently resume/skip and ship the stale model — warn loudly
-        # and downgrade to a fresh run (the previous attempt's outputs get overwritten).
+        # A full load tag adopts this run's identity. A round_XX or other explicit checkpoint
+        # overrides the manifest and restarts from the configured start round.
+        resume_in_place = self.config.checkpoint.load_tag == tag and tag is not None
+        manifest = (
+            load_training_resume_manifest(self._run_state_path, tag)
+            if resume_in_place
+            else load_run_state(self._run_state_path)
+        )
         config_dict = self.config.to_dict()
         if (v2 := getattr(self, "_v2_generation", None)) is not None:
             config_dict["training"]["background_identity"] = v2.background.identity
         current_fingerprint = config_fingerprint(config_dict)
-        if config_changed(state, current_fingerprint):
-            logger.warning("=" * 60)
-            logger.warning(
-                f"Run manifest at {self._run_state_path} was written under a DIFFERENT "
-                f"training config (fingerprint mismatch) — starting a FRESH run and "
-                f"overwriting the previous attempt's outputs for tag '{tag}'. Use a new "
-                f"--save-tag to keep both, or restore the original config to resume."
-            )
-            logger.warning("=" * 60)
-            state = None
-
+        state = None if config_changed(manifest, current_fingerprint) else manifest
         self._resumed = state is not None
 
+        explicit_checkpoint = (not resume_in_place) and (
+            self.config.checkpoint.load_tag is not None
+            or self.config.checkpoint.load_dir is not None
+        )
+        if explicit_checkpoint:
+            self._start_round = self.config.checkpoint.start_round
+        elif state is not None and state.completed_rounds:
+            self._start_round = state.resume_round
+        elif resume_in_place and manifest is not None and not manifest.completed_rounds:
+            self._start_round = 1
+        else:
+            self._start_round = self.config.checkpoint.start_round
+
+        plan = self._resume_load_plan(manifest)
+
         if state is None:
+            if manifest is not None:
+                logger.warning("=" * 60)
+                logger.warning(
+                    f"Run manifest at {self._run_state_path} was written under a DIFFERENT "
+                    f"training config (fingerprint mismatch) — starting a FRESH run and "
+                    f"overwriting the previous attempt's outputs for tag '{tag}'. Use a new "
+                    f"--save-tag to keep both, or restore the original config to resume."
+                )
+                logger.warning("=" * 60)
             state = TrainingRunState(
                 tag=tag, run_start_time=time.time(), config_fingerprint=current_fingerprint
             )
@@ -1585,24 +1613,8 @@ class TrainingPipeline:
                 f"stages done: {state.stages_done}, stages failed: {state.stages_failed})"
             )
 
-        # Resume-in-place (--load-tag {full_tag} == this run's save_tag) is a CONTINUATION of the
-        # same run, not a user override — so the manifest (completed_rounds) drives resume, exactly
-        # as a same-command rerun would. Only a genuinely explicit checkpoint (a round_XX/other
-        # --load-tag, or --load-dir) is treated as an override that restarts from start_round and
-        # clears the manifest.
-        resume_in_place = (
-            self.config.checkpoint.load_tag is not None and self.config.checkpoint.load_tag == tag
-        )
-        explicit_checkpoint = (not resume_in_place) and (
-            self.config.checkpoint.load_tag is not None
-            or self.config.checkpoint.load_dir is not None
-        )
-        if explicit_checkpoint:
-            self._start_round = self.config.checkpoint.start_round
-            if self._resumed:
-                # User override re-runs rounds >= start_round: drop manifest records the
-                # override invalidates (stages_done is cleared wholesale — downstream stages
-                # depend on the re-run rounds and will simply re-execute)
+            if explicit_checkpoint:
+                # Downstream stages depend on the re-run rounds and must all re-execute.
                 logger.info(
                     f"Explicit checkpoint flags override the manifest: restarting from round "
                     f"{self._start_round} and re-running all pipeline stages"
@@ -1611,10 +1623,6 @@ class TrainingPipeline:
                     r for r in state.completed_rounds if r < self._start_round
                 ]
                 state.stages_done = []
-        elif state.completed_rounds:
-            self._start_round = state.resume_round
-        else:
-            self._start_round = self.config.checkpoint.start_round
 
         self.start_time = state.run_start_time
         self.run_state = state
@@ -1636,6 +1644,7 @@ class TrainingPipeline:
                     )
 
         self._persist_run_state()
+        return plan
 
     def _persist_run_state(self):
         """Persist the run manifest (atomic tmp -> replace)."""
@@ -1863,8 +1872,8 @@ class TrainingPipeline:
 
                 logger.info(f"Curriculum LR reset: {current_lr:.2e} → {original_lr:.2e}")
 
-                # Umbrella stage span for the whole round (data wait + epochs + plots +
-                # checkpoint save) — the sub-stages inside train_round nest under it
+                # Umbrella stage span for the whole round (data wait + epochs + checkpoint
+                # save + plots) — the sub-stages inside train_round nest under it
                 with stage_timer(round_stage_name(round_idx + 1)):
                     self.train_round(
                         round_idx=round_idx, epochs=epochs, snr_base=snr_base, snr_range=snr_range
@@ -1912,7 +1921,7 @@ class TrainingPipeline:
         round_number = round_idx + 1
         n_samples = self.config.training.num_samples_beta_vae
         paths = RoundDataPaths.for_round(self._round_data_base_dir, round_number)
-        round_trained = False  # Set True once the round fully completes (drives dir deletion)
+        round_trained = False  # Set True once the checkpoint and manifest are saved
 
         # Re-seed TF's global RNG per round, sub-keyed by round number (#279): a resumed run
         # skips completed rounds, which would otherwise leave the single __init__-time stream
@@ -2269,11 +2278,25 @@ class TrainingPipeline:
                 tag=f"round_{round_idx + 1:02d}",
             )
 
+            # Commit the queued epoch stats before a checkpoint can make this round skippable.
+            # Leave row-loss reporting to the plots' strict flushes.
+            if not self.db.flush():
+                self.db.raise_if_failed()
+                raise RuntimeError(
+                    f"Database flush failed before checkpointing round {round_number}"
+                )
+
+            with stage_timer("checkpoint_save"):
+                self.save_models(tag=f"round_{round_idx + 1:02d}", dir="checkpoints")
+
+            # A retry or relaunch starts at the next round even if plots are interrupted.
+            self._mark_round_completed(round_number)
+            round_trained = True
+
             # NOTE: combine plot_beta_vae_loss_curves(), plot_beta_vae_training_stability(), and plot_latent_space_gif() into plot_training_progress()?
             with stage_timer("plots"):
-                # Per-round plots are best-effort (#277): a failed or skipped plot must never
-                # fail the round (a retry would regenerate the round data from scratch). The
-                # canonical full-run figures render again in the vae_plots stage, where
+                # Per-round plots are best-effort (#277). The canonical full-run figures
+                # render again in the vae_plots stage, where
                 # _run_plot_group records failures as non-critical.
                 per_round_plots = [
                     (
@@ -2325,16 +2348,6 @@ class TrainingPipeline:
                 # NOTE: commented out to save compute. a final latent space gif at the end of training should suffice
                 # Generate latent space GIF
                 # self.plot_latent_space_gif(tag=f"round_{round_idx + 1:02d}", dir="checkpoints")
-
-            # Save checkpoint
-            with stage_timer("checkpoint_save"):
-                self.save_models(tag=f"round_{round_idx + 1:02d}", dir="checkpoints")
-
-            # Checkpoint is on disk — record the round in the run manifest so a retry (or a
-            # relaunch of the identical command) resumes at the next round
-            self._mark_round_completed(round_number)
-
-            round_trained = True
 
         except Exception as e:
             logger.error(f"Error in train_round(): {e}")
@@ -8358,6 +8371,8 @@ def run_training_pipeline(
     try:
         # Create pipeline (no cleanup needed on failure)
         pipeline = TrainingPipeline(background_data, strategy)
+    except ResumeRefusedError:
+        raise  # train_command reports the refusal once and exits
     except Exception as e:
         logger.error(f"Error creating TrainingPipeline: {e}")
         raise  # Re-raise to propagate error

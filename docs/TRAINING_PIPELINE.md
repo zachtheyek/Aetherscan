@@ -16,7 +16,7 @@ see [`MODELS.md`](MODELS.md); for signal injection internals see
 train_command() (main.py)
 └── retry loop (training.max_retries, training.retry_delay)
     └── run_training_pipeline() → _execute_training_stages():
-        1. vae_rounds   — for each round: get data → epochs → per-round plots → checkpoint
+        1. vae_rounds   — for each round: get data → epochs → checkpoint and manifest → per-round plots
         2. vae_plots    — final loss/stability/collapse/injection plots, latent GIF, latent traversal
         3. rf_train     — generate RF data → encode latents → 8-variant RF sweep → calibrate →
                           persist winner+artifacts
@@ -50,9 +50,17 @@ options from the saved config.
 With v2 selected, omitting the background directory or shared normalisation stops startup.
 Without `--generator v2`, either `--background-dir` or `--injection-spec` also stops
 startup. If you omit the generator and both v2-only options, startup uses the legacy
-generator. If legacy startup succeeds, the changed fingerprint resets the run's recorded
-progress. The load tag still selects the checkpoint, and a resume in place then requires
-the run's final weights.
+generator. If legacy startup succeeds, the fingerprint changes. The outcome of a full-tag
+relaunch with a changed fingerprint depends on the manifest and checkpoints:
+
+- With no completed rounds, training restarts at round 1 with fresh weights under the same tag.
+- With completed rounds and no final weights, training refuses to resume. The earlier attempt's
+  manifest, database training rows, checkpoints, plots, and round data are preserved. The
+  fingerprint check runs during pipeline construction, after the CLI opens the run's log.
+- With completed rounds and final weights, training loads the final weights and starts from
+  the configured starting round (round 1 by default). It resets the manifest and overwrites
+  the earlier attempt's output under the same tag.
+  [#531](https://github.com/zachtheyek/Aetherscan/issues/531)
 
 The [background compiler and loader](TRAINING_DATA.md) retain raw power. v2 checks the
 catalog once at start-up and assigns each observing session to train, validation or test.
@@ -139,14 +147,16 @@ before the resume point can remain on disk for inspection.
    KL rows (`kl_dim_NN`), adaptive LR update. At round end `check_posterior_collapse()`
    WARNs loudly (never fails) when latent dims are going dark — see
    [the playbook](#posterior_collapse_tagpng--the-collapse-playbook).
-6. **Per-round plots** — loss curves, training stability, injection stats (tagged
+6. **Checkpoint** — flush queued foreground database writes, then
+   `save_models(tag="round_XX", dir="checkpoints")`. Record the round in the run manifest
+   (`completed_rounds`) after saving the checkpoint.
+7. **Per-round plots** — loss curves, training stability, injection stats (tagged
    `round_XX`, saved under `plots/training/{save_tag}/checkpoints/`; the injection queries
    are scoped to this round only), plus the latent traversal when
    `--latent-traversal-every-round` is set. Each per-round plot is best-effort: a failure
-   (including a skipped plot whose DB flush timed out) logs an error and the round
-   continues — a retry here would cost a full data regeneration.
-7. **Checkpoint** — `save_models(tag="round_XX", dir="checkpoints")`, then the round is
-   recorded in the run manifest (`completed_rounds`).
+   (including a skipped plot whose DB flush timed out) logs an error and the remaining
+   plots are attempted. A shutdown during plotting ends the attempt with the round already
+   complete. The next attempt skips that round, including its per-round plots.
 8. **Cleanup** — holders cleared, `tf.keras.backend.clear_session()`, pools reset, and the
    round's data directory deleted (unless `--keep-round-data`).
 
@@ -770,7 +780,18 @@ valid history. See [`DATABASE.md`](DATABASE.md) for the supersede mechanics.
 
 Explicit checkpoint flags (`--load-tag` / `--load-dir` [+ `--start-round`]) are the escape
 hatch: they override the manifest, trim `completed_rounds` below the forced start round, and
-clear `stages_done` so downstream stages re-run against the re-trained rounds.
+clear `stages_done` so downstream stages re-run against the re-trained rounds. A full
+`--load-tag {full-tag}` adopts that run's tag and always requires its own readable manifest,
+even when final weights are on disk. The manifest may be unavailable because the run stopped
+before the pipeline constructor wrote it, because the file is unreadable, or because it was
+written on another host whose name is part of the filename. In those cases, start a new run
+without `--load-tag` or supply a tag with a readable manifest on this host. The CLI checks for
+the manifest before opening the run's log. The constructor checks for a stale round-data
+producer before updating the run's state.
+
+If the manifest records no completed rounds, training restarts at round 1 with fresh weights
+under the same tag. Otherwise the pipeline loads the run's final weights when available or
+falls back to the last completed round for a matching training configuration.
 
 ### Retry semantics
 
@@ -778,6 +799,7 @@ clear `stages_done` so downstream stages re-run against the re-trained rounds.
 `training.retry_delay` between attempts. Each attempt rebuilds the `TrainingPipeline` from
 scratch (no corrupted in-memory state survives); the manifest tells the new pipeline where to
 resume. Background plates are loaded once in `train_command` and reused across attempts.
+A resume refusal exits with status 1 on the first attempt.
 The manifest is on disk, so the in-process retry loop resumes off it automatically; a
 crash-and-relaunch resumes identically **only when re-invoked with `--load-tag {full-tag}`** (a
 bare relaunch mints a fresh datetime tag and starts a new run).

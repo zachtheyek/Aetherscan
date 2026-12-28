@@ -12,19 +12,23 @@ from __future__ import annotations
 import logging
 import math
 import os
+import sys
 import threading
 import types
+from contextlib import nullcontext
+from pathlib import Path
 from unittest.mock import Mock
 
 import joblib
 import numpy as np
 import pytest
 
-from aetherscan import data_generation
+from aetherscan import data_generation, main, train
 from aetherscan.config import get_config
 from aetherscan.db import get_machine_name
 from aetherscan.db.db import DatabaseWriteError
 from aetherscan.display_tag import display_tag
+from aetherscan.manager.manager import ShutdownRequested
 from aetherscan.normalization import normalize
 from aetherscan.round_data import RoundDataPaths, load_round_arrays, validate_done_manifest
 from aetherscan.run_state import (
@@ -42,6 +46,7 @@ from aetherscan.run_state import (
     save_run_state,
 )
 from aetherscan.train import (
+    ResumeRefusedError,
     TrainingPipeline,
     _execute_training_stages,
     _resolve_load_tag,
@@ -207,61 +212,358 @@ class TestResumeInPlace:
 
 
 class TestResumeLoadPlan:
-    """__init__'s checkpoint-load decision, factored into TrainingPipeline._resume_load_plan so
-    it is testable without building the TF graph. Composes with TestResumeInPlace: _init_run_state
-    derives _start_round from the manifest, then _resume_load_plan turns it into the actual
-    (tag, dir) to load — resume-in-place with no final weights must fall back to the last
-    completed round, or fail loudly."""
+    """Decide what to load from a persisted manifest without building a TF graph."""
 
-    def _pipeline(self, tmp_path, *, load_tag, save_tag, start_round, final_on_disk):
+    def _pipeline(self, tmp_path, *, load_tag, completed_rounds=None, final_on_disk=False):
         config = get_config()
         config.model_path = str(tmp_path)
         config.checkpoint.load_tag = load_tag
         config.checkpoint.load_dir = None
-        config.checkpoint.save_tag = save_tag
+        tag = "train_20260101_120000"
+        config.checkpoint.save_tag = tag
         if final_on_disk:
-            _touch_pair(str(tmp_path), save_tag)  # final weights at the model root
+            _touch_pair(str(tmp_path), tag)
+        if completed_rounds is not None:
+            save_run_state(
+                TrainingRunState(
+                    tag=tag,
+                    run_start_time=1.0,
+                    config_fingerprint=config_fingerprint(config.to_dict()),
+                    completed_rounds=completed_rounds,
+                ),
+                run_state_path(config.output_path, display_tag(tag, get_machine_name())),
+            )
         pipeline = TrainingPipeline.__new__(TrainingPipeline)
         pipeline.config = config
-        pipeline._start_round = start_round
+        pipeline.db = Mock()
         return pipeline
 
     def test_resume_in_place_no_final_falls_back_to_last_round(self, tmp_path):
-        # The whole point of the refactor: no final weights yet → load round_{start_round-1}.
-        tag = "train_20260101_120000"
         pipeline = self._pipeline(
-            tmp_path, load_tag=tag, save_tag=tag, start_round=4, final_on_disk=False
+            tmp_path, load_tag="train_20260101_120000", completed_rounds=[1, 2, 3]
         )
-        assert pipeline._resume_load_plan() == ("round_03", "checkpoints")
+        assert pipeline._init_run_state() == ("round_03", "checkpoints")
 
-    def test_resume_in_place_no_final_no_rounds_raises(self, tmp_path):
-        # No final weights and no completed rounds → fail loudly, never load another run's model.
+    def test_resume_in_place_with_final_still_requires_own_manifest(self, tmp_path):
         tag = "train_20260101_120000"
-        pipeline = self._pipeline(
-            tmp_path, load_tag=tag, save_tag=tag, start_round=1, final_on_disk=False
-        )
-        with pytest.raises(FileNotFoundError, match="Cannot resume run"):
-            pipeline._resume_load_plan()
+        pipeline = self._pipeline(tmp_path, load_tag=tag, final_on_disk=True)
+        with pytest.raises(ResumeRefusedError, match="Cannot resume run"):
+            pipeline._init_run_state()
 
     def test_resume_in_place_with_final_loads_final(self, tmp_path):
-        # Final weights present (VAE finished, a later stage died) → load them from the model
-        # root (dir=None), not a per-round checkpoint.
         tag = "train_20260101_120000"
-        pipeline = self._pipeline(
-            tmp_path, load_tag=tag, save_tag=tag, start_round=21, final_on_disk=True
-        )
-        assert pipeline._resume_load_plan() == (tag, None)
+        pipeline = self._pipeline(tmp_path, load_tag=tag, completed_rounds=[1], final_on_disk=True)
+        assert pipeline._init_run_state() == (tag, None)
 
     def test_fresh_run_returns_none(self, tmp_path):
-        # No --load-tag, start_round 1 → nothing to load.
-        pipeline = self._pipeline(
-            tmp_path,
-            load_tag=None,
-            save_tag="train_20260101_120000",
-            start_round=1,
-            final_on_disk=False,
+        pipeline = self._pipeline(tmp_path, load_tag=None)
+        assert pipeline._init_run_state() is None
+
+    def test_config_drift_cannot_restart_a_run_with_completed_rounds(self, tmp_path):
+        pipeline = self._pipeline(tmp_path, load_tag="train_20260101_120000", completed_rounds=[1])
+        pipeline.config.beta_vae.latent_dim += 1
+        with pytest.raises(ResumeRefusedError, match="original training configuration"):
+            pipeline._init_run_state()
+        assert load_run_state(pipeline._run_state_path).completed_rounds == [1]
+        pipeline.db.mark_superseded.assert_not_called()
+
+    def test_config_drift_with_final_weights_still_starts_fresh(self, tmp_path):
+        tag = "train_20260101_120000"
+        pipeline = self._pipeline(tmp_path, load_tag=tag, completed_rounds=[1], final_on_disk=True)
+        pipeline.config.beta_vae.latent_dim += 1
+
+        assert pipeline._init_run_state() == (tag, None)
+
+        assert pipeline._start_round == 1
+        assert load_run_state(pipeline._run_state_path).completed_rounds == []
+        pipeline.db.mark_superseded.assert_not_called()
+
+
+@pytest.fixture
+def round_pipeline(tmp_path, monkeypatch):
+    """Run the real constructor and round loop with only the model and data plumbing stubbed."""
+    config = get_config()
+    config.checkpoint.save_tag = "train_20260101_120000"
+    config.training.round_data_dir = str(tmp_path / "round_data")
+    config.training.overlap_data_generation = False
+    config.training.num_training_rounds = config.training.epochs_per_round = 1
+    config.training.latent_traversal_every_round = False
+    config.beta_vae.latent_dim = 1
+    db = Mock()
+    vae = Mock()
+    vae.optimizer.learning_rate.numpy.return_value = 1e-4
+    vae.encoder.save.side_effect = lambda path: Path(path).write_bytes(b"encoder")
+    vae.decoder.save.side_effect = lambda path: Path(path).write_bytes(b"decoder")
+    strategy = types.SimpleNamespace(scope=nullcontext, num_replicas_in_sync=1)
+    losses = dict.fromkeys(("total", "reconstruction", "kl", "true", "false"), 1.0)
+    monkeypatch.setattr("aetherscan.round_data.process_table_is_ours", lambda: True)
+    monkeypatch.setattr(train, "get_db", lambda: db)
+    monkeypatch.setattr(train, "seed_tensorflow", Mock(return_value=None))
+    monkeypatch.setattr(train, "create_beta_vae_model", lambda: vae)
+    monkeypatch.setattr(train, "DataGenerator", Mock())
+    monkeypatch.setattr(train.tf.keras.backend, "clear_session", Mock())
+    monkeypatch.setattr(train, "load_round_arrays", lambda paths: {})
+    monkeypatch.setattr(
+        train,
+        "prepare_distributed_train_dataset",
+        lambda **kwargs: {
+            "train_dataset": (),
+            "val_dataset": (),
+            "n_train_trimmed": 1,
+            "n_val_trimmed": 1,
+            "train_steps": 1,
+            "accumulation_steps": 1,
+            "val_steps": 1,
+            "_train_holder": Mock(),
+        },
+    )
+    monkeypatch.setattr(TrainingPipeline, "_validated_round", Mock(return_value={}))
+    monkeypatch.setattr(TrainingPipeline, "_build_optimizer", Mock())
+    monkeypatch.setattr(TrainingPipeline, "_update_learning_rate", Mock())
+    monkeypatch.setattr(
+        TrainingPipeline,
+        "_train_epoch",
+        Mock(return_value=({**losses, "kl_per_dim": [1.0]}, [1.0], 1.0)),
+    )
+    monkeypatch.setattr(TrainingPipeline, "_validate_epoch", Mock(return_value=(losses, 1.0)))
+    monkeypatch.setattr(TrainingPipeline, "load_models", Mock())
+    monkeypatch.setattr(TrainingPipeline, "plot_beta_vae_loss_curves", Mock())
+    monkeypatch.setattr(TrainingPipeline, "plot_beta_vae_training_stability", Mock())
+    monkeypatch.setattr(TrainingPipeline, "plot_injection_stats", Mock())
+    return lambda: TrainingPipeline(background_data=None, strategy=strategy)
+
+
+def _round_checkpoint_state(pipeline):
+    checkpoints = Path(pipeline.config.model_path) / "checkpoints"
+    model_files = sorted((path.name, path.read_bytes()) for path in checkpoints.glob("*.keras"))
+    return model_files, load_run_state(pipeline._run_state_path).completed_rounds
+
+
+@pytest.mark.parametrize("error", [RuntimeError("plot failed"), ShutdownRequested(143)])
+def test_round_is_durable_when_a_plot_raises(round_pipeline, error, caplog):
+    pipeline = round_pipeline()
+    during_plot = []
+
+    def fail_plot(**kwargs):
+        during_plot.append(_round_checkpoint_state(pipeline))
+        raise error
+
+    pipeline.plot_beta_vae_loss_curves.side_effect = fail_plot
+    if isinstance(error, ShutdownRequested):
+        with pytest.raises(ShutdownRequested) as interrupted:
+            pipeline.train_beta_vae()
+        assert interrupted.value is error
+        pipeline.plot_beta_vae_training_stability.assert_not_called()
+    else:
+        pipeline.train_beta_vae()
+        pipeline.plot_beta_vae_training_stability.assert_called_once()
+        assert "non-critical, round continues" in caplog.text
+
+    saved = (
+        [("vae_decoder_round_01.keras", b"decoder"), ("vae_encoder_round_01.keras", b"encoder")],
+        [1],
+    )
+    assert during_plot == [saved]
+    assert _round_checkpoint_state(pipeline) == saved
+
+
+def test_round_flushes_saves_and_marks_completion_before_first_plot(round_pipeline):
+    pipeline = round_pipeline()
+    calls = Mock()
+    calls.attach_mock(pipeline.db.flush, "flush")
+    for name in ("save_models", "_mark_round_completed"):
+        recorder = Mock(wraps=getattr(pipeline, name))
+        calls.attach_mock(recorder, name)
+        setattr(pipeline, name, recorder)
+    calls.attach_mock(pipeline.plot_beta_vae_loss_curves, "first_plot")
+
+    pipeline.train_beta_vae()
+
+    assert [call[0] for call in calls.mock_calls] == [
+        "flush",
+        "save_models",
+        "_mark_round_completed",
+        "first_plot",
+    ]
+    pipeline.db.flush.assert_called_once_with()
+
+
+def test_round_is_not_completed_when_database_flush_fails(round_pipeline):
+    pipeline = round_pipeline()
+    pipeline.db.flush.return_value = False
+
+    with pytest.raises(RuntimeError, match="Database flush failed before checkpointing round 1"):
+        pipeline.train_beta_vae()
+
+    assert _round_checkpoint_state(pipeline) == ([], [])
+    pipeline.plot_beta_vae_loss_curves.assert_not_called()
+
+
+def test_relaunch_after_interruption_in_first_round_epochs(round_pipeline):
+    first = round_pipeline()
+    first._train_epoch.side_effect = ShutdownRequested(143)
+    with pytest.raises(ShutdownRequested):
+        first.train_beta_vae()
+    assert _round_checkpoint_state(first) == ([], [])
+    first._train_epoch.reset_mock(side_effect=True)
+    config = first.config
+    config.checkpoint.load_tag = config.checkpoint.save_tag
+
+    second = round_pipeline()
+    second.train_beta_vae()
+
+    second.load_models.assert_not_called()
+    assert second._start_round == 1
+    assert second._train_epoch.call_args.args[:2] == (0, 0)
+    assert second.run_state.attempt == 2
+    assert load_run_state(second._run_state_path).completed_rounds == [1]
+
+
+@pytest.mark.parametrize("changed_config", [False, True])
+def test_resume_plan_restarts_round_one_from_own_empty_manifest(
+    round_pipeline, caplog, changed_config
+):
+    first = round_pipeline()
+    config = first.config
+    config.checkpoint.load_tag = config.checkpoint.save_tag
+    config.checkpoint.start_round = 3
+    if changed_config:
+        config.beta_vae.latent_dim += 1
+    pipeline = TrainingPipeline.__new__(TrainingPipeline)
+    pipeline.config = config
+    pipeline.db = first.db
+
+    with caplog.at_level(logging.INFO, logger="aetherscan.train"):
+        plan = pipeline._init_run_state()
+
+    assert plan is None
+    assert pipeline._start_round == 1
+    assert [
+        record.message
+        for record in caplog.records
+        if "starting round 1 with fresh weights" in record.message
+    ] == [
+        f"Resuming run {config.checkpoint.save_tag!r} in place, starting round 1 with fresh weights"
+    ]
+
+
+def _snapshot_tree(root):
+    return {
+        path.relative_to(root): None if path.is_dir() else path.read_bytes()
+        for path in root.rglob("*")
+    }
+
+
+@pytest.mark.parametrize("misfiled_manifest", [False, True])
+def test_missing_resume_manifest_preserves_artifacts(
+    round_pipeline, tmp_path, caplog, misfiled_manifest
+):
+    config = get_config()
+    tag = config.checkpoint.save_tag
+    config.checkpoint.load_tag = tag
+    file_tag = display_tag(tag, get_machine_name())
+    round_dir = tmp_path / "round_data" / file_tag / "round_01"
+    plots = Path(config.output_path) / "plots" / "training" / file_tag / "checkpoints"
+    checkpoint_dir = Path(config.model_path) / "checkpoints"
+    for directory, filename in (
+        (round_dir, "data.npy"),
+        (plots, "loss_round_01.png"),
+        (checkpoint_dir, "vae_encoder_round_01.keras"),
+    ):
+        directory.mkdir(parents=True)
+        (directory / filename).write_bytes(b"previous output")
+    other_tag = "train_20260101_130000"
+    save_run_state(
+        TrainingRunState(tag=other_tag, run_start_time=1.0),
+        run_state_path(
+            config.output_path,
+            file_tag if misfiled_manifest else display_tag(other_tag, get_machine_name()),
+        ),
+    )
+    before = _snapshot_tree(tmp_path)
+
+    with (
+        caplog.at_level(logging.INFO, logger="aetherscan.train"),
+        pytest.raises(FileNotFoundError) as refused,
+    ):
+        round_pipeline()
+
+    assert _snapshot_tree(tmp_path) == before
+    assert config.checkpoint.load_tag == tag
+    assert "Resetting config.checkpoint" not in caplog.text
+    assert "--load-tag" in str(refused.value)
+    assert "manifest exists" in str(refused.value)
+
+
+@pytest.mark.parametrize(
+    ("use_override", "manifest_location", "reaches_logger"),
+    [
+        pytest.param(True, "override", True, id="cli-path"),
+        pytest.param(False, "configured", True, id="configured-path"),
+        pytest.param(True, "configured", False, id="cli-path-ignores-configured"),
+        pytest.param(False, "override", False, id="configured-path-ignores-other-location"),
+        pytest.param(True, None, False, id="missing"),
+    ],
+)
+def test_cli_checks_resume_manifest_at_selected_output_path(
+    monkeypatch, capsys, tmp_path, use_override, manifest_location, reaches_logger
+):
+    tag = "train_20260101_120000"
+    file_tag = display_tag(tag, get_machine_name())
+    config = get_config()
+    override = tmp_path / "override"
+    argv = ["aetherscan", "train", "--load-tag", tag]
+    if use_override:
+        argv += ["--output-path", str(override)]
+    monkeypatch.setattr(sys, "argv", argv)
+    if manifest_location is not None:
+        output_path = override if manifest_location == "override" else Path(config.output_path)
+        save_run_state(
+            TrainingRunState(tag=tag, run_start_time=1.0),
+            run_state_path(str(output_path), file_tag),
         )
-        assert pipeline._resume_load_plan() is None
+    config.training.round_data_dir = str(tmp_path / "round_data")
+    producer_record = tmp_path / "round_data" / file_tag / "producer.json.tmp"
+    producer_record.parent.mkdir(parents=True)
+    producer_record.write_bytes(b"unfinished record")
+    init_logger = Mock(side_effect=ValueError("startup reached"))
+    monkeypatch.setattr(main, "init_logger", init_logger)
+
+    with pytest.raises(SystemExit) as refused:
+        main.main()
+
+    assert refused.value.code == 1
+    assert producer_record.read_bytes() == b"unfinished record"
+    if reaches_logger:
+        init_logger.assert_called_once_with(save_tag=tag)
+    else:
+        init_logger.assert_not_called()
+        assert "manifest exists" in capsys.readouterr().err
+
+
+def test_train_command_does_not_retry_refused_resume(monkeypatch, caplog):
+    config = get_config()
+    config.training.max_retries = 3
+    refusal = ResumeRefusedError("Cannot resume run under the changed training configuration")
+    construct = Mock(side_effect=refusal)
+    sleep = Mock()
+    monkeypatch.setattr(train, "TrainingPipeline", construct)
+    monkeypatch.setattr(main, "time", types.SimpleNamespace(sleep=sleep))
+    monkeypatch.setattr(main, "setup_gpu_strategy", object)
+    monkeypatch.setattr(main, "stage_timer", lambda *args: nullcontext())
+    monkeypatch.setattr(
+        main, "DataPreprocessor", lambda: types.SimpleNamespace(load_train_data=lambda: np.empty(0))
+    )
+
+    with pytest.raises(SystemExit) as refused:
+        main.train_command()
+
+    assert refused.value.code == 1
+    construct.assert_called_once()
+    sleep.assert_not_called()
+    assert [record.message for record in caplog.records if str(refusal) in record.message] == [
+        str(refusal)
+    ]
 
 
 class TestTrainRandomForestSkipIsLoud:
