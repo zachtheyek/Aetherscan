@@ -1197,18 +1197,31 @@ def _silence_stderr():
 
 
 def _atomic_joblib_dump(payload: object, path: str) -> None:
-    """Publish a complete joblib after sweeping abandoned temporaries for this file."""
+    """Publish a complete joblib after sweeping abandoned temporaries for this file.
+
+    A stop or a dying process cannot leave a partial file under the final name. A host
+    crash still can: nothing is synced to disk first, as for the other caches. Only for
+    targets whose extension joblib does not read as a compressor: the temporary's name ends
+    in .tmp, so a .gz target would be written uncompressed and published under that name.
+    """
     directory, filename = os.path.split(path)
-    sweep_abandoned_tmps(directory, stem=filename, context="SHAP artifacts: ")
+    sweep_abandoned_tmps(directory, stem=filename, context=f"{filename}: ")
     with owned_tmp_path(path) as tmp_path:
         joblib.dump(payload, tmp_path)
         os.replace(tmp_path, path)
 
 
 def _exception_detail(error: Exception) -> str:
+    """The exception's type, and its message when it has one."""
     name = type(error).__name__
-    message = str(error)
+    message = str(error).strip()
     return f"{name}: {message}" if message else name
+
+
+def _ndarray_rows(cached: object, key: str) -> int | str:
+    """Row count of a cached ndarray field, or '?' when it is missing, 0-d or not an array."""
+    value = cached.get(key) if isinstance(cached, dict) else None
+    return value.shape[0] if isinstance(value, np.ndarray) and value.ndim > 0 else "?"
 
 
 _SHAP_CACHE_KEYS = frozenset(
@@ -7301,20 +7314,8 @@ class TrainingPipeline:
                     embedding = cached["embedding"]
                     cluster_labels = cached["cluster_labels"]
                 else:
-                    cached_rows = (
-                        cached_embedding.shape[0]
-                        if isinstance(cached, dict)
-                        and isinstance(cached_embedding := cached.get("embedding"), np.ndarray)
-                        and cached_embedding.ndim > 0
-                        else "?"
-                    )
-                    labels_rows = (
-                        cached_labels.shape[0]
-                        if isinstance(cached, dict)
-                        and isinstance(cached_labels := cached.get("cluster_labels"), np.ndarray)
-                        and cached_labels.ndim > 0
-                        else "?"
-                    )
+                    cached_rows = _ndarray_rows(cached, "embedding")
+                    labels_rows = _ndarray_rows(cached, "cluster_labels")
                     logger.warning(
                         f"Cached SHAP clustering at {clustering_path} does not match the current "
                         f"SHAP values (embedding rows {cached_rows} / labels {labels_rows} vs "

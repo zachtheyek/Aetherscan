@@ -1917,6 +1917,36 @@ class TestShapClusteringCacheGuard:
             f"rf_shap_clustering_{display_tag(tag, get_machine_name())}.joblib",
         )
 
+    @pytest.mark.parametrize("has_previous", [True, False], ids=["previous", "absent"])
+    def test_failed_clustering_write_preserves_final_path(self, has_previous, monkeypatch):
+        pipeline, _ = self._pipeline(monkeypatch, umap_fits=[])
+        target = Path(self._clustering_path(pipeline.config))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if has_previous:
+            # Stale (no fingerprint), so the cache is refit and written again.
+            joblib.dump(
+                {
+                    "embedding": np.zeros((10, 2), dtype=np.float32),
+                    "cluster_labels": np.zeros(10, dtype=np.int64),
+                },
+                target,
+            )
+            previous_bytes = target.read_bytes()
+
+        def fail_midway(payload, path):
+            Path(path).write_bytes(_TRUNCATED_JOBLIB)
+            raise OSError("interrupted dump")
+
+        monkeypatch.setattr(joblib, "dump", fail_midway)
+        with pytest.raises(OSError, match="interrupted dump"):
+            pipeline.plot_rf_shap_explanation_clustering(tag="test_v1")
+
+        assert not list(target.parent.glob("*.tmp"))
+        if has_previous:
+            assert target.read_bytes() == previous_bytes
+        else:
+            assert not target.exists()
+
     def test_stale_clustering_cache_refit_and_overwritten(self, monkeypatch, caplog):
         fits = []
         pipeline, shap_data = self._pipeline(monkeypatch, umap_fits=fits)
