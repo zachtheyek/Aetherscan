@@ -94,13 +94,7 @@ SLACK_BOT_TOKEN=your-slack-bot-token
 SLACK_CHANNEL=your-slack-channel
 ```
 
-**The CLI Reference in `README.md` is a tight source↔doc contract.** The three code blocks under `## CLI Reference` (Top-Level / Train / Inference Help) are pasted-verbatim argparse output. If `src/aetherscan/cli.py` changes (flags, help strings, subparsers), regenerate them from the repo root with:
-
-```bash
-PYTHONPATH=src python utils/print_cli_help.py all
-```
-
-`print_cli_help.py` imports only `aetherscan.config` and `aetherscan.cli` (pure stdlib, no TensorFlow/conda needed) and pins `COLUMNS=80` for deterministic wrapping. Replace each block verbatim, preserving each subsection's "Regenerate this output with ..." intro paragraph.
+See the [CLI Reference](../../../README.md#cli-reference) for commands that print the help.
 
 ---
 
@@ -309,7 +303,7 @@ pre-commit run ruff --all-files
 Paths relative to the repo root:
 
 - `CLAUDE.md` — condensed always-on agent rules (this skill is its deep-dive companion)
-- `README.md` — overview, install matrix, usage examples, full CLI reference
+- `README.md` — overview, install matrix, usage examples, CLI help commands
 - `CONTRIBUTING.md` — workflow, project structure, code style, pre-commit
 - `SECURITY.md` — security policy, secrets management, token rotation
 - `KNOWN_ISSUES.md` — known bugs and workarounds

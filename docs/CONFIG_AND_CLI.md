@@ -491,9 +491,8 @@ When adding `--my-new-flag`:
    args+default value. Emit a `ValidationError` with an appropriate `fix_kind` so
    `find_optimal_configs.py` can propose a fix.
 5. **Read the field** in the pipeline via `config.<section>.my_new_field`.
-
-> [!NOTE]
-> Once your PR merges to `master`, the [`claude-update-docs`](../.github/workflows/claude-update-docs.yml) action picks up CLI changes and regenerates the **CLI Reference** section in `README.md` by running `PYTHONPATH=src python utils/print_cli_help.py all`. You don't need to hand-edit the help blocks.
+6. **Check the help**: the flag and its description appear in `--help` (the
+   [CLI Reference](../README.md#cli-reference) lists the commands that print it).
 
 ## Diagnosing config issues with `find_optimal_configs.py`
 

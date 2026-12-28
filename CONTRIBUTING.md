@@ -238,7 +238,7 @@ Aetherscan/
 │   ├── compile_backgrounds.py       # Compile backgrounds from an inference catalog
 │   ├── probe_candidate_location.py  # Trace a (cadence, frequency) location through the scoring cascade
 │   ├── injection_recovery.py        # Measure recovery curves on held-out cadences
-│   ├── print_cli_help.py            # CLI reference regen helper
+│   ├── print_cli_help.py            # Standalone CLI help printer
 │   ├── run_container.sh             # Apptainer/SingularityCE wrapper
 │   ├── start_tmux_session.sh        # tmux session template helper
 │   └── verify_train_test_files.py   # Data sanity check helper

@@ -12,8 +12,8 @@ denylist: changing it must never stale a resume row or rename a stamp-cache dire
 
 TF-free by design (mirrors ``candidate_figures``), and the MODULE import is
 stdlib-only: ``cli.py`` imports the frequency-range validator from here, and the
-cli/config import chain must stay importable on a bare interpreter (the weekly
-docs workflow runs ``utils/print_cli_help.py`` with no dependencies installed).
+cli/config import chain must stay importable on a bare interpreter so
+``utils/print_cli_help.py`` can run without runtime dependencies installed.
 numpy and joblib are deferred into the OOD functions that need them.
 """
 

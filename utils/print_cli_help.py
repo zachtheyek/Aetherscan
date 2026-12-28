@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
 """
-Print canonical argparse --help output for Aetherscan's top-level + train + inference subparsers,
-with clean prog names so the result can be pasted verbatim into README.md's `## CLI Reference`.
+Print argparse --help output for Aetherscan's top-level, train, and inference parsers.
 
-Exists because `python -m aetherscan.main {train,inference} --help` emits a less clean prog name
-(e.g. `main.py train`) than the README expects (`train`), and because pinning COLUMNS makes
-line-wrapping deterministic across hosts. Invoke as
+Uses short program names (e.g. `train`) and defaults COLUMNS to 80 for consistent wrapping.
+Invoke as
 `PYTHONPATH=src python utils/print_cli_help.py [top|train|inference|all]`; the default `all`
 emits all three blocks separated by blank lines. Imports only aetherscan.config and
 aetherscan.cli (both stdlib-only), so it doesn't require TensorFlow or the conda env.
