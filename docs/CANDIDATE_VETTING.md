@@ -17,7 +17,7 @@ the limit refer to the second: a displaced peak's power can lie outside that ape
 
 | Tier | Interpretation for review |
 | --- | --- |
-| `on_only` | All scheduled ONs belong to the family. The OFF searches completed, found nothing significant, and every OFF supplied a sufficiently tight limit with acceptable surroundings. A weaker counterpart can be present. |
+| `on_only` | All scheduled ONs belong to the family and every ON member has a measured power. The OFF searches completed, found nothing significant, and every OFF supplied a sufficiently tight limit with acceptable surroundings. A weaker counterpart can be present. |
 | `off_counterpart` | At least one valid OFF test detected power consistent with a counterpart. This includes instrumental power and a neighbouring line reaching into the search window. It does not require every ON to be confirmed. |
 | `on_only_incomplete` | Evidence is marginal, observations or tests are missing, the ON family is incomplete, or a sensitivity gate failed. Read the reasons before interpreting a limit. |
 | `no_track` | No eligible family was returned for the event or supplied candidate. This is a search outcome, not an OFF limit. |
@@ -90,7 +90,7 @@ largest excess over the lowest background. Both use the single estimate with the
 scatter to calibrate window maxima. A Gumbel upper tail estimates the chance of a control-like
 window producing at least the observed statistic. The chance fraction is the observed fraction
 of controls at or above the presence score. Default minimum control counts are 80 for ON
-confirmations and 100 for OFF tests.
+confirmations and 100 for OFF tests, with independently configurable minima.
 
 **Fixed aperture.** All power measurements follow the fitted model at the largest member width.
 At least 75% of the aperture must be usable; translations use the same pixel pattern.
@@ -134,7 +134,10 @@ missing measurement reads
 `unavailable`. Presence takes precedence and can bypass that reason.
 
 Thus `on_only` promises a completed negative search with measurable, tight limits in the
-tested surroundings. An `upper_limit` of 0.3 is a nominal one-sided 95% bound on that OFF's
+tested surroundings: every ON member has a finite power with a positive error, each OFF's
+three gate quantities are finite and pass, and a missing or non-finite one demotes the
+family with a reason. An `upper_limit`
+of 0.3 is a nominal one-sided 95% bound on that OFF's
 power along the fitted track, as a fraction of the mean ON power; it is meaningful where the
 gates passed and the background resembles those measured below. Limit coverage is an ensemble
 property of the error model and background. Neither a gate pass nor the tier guarantees

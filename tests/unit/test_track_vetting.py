@@ -561,6 +561,18 @@ def test_mean_on_skips_unmeasured_member():
     assert result[2].upper_limit == pytest.approx(0.2 + 1.645 * math.hypot(0.02, 0.2 * 0.1))
 
 
+@pytest.mark.parametrize(
+    ("power", "error"), [(math.nan, 0.1), (math.inf, 0.1), (1, math.nan), (1, math.inf), (1, 0)]
+)
+def test_mean_on_skips_invalid_measurement(power, error):
+    on = tv.ObservationVetting("ON", "confirmed", power=1, power_error=0.1)
+    off = tv.ObservationVetting("OFF", "absent", power=0.2, power_error=0.02)
+    records = [on, replace(on, power=power, power_error=error), off]
+    result = tv._contrast(records, {0: None, 1: None}, (2,))
+    assert result[2].power_ratio == 0.2
+    assert result[2].upper_limit == pytest.approx(0.2 + 1.645 * math.hypot(0.02, 0.2 * 0.1))
+
+
 def test_stationary_tie_and_order():
     geom = geometry(4096)
     data, gains = background(geom, np.random.default_rng(512), "noise")
@@ -695,6 +707,111 @@ def test_on_only_requires_contrast(monkeypatch, damage):
     assert ("positive mean ON" if damage == "mean" else "6 OFF upper limit") in reason
 
 
+def test_on_only_with_missing_on_clearance_controls():
+    geom = geometry(8192)
+    noise, gains = background(geom, np.random.default_rng(218), "noise")
+    render(noise, geom, 30, 1)
+    raw = noise * gains
+    p = replace(_small((1,)), max_passes=1)
+    assert _run(geom, raw, p).tier == "on_only"
+
+    # Keep every third channel near the translations in one ON. The six envelope
+    # levels still have support, but most translations have empty clearance.
+    distance = abs(np.arange(geom.n_chan) - geom.n_chan // 2)
+    masked = (distance >= 150) & (distance <= 1000) & (distance % 3 != 0)
+    raw[2, :, masked] = np.nan
+    result = _run(geom, raw, p)
+    track = result.tracks[0]
+    assert track.off_status == "absent"
+    assert any("Observation 3 ON model aperture: Missing clearance" in r for r in track.reasons)
+    assert result.tier == "on_only"
+    assert track.mean_on_observations == _ON
+    for k in _OFF:
+        off = track.observations[k]
+        assert math.isfinite(off.upper_limit) and off.upper_limit < 1
+        assert math.isfinite(off.upper_limit_thermal) and off.upper_limit_thermal <= p.limit_gate
+        assert (
+            math.isfinite(off.surroundings_to_thermal)
+            and off.surroundings_to_thermal <= p.clutter_gate
+        )
+
+    def check(value):
+        if isinstance(value, dict):
+            for item in value.values():
+                check(item)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                check(item)
+        elif isinstance(value, float):
+            assert not math.isnan(value)
+
+    check(result.to_dict())
+
+
+def test_nan_on_aperture_scatter_cannot_establish_on_only(monkeypatch):
+    original = tv._collapse
+    translations = 0
+
+    def collapse(samples, valid):
+        nonlocal translations
+        collapsed = original(samples, valid)
+        if samples.shape == (16, 401, 1):
+            translations += 1
+            if translations == 3:
+                collapsed[1:] = np.nan
+        return collapsed
+
+    monkeypatch.setattr(tv, "_collapse", collapse)
+    result, _, _ = _event(218, params=replace(_small((1,)), max_passes=1), channels=8192)
+    track = result.tracks[0]
+    assert translations == 6 and track.off_status == "absent"
+    assert result.tier == "on_only_incomplete"
+    assert track.observations[2].power_error is None
+    assert track.mean_on_observations == (0, 4)
+    assert (
+        "Observation 3 ON model aperture: No scatter in model-aperture controls." in track.reasons
+    )
+    assert "Observation 3 ON power or positive power error unavailable." in track.reasons
+    assert all(math.isfinite(track.observations[k].upper_limit) for k in _OFF)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "reason"),
+    [
+        ("upper_limit", math.nan, "OFF upper limit unavailable does not exclude"),
+        ("upper_limit_thermal", -math.inf, "OFF upper limit in thermal errors unavailable"),
+        ("surroundings_to_thermal", math.nan, "OFF surroundings_to_thermal unavailable"),
+    ],
+)
+def test_nonfinite_off_gate_fails_closed(monkeypatch, field, value, reason):
+    original = tv._contrast
+
+    def contrast(records, members, off, powers):
+        result = original(records, members, off, powers)
+        for k in off:
+            result[k] = replace(result[k], **{"power_ratio": math.nan, field: value})
+        return result
+
+    monkeypatch.setattr(tv, "_contrast", contrast)
+    result, _, _ = _event(218, params=replace(_small((1,)), max_passes=1), channels=8192)
+    track = result.tracks[0]
+    assert track.off_status == "absent"
+    assert result.tier == "on_only_incomplete"
+    assert any(f"Observation 2 {reason}" in r for r in track.reasons)
+    assert track.max_off_power_ratio is None
+    if field == "upper_limit":
+        assert track.max_off_upper_limit is None
+
+
+def test_nonfinite_off_tail_is_undetermined():
+    empty = tv._Test(p=0.5, absence_p=0.5)
+    for invalid in (replace(empty, p=math.nan), replace(empty, absence_p=math.nan)):
+        off_status, _, _, _ = tv._off_status(
+            {0: invalid}, {0: empty}, tv.VettingParams(), (tv._Test(), tv._Test())
+        )
+        assert off_status == "undetermined"
+
+
 def test_candidate_epoch_and_default_drift():
     geom = geometry(8192)
     data, gains = background(geom, np.random.default_rng(217), "noise")
@@ -747,6 +864,22 @@ def test_on_window_control_minimum():
     for m in (80, 100):
         test = tv._window(panel, 2048, 0, 10, 2, (1, 2), 2, replace(p, min_tiles=m, max_tiles=m))
         assert test.tiles == m and test.p is not None
+
+
+def test_min_on_tiles_above_min_tiles():
+    p = replace(_small((1,)), min_tiles=100, min_on_tiles=390, max_passes=1)
+    result, _, _ = _event(218, params=p, channels=8192)
+    track = result.tracks[0]
+    assert track.tier == "on_only_incomplete"
+    confirmations = [o for o in track.observations if o.role == "ON" and o.status != "seed"]
+    assert all(100 <= o.n_tiles < 390 and o.status == "undetermined" for o in confirmations)
+
+
+def test_min_on_tiles_above_cap_leaves_confirmations_undetermined():
+    p = replace(_small((1,)), min_on_tiles=401, max_passes=1)
+    result, _, _ = _event(218, params=p, channels=8192)
+    assert result.tier == "on_only_incomplete"
+    assert any("needs 401 reference tiles with a cap of 400" in r for r in result.reasons)
 
 
 def test_repeated_steps_end_to_end():
@@ -1042,6 +1175,13 @@ def test_round4_smoke_records():
 def test_parameter_contract(invalid):
     with pytest.raises(ValueError):
         tv.VettingParams(**invalid)
+
+
+def test_chance_max_removed():
+    with pytest.raises(TypeError, match="chance_max"):
+        tv.VettingParams(chance_max=0.1)
+    result, _, _ = _event(218, snr=0, params=replace(_small((1,)), max_passes=1))
+    assert "chance_max" not in result.to_dict()["params"]
 
 
 def test_ring_levels_on_constructed_blocks():

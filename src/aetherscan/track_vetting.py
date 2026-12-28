@@ -18,6 +18,10 @@ _MAD = 1.4826
 _EARTH_ROTATION = 7.2921150e-5**3 * 6.378137e6 / 299792458
 
 
+def _finite(value: float | None) -> bool:
+    return value is not None and math.isfinite(value)
+
+
 def _json(value: Any) -> Any:
     if isinstance(value, dict):
         return {key: _json(item) for key, item in value.items()}
@@ -46,7 +50,6 @@ class VettingParams:
     alpha_on: float = 0.01
     alpha_off: float = 0.01
     alpha_marginal: float = 0.05
-    chance_max: float = 0.05  # Retained in parameter records for compatibility.
     min_tiles: int = 100
     max_tiles: int = 400
     max_tracks: int = 5
@@ -96,8 +99,8 @@ class VettingParams:
             raise ValueError(
                 "Provide positive alpha thresholds below one, with alpha_off <= alpha_marginal"
             )
-        if not (0 <= self.chance_max <= 1 and 0 < self.min_rows_fraction <= 1):
-            raise ValueError("Require chance_max in [0, 1] and min_rows_fraction in (0, 1]")
+        if not 0 < self.min_rows_fraction <= 1:
+            raise ValueError("Require min_rows_fraction in (0, 1]")
         object.__setattr__(self, "widths", tuple(sorted(set(self.widths))))
 
     def to_dict(self) -> dict[str, Any]:
@@ -467,6 +470,8 @@ def _tiles(
 
 
 def _gumbel(stat: float, tiles: NDArray) -> float | None:
+    if not math.isfinite(stat):
+        return None
     ordered = np.sort(tiles)
     q = (np.arange(ordered.size) + 0.5) / ordered.size
     g = -np.log(-np.log(q))
@@ -808,7 +813,7 @@ class _Search:
 
 def _family(panels: list[_Panel | None], on: tuple[int, ...], context: _Search):
     p = context.params
-    on_params = replace(p, min_tiles=min(p.min_on_tiles, p.min_tiles))
+    on_params = replace(p, min_tiles=p.min_on_tiles) if p.min_on_tiles <= p.max_tiles else None
     cutoff = p.alpha_on / (len(on) * (len(on) - 1))
     seeds = {}
     for a in on:
@@ -839,7 +844,14 @@ def _family(panels: list[_Panel | None], on: tuple[int, ...], context: _Search):
                 + 0.5 * context.jerk * dt**2 / context.df
             )
             hn = error + math.ceil(context.jerk * abs(dt) / context.delta)
-            test = _window(panels[k], channel, seed.n, hc, hn, widths, context.limit, on_params)
+            test = (
+                _window(panels[k], channel, seed.n, hc, hn, widths, context.limit, on_params)
+                if on_params is not None
+                else _Test(
+                    reason=f"ON confirmation needs {p.min_on_tiles} reference tiles "
+                    f"with a cap of {p.max_tiles}."
+                )
+            )
             tests[k] = test
             if "neighbouring" in test.reason:
                 blocked.append(f"Observation {k + 1}: {test.reason}")
@@ -917,13 +929,15 @@ def _off_status(windows, single_fixed, p, combined):
     n = 2 * k + 2 * (k >= 2)
 
     def classify(test):
-        if test.p is None:
+        if not _finite(test.p):
             return "undetermined"
         if test.p <= p.alpha_off / n:
             return "present"
         if test.reason and test.absence_p is None:
             return "undetermined"
         absence = test.absence_p if test.absence_p is not None else test.p
+        if not _finite(absence):
+            return "undetermined"
         return "marginal" if absence <= p.alpha_marginal / n else "absent"
 
     window_states = {i: classify(test) for i, test in windows.items()}
@@ -1186,23 +1200,29 @@ def _aperture(panel, c, n, w, p, matched_width, position_error, curvature=0.0):
         centered = residual - np.median(controls, axis=1, keepdims=True)
         scales = _MAD * np.median(abs(centered[:, 1:]), axis=1)
     else:
-        centered = residual.copy()
+        centered = np.full_like(residual, np.nan)
         scales = np.full(len(residual), np.nan)
-        for i, row in enumerate(centered):
+        for i, row in enumerate(residual):
             values = row[1:][np.isfinite(row[1:])]
             if len(values) >= p.min_tiles:
                 zero = np.median(values)
-                centered[i] -= zero
+                centered[i] = row - zero
                 scales[i] = _MAD * np.median(abs(values - zero))
+    valid_scales = np.isfinite(scales)
+    if not (valid_scales[:6] & (scales[:6] > 0)).any():
+        return _Power(fraction=fraction, reason="No scatter in model-aperture controls.")
+    target = centered[:, 0]
+    usable_estimates = np.isfinite(target) & valid_scales
+    if not usable_estimates[:6].all():
+        return _Power(
+            fraction=fraction, reason="Incomplete presence estimates at target or controls."
+        )
     widest = int(np.argmax(scales[:6]))
     ref = centered[widest, 1:]
     error = scales[widest]
-    if error <= 0:
-        return _Power(fraction=fraction, reason="No scatter in model-aperture controls.")
-    target = centered[:, 0]
     point = target[0]
     high = target[:6].min()
-    complete = np.isfinite(target).all() and np.isfinite(scales).all()
+    complete = usable_estimates.all()
     widest_absence = int(np.argmax(scales)) if complete else widest
     absence_ref = centered[widest_absence, 1:] if complete else np.full_like(ref, np.nan)
     low = target.max() if complete else None
@@ -1246,12 +1266,16 @@ def _aperture(panel, c, n, w, p, matched_width, position_error, curvature=0.0):
     )
 
 
+def _has_measured_power(record: ObservationVetting) -> bool:
+    return _finite(record.power) and _finite(record.power_error) and record.power_error > 0
+
+
 def _contrast(
     records: list[ObservationVetting], members: dict[int, _Cell], off: tuple[int, ...], powers=None
 ):
-    members = [k for k in members if records[k].power is not None]
+    members = [k for k in members if _has_measured_power(records[k])]
     mean = float(np.mean([records[k].power for k in members])) if members else 0
-    if mean <= 0:
+    if not (math.isfinite(mean) and mean > 0):
         for k in off:
             records[k] = replace(
                 records[k], reasons=(*records[k].reasons, "No positive measured mean ON power.")
@@ -1260,27 +1284,37 @@ def _contrast(
     error = math.sqrt(sum(records[k].power_error ** 2 for k in members)) / len(members)
     for k in off:
         r = records[k]
-        if r.power is None:
+        if not _finite(r.power):
             continue
         ratio = r.power / mean
-        ratio_error = math.hypot(r.power_error, ratio * error) / mean
+        if not _finite(ratio):
+            continue
+        ratio_error = (
+            math.hypot(r.power_error, ratio * error) / mean if _finite(r.power_error) else None
+        )
         power = powers[k] if powers else None
         thermal = power.thermal if power else None
+        limit_power = power.limit_power if power else r.power
+        limit_error = (
+            power.limit_error if power and power.limit_error is not None else r.power_error
+        )
         upper = None
-        if power is None or power.limit_power is not None:
-            limit_ratio = power.limit_power / mean if power else ratio
-            limit_error = (
-                power.limit_error if power and power.limit_error is not None else r.power_error
-            )
-            upper = (
-                max(0, limit_ratio) + 1.645 * math.hypot(limit_error, limit_ratio * error) / mean
-            )
+        if _finite(limit_power) and _finite(limit_error):
+            limit_ratio = limit_power / mean
+            if _finite(limit_ratio):
+                upper = (
+                    max(0, limit_ratio)
+                    + 1.645 * math.hypot(limit_error, limit_ratio * error) / mean
+                )
+        units = (
+            upper * mean / thermal if _finite(upper) and _finite(thermal) and thermal > 0 else None
+        )
         records[k] = replace(
             r,
             power_ratio=ratio,
-            power_ratio_error=ratio_error,
-            upper_limit=upper,
-            upper_limit_thermal=upper * mean / thermal if thermal and upper is not None else None,
+            power_ratio_error=ratio_error if _finite(ratio_error) else None,
+            upper_limit=upper if _finite(upper) else None,
+            upper_limit_thermal=units if _finite(units) else None,
         )
     return records
 
@@ -1423,32 +1457,44 @@ def _measure(panels, roles, errors, seed_index, members, on_tests, off, context,
             )
         )
     records = _contrast(records, members, off, powers)
+    mean_members = tuple(k for k in sorted(members) if _has_measured_power(records[k]))
     if tier != "off_counterpart":
-        if not any(records[k].power_ratio is not None for k in off):
+        if not any(_finite(records[k].power_ratio) for k in off):
             reasons.append("No measured positive mean ON power.")
             tier = "on_only_incomplete"
         for k in off:
             limit = records[k].upper_limit
-            if limit is None or limit >= 1:
+            if not _finite(limit) or limit >= 1:
                 tier = "on_only_incomplete"
+                shown = limit if limit is None or _finite(limit) else "unavailable"
                 reasons.append(
-                    f"Observation {k + 1} OFF upper limit {limit} does not exclude the mean ON power."
+                    f"Observation {k + 1} OFF upper limit {shown} does not exclude the mean ON power."
                 )
             units = records[k].upper_limit_thermal
-            if units is None or units > p.limit_gate:
+            if not _finite(units) or units > p.limit_gate:
                 tier = "on_only_incomplete"
+                shown = units if units is None or _finite(units) else "unavailable"
                 reasons.append(
-                    f"Observation {k + 1} OFF upper limit in thermal errors {units}, "
+                    f"Observation {k + 1} OFF upper limit in thermal errors {shown}, "
                     f"control/thermal error {records[k].control_to_thermal} (gate {p.limit_gate:g})."
                 )
             clutter = records[k].surroundings_to_thermal
-            if clutter is None or clutter > p.clutter_gate:
+            if not _finite(clutter) or clutter > p.clutter_gate:
                 tier = "on_only_incomplete"
                 reasons.append(
                     f"Observation {k + 1} OFF surroundings_to_thermal "
-                    f"{clutter if clutter is not None else 'unavailable'} "
+                    f"{clutter if _finite(clutter) else 'unavailable'} "
                     f"(gate {p.clutter_gate:g})."
                 )
+        # Last, so that a family the gates have already demoted keeps its record as it was:
+        # a family that would be ON-only needs a measured power in every ON member.
+        unmeasured = [k for k in sorted(members) if k not in mean_members]
+        if tier == "on_only" and unmeasured:
+            tier = "on_only_incomplete"
+            reasons.extend(
+                f"Observation {k + 1} ON power or positive power error unavailable."
+                for k in unmeasured
+            )
     f, d = model.evaluate(np.array([0.0]))
     in_search = context.search[0] <= f[0] / context.df < context.search[1]
     track = TrackVetting(
@@ -1461,12 +1507,12 @@ def _measure(panels, roles, errors, seed_index, members, on_tests, off, context,
         seed_index,
         off_status,
         joint_test.p,
-        max((r.power_ratio for r in records if r.power_ratio is not None), default=None),
-        max((r.upper_limit for r in records if r.upper_limit is not None), default=None),
+        max((records[k].power_ratio for k in off if _finite(records[k].power_ratio)), default=None),
+        max((records[k].upper_limit for k in off if _finite(records[k].upper_limit)), default=None),
         tuple(records),
         fixed.p,
         decisions,
-        tuple(k for k in sorted(members) if powers[k].power is not None),
+        mean_members,
         joint_test.tiles,
         fixed.tiles,
         joint_test.chance,

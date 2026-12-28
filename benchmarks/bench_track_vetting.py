@@ -843,20 +843,27 @@ def published_tables(rows: list[dict]) -> str:
     def counts(r, key):
         if key in ("limits", "clear limits"):
             source = "limit_miscoverage" if key == "limits" else "gate_clear_limit_miscoverage"
-            return r[source]["pooled_dependent_below_total"]["all"]
+            block = r[source]
+            return None if isinstance(block, str) else block["pooled_dependent_below_total"]["all"]
         block = r["tiers"][key] if key in r["tiers"] else r[key]
         return block["count"], block["total"]
 
     def pool(cells, key):
+        # One cell without coverage makes the pool unavailable: a sum over the rest would
+        # read as the whole class.
         pairs = [counts(r, key) for r in cells]
+        if any(pair is None for pair in pairs):
+            return None
         return sum(p[0] for p in pairs), sum(p[1] for p in pairs)
 
     def pct(pair):
+        if pair is None:
+            return "n/a"
         a, b = pair
         return f"{100 * a / b:.1f}% ({a}/{b})" if b else "n/a (0/0)"
 
     def worst(cells, key, lowest=False, minimum=1):
-        eligible = [r for r in cells if counts(r, key)[1] >= minimum]
+        eligible = [r for r in cells if (pair := counts(r, key)) is not None and pair[1] >= minimum]
         if not eligible:
             return "n/a", "—"
 
@@ -1002,7 +1009,11 @@ def published_tables(rows: list[dict]) -> str:
     if combs:
         header("Comb intervals", "Sample", "Count / total", "Rate", "Exact binomial 95% interval")
 
-        def interval(label, a, b):
+        def interval(label, pair):
+            if pair is None:
+                line(label, "n/a", "n/a", "n/a")
+                return
+            a, b = pair
             ci = _interval(a, b)
             line(
                 label,
@@ -1011,14 +1022,20 @@ def published_tables(rows: list[dict]) -> str:
                 f"{100 * ci[1]:.2f}–{100 * ci[2]:.2f}%" if ci else "n/a",
             )
 
-        a, b = pool(combs, "clear limits")
-        c, d = pool(combs, "limits")
-        interval("All combs, clear cadences (limits)", a, b)
-        interval("All combs, remaining cadences (limits)", c - a, d - b)
+        clear = pool(combs, "clear limits")
+        interval("All combs, clear cadences (limits)", clear)
+        remaining = None
+        if all(
+            counts(r, "limits") is not None and counts(r, "clear limits") is not None for r in combs
+        ):
+            a, b = clear
+            c, d = pool(combs, "limits")
+            remaining = c - a, d - b
+        interval("All combs, remaining cadences (limits)", remaining)
         for r in combs:
             if r["scenario"].startswith("comb_2_e2_d3_"):
                 for k in ("clear limits", costly):
-                    interval(r["scenario"] + " " + k, *counts(r, k))
+                    interval(r["scenario"] + " " + k, counts(r, k))
         lines.append("")
     times = [r["seconds_per_event"] for r in rows]
     header(
@@ -1037,6 +1054,12 @@ def published_tables(rows: list[dict]) -> str:
         max(rows, key=lambda r: r["seconds_per_event"])["scenario"],
     )
     return "\n".join(lines)
+
+
+def _seed_start(scenario: str, events: int, seed: int) -> int:
+    names = (*SCENARIOS, *COUNTERPARTS, *NEW)
+    block = events if scenario in SCENARIOS else max(events, PUBLISHED_EVENTS)
+    return seed + names.index(scenario) * block
 
 
 def main():
@@ -1112,7 +1135,6 @@ def main():
     if args.events < 1 or args.workers < 1:
         parser.error("provide positive event and worker counts and a search inside the slice")
     batches = []
-    names = (*SCENARIOS, *COUNTERPARTS, *NEW)
     for scenario in scenarios:
         spec = NEW.get(scenario, {})
         width = (
@@ -1124,8 +1146,7 @@ def main():
         if scenario in COUNTERPARTS:
             default_snr = COUNTERPARTS[scenario][1]
         snr = args.snr or spec.get("snr", default_snr)
-        block = args.events if scenario in SCENARIOS else max(args.events, PUBLISHED_EVENTS)
-        seed_start = args.seed + names.index(scenario) * block
+        seed_start = _seed_start(scenario, args.events, args.seed)
         if args.smoke:
             channels, search = 4096, 129
         elif "matrix_index" in spec:
