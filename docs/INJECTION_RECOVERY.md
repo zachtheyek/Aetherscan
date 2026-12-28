@@ -91,7 +91,8 @@ for detection with the overlay, and spans of all six observations for its backgr
 and for each distinct covering stamp it scores. GBT-style files with chunks of shape
 `(1, 1, 1048576)` store one full coarse channel per time row, so a span read decompresses
 the same chunks as a whole-channel read: about 15 to 27 slice reads per injection with
-one to three scored stamps.
+one to three scored stamps. That counts decompressions, not time: a span read copies out
+far less than a whole-channel read and is quicker (about 0.04 s against 0.065 s).
 
 What that costs was measured on blpc3 on one L-band cadence (512 coarse channels, six
 48 GB files on GlusterFS, release container, the released model), with 168 injections,
@@ -114,26 +115,32 @@ while the machine carried a load of about 22:
   found the files cold took 3,025 s and later runs of the same grid 742 to 925 s. A cold
   run reads the 16 time rows it uses from every coarse channel of the three ON files
   (about 73 GB here) and three OFF slices per injected channel; it takes the channels in
-  file order, and the time it lost to a warm run comes to about 1.1 s a slice.
+  file order, and the time it lost to a warm run of the same kind (3,025 s against 821 s)
+  comes to about 1.1 s for each of the 2,040 slices it reads first (512 x 3 ON, 168 x 3
+  OFF).
 - **`--workers` parallelises detection**, which is the baseline pass and the changed
-  channels of each pass: about four times faster with eight workers on a busy machine. It
-  defaults to one. The PFB response, the plates, the stamps and the scoring run in the
-  parent either way.
+  channels of each pass: about four times faster with eight workers on a busy machine.
+  The PFB response, the plates, the stamps and the scoring run in the parent either way.
 - **Keeping decompressed slices does not pay.** A read cache in the parent (tried for
   [#542](https://github.com/zachtheyek/Aetherscan/issues/542), up to 8 GiB, records
   byte-identical) took 821 s against 791 s without it with the files equally warm, and
   925 s on a run that still found part of them cold: the operating system already keeps
-  the stored bytes, a warm slice costs a few hundredths of a second to decompress, and
-  holding slices in the parent means detection cannot use the pool.
+  the stored bytes, and holding slices in the parent means detection cannot use the pool.
+  The table says how little there was to gain: detection costs about 0.20 s a slice with
+  one worker (312 s over 1,536), of which the warm read is 0.065 s, so a cache that cost
+  nothing could remove at most that third.
 
 The default grid averages about 1,260 injections per cadence. Each injection costs about
 1.0 s with eight workers and 1.5 s with one (the run above less the PFB response and the
 baseline pass, divided by 168). On top of that each cadence pays its baseline pass, and
 the first cadence of a geometry in a run pays the PFB response, which is kept for the
 rest of the process. With the files cached that comes to about 22 minutes per cadence
-with eight workers and 36 with one, and three minutes more for the first; the first read
-of the files, when they are not cached, comes on top. A checkpoint is written per
-completed cadence, so an interruption costs at most one cadence.
+with eight workers and 36 with one, and three minutes more for the first cadence of a
+geometry; the first read of the files, when they are not cached, comes on top. This
+applies a cost measured at 168 injections to 1,260, which should hold: a pass carries
+about as many injections there as here, and the reads grow with the injections. A
+checkpoint is written per completed cadence, so an interruption costs at most one
+cadence.
 
 Each curve uses the verdict with that injection alone. The tool replaces its channel's
 hit lists in the clean cadence and runs the full merge. Separate coarse channels cannot
