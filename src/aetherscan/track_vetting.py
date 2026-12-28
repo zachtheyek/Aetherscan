@@ -15,11 +15,23 @@ from scipy.special import stdtr
 from aetherscan.signal_model import StampGeometry
 
 _MAD = 1.4826
+# Three limits on what is used, taken from float32 whatever dtype carries the cadence:
+# no sample above its largest number in magnitude and a channel mean of at least its
+# smallest normal number (else the channel is unusable), and no gain-corrected
+# residual above its largest number (else the row is). They keep data that cannot be
+# power spectra away from the arithmetic; they are not a proof against overflow.
+_SAMPLE_MAX = float(np.finfo(np.float32).max)
+_SAMPLE_TINY = float(np.finfo(np.float32).tiny)
 _EARTH_ROTATION = 7.2921150e-5**3 * 6.378137e6 / 299792458
 
 
 def _finite(value: float | None) -> bool:
     return value is not None and math.isfinite(value)
+
+
+def _shown(value: float | None) -> float | str:
+    """A quantity as a reason prints it."""
+    return value if _finite(value) else "unavailable"
 
 
 def _json(value: Any) -> Any:
@@ -81,8 +93,8 @@ class VettingParams:
             raise ValueError(
                 "Provide an odd baseline smoothing window and a noise block of at least two channels"
             )
-        if self.min_on_tiles < 4:
-            raise ValueError("Require at least four ON window controls")
+        if not 4 <= self.min_on_tiles <= self.max_tiles:
+            raise ValueError("Require 4 <= min_on_tiles <= max_tiles")
         if not 4 <= self.min_tiles <= self.max_tiles:
             raise ValueError("Require 4 <= min_tiles <= max_tiles")
         if any(
@@ -230,7 +242,7 @@ class EventVetting:
     strongest_excess: tuple[SeedExcess, ...] = ()
     n_passes: int = 0
     stopped_because: str = "unusable_observations"
-    method_version: int = 3
+    method_version: int = 4
     candidate: Candidate | None = None
     matched_track: int | None = None
 
@@ -308,8 +320,10 @@ def _relative_scale(z: NDArray, usable: NDArray, p: VettingParams) -> NDArray:
 
 
 def _flatten(raw: NDArray, masked: NDArray, p: VettingParams) -> _Panel:
-    spec = raw.mean(axis=0, dtype=np.float64)
-    usable = ~masked & np.isfinite(spec) & (spec > 0)
+    with np.errstate(over="ignore"):  # An overflowed mean is not finite: unusable.
+        spec = raw.mean(axis=0, dtype=np.float64)
+    usable = ~masked & np.isfinite(spec) & (spec >= _SAMPLE_TINY)
+    usable &= np.abs(raw).max(axis=0) <= _SAMPLE_MAX
     if not usable.any():
         raise ValueError(f"all {raw.shape[1]} channels are unusable")
     shape = _bandpass(np.where(usable, spec, np.nan), usable, p)
@@ -324,7 +338,7 @@ def _flatten(raw: NDArray, masked: NDArray, p: VettingParams) -> _Panel:
     valid = np.isfinite(normalized).all(axis=1) & np.isfinite(gain) & (gain > 0)
     flat = normalized[valid] / gain[valid, None] - 1
     sigma = _MAD * np.median(np.abs(flat - np.median(flat, axis=1, keepdims=True)), axis=1)
-    good_noise = np.isfinite(sigma) & (sigma > 0)
+    good_noise = np.isfinite(sigma) & (sigma > 0) & (np.abs(flat) <= _SAMPLE_MAX).all(axis=1)
     rows = np.flatnonzero(valid)[good_noise]
     reasons = []
     if not usable.all():
@@ -813,7 +827,7 @@ class _Search:
 
 def _family(panels: list[_Panel | None], on: tuple[int, ...], context: _Search):
     p = context.params
-    on_params = replace(p, min_tiles=p.min_on_tiles) if p.min_on_tiles <= p.max_tiles else None
+    on_params = replace(p, min_tiles=p.min_on_tiles)
     cutoff = p.alpha_on / (len(on) * (len(on) - 1))
     seeds = {}
     for a in on:
@@ -844,14 +858,7 @@ def _family(panels: list[_Panel | None], on: tuple[int, ...], context: _Search):
                 + 0.5 * context.jerk * dt**2 / context.df
             )
             hn = error + math.ceil(context.jerk * abs(dt) / context.delta)
-            test = (
-                _window(panels[k], channel, seed.n, hc, hn, widths, context.limit, on_params)
-                if on_params is not None
-                else _Test(
-                    reason=f"ON confirmation needs {p.min_on_tiles} reference tiles "
-                    f"with a cap of {p.max_tiles}."
-                )
-            )
+            test = _window(panels[k], channel, seed.n, hc, hn, widths, context.limit, on_params)
             tests[k] = test
             if "neighbouring" in test.reason:
                 blocked.append(f"Observation {k + 1}: {test.reason}")
@@ -1069,12 +1076,13 @@ def _thermal_error(panel, starts, pattern, w, shape):
         local = np.median([group.mean() for group in groups])
         weight = w * n / pattern.sum()
         variance += multiplicity * weight**2 * local
-    return math.sqrt(variance) if variance > 0 else None
+    # An overflowed variance is no measurement: nothing may be divided by it.
+    return math.sqrt(variance) if 0 < variance < math.inf else None
 
 
 def _surroundings_to_thermal(panel, spectrum, valid, start, origin, w, geometry, pattern, thermal):
     """Largest channel-scale IQR across ring pairs, in collapsed-channel thermal errors."""
-    if thermal is None:
+    if not _finite(thermal) or thermal <= 0:
         return None
     gap, span, near, inner = geometry
     # Center each flank separately. Pool the short nearest flanks with the inner
@@ -1112,7 +1120,9 @@ def _surroundings_to_thermal(panel, spectrum, valid, start, origin, w, geometry,
             return None
         q25, q75 = np.percentile(residuals, (25, 75))
         by_ring.append((q75 - q25) / 1.3489795)
-    return float(max(by_ring))
+    # A ring that is not a number must not hide behind the others (`max` would skip it).
+    worst = float(np.max(by_ring))
+    return worst if math.isfinite(worst) else None
 
 
 def _absence_levels(spectrum, valid, starts, w, geometry):
@@ -1270,18 +1280,27 @@ def _has_measured_power(record: ObservationVetting) -> bool:
     return _finite(record.power) and _finite(record.power_error) and record.power_error > 0
 
 
+def _on_mean(records: list[ObservationVetting], members) -> tuple[list[int], float | None]:
+    """ON members with a measured power, and their mean power if finite and positive."""
+    measured = [k for k in members if _has_measured_power(records[k])]
+    mean = float(np.mean([records[k].power for k in measured])) if measured else 0
+    return measured, mean if math.isfinite(mean) and mean > 0 else None
+
+
 def _contrast(
     records: list[ObservationVetting], members: dict[int, _Cell], off: tuple[int, ...], powers=None
 ):
-    members = [k for k in members if _has_measured_power(records[k])]
-    mean = float(np.mean([records[k].power for k in members])) if members else 0
-    if not (math.isfinite(mean) and mean > 0):
+    members, mean = _on_mean(records, members)
+    if mean is None:
         for k in off:
             records[k] = replace(
                 records[k], reasons=(*records[k].reasons, "No positive measured mean ON power.")
             )
         return records
-    error = math.sqrt(sum(records[k].power_error ** 2 for k in members)) / len(members)
+    try:
+        error = math.sqrt(sum(records[k].power_error ** 2 for k in members)) / len(members)
+    except OverflowError:  # No error of the mean: every limit below is unavailable.
+        error = math.inf
     for k in off:
         r = records[k]
         if not _finite(r.power):
@@ -1439,7 +1458,10 @@ def _measure(panels, roles, errors, seed_index, members, on_tests, off, context,
                 power.error,
                 reference_spread_sigma=power.spread,
                 control_to_thermal=power.control_error / power.thermal
-                if role == "OFF" and power.thermal and power.control_error is not None
+                if role == "OFF"
+                and _finite(power.control_error)
+                and _finite(power.thermal)
+                and power.thermal > 0
                 else None,
                 presence_estimate=power.presence_estimate if role == "OFF" else None,
                 absence_estimate=power.absence_estimate if role == "OFF" else None,
@@ -1460,30 +1482,33 @@ def _measure(panels, roles, errors, seed_index, members, on_tests, off, context,
     mean_members = tuple(k for k in sorted(members) if _has_measured_power(records[k]))
     if tier != "off_counterpart":
         if not any(_finite(records[k].power_ratio) for k in off):
-            reasons.append("No measured positive mean ON power.")
+            reasons.append(
+                "No measured positive mean ON power."
+                if _on_mean(records, members)[1] is None
+                else "No OFF power ratio measured."
+            )
             tier = "on_only_incomplete"
         for k in off:
             limit = records[k].upper_limit
             if not _finite(limit) or limit >= 1:
                 tier = "on_only_incomplete"
-                shown = limit if limit is None or _finite(limit) else "unavailable"
                 reasons.append(
-                    f"Observation {k + 1} OFF upper limit {shown} does not exclude the mean ON power."
+                    f"Observation {k + 1} OFF upper limit {_shown(limit)} "
+                    "does not exclude the mean ON power."
                 )
             units = records[k].upper_limit_thermal
             if not _finite(units) or units > p.limit_gate:
                 tier = "on_only_incomplete"
-                shown = units if units is None or _finite(units) else "unavailable"
                 reasons.append(
-                    f"Observation {k + 1} OFF upper limit in thermal errors {shown}, "
-                    f"control/thermal error {records[k].control_to_thermal} (gate {p.limit_gate:g})."
+                    f"Observation {k + 1} OFF upper limit in thermal errors {_shown(units)}, "
+                    f"control/thermal error {_shown(records[k].control_to_thermal)} "
+                    f"(gate {p.limit_gate:g})."
                 )
             clutter = records[k].surroundings_to_thermal
             if not _finite(clutter) or clutter > p.clutter_gate:
                 tier = "on_only_incomplete"
                 reasons.append(
-                    f"Observation {k + 1} OFF surroundings_to_thermal "
-                    f"{clutter if _finite(clutter) else 'unavailable'} "
+                    f"Observation {k + 1} OFF surroundings_to_thermal {_shown(clutter)} "
                     f"(gate {p.clutter_gate:g})."
                 )
         # Last, so that a family the gates have already demoted keeps its record as it was:
@@ -1591,10 +1616,10 @@ def vet_event(
             panel = None
             errors[k] = f"Observation {k + 1} ({roles[k]}) unusable: {error}"
         panels.append(panel)
-        notes.extend(
-            f"Observation {k + 1} ({roles[k]}): {reason}"
-            for reason in (panel.reasons if panel else (errors[k],))
-        )
+        if panel is None:
+            notes.append(errors[k])
+        else:
+            notes.extend(f"Observation {k + 1} ({roles[k]}): {reason}" for reason in panel.reasons)
     usable_on = tuple(k for k in on if panels[k] is not None)
     ref = float(midpoints[list(on)].mean())
     if candidate is not None:

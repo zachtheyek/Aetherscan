@@ -39,12 +39,27 @@ the order shown by `on_only`, `off_counterpart`, `on_only_incomplete`, `no_track
 A different family can therefore set the event tier. All families remain available in
 `tracks`; `in_search` marks those whose reference frequency lies inside the search.
 
+Every event record carries `method_version` (now 4). It is raised by any change to the
+module that can alter a record for some input: a tier or a status, a measured quantity, the
+wording of a reason, or the parameter record. Records with different versions are not
+comparable field by field; the benchmark guide names the version its tables were measured
+with.
+
 ## From native pixels to a family
 
 **Flattening.** Each observation excludes masked channels and channels with invalid or
-nonpositive time means. The bandpass uses medians in 64-channel blocks, smoothed across nine
+nonpositive time means. For either dtype a channel is also excluded if one of its samples
+has a magnitude above the largest finite float32 number (about 3.4e38), or if its time
+mean is below the smallest normal float32 number (about 1.2e-38). The bandpass uses
+medians in 64-channel blocks, smoothed across nine
 blocks and interpolated. After dividing by the bandpass, each row's gain is a clipped mean.
-Rows need finite positive gain and scatter. By default three quarters of the rows must survive.
+Rows need finite positive gain and scatter, and no gain-corrected residual above the
+largest finite float32 number in magnitude. These limits keep data that cannot be power
+spectra away from the
+arithmetic. They are not a proof against overflow: a cadence built to combine both ends
+of that range in one observation, or absurd geometry or parameters, can still make
+`vet_event` raise an arithmetic error instead of returning a record (#577). By default
+three quarters of the rows must survive.
 A noise map over overlapping 256-channel blocks is also computed; it enters no statistic,
 but an observation without a positive local noise scale is unusable. For local evidence
 the module restores the bandpass to the gain-corrected samples,
@@ -90,7 +105,9 @@ largest excess over the lowest background. Both use the single estimate with the
 scatter to calibrate window maxima. A Gumbel upper tail estimates the chance of a control-like
 window producing at least the observed statistic. The chance fraction is the observed fraction
 of controls at or above the presence score. Default minimum control counts are 80 for ON
-confirmations and 100 for OFF tests, with independently configurable minima.
+confirmations and 100 for OFF tests. The two minima are set independently, and neither may
+exceed the cap on controls per test (`max_tiles`, 400 by default): parameters that ask for
+more are refused when they are made.
 
 **Fixed aperture.** All power measurements follow the fitted model at the largest member width.
 At least 75% of the aperture must be usable; translations use the same pixel pattern.
@@ -130,15 +147,14 @@ the inner ring, and scaling the interquartile range to collapsed-channel thermal
 **A limit printed for an OFF that fails this gate is uncalibrated.** Inspect the observation
 field even on a present family. On the incomplete-tier path the track reason reads
 `Observation N OFF surroundings_to_thermal VALUE (gate 1.5).` with N counted from one. A
-missing measurement reads
-`unavailable`. Presence takes precedence and can bypass that reason.
+missing or non-finite quantity reads `unavailable`, here and in the two limit reasons.
+Presence takes precedence and can bypass that reason.
 
 Thus `on_only` promises a completed negative search with measurable, tight limits in the
 tested surroundings: every ON member has a finite power with a positive error, each OFF's
 three gate quantities are finite and pass, and a missing or non-finite one demotes the
-family with a reason. An `upper_limit`
-of 0.3 is a nominal one-sided 95% bound on that OFF's
-power along the fitted track, as a fraction of the mean ON power; it is meaningful where the
+family with a reason. An `upper_limit` of 0.3 is a nominal one-sided 95% bound on that
+OFF's power along the fitted track, as a fraction of the mean ON power; it is meaningful where the
 gates passed and the background resembles those measured below. Limit coverage is an ensemble
 property of the error model and background. Neither a gate pass nor the tier guarantees
 coverage for an individual observation.
@@ -251,3 +267,10 @@ the default search, other ON strengths, wider, sub-channel, drifting or intermit
 displaced counterparts, unequal OFF strengths, clutter that changes between observations,
 missing rows, masks, other pixel noise laws or other observing geometries. Other benchmark
 groups do not contribute to these tables. This run contains no observational data.
+
+One requirement of `on_only` was never tested by the matrix: every ON member needs a
+measured power, and none of the run's ON-only tracks lacked one. How often a single ON
+aperture cannot be measured in observed cadences (a track at the stamp edge, less than 75%
+of the aperture usable, too few controls) is therefore unknown; a family that would
+otherwise be `on_only` then becomes `on_only_incomplete` with a reason that names the
+observation, and one with an OFF counterpart keeps its tier.

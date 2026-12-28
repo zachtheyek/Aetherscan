@@ -65,7 +65,7 @@ def test_noise_stops_after_one_pass():
     assert result.tier == "no_track"
     assert result.tracks == ()
     assert {seed.observation for seed in result.strongest_excess} == set(_ON)
-    assert result.method_version == 3 and result.n_passes == 1
+    assert result.method_version == 4 and result.n_passes == 1
 
 
 @pytest.mark.parametrize(("drift", "width"), [(0, 1), (0.03, 30)])
@@ -748,7 +748,16 @@ def test_on_only_with_missing_on_clearance_controls():
     check(result.to_dict())
 
 
-def test_nan_on_aperture_scatter_cannot_establish_on_only(monkeypatch):
+@pytest.mark.parametrize(
+    ("lost", "reason"),
+    [
+        # Every control lost: no scatter to judge the target by.
+        (slice(1, None), "No scatter in model-aperture controls."),
+        # The target itself lost, with its controls intact.
+        (slice(0, 1), "Incomplete presence estimates at target or controls."),
+    ],
+)
+def test_nan_on_aperture_cannot_establish_on_only(monkeypatch, lost, reason):
     original = tv._collapse
     translations = 0
 
@@ -758,7 +767,7 @@ def test_nan_on_aperture_scatter_cannot_establish_on_only(monkeypatch):
         if samples.shape == (16, 401, 1):
             translations += 1
             if translations == 3:
-                collapsed[1:] = np.nan
+                collapsed[lost] = np.nan
         return collapsed
 
     monkeypatch.setattr(tv, "_collapse", collapse)
@@ -768,39 +777,246 @@ def test_nan_on_aperture_scatter_cannot_establish_on_only(monkeypatch):
     assert result.tier == "on_only_incomplete"
     assert track.observations[2].power_error is None
     assert track.mean_on_observations == (0, 4)
-    assert (
-        "Observation 3 ON model aperture: No scatter in model-aperture controls." in track.reasons
-    )
+    assert f"Observation 3 ON model aperture: {reason}" in track.reasons
     assert "Observation 3 ON power or positive power error unavailable." in track.reasons
     assert all(math.isfinite(track.observations[k].upper_limit) for k in _OFF)
 
 
+_LIMIT = "OFF upper limit unavailable does not exclude the mean ON power."
+_THERMAL = "OFF upper limit in thermal errors unavailable, control/thermal error unavailable"
+_CLUTTER = "OFF surroundings_to_thermal unavailable"
+
+
 @pytest.mark.parametrize(
-    ("field", "value", "reason"),
+    ("changes", "reason"),
     [
-        ("upper_limit", math.nan, "OFF upper limit unavailable does not exclude"),
-        ("upper_limit_thermal", -math.inf, "OFF upper limit in thermal errors unavailable"),
-        ("surroundings_to_thermal", math.nan, "OFF surroundings_to_thermal unavailable"),
+        ({"upper_limit": math.nan}, _LIMIT),
+        ({"upper_limit": None}, _LIMIT),
+        ({"upper_limit_thermal": -math.inf, "control_to_thermal": math.nan}, _THERMAL),
+        ({"upper_limit_thermal": None, "control_to_thermal": None}, _THERMAL),
+        ({"surroundings_to_thermal": math.nan}, _CLUTTER),
+        ({"surroundings_to_thermal": None}, _CLUTTER),
     ],
 )
-def test_nonfinite_off_gate_fails_closed(monkeypatch, field, value, reason):
+def test_nonfinite_off_gate_fails_closed(monkeypatch, changes, reason):
+    p = replace(_small((1,)), max_passes=1)
+    clean, _, _ = _event(218, params=p, channels=8192)
+    assert clean.tier == "on_only" and not clean.tracks[0].reasons
     original = tv._contrast
 
     def contrast(records, members, off, powers):
         result = original(records, members, off, powers)
-        for k in off:
-            result[k] = replace(result[k], **{"power_ratio": math.nan, field: value})
+        result[1] = replace(result[1], **changes)  # One quantity of one OFF, ratios intact.
         return result
 
     monkeypatch.setattr(tv, "_contrast", contrast)
-    result, _, _ = _event(218, params=replace(_small((1,)), max_passes=1), channels=8192)
+    result, _, _ = _event(218, params=p, channels=8192)
     track = result.tracks[0]
     assert track.off_status == "absent"
     assert result.tier == "on_only_incomplete"
-    assert any(f"Observation 2 {reason}" in r for r in track.reasons)
-    assert track.max_off_power_ratio is None
-    if field == "upper_limit":
-        assert track.max_off_upper_limit is None
+    # The gate is the only thing that demotes, and it says which one.
+    gate = p.clutter_gate if "surroundings_to_thermal" in changes else p.limit_gate
+    suffix = "" if "upper_limit" in changes else f" (gate {gate:g})."
+    assert track.reasons == (f"Observation 2 {reason}{suffix}",)
+    assert math.isfinite(track.max_off_power_ratio) and math.isfinite(track.max_off_upper_limit)
+
+
+@pytest.mark.parametrize("lost", [_OFF, (1,)])
+def test_nonfinite_off_ratios_are_not_aggregated(monkeypatch, lost):
+    p = replace(_small((1,)), max_passes=1)
+    clean, _, _ = _event(218, params=p, channels=8192)
+    ratios = {k: clean.tracks[0].observations[k].power_ratio for k in _OFF}
+    original = tv._contrast
+
+    def contrast(records, members, off, powers):
+        result = original(records, members, off, powers)
+        for k in lost:
+            result[k] = replace(result[k], power_ratio=math.nan)
+        return result
+
+    monkeypatch.setattr(tv, "_contrast", contrast)
+    result, _, _ = _event(218, params=p, channels=8192)
+    track = result.tracks[0]
+    kept = [ratios[k] for k in _OFF if k not in lost]
+    if kept:
+        # One ratio lost: the largest of the others stands, and no reason is written.
+        assert track.max_off_power_ratio == max(kept) and track.reasons == ()
+    else:
+        assert result.tier == "on_only_incomplete" and track.max_off_power_ratio is None
+        assert track.reasons == ("No OFF power ratio measured.",)
+
+
+def test_infinite_thermal_error_gives_no_thermal_quantities(monkeypatch):
+    monkeypatch.setattr(tv, "_thermal_error", lambda *args: math.inf)
+    result, _, _ = _event(218, params=replace(_small((1,)), max_passes=1), channels=8192)
+    track = result.tracks[0]
+    assert result.tier == "on_only_incomplete"
+    for k in _OFF:
+        record = track.observations[k]
+        assert record.control_to_thermal is None and record.upper_limit_thermal is None
+        assert record.surroundings_to_thermal is None
+        assert f"Observation {k + 1} {_THERMAL} (gate 4.5)." in track.reasons
+        assert f"Observation {k + 1} {_CLUTTER} (gate 1.5)." in track.reasons
+
+
+def _cadence(seed=218, channels=8192):
+    geom = geometry(channels)
+    noise, gains = background(geom, np.random.default_rng(seed), "noise")
+    template = np.zeros_like(noise)
+    render(template, geom, 30, 1, amplitude=(1, 0, 1, 0, 1, 0))
+    return geom, ((noise + template) * gains).astype(np.float64)
+
+
+@pytest.mark.parametrize(
+    ("observation", "offsets", "factor"),
+    [
+        # Squares of these overflow: an OFF's surroundings, then the first ON's own track.
+        (1, tuple(k for k in range(-16, 17, 2) if k), 1e160),
+        (0, (0,), 1e175),
+        (3, (40,), 1e300),
+    ],
+)
+def test_samples_beyond_float32_are_missing(observation, offsets, factor):
+    geom, data = _cadence()
+    channels = geom.n_chan // 2 + np.array(offsets)
+    huge, missing = data.copy(), data.copy()
+    huge[observation][:, channels] *= factor
+    missing[observation][3, channels] = np.nan  # One non-finite sample makes a channel unusable.
+    p = replace(_small((1,)), max_passes=1)
+    with np.errstate(over="raise"):
+        results = [_run(geom, cadence, p).to_dict() for cadence in (huge, missing)]
+    assert results[0] == results[1]
+    assert f"{len(offsets)} unusable channels." in " ".join(results[0]["reasons"])
+
+
+def test_residual_beyond_float32_makes_its_row_unusable():
+    # A small power scale with one sample that is in range but 3e68 times the level.
+    geom, data = _cadence()
+    data *= 1e-30
+    data[1][5, geom.n_chan // 2 + 900] = 3e38
+    with np.errstate(over="raise"):
+        result = _run(geom, data, replace(_small((1,)), max_passes=1))
+    assert "Observation 2 (OFF): Unusable rows (1-based): 6." in result.reasons
+    clean = _run(geom, _cadence()[1] * 1e-30, replace(_small((1,)), max_passes=1))
+    assert not any("Unusable rows" in reason for reason in clean.reasons)
+
+
+@pytest.mark.parametrize("scale", [1e-300, 2e-322, 1e300, None])
+def test_power_scale_outside_float32_makes_an_observation_unusable(scale):
+    geom, data = _cadence()
+    if scale is None:
+        data[1] = 1e308  # Finite samples whose time mean overflows.
+    else:
+        data[1] *= scale
+    with np.errstate(over="raise"):
+        result = _run(geom, data, replace(_small((1,)), max_passes=1))
+    assert (
+        f"Observation 2 (OFF) unusable: all {geom.n_chan} channels are unusable" in result.reasons
+    )
+    assert result.tracks[0].observations[1].status == "unusable"
+    assert result.tier == "on_only_incomplete"
+
+
+def test_tiny_scale_beside_an_ordinary_channel_does_not_overflow():
+    # An ON at a power scale of 1e-300 with one neighbouring channel of ordinary values:
+    # dividing the neighbour by the tiny bandpass gave an error whose square overflowed.
+    geom, data = _cadence()
+    data[0] *= 1e-300
+    data[0][:, geom.n_chan // 2 + 1] = -1.0
+    data[0][0, geom.n_chan // 2 + 1] = 100.0
+    p = replace(_small((1,)), max_passes=1, baseline_block=1, baseline_smooth_blocks=1)
+    with np.errstate(over="raise"):
+        result = _run(geom, data, p)
+    assert any(reason.startswith("Observation 1 (ON) unusable:") for reason in result.reasons)
+
+
+def test_input_limits_at_their_bounds():
+    top, tiny = (float(v) for v in (np.finfo(np.float32).max, np.finfo(np.float32).tiny))
+    geom, data = _cadence()
+    raw = data[1] * 1e-3
+    masked = np.zeros(geom.n_chan, dtype=bool)
+
+    def flatten(values):
+        return tv._flatten(values, masked, tv.VettingParams())
+
+    clean = flatten(raw)
+    # A channel above its block's median, so that raising one sample moves no bandpass.
+    c = 4700 + int(np.argmax(clean.r[:, 4700:4800].mean(axis=0)))
+
+    def with_sample(value):
+        changed = raw.copy()
+        changed[5, c] = value
+        return flatten(changed)
+
+    def with_level(value):
+        changed = raw.copy()
+        changed[:, c] = value
+        return flatten(changed)
+
+    # A sample: the largest float32 number is used, the next float64 number is not.
+    assert with_sample(top).usable[c] and not with_sample(np.nextafter(top, np.inf)).usable[c]
+    # A channel mean: the smallest normal float32 number is used, the next number below is not.
+    assert with_level(tiny).usable[c] and not with_level(np.nextafter(tiny, 0)).usable[c]
+    # A residual: just inside the largest float32 number the row is used, just outside not.
+    scale = raw[5, c] / (clean.r[5, c] + 1)  # The bandpass times the row's gain.
+    inside = with_sample(3.4015e38 * scale)
+    assert 5 in inside.rows and 3.4e38 < inside.r[5, c] <= top
+    assert 5 not in with_sample(3.41e38 * scale).rows
+
+
+def test_on_power_error_whose_square_overflows_gives_no_limits():
+    # Inside the three input limits, an ON with a level near the smallest normal float32
+    # number, spikes near the largest and strongly negative flanks around the track gets a
+    # finite power error of about 1e157. Its square overflowed and the event raised.
+    geom, data = _cadence()
+    rng = np.random.default_rng(315)
+    offsets = np.arange(geom.n_chan) - geom.n_chan // 2
+    flanks = (abs(offsets) > 0) & (abs(offsets) <= 16)
+    obs = (1 + 1e-9 * rng.normal(size=data[2].shape)) * (3 * np.finfo(np.float32).tiny)
+    rng.random((16, 32))
+    spikes = (abs(offsets) > 155) & (rng.random(offsets.size) < 0.27)
+    obs[:, spikes] = 1e38 * (0.2 + 0.75 * rng.random(spikes.sum()))
+    obs[:, flanks] = -(3e37 + 6e36 * rng.random((16, 32)))
+    obs[:4, flanks] = 2.5e38
+    data[2] = obs
+    p = replace(_small((1,)), max_passes=1, baseline_block=1, baseline_smooth_blocks=1)
+    result = _run(geom, data, p, search=5)
+    track = result.tracks[0]
+    assert track.observations[2].power_error > 1e154
+    assert result.tier == "on_only_incomplete"
+    assert all(track.observations[k].upper_limit is None for k in _OFF)
+
+
+def test_thermal_error_overflow_is_no_measurement():
+    geom, data = _cadence()
+    panel = tv._flatten(data[1], np.zeros(geom.n_chan, dtype=bool), tv.VettingParams())
+    starts = np.full(geom.n_rows, geom.n_chan // 2)
+    pattern = np.ones((geom.n_rows, 1), dtype=bool)
+    assert tv._thermal_error(panel, starts, pattern, 1, 1.0) > 0
+    panel.r *= 1e160
+    with np.errstate(over="ignore", invalid="ignore"):
+        assert tv._thermal_error(panel, starts, pattern, 1, 1.0) is None
+
+
+def test_surroundings_ring_that_is_not_a_number_is_not_hidden(monkeypatch):
+    original = np.percentile
+    rings = 0
+
+    def percentile(values, q, *args, **kwargs):
+        nonlocal rings
+        if tuple(np.atleast_1d(q)) == (25, 75):
+            rings += 1
+            if rings % 3 == 2:  # The second of each OFF's three rings.
+                return np.array([math.nan, math.nan])
+        return original(values, q, *args, **kwargs)
+
+    monkeypatch.setattr(np, "percentile", percentile)
+    result, _, _ = _event(218, params=replace(_small((1,)), max_passes=1), channels=8192)
+    track = result.tracks[0]
+    assert rings and result.tier == "on_only_incomplete"
+    for k in _OFF:
+        assert track.observations[k].surroundings_to_thermal is None
+        assert f"Observation {k + 1} {_CLUTTER} (gate 1.5)." in track.reasons
 
 
 def test_nonfinite_off_tail_is_undetermined():
@@ -810,6 +1026,32 @@ def test_nonfinite_off_tail_is_undetermined():
             {0: invalid}, {0: empty}, tv.VettingParams(), (tv._Test(), tv._Test())
         )
         assert off_status == "undetermined"
+
+
+@pytest.mark.parametrize(
+    ("unmeasured", "reason"),
+    [
+        ((1, 3, 5), "No OFF power ratio measured."),
+        ((0, 2, 4), "No measured positive mean ON power."),
+    ],
+)
+def test_missing_ratio_reason_names_the_missing_side(monkeypatch, unmeasured, reason):
+    original = tv._aperture
+    calls = 0
+
+    def aperture(panel, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls - 1 in unmeasured:
+            return tv._Power(reason="Model aperture intersects the stamp edge.")
+        return original(panel, *args, **kwargs)
+
+    monkeypatch.setattr(tv, "_aperture", aperture)
+    result, _, _ = _event(218, params=replace(_small((1,)), max_passes=1), channels=8192)
+    track = result.tracks[0]
+    assert calls == 6 and track.tier == "on_only_incomplete"
+    either = {"No OFF power ratio measured.", "No measured positive mean ON power."}
+    assert either & set(track.reasons) == {reason}
 
 
 def test_candidate_epoch_and_default_drift():
@@ -873,13 +1115,6 @@ def test_min_on_tiles_above_min_tiles():
     assert track.tier == "on_only_incomplete"
     confirmations = [o for o in track.observations if o.role == "ON" and o.status != "seed"]
     assert all(100 <= o.n_tiles < 390 and o.status == "undetermined" for o in confirmations)
-
-
-def test_min_on_tiles_above_cap_leaves_confirmations_undetermined():
-    p = replace(_small((1,)), min_on_tiles=401, max_passes=1)
-    result, _, _ = _event(218, params=p, channels=8192)
-    assert result.tier == "on_only_incomplete"
-    assert any("needs 401 reference tiles with a cap of 400" in r for r in result.reasons)
 
 
 def test_repeated_steps_end_to_end():
@@ -1167,6 +1402,7 @@ def test_round4_smoke_records():
         {"clutter_gate": float("nan")},
         {"limit_gate": 0},
         {"min_on_tiles": 3},
+        {"min_on_tiles": 401},
         {"min_tiles": 101, "max_tiles": 100},
         {"widths": (0,)},
         {"alpha_off": 0.1, "alpha_marginal": 0.05},
