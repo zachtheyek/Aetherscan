@@ -421,6 +421,183 @@ def test_cross_replica_checks_mark_errors_for_the_solver():
     assert found >= 10
 
 
+class TestLegacyVaeSplit:
+    _BOUNDARY_FLAGS = [
+        "--num-samples-beta-vae",
+        "20000",
+        "--num-samples-rf",
+        "20000",
+        "--per-replica-batch-size",
+        "100",
+        "--effective-batch-size",
+        "1000",
+        "--per-replica-val-batch-size",
+        "4000",
+        "--latent-viz-num-cadences-per-type",
+        "1000",
+    ]
+
+    def test_global_validation_batch_limit(self):
+        args = _parse(["train", *self._BOUNDARY_FLAGS])
+        assert not [e for e in collect_validation_errors(args, 1) if e.extra.get("cross_replica")]
+
+        args.per_replica_val_batch_size = 4001
+        [error] = [
+            e
+            for e in collect_validation_errors(args, 1)
+            if e.field == "training.per_replica_val_batch_size" and e.extra.get("cross_replica")
+        ]
+        assert (
+            "must be <= num_samples_beta_vae * (1 - train_val_split) (20000 * 0.2 = 4000)"
+            in error.message
+        )
+
+    def test_split_equations_preserve_fraction_precision(self):
+        args = _parse(
+            [
+                "train",
+                "--num-samples-beta-vae",
+                "80000",
+                "--num-samples-rf",
+                "80000",
+                "--train-val-split",
+                "0.12345",
+                "--effective-batch-size",
+                "9877",
+                "--per-replica-val-batch-size",
+                "70125",
+            ]
+        )
+        messages = [error.message for error in collect_validation_errors(args, 1)]
+        for equation in (
+            "num_samples_beta_vae * (1 - train_val_split) (80000 * 0.87655 = 70124)",
+            "num_samples_rf * train_val_split (80000 * 0.12345 = 9876)",
+            "num_samples_rf * (1 - train_val_split) (80000 * 0.87655 = 70124)",
+        ):
+            assert any(equation in message for message in messages), messages
+
+    def test_rf_train_equation_preserves_full_fraction(self):
+        # A fraction of 4097/8192 gives an exact cut for 8192 rows per label.
+        args = _parse(
+            [
+                "train",
+                "--num-samples-rf",
+                "32768",
+                "--train-val-split",
+                "0.5001220703125",
+                "--effective-batch-size",
+                "16389",
+            ]
+        )
+        assert any(
+            "num_samples_rf * train_val_split (32768 * 0.5001220703125 = 16388)" in error.message
+            for error in collect_validation_errors(args, 1)
+        )
+
+    def test_latent_batch_limit(self):
+        args = _parse(["train", *self._BOUNDARY_FLAGS])
+        args.per_replica_val_batch_size = 4
+        assert not [e for e in collect_validation_errors(args, 1) if e.extra.get("cross_replica")]
+
+        args.latent_viz_num_cadences_per_type = 1001  # One more cadence per label adds four rows.
+        [error] = [
+            e
+            for e in collect_validation_errors(args, 1)
+            if e.field == "training.latent_viz_num_cadences_per_type"
+            and e.extra.get("cross_replica")
+        ]
+        assert "must be <=" in error.message
+        assert "(4000)" in error.message
+
+    @pytest.mark.parametrize("above_limit", [229, 232])
+    def test_effective_batch_limit(self, above_limit):
+        args = _parse(
+            [
+                "train",
+                "--num-samples-beta-vae",
+                "400",
+                "--num-samples-rf",
+                "688",
+                "--train-val-split",
+                "0.58",
+                "--per-replica-batch-size",
+                "1",
+                "--effective-batch-size",
+                "228",
+                "--per-replica-val-batch-size",
+                "43",
+                "--latent-viz-num-cadences-per-type",
+                "43",
+            ]
+        )
+        assert not [e for e in collect_validation_errors(args, 1) if e.extra.get("cross_replica")]
+
+        args.effective_batch_size = above_limit
+        [error] = [
+            e
+            for e in collect_validation_errors(args, 1)
+            if e.field == "training.effective_batch_size" and e.extra.get("cross_replica")
+        ]
+        assert "<= effective_batch_size <=" in error.message
+        assert "(228 rows after truncating training per label)" in error.message
+
+    def test_large_training_split_explains_truncation(self):
+        args = _parse(
+            [
+                "train",
+                "--num-samples-beta-vae",
+                "999999996",
+                "--train-val-split",
+                "0.9",
+                "--per-replica-batch-size",
+                "1",
+                "--effective-batch-size",
+                "899999997",
+            ]
+        )
+        [error] = [
+            e
+            for e in collect_validation_errors(args, 1)
+            if e.field == "training.effective_batch_size"
+            and "<= effective_batch_size <=" in e.message
+        ]
+        assert "(899999996 rows after truncating training per label)" in error.message
+
+    def test_split_sizes_agree_with_runtime(self):
+        from aetherscan.train import _training_indices  # noqa: PLC0415
+
+        rng = random.Random(569)
+        split_rng = np.random.default_rng(569)
+        signal_types = ("false_no_signal", "false_with_rfi", "true_only_eti", "true_eti_rfi")
+        fractions = [0.5, 0.58, 0.6, 0.7, 0.75, 0.8, 0.82, 0.9] * 32
+        fractions += [rng.random() for _ in range(64)]
+        for train_fraction in fractions:
+            vae_per_label, rf_per_label = rng.sample(range(2, 1001), 2)
+            sizes = cli._legacy_split_sizes(4 * vae_per_label, 4 * rf_per_label, train_fraction)
+            expected = []
+            for per_label in (vae_per_label, rf_per_label):
+                labels = np.repeat(signal_types, per_label)
+                _, _, n_train, n_val = _training_indices(
+                    labels, None, train_fraction, 1, 1, split_rng
+                )
+                expected.extend((n_train, n_val))
+            assert sizes == tuple(expected), (vae_per_label, rf_per_label, train_fraction)
+            assert all(isinstance(size, int) for size in sizes)
+
+    def test_solver_uses_runtime_split_divisors(self):
+        base = {
+            "num_samples_beta_vae": 400,
+            "num_samples_rf": 688,
+            "train_val_split": 0.58,
+            "per_replica_batch_size": 1,
+            "effective_batch_size": 232,
+            "per_replica_val_batch_size": 43,
+        }
+        assert _solve_cross_param_constraints(base | {"latent_total": 172}, [1]) == (
+            base | {"effective_batch_size": 228}
+        )
+
+
 def test_legacy_checker_matches_marked_replica_errors():
     rng = random.Random(565)
     defaults = _parse(["train", "--generator", "legacy"])
@@ -447,7 +624,9 @@ def test_legacy_checker_matches_marked_replica_errors():
         outcomes[expected] += 1
         # A marked rule stands alone when it is the checker's only reason to refuse.
         if len(marked) == 1 and multiples:
-            alone.add(re.sub(r"\d+(?:\.\d+)?", "N", marked[0].message))
+            # Plain equations and explained counts can describe the same check.
+            message = re.sub(r"(train_val_split\)?) \([^)]*\)", r"\1 (N)", marked[0].message)
+            alone.add(re.sub(r"\d+(?:\.\d+)?", "N", message))
 
     for replicas in range(1, 9):
         for center in (defaults, smoke):
@@ -493,24 +672,30 @@ def test_legacy_checker_matches_marked_replica_errors():
             ):
                 check(argparse.Namespace(**(valid | changes)), replicas)
 
-    # Small boundary cases exercise rounding and keep unrelated RF balance checks out of parity.
+    # Small boundary cases exercise per-label cuts independently of balance.
     edge = vars(defaults) | {
         "train_val_split": 0.8,
         "num_samples_beta_vae": 24,
-        "num_samples_rf": 4,
+        "num_samples_rf": 8,
         "per_replica_batch_size": 1,
         "effective_batch_size": 1,
         "per_replica_val_batch_size": 1,
         "latent_viz_num_cadences_per_type": 1,
     }
     for changes in (
-        {},  # RF validation rounds up to one sample.
-        {"num_samples_rf": 3},  # An odd RF total with no marked error: the checker refuses it.
+        {},  # Both RF splits have four rows.
+        {"num_samples_rf": 9},  # An odd RF total with no marked error: the checker refuses it.
         {"num_samples_rf": 6},  # Even, not a multiple of 4, no marked error: refused too.
         {"num_samples_beta_vae": 26},  # The same for the VAE count.
-        {"num_samples_rf": 2},  # RF validation rounds down to zero samples.
+        {"num_samples_rf": 2},  # The RF training split is empty.
         {"num_samples_beta_vae": 100, "num_samples_rf": 100, "per_replica_val_batch_size": 20},
-        {"train_val_split": 0.82, "num_samples_rf": 100, "effective_batch_size": 20},
+        # Zero VAE training rows isolate the training limit from training divisibility.
+        {
+            "train_val_split": 0.25,
+            "num_samples_beta_vae": 8,
+            "num_samples_rf": 100,
+            "effective_batch_size": 20,
+        },
         {
             "train_val_split": 0.82,
             "num_samples_beta_vae": 244,
@@ -519,22 +704,29 @@ def test_legacy_checker_matches_marked_replica_errors():
         },
         # Isolate the latent limit, then four of the divisibility checks (the forest's two
         # rules follow, with counts that are multiples of 4).
-        {"num_samples_beta_vae": 20},
-        {"train_val_split": 0.75, "per_replica_batch_size": 2, "effective_batch_size": 3},
-        {"effective_batch_size": 2},
-        {
-            "train_val_split": 0.75,
-            "num_samples_beta_vae": 28,
-            "num_samples_rf": 8,
-            "per_replica_val_batch_size": 2,
-        },
-        {"train_val_split": 0.75, "num_samples_rf": 12, "per_replica_val_batch_size": 3},
-        # The RF validation floor alone with a multiple of 4: 12 rows leave 3 for validation.
+        {"num_samples_beta_vae": 20, "latent_viz_num_cadences_per_type": 2},
         {
             "train_val_split": 0.75,
             "num_samples_beta_vae": 32,
+            "per_replica_batch_size": 2,
+            "effective_batch_size": 3,
+        },
+        {"effective_batch_size": 3},
+        {
+            "train_val_split": 0.75,
+            "num_samples_beta_vae": 48,
+            "num_samples_rf": 64,
+            "per_replica_val_batch_size": 8,
+            "latent_viz_num_cadences_per_type": 2,
+        },
+        {"train_val_split": 0.75, "num_samples_rf": 12, "per_replica_val_batch_size": 3},
+        # The RF validation floor alone: four RF validation rows cannot fill a batch of six.
+        {
+            "train_val_split": 0.75,
+            "num_samples_beta_vae": 48,
             "num_samples_rf": 12,
-            "per_replica_val_batch_size": 4,
+            "per_replica_val_batch_size": 6,
+            "latent_viz_num_cadences_per_type": 3,
         },
         # The RF divisibility rule alone with a multiple of 4.
         {
@@ -550,17 +742,18 @@ def test_legacy_checker_matches_marked_replica_errors():
     # Both outcomes in number, and every marked legacy rule alone at least once: a rule the
     # checker lacked could otherwise hide behind another one that the same sizes break.
     assert min(outcomes[True], outcomes[False]) >= 100, outcomes
-    # Nine of the ten: the validation-batch limit cannot stand alone, because sizes that
-    # break it also break one of the two latent rules.
+    # Nine of the ten rules can fail in isolation. If the VAE validation split has rows,
+    # an oversized batch also fails VAE divisibility. At split 1.0 both validation splits
+    # are empty, so the RF validation floor also fails.
     assert len(alone) == 9, sorted(alone)
-    # So that limit is pinned where the checker is asked without a latent total: a
-    # validation split of 4.8 rows rounds to 5, which a global batch of 5 divides but exceeds.
-    assert _check_cross_constraints(24, 40, 0.8, 1, 1, 1, [1])
-    assert not _check_cross_constraints(24, 40, 0.8, 1, 1, 5, [1])
+    # Without a latent total, eight fits and nine is refused. This pair cannot isolate
+    # the VAE batch limit because nine also fails VAE validation divisibility.
+    assert _check_cross_constraints(24, 72, 0.8, 1, 1, 8, [1])
+    assert not _check_cross_constraints(24, 72, 0.8, 1, 1, 9, [1])
 
 
 class TestRfTrainSplitFloor:
-    """#297: the RF stage trims its train split (num_samples_rf * train_val_split) to a
+    """#297: the RF stage trims its stratified train split to a
     multiple of effective_batch_size at runtime; below one full batch it trims to zero and
     the run dies at rf_train AFTER the beta-VAE rounds trained. Parse-time validation must
     catch it. Divisibility is deliberately NOT required — the defaults themselves rely on
@@ -583,6 +776,33 @@ class TestRfTrainSplitFloor:
             e.field == "training.num_samples_rf" and "train_val_split" in e.message for e in errors
         )
 
+    def test_effective_batch_exceeds_runtime_rf_train_count(self):
+        args = _parse(
+            [
+                "train",
+                "--num-samples-beta-vae",
+                "200",
+                "--num-samples-rf",
+                "100",
+                "--train-val-split",
+                "0.82",
+                "--per-replica-batch-size",
+                "1",
+                "--effective-batch-size",
+                "82",
+                "--per-replica-val-batch-size",
+                "4",
+                "--latent-viz-num-cadences-per-type",
+                "1",
+            ]
+        )
+        [error] = [e for e in collect_validation_errors(args, 1) if e.extra.get("cross_replica")]
+        assert error.field == "training.num_samples_rf"
+        assert (
+            "num_samples_rf * train_val_split (80 rows after truncating training per label) "
+            "must be >= --effective-batch-size (82)" in error.message
+        )
+
     def test_defaults_unaffected_by_floor(self):
         # 99,840 * 0.8 = 79,872 >= 7,680 but NOT divisible by it — the runtime trim covers
         # that by design, so the floor check must stay a >= check, never a divisibility one.
@@ -602,6 +822,41 @@ class TestRfTrainSplitFloor:
         }
         assert _check_cross_constraints(num_samples_rf=1600, **base) is False
         assert _check_cross_constraints(num_samples_rf=9600, **base) is True
+
+
+def test_rf_validation_floor_uses_runtime_remainder():
+    args = _parse(
+        [
+            "train",
+            "--num-samples-beta-vae",
+            "100",
+            "--num-samples-rf",
+            "100",
+            "--train-val-split",
+            "0.82",
+            "--per-replica-batch-size",
+            "1",
+            "--effective-batch-size",
+            "20",
+            "--per-replica-val-batch-size",
+            "20",
+            "--latent-viz-num-cadences-per-type",
+            "5",
+        ]
+    )
+    assert not [e for e in collect_validation_errors(args, 1) if e.extra.get("cross_replica")]
+
+    args.per_replica_val_batch_size = 21
+    [error] = [
+        e
+        for e in collect_validation_errors(args, 1)
+        if e.field == "training.num_samples_rf" and "must be >=" in e.message
+    ]
+    assert (
+        "num_samples_rf * (1 - train_val_split) "
+        "(20 rows left after the per-label training cuts) "
+        "must be >= per_replica_val_batch_size * num_replicas (21 * 1 = 21)" in error.message
+    )
 
 
 class TestTrainingSizeValidation:
@@ -969,6 +1224,7 @@ def test_validate_args_suggests_fixes_when_defaults_also_violate_constraints(mon
         Path(config.get_training_file_path(name)).touch()
     monkeypatch.setattr(cli, "_resolve_num_replicas", lambda args: 8)
     assert _cross_param_errors(_parse(["train"]), 8)
+    # The per-label cut is 64 of 78, giving 256 VAE training rows and 56 validation rows.
     argv = [
         "train",
         "--num-samples-beta-vae",
@@ -976,7 +1232,7 @@ def test_validate_args_suggests_fixes_when_defaults_also_violate_constraints(mon
         "--num-samples-rf",
         "336",
         "--train-val-split",
-        "0.82",
+        "0.83",
         "--per-replica-batch-size",
         "4",
         "--per-replica-val-batch-size",
@@ -1253,6 +1509,59 @@ class TestSemanticChecks:
         errors = collect_validation_errors(_parse(["train", "--generator", "v2", *argv]), 1)
         reported = [e for e in errors if e.field == "training.partition_period"]
         assert reported and all(e.fix_kind == "cross_param" for e in reported)
+
+    @pytest.mark.parametrize(
+        ("split", "vae_train", "vae_val", "rf_train", "rf_val"),
+        [
+            pytest.param("0.99", "99.0", "1.0", 102, 2, id="partition-fallback"),
+            pytest.param("0.0", "0.0", "100.0", 0, 104, id="partition-skipped"),
+        ],
+    )
+    def test_v2_estimated_split_messages(self, split, vae_train, vae_val, rf_train, rf_val):
+        # At 0.99 the VAE partition has no validation rows for period 20 and raises.
+        # At 0.0 the partition call is skipped, so the rounded RF val estimate is used.
+        args = _parse(
+            [
+                "train",
+                "--generator",
+                "v2",
+                "--num-samples-beta-vae",
+                "100",
+                "--num-samples-rf",
+                "104",
+                "--train-val-split",
+                split,
+                "--per-replica-batch-size",
+                "1",
+                "--effective-batch-size",
+                "104",
+                "--per-replica-val-batch-size",
+                "105",
+            ]
+        )
+        messages = [
+            error.message
+            for error in collect_validation_errors(args, 1)
+            if error.field
+            in {
+                "training.effective_batch_size",
+                "training.per_replica_val_batch_size",
+                "training.num_samples_rf",
+            }
+        ]
+        assert messages == [
+            "--effective-batch-size (104) must satisfy per_replica_batch_size * num_replicas "
+            "(1 * 1 = 1) <= effective_batch_size <= "
+            f"num_samples_beta_vae * train_val_split (100 * {split} = {vae_train})",
+            "--per-replica-val-batch-size * num_replicas (105 * 1 = 105) must be <= "
+            "num_samples_beta_vae * (1 - train_val_split) "
+            f"(100 * {1 - float(split):.4f} = {vae_val})",
+            f"v2 RF validation and test rows ({rf_val}) must be >= "
+            "per_replica_val_batch_size * num_replicas (105 * 1 = 105)",
+            f"v2 RF train rows ({rf_train}) must be >= --effective-batch-size (104) — "
+            "the RF train split trims to a multiple of the effective batch, "
+            "so below one batch it trims to zero and rf_train fails at runtime",
+        ]
 
     def test_save_tag_format_error(self):
         errors = collect_validation_errors(_parse(["train", "--save-tag", "bogus"]), None)

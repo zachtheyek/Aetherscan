@@ -369,11 +369,14 @@ Three things to know:
    `_solve_cross_param_constraints`, `_check_cross_constraints`) to append a
    `Suggested fixes:` block to the error message when fixes are available. For a `train`
    command using the legacy generator with cross-replica batch or sample violations,
-   the solver uses the same effective CLI and config values as the checks. The standalone
-   [`utils/find_optimal_configs.py`](#diagnosing-config-issues-with-find_optimal_configspy) script exercises the same proposer for ad-hoc
+   the solver uses the same effective CLI and config values as the checks. For the legacy
+   VAE and RF, both use `4 * int((num_samples // 4) * train_val_split)` training rows,
+   with `num_samples` taken from the respective dataset, and assign the remainder to
+   validation, mirroring `train._training_indices`, which cuts each of the four balanced
+   labels separately. These counts determine the batch limits and VAE divisibility checks.
+   The standalone [`utils/find_optimal_configs.py`](#diagnosing-config-issues-with-find_optimal_configspy) script exercises the same proposer for ad-hoc
    "what config would work on N GPUs?" queries. The cross-parameter checks include, since
-   #297, the RF train-split floor —
-   `num_samples_rf * train_val_split >= effective_batch_size`, a `>=` floor only
+   #297, the requirement that the RF train split hold at least one effective batch
    (deliberately not divisibility: the runtime split trims to a multiple of the effective
    batch, and the defaults rely on the trim) — because below one full batch the split
    trims to zero and the run dies at `rf_train` *after* the beta-VAE rounds already

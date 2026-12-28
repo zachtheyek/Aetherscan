@@ -15,7 +15,7 @@ from dataclasses import dataclass, field, is_dataclass
 from dataclasses import fields as dataclass_fields
 from datetime import datetime
 from ipaddress import ip_address
-from math import gcd, isfinite, lcm
+from math import gcd, isclose, isfinite, lcm
 from typing import Any
 
 from aetherscan.candidate_triage import normalized_frequency_ranges
@@ -1700,23 +1700,44 @@ def apply_args_to_config(args: argparse.Namespace) -> None:
         config.inference.retry_delay = args.retry_delay
 
 
+def _legacy_split(samples: int, train_fraction: float) -> tuple[int, int]:
+    """Mirror ``train._training_indices`` for one legacy dataset.
+
+    Each of the four balanced labels has a separate truncated training count.
+    Validation takes the remainder after those per-label cuts.
+    """
+    train = 4 * int((samples // 4) * train_fraction)
+    return train, samples - train
+
+
 def _legacy_split_sizes(
     vae_samples: int, rf_samples: int, train_fraction: float
-) -> tuple[float, float, int, int]:
-    """Legacy-generator split sizes: VAE train and validation, then RF train and validation.
-
-    The VAE sizes are the raw products: the limits compare against them as they are, and
-    the divisibility checks round them. The RF train count truncates, as the runtime does
-    per label (#297; see the comment at the validator's RF train floor); the RF validation
-    count rounds.
-    """
-    val_fraction = 1 - train_fraction
+) -> tuple[int, int, int, int]:
+    """Legacy-generator split sizes: VAE train and validation, then RF train and validation."""
     return (
-        vae_samples * train_fraction,
-        vae_samples * val_fraction,
-        int(rf_samples * train_fraction),
-        round(rf_samples * val_fraction),
+        *_legacy_split(vae_samples, train_fraction),
+        *_legacy_split(rf_samples, train_fraction),
     )
+
+
+def _legacy_split_text(
+    samples: int,
+    fraction: float,
+    count: int,
+    *,
+    validation: bool = False,
+    fraction_format: str = ".10g",
+) -> tuple[str, str]:
+    """Return the count and the calculation to display in legacy batch errors."""
+    if isclose(count, samples * fraction, rel_tol=1e-12, abs_tol=1e-9):
+        return str(count), f"{samples} * {fraction:{fraction_format}} = {count}"
+    reason = (
+        "rows left after the per-label training cuts"
+        if validation
+        else "rows after truncating training per label"
+    )
+    description = f"{count} {reason}"
+    return description, description
 
 
 # NOTE: come back to this later (make sure these checks are both comprehensive and implemented correctly)
@@ -2490,9 +2511,14 @@ def collect_validation_errors(
                 # cross-replica section to avoid div-by-zero.
                 pass
             else:
-                train_samples, val_samples, rf_train_samples, rf_val_samples = _legacy_split_sizes(
-                    nsb, nsr, tvs
-                )
+                if is_v2:
+                    # Preserve the fallback estimates when row partitioning cannot supply counts.
+                    train_samples, val_samples = nsb * tvs, nsb * (1 - tvs)
+                    rf_train_samples, rf_val_samples = int(nsr * tvs), round(nsr * (1 - tvs))
+                else:
+                    train_samples, val_samples, rf_train_samples, rf_val_samples = (
+                        _legacy_split_sizes(nsb, nsr, tvs)
+                    )
                 if is_v2 and 0 < tvs < 1:
                     from aetherscan.data_generation_v2 import TRAIN, partition_rows  # noqa: PLC0415
 
@@ -2518,13 +2544,37 @@ def collect_validation_errors(
                 global_train_batch = prb * num_replicas
                 global_val_batch = prvb * num_replicas
                 latent_total = lvc * 4
+                if is_v2:
+                    val_count = str(val_samples)
+                    train_bound = f"{nsb} * {tvs} = {train_samples}"
+                    val_bound = f"{nsb} * {1 - tvs:.4f} = {val_count}"
+                else:
+                    # train_count, rf_train_bound, and rf_val_bound exist only in legacy mode.
+                    train_count, train_bound = _legacy_split_text(
+                        nsb, tvs, train_samples, fraction_format=""
+                    )
+                    val_count, val_bound = _legacy_split_text(
+                        nsb, 1 - tvs, val_samples, validation=True
+                    )
+                    _, rf_train_bound = _legacy_split_text(
+                        nsr, tvs, rf_train_samples, fraction_format=""
+                    )
+                    _, rf_val_bound = _legacy_split_text(
+                        nsr, 1 - tvs, rf_val_samples, validation=True
+                    )
 
                 if not (global_train_batch <= eb <= train_samples):
                     errors.append(
                         ValidationError(
                             field="training.effective_batch_size",
                             current=eb,
-                            message=f"--effective-batch-size ({eb}) must satisfy per_replica_batch_size * num_replicas ({prb} * {num_replicas} = {global_train_batch}) <= effective_batch_size <= num_samples_beta_vae * train_val_split ({nsb} * {tvs} = {train_samples})",
+                            message=(
+                                f"--effective-batch-size ({eb}) must satisfy "
+                                f"per_replica_batch_size * num_replicas "
+                                f"({prb} * {num_replicas} = {global_train_batch}) "
+                                f"<= effective_batch_size <= "
+                                f"num_samples_beta_vae * train_val_split ({train_bound})"
+                            ),
                             fix_kind="cross_param",
                             extra={
                                 "cross_replica": True,
@@ -2540,23 +2590,23 @@ def collect_validation_errors(
                         ValidationError(
                             field="training.per_replica_val_batch_size",
                             current=prvb,
-                            message=f"--per-replica-val-batch-size * num_replicas ({prvb} * {num_replicas} = {global_val_batch}) must be <= num_samples_beta_vae * (1 - train_val_split) ({nsb} * {1 - tvs:.4f} = {val_samples})",
+                            message=(
+                                f"--per-replica-val-batch-size * num_replicas "
+                                f"({prvb} * {num_replicas} = {global_val_batch}) must be <= "
+                                f"num_samples_beta_vae * (1 - train_val_split) ({val_bound})"
+                            ),
                             fix_kind="cross_param",
                             extra={"cross_replica": True},
                         )
                     )
-                # The RF splits num_samples_rf by train_val_split (like the beta-VAE), so the
-                # val set the runtime actually builds is nsr * (1 - train_val_split), then
-                # trims it to a multiple of the global val batch. Validate that val portion,
-                # not raw nsr — otherwise train_random_forest fails at runtime with
-                # "val_steps < 1: n_val_trimmed (0) ..." when the val split is too small.
+                # The runtime trims the RF validation split to full global val batches.
+                # A split below one batch leaves zero validation steps, and
+                # train_random_forest fails with "val_steps < 1: n_val_trimmed (0) ...".
                 if global_val_batch > rf_val_samples:
                     allocation = (
                         f"v2 RF validation and test rows ({rf_val_samples})"
                         if is_v2
-                        else (
-                            f"num_samples_rf * (1 - train_val_split) ({nsr} * {1 - tvs:.4f} = {rf_val_samples})"
-                        )
+                        else f"num_samples_rf * (1 - train_val_split) ({rf_val_bound})"
                     )
                     errors.append(
                         ValidationError(
@@ -2567,24 +2617,15 @@ def collect_validation_errors(
                             extra={"cross_replica": True},
                         )
                     )
-                # The RF's TRAIN split is trimmed to a multiple of effective_batch_size at
-                # runtime (create_train_val_split); below one full batch it trims to ZERO
-                # and the run dies at rf_train with "train_steps < 1" — after the beta-VAE
-                # rounds already trained (#297). Divisibility is deliberately NOT required:
-                # the defaults themselves rely on the trim (79,872 % 7,680 != 0); only the
-                # >= one-effective-batch floor is a hard constraint. int(), not round():
-                # the runtime split truncates PER LABEL (sum of int(count_l * tvs)), so
-                # round()'s upward half could pass a config the runtime kills. Truncating
-                # the total still over-estimates the per-label sum by at most
-                # (n_labels - 1) samples — negligible against a multi-thousand-row batch
-                # and covered by the runtime backstop for exact-floor pathologies.
+                # _legacy_split_sizes gives the runtime's RF train count before trimming.
+                # The RF stage needs one effective batch to avoid "train_steps < 1" after the
+                # beta-VAE rounds (#297). Divisibility is unnecessary because runtime trims
+                # the split to full batches, including at the defaults (79,872 % 7,680 != 0).
                 if eb > rf_train_samples:
                     allocation = (
                         f"v2 RF train rows ({rf_train_samples})"
                         if is_v2
-                        else (
-                            f"num_samples_rf * train_val_split ({nsr} * {tvs:.4f} = {rf_train_samples})"
-                        )
+                        else f"num_samples_rf * train_val_split ({rf_train_bound})"
                     )
                     errors.append(
                         ValidationError(
@@ -2600,7 +2641,11 @@ def collect_validation_errors(
                         ValidationError(
                             field="training.latent_viz_num_cadences_per_type",
                             current=lvc,
-                            message=f"--latent-viz-num-cadences-per-type * 4 ({lvc} * 4 = {latent_total}) must be <= num_samples_beta_vae * (1 - train_val_split) ({val_samples})",
+                            message=(
+                                f"--latent-viz-num-cadences-per-type * 4 "
+                                f"({lvc} * 4 = {latent_total}) must be <= "
+                                f"num_samples_beta_vae * (1 - train_val_split) ({val_count})"
+                            ),
                             fix_kind="cross_param",
                             extra={"cross_replica": True},
                         )
@@ -2616,29 +2661,30 @@ def collect_validation_errors(
                             extra={"cross_replica": True},
                         )
                     )
-                # Round to int — train_samples/val_samples come from `nsb * tvs` and
-                # `nsb * (1 - tvs)` which suffer IEEE-754 noise (e.g.
-                # 499200 * 0.2 = 99839.999...). Use round() so the intended sample
-                # counts survive the cast.
-                train_samples_i = round(train_samples)
-                val_samples_i = round(val_samples)
-                if not is_v2 and train_samples_i % eb != 0:
+                if not is_v2 and train_samples % eb != 0:
                     errors.append(
                         ValidationError(
                             field="training.num_samples_beta_vae",
                             current=nsb,
-                            message=f"num_samples_beta_vae * train_val_split ({train_samples_i}) must be divisible by --effective-batch-size ({eb})",
+                            message=(
+                                f"num_samples_beta_vae * train_val_split ({train_count}) must be "
+                                f"divisible by --effective-batch-size ({eb})"
+                            ),
                             fix_kind="cross_param",
                             divisor=eb,
                             extra={"cross_replica": True},
                         )
                     )
-                if not is_v2 and val_samples_i % global_val_batch != 0:
+                if not is_v2 and val_samples % global_val_batch != 0:
                     errors.append(
                         ValidationError(
                             field="training.num_samples_beta_vae",
                             current=nsb,
-                            message=f"num_samples_beta_vae * (1 - train_val_split) ({val_samples_i}) must be divisible by per_replica_val_batch_size * num_replicas ({global_val_batch})",
+                            message=(
+                                f"num_samples_beta_vae * (1 - train_val_split) ({val_count}) "
+                                f"must be divisible by per_replica_val_batch_size * num_replicas "
+                                f"({global_val_batch})"
+                            ),
                             fix_kind="cross_param",
                             divisor=global_val_batch,
                             extra={"cross_replica": True},
@@ -3337,10 +3383,6 @@ def _check_cross_constraints(
     train_samples, val_samples, rf_train_samples, rf_val_samples = _legacy_split_sizes(
         num_samples_beta_vae, num_samples_rf, train_val_split
     )
-    # round() rather than int(): `num_samples_beta_vae * (1 - train_val_split)` suffers
-    # IEEE-754 noise (e.g. 499200 * 0.2 = 99839.999...) and int() would truncate to 99839.
-    train_samples_i = round(train_samples)
-    val_samples_i = round(val_samples)
     for nr in num_replicas_list:
         gtrain = per_replica_batch_size * nr
         gval = per_replica_val_batch_size * nr
@@ -3356,9 +3398,9 @@ def _check_cross_constraints(
             return False
         if effective_batch_size % gtrain != 0:
             return False
-        if train_samples_i % effective_batch_size != 0:
+        if train_samples % effective_batch_size != 0:
             return False
-        if val_samples_i % gval != 0:
+        if val_samples % gval != 0:
             return False
         if num_samples_rf % gval != 0:
             return False
@@ -3432,8 +3474,7 @@ def _solve_cross_param_constraints(
     for nsb in nsb_cands:
         if nsb % 4 != 0:
             continue
-        train_samples = round(nsb * tvs)
-        val_samples = round(nsb * (1 - tvs))
+        train_samples, val_samples = _legacy_split(nsb, tvs)
         train_divisors = _divisors(train_samples)
         for p in p_cands:
             gtrains = [p * nr for nr in num_replicas_list]
