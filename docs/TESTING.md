@@ -99,6 +99,7 @@ tests/
 │   ├── test_logger.py               # StreamToLogger redirect probes + log_path_for_tag / tagged FileHandler
 │   ├── test_legacy_keras_env.py     # TF_USE_LEGACY_KERAS default: import sets it, explicit value kept, tf.keras == tf_keras
 │   ├── test_dependency_ranges.py    # runtime pin and CI ranges, Ruff coupling, Bitshuffle HDF5 round-trip
+│   ├── test_security_md.py          # the Slack token check in SECURITY.md: one command, a program that parses as written
 │   └── test_release_metadata.py     # CITATION.cff version tracks pyproject.toml (release-PR coupling)
 └── integration/                 # marked integration+gpu+cluster: needs real GPUs + cluster data
     ├── conftest.py                  # repo-root launcher + cluster path resolution
