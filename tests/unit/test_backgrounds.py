@@ -20,6 +20,7 @@ from pathlib import Path
 from select import select
 from threading import Event
 from unittest.mock import Mock
+from weakref import ref
 
 import h5py
 import hdf5plugin
@@ -1324,6 +1325,52 @@ def test_reader_crash_before_ready_retried_then_skipped(catalog, tmp_path, monke
     assert skip["reason"] == "reader_crashed"
     assert skip["path"] == str(catalog[1]["Alpha"][0])
     assert "closed" in skip["detail"]
+
+
+def _tiny_compile(root, shards):
+    """A completed compile with one two-row shard per name; only what the loader reads."""
+    manifest = {"complete": True, "tool_version": backgrounds.TOOL_VERSION, "shards": []}
+    for number in range(shards):
+        name = f"shard_{number:03d}"
+        np.save(root / f"{name}.npy", np.full((2, 3), number, dtype=np.float32))
+        (root / f"{name}.csv").write_text(
+            f"plate_id,source_id\n{number}a,{name}\n{number}b,{name}\n"
+        )
+        manifest["shards"].append({"npy": f"{name}.npy", "csv": f"{name}.csv"})
+    (root / "manifest.json").write_text(json.dumps(manifest))
+
+
+def test_load_background_shards_keeps_no_shard_open(tmp_path, monkeypatch):
+    """#552: a live memory map holds a file descriptor, and a full compile has more shards
+    than a process may have files open; the loader's arrays are opened when they are used."""
+    _tiny_compile(tmp_path, 5)
+    opened, most = [], [0]
+    load = np.load
+
+    def tracking(path, *args, **kwargs):
+        array = load(path, *args, **kwargs)
+        opened[:] = [alive for alive in opened if alive() is not None]
+        opened.append(ref(array))
+        most[0] = max(most[0], len(opened))
+        return array
+
+    monkeypatch.setattr(np, "load", tracking)
+    arrays, table = backgrounds.load_background_shards(tmp_path)
+    assert most[0] == 1, "the row-count check opens the shards one after another"
+    assert [alive() for alive in opened] == [None], "nothing is left open by the loader"
+    assert len(arrays) == 5 and len(table) == 10
+    assert table.plate_id.tolist()[:4] == ["0a", "0b", "1a", "1b"]
+
+    third = arrays[2]
+    assert isinstance(third, np.memmap) and not third.flags.writeable
+    np.testing.assert_array_equal(third, np.full((2, 3), 2, dtype=np.float32))
+    np.testing.assert_array_equal(arrays[-1], np.full((2, 3), 4, dtype=np.float32))
+    assert [int(array[0, 0]) for array in arrays] == [0, 1, 2, 3, 4]
+    assert [int(array[0, 0]) for array in arrays[1:3]] == [1, 2]
+    with pytest.raises(IndexError):
+        arrays[5]
+    del third
+    assert all(alive() is None for alive in opened), "a map lives only as long as its user holds it"
 
 
 @pytest.mark.parametrize("delta", [-1, 1])

@@ -17,7 +17,7 @@ import subprocess
 import sys
 from bisect import bisect_right
 from collections import Counter, defaultdict, deque
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager, suppress
 from multiprocessing.connection import Connection
@@ -1193,8 +1193,28 @@ def compile_backgrounds(
         return _run_compile(catalog, out_dir, args, settings)
 
 
-def load_background_shards(out_dir: str | Path) -> tuple[list[np.memmap], pd.DataFrame]:
-    """Open a completed compile's arrays read-only and concatenate its CSV rows."""
+class ShardArrays(Sequence):
+    """The arrays of a completed compile in manifest order, each opened when it is used.
+
+    Indexing or iterating memory-maps that shard read-only. Nothing is kept open here: a
+    live map holds a file descriptor, a compile of a full catalog has more shards than a
+    process may have files open (1,024 by default), and no reader needs them together.
+    """
+
+    def __init__(self, paths: Iterable[str | Path]) -> None:
+        self._paths = tuple(Path(path) for path in paths)
+
+    def __len__(self) -> int:
+        return len(self._paths)
+
+    def __getitem__(self, index: int | slice) -> np.memmap | ShardArrays:
+        if isinstance(index, slice):
+            return ShardArrays(self._paths[index])
+        return np.load(self._paths[index], mmap_mode="r", allow_pickle=False)
+
+
+def load_background_shards(out_dir: str | Path) -> tuple[ShardArrays, pd.DataFrame]:
+    """Return a completed compile's arrays, opened on demand, and its concatenated CSV rows."""
     import pandas as pd  # noqa: PLC0415
 
     out_dir = Path(out_dir)
@@ -1212,14 +1232,16 @@ def load_background_shards(out_dir: str | Path) -> tuple[list[np.memmap], pd.Dat
             f"{'shard' if count == 1 else 'shards'}. "
             "Run the compiler again with the same arguments to resume."
         )
-    arrays, tables = [], []
+    paths, tables = [], []
     dtype = dict.fromkeys(
         ("plate_id", "source_id", "partition_group", "partition_stratum", *_CATALOG_FIELDS),
         str,
     )
     dtype.update(hit_window_start="Int64", hit_observation="Int64")
     for shard in manifest["shards"]:
-        array = np.load(out_dir / shard["npy"], mmap_mode="r", allow_pickle=False)
+        path = out_dir / shard["npy"]
+        # Opened for its length and released at once (#552): one descriptor at a time.
+        rows = len(np.load(path, mmap_mode="r", allow_pickle=False))
         table = pd.read_csv(
             out_dir / shard["csv"],
             dtype=dtype,
@@ -1232,8 +1254,9 @@ def load_background_shards(out_dir: str | Path) -> tuple[list[np.memmap], pd.Dat
                 "max_k2_all": [""],
             },
         )
-        if len(array) != len(table):
+        if rows != len(table):
             raise ValueError(f"Data and metadata row counts differ for {shard['npy']}")
-        arrays.append(array)
+        paths.append(path)
         tables.append(table)
-    return arrays, pd.concat(tables, ignore_index=True) if tables else pd.DataFrame(columns=_FIELDS)
+    metadata = pd.concat(tables, ignore_index=True) if tables else pd.DataFrame(columns=_FIELDS)
+    return ShardArrays(paths), metadata

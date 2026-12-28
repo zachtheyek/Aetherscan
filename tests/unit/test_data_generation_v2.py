@@ -6,6 +6,7 @@ import contextlib
 import csv
 import json
 import multiprocessing
+import os
 import pickle
 import runpy
 import subprocess
@@ -868,6 +869,45 @@ def test_trusted_compiler_shards_still_require_shape_and_dtype(prepared, width, 
     np.save(directory / "session_0.npy", np.zeros((2, 6, 16, width), dtype=dtype))
     with pytest.raises(ValueError, match=f"Expected a float32 .* shard, got .*{reported}$"):
         open_background_pool(str(directory), 8, 4096)
+
+
+def test_a_set_with_more_shards_than_the_file_limit_opens(tmp_path):
+    """#552: start-up held every shard open at once, and the first full-size set (1,200
+    shards) met the default limit of 1,024 open files. Here the limit leaves room for 16."""
+    resource = pytest.importorskip("resource")
+    shards = 40
+    directory = tmp_path / "many"
+    write_shards(directory, n_sessions=shards, n_per_session=1)
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    # The limit is on descriptor NUMBERS: choose it so that exactly 16 numbers below it are free.
+    taken = sorted(int(name) for name in os.listdir("/dev/fd") if name.isdigit())
+    limit = next(n for n in range(16, 65536) if n - sum(fd < n for fd in taken) == 16)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (limit, hard))
+    try:
+        background = open_background_pool(str(directory), 8, 4096)
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+    assert len(background.paths) == shards
+    assert sum(len(plates) for plates in background.indices.values()) == shards
+
+
+def test_startup_has_at_most_two_shards_open_at_once(tmp_path, monkeypatch):
+    directory = tmp_path / "many"
+    write_shards(directory, n_sessions=12, n_per_session=1)
+    opened, most = [], [0]
+    load = np.load
+
+    def tracking(path, *args, **kwargs):
+        array = load(path, *args, **kwargs)
+        opened[:] = [alive for alive in opened if alive() is not None]
+        opened.append(ref(array))
+        most[0] = max(most[0], len(opened))
+        return array
+
+    monkeypatch.setattr(np, "load", tracking)
+    open_background_pool(str(directory), 8, 4096)
+    # Two at the moment the loop moves on: the shard just finished and the one just opened.
+    assert 1 <= most[0] <= 2
 
 
 def test_plate_reader_releases_least_recently_used_map_and_has_no_cycle(tmp_path):
