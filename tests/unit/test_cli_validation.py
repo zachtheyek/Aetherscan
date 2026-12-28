@@ -13,6 +13,7 @@ import logging
 import runpy
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -371,6 +372,40 @@ class TestCrossReplicaDivisibilityMatrix:
         assert solution is not None
         assert solution[field] > 0
         assert cli._check_cross_constraints(**solution, num_replicas_list=[4]) is True
+
+
+def test_cross_replica_checks_mark_errors_for_the_solver():
+    tree = ast.parse(Path(cli.__file__).read_text(encoding="utf-8"))
+    validator = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "collect_validation_errors"
+    )
+    replica_checks = next(
+        node
+        for node in ast.walk(validator)
+        if isinstance(node, ast.If) and ast.unparse(node.test) == "num_replicas is None"
+    )
+    found = 0
+    for node in ast.walk(replica_checks):
+        if not (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "ValidationError"
+        ):
+            continue
+        kwargs = {kw.arg: kw.value for kw in node.keywords}
+        field = ast.literal_eval(kwargs["field"])
+        extra = kwargs.get("extra", ast.Dict(keys=[], values=[]))
+        marked = any(
+            ast.literal_eval(key) == "cross_replica" and ast.literal_eval(value) is True
+            for key, value in zip(extra.keys, extra.values, strict=True)
+        )
+        # v2 partition errors are constructed here because the checks need the row counts.
+        assert marked == (field != "training.partition_period"), field
+        found += marked
+    # Not vacuous: the block holds ten checks today, and a helper that hid them would show here.
+    assert found >= 10
 
 
 class TestRfTrainSplitFloor:
@@ -755,6 +790,59 @@ def test_custom_suggestion_flags_match_utility_output(argv, field, kind, fix, mo
     assert suggestions.splitlines() == [f"  {fix}"]
 
 
+def test_validate_args_suggests_fixes_for_unapplied_overrides(monkeypatch):
+    config = get_config()
+    for name in config.data.train_files:
+        Path(config.get_training_file_path(name)).touch()
+    monkeypatch.setattr(cli, "_resolve_num_replicas", lambda args: 4)
+    args = _parse(["train", *_SMOKE_FLAGS_5_REPLICAS])
+    before = config.to_dict()
+
+    with pytest.raises(ValueError) as exc:
+        cli.validate_args(args)
+
+    assert config.to_dict() == before
+    assert "Suggested fixes" in str(exc.value)
+    suggestions = str(exc.value).split("report):\n", 1)[1]
+    assert [line.rstrip(" \\").strip() for line in suggestions.splitlines()] == [
+        "--effective-batch-size 16",
+        "--per-replica-val-batch-size 5",
+    ]
+
+
+def test_validate_args_suggests_fixes_when_defaults_also_violate_constraints(monkeypatch):
+    config = get_config()
+    for name in config.data.train_files:
+        Path(config.get_training_file_path(name)).touch()
+    monkeypatch.setattr(cli, "_resolve_num_replicas", lambda args: 8)
+    assert _cross_param_errors(_parse(["train"]), 8)
+    argv = [
+        "train",
+        "--num-samples-beta-vae",
+        "312",
+        "--num-samples-rf",
+        "336",
+        "--train-val-split",
+        "0.82",
+        "--per-replica-batch-size",
+        "4",
+        "--per-replica-val-batch-size",
+        "7",
+        "--latent-viz-num-cadences-per-type",
+        "14",
+        "--effective-batch-size",
+    ]
+    cli.validate_args(_parse([*argv, "32"]))
+
+    with pytest.raises(ValueError) as exc:
+        cli.validate_args(_parse([*argv, "31"]))
+
+    assert "Suggested fixes" in str(exc.value)
+    assert str(exc.value).split("report):\n", 1)[1].splitlines() == [
+        "      --effective-batch-size 32"
+    ]
+
+
 def test_solver_proposals_name_real_options_on_both_surfaces(monkeypatch, capsys):
     """A cross-replica violation: each emitter prints the solver's fix under options that exist."""
     config = get_config()
@@ -762,10 +850,9 @@ def test_solver_proposals_name_real_options_on_both_surfaces(monkeypatch, capsys
         Path(config.get_training_file_path(name)).touch()
     argv = ["train", *_SMOKE_FLAGS_5_REPLICAS]  # valid on five replicas, not on four
     args = _parse(argv)
-    # The standalone utility applies overrides before asking for suggestions.
-    apply_args_to_config(args)
+    monkeypatch.setattr(cli, "_resolve_num_replicas", lambda args: 4)
     errors = collect_validation_errors(args, 4)
-    assert errors and all(e.fix_kind == "cross_param" for e in errors)
+    assert len(errors) == 4 and all(e.fix_kind == "cross_param" for e in errors)
     train = next(
         action.choices
         for action in setup_argument_parser()._actions
@@ -780,7 +867,11 @@ def test_solver_proposals_name_real_options_on_both_surfaces(monkeypatch, capsys
         # One "--flag value" per line; every line but the last ends in a continuation.
         return sorted(tuple(line.split()[:2]) for line in lines)
 
-    inline = proposals(_build_suggestion_block(errors, 4).split("report):\n", 1)[1].splitlines())
+    with pytest.raises(ValueError) as exc:
+        cli.validate_args(args)
+    assert "Suggested fixes" in str(exc.value)
+    inline_block = str(exc.value).split("report):\n", 1)[1]
+    inline = proposals(inline_block.splitlines())
     script = Path(__file__).resolve().parents[2] / "utils" / "find_optimal_configs.py"
     monkeypatch.setattr(sys, "path", sys.path.copy())
     monkeypatch.setattr(sys, "argv", [str(script), "--num-gpus", "4", *argv])
@@ -792,10 +883,88 @@ def test_solver_proposals_name_real_options_on_both_surfaces(monkeypatch, capsys
     # The same options with the same values on both surfaces, each a solver field's own
     # option, and together a fix: applied to the command line they leave no violation.
     assert inline and inline == utility
+    # The utility has now applied the overrides. The two-argument form still uses the singleton.
+    assert _build_suggestion_block(errors, 4).split("report):\n", 1)[1] == inline_block
     for flag, _ in inline:
         assert destinations.get(flag) in solver_fields, flag
     fixed = _parse([*argv, *(part for pair in inline for part in pair)])
     assert collect_validation_errors(fixed, 4) == []
+
+
+@pytest.mark.parametrize(
+    ("argv", "violation", "fix"),
+    [
+        pytest.param(
+            [
+                "inference",
+                "--per-replica-batch-size",
+                "100",
+                "--decision-score",
+                "mc_mean",
+                "--screening-threshold",
+                "0.9",
+                "--classification-threshold",
+                "0.5",
+            ],
+            "--screening-threshold (0.9) must not exceed --classification-threshold (0.5)",
+            None,
+            id="inference-thresholds",
+        ),
+        pytest.param(
+            ["train", "--unseeded", "--seed", "1", "--per-replica-batch-size", "0"],
+            "--unseeded and --seed are mutually exclusive",
+            f"--per-replica-batch-size {TrainingConfig().per_replica_batch_size}",
+            id="seed-conflict-and-nonpositive-batch",
+        ),
+        pytest.param(
+            ["train", "--unseeded", "--seed", "1"],
+            "--unseeded and --seed are mutually exclusive",
+            None,
+            id="seed-conflict-with-valid-sizes",
+        ),
+    ],
+)
+def test_unrelated_cross_parameter_errors_do_not_trigger_solver(
+    argv, violation, fix, monkeypatch, capsys
+):
+    config = get_config()
+    for name in config.data.train_files:
+        Path(config.get_training_file_path(name)).touch()
+    for name in config.data.test_files:
+        Path(config.get_test_file_path(name)).touch()
+    before = config.to_dict()
+    monkeypatch.setattr(cli, "_resolve_num_replicas", lambda args: 4)
+    solver = Mock(wraps=cli._solve_cross_param_constraints)
+    monkeypatch.setattr(cli, "_solve_cross_param_constraints", solver)
+
+    with pytest.raises(ValueError) as exc:
+        cli.validate_args(_parse(argv))
+
+    message = str(exc.value)
+    assert config.to_dict() == before
+    script = Path(__file__).resolve().parents[2] / "utils" / "find_optimal_configs.py"
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setattr(sys, "argv", [str(script), "--num-gpus", "4", *argv])
+    assert runpy.run_path(str(script))["main"]() == 1
+    output = capsys.readouterr().out
+    if argv[0] == "inference":
+        assert config.to_dict()["training"] == before["training"]
+
+    assert violation in message
+    assert "1 cross-parameter violation(s):" in output
+    assert violation in output
+    if fix is None:
+        assert "Suggested fixes" not in message
+        assert "Proposed pipeline CLI flags" not in output
+        assert "No automated fixes proposed (violations require manual resolution)." in output
+    else:
+        assert message.split("report):\n", 1)[1].splitlines() == [f"      {fix}"]
+        suggestions = output.split("Proposed pipeline CLI flags to apply all fixes:\n", 1)[1]
+        assert suggestions.splitlines() == [f"  {fix}"]
+        assert "No automated fixes proposed for these cross-parameter violations." in output
+    assert "Searching for a coordinated patch" not in output
+    assert "Delta" not in output
+    solver.assert_not_called()
 
 
 class TestSemanticChecks:

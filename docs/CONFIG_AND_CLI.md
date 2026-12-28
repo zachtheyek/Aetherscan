@@ -367,7 +367,9 @@ Three things to know:
    `validate_args` wrapper turns the list into a single `ValueError`, and uses the
    proposer surface colocated in `cli.py` (`propose_simple_fix`,
    `_solve_cross_param_constraints`, `_check_cross_constraints`) to append a
-   `Suggested fixes:` block to the error message. The standalone
+   `Suggested fixes:` block to the error message when fixes are available. For a `train`
+   command with cross-replica batch or sample violations, the solver uses the same
+   effective CLI and config values as the checks. The standalone
    [`utils/find_optimal_configs.py`](#diagnosing-config-issues-with-find_optimal_configspy) script exercises the same proposer for ad-hoc
    "what config would work on N GPUs?" queries. The cross-parameter checks include, since
    #297, the RF train-split floor —
@@ -498,7 +500,7 @@ When adding `--my-new-flag`:
 
 [`utils/find_optimal_configs.py`](../utils/find_optimal_configs.py) is a standalone
 diagnostic that validates the singleton config (defaults plus CLI overrides) against
-`collect_validation_errors` and proposes a coordinated fix for each violation. The
+`collect_validation_errors` and proposes fixes where available. The
 proposer surface itself lives in `cli.py` (`propose_simple_fix`,
 `_solve_cross_param_constraints`, `_check_cross_constraints`), so the script and
 `validate_args` share the same suggestion logic — the script is just the CLI/printing
@@ -524,10 +526,8 @@ val-side counts (val split, `num_samples_rf`, and `latent_viz_num_cadences_per_t
 — while the data sizes and per-replica batch are only searched over small neighborhoods
 around the current values. Every candidate is confirmed by the latent-aware
 `_check_cross_constraints`, and the returned config is the L1-nearest satisfying
-combination. `_check_cross_constraints` now accepts an optional `latent_total` argument
-(callers in `_build_suggestion_block` and `find_optimal_configs.py` pass
-`config.training.latent_viz_num_cadences_per_type * 4`), so the latent-viz divisibility
-check is part of the solver's guarantee, not only of `collect_validation_errors`.
+combination. Both callers pass the effective `latent_viz_num_cadences_per_type * 4` as
+`latent_total`, so the solver includes the latent-viz divisibility check.
 
 Examples (from the script's docstring):
 
