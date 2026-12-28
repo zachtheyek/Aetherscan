@@ -16,6 +16,7 @@ import yaml
 GITHUB_DIR = Path(__file__).resolve().parents[2] / ".github"
 ACTION_DIR = GITHUB_DIR / "actions/report-refused-actions"
 SCRIPT = ACTION_DIR / "report.sh"
+WEEKLY_WORKFLOWS = ["claude-dependency-check", "claude-flaky-test-tracker", "claude-update-docs"]
 
 MARKER = "<!-- aetherscan-update-docs week=2026-W53 -->"
 ISSUE_BODY = f"{MARKER}\n\nWeekly report.\n"
@@ -440,9 +441,7 @@ def test_malformed_refusal_keeps_other_details(tmp_path: Path, report_env: dict[
     ]
 
 
-@pytest.mark.parametrize(
-    "name", ["claude-dependency-check", "claude-flaky-test-tracker", "claude-update-docs"]
-)
+@pytest.mark.parametrize("name", WEEKLY_WORKFLOWS)
 def test_weekly_reporter_wiring(name: str) -> None:
     workflow = yaml.safe_load((GITHUB_DIR / "workflows" / f"{name}.yml").read_text())
     job = workflow["jobs"][name]
@@ -457,10 +456,13 @@ def test_weekly_reporter_wiring(name: str) -> None:
     file_writers = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
     assert file_writers.isdisjoint(tool.partition("(")[0] for tool in tools)
     assert tools.isdisjoint({"Bash", "Bash(*)", "Bash(:*)"})
+    # The Bash rules the guide names as able to write files.
+    writers = ("Bash(gh run download", "Bash(gh pr checkout", "Bash(git checkout")
+    assert not [tool for tool in tools if tool.startswith(writers)]
     (reporter,) = [step for step in steps if step.get("name") == "Report refused actions"]
     assert steps.index(assistant) < steps.index(reporter)
     assert reporter["uses"] == "./.github/actions/report-refused-actions"
-    assert reporter["if"] == "${{ !cancelled() && steps.claude.conclusion != 'skipped' }}"
+    assert reporter["if"] == "${{ !cancelled() && steps.reporter_check.conclusion == 'success' }}"
     assert reporter["with"]["execution_file"] == "${{ steps.claude.outputs.execution_file }}"
     assert reporter["with"]["github_token"] == "${{ github.token }}"
     assert job["permissions"]["issues"] == "write"
@@ -469,6 +471,24 @@ def test_weekly_reporter_wiring(name: str) -> None:
     assert steps.index(checkout) < steps.index(assistant)
     assert checkout["if"] == assistant["if"]
     assert {"path", "sparse-checkout"}.isdisjoint(checkout.get("with", {}))
+
+    # The reporter's files are recorded between checkout and the assistant, compared between
+    # the assistant and the reporter, and the reporter runs only after a successful check.
+    (record,) = [step for step in steps if step.get("id") == "reporter_digest"]
+    (check,) = [step for step in steps if step.get("id") == "reporter_check"]
+    order = [steps.index(step) for step in (checkout, record, assistant, check, reporter)]
+    assert order == sorted(order)
+    assert record["if"] == checkout["if"]
+    assert check["if"] == "${{ !cancelled() && steps.claude.conclusion != 'skipped' }}"
+    assert check["env"] == {"EXPECTED": "${{ steps.reporter_digest.outputs.digest }}"}
+    digest = re.compile(r'"\$\(cat (.+?) \| sha256sum \| cut -d. . -f1\)"', re.DOTALL)
+    (recorded,) = digest.findall(record["run"])
+    (checked,) = digest.findall(check["run"])
+    assert recorded == checked
+    assert {
+        Path(path).name for path in re.findall(r"\S+/report-refused-actions/(\S+)", checked)
+    } == {path.name for path in ACTION_DIR.iterdir()}
+    assert "git " not in check["run"]
 
     (guard,) = [step["run"] for step in steps if step.get("id") == "guard"]
     (guard_marker,) = re.findall(r'^MARKER="(<!-- .*? -->)"$', guard, re.MULTILINE)
@@ -479,6 +499,44 @@ def test_weekly_reporter_wiring(name: str) -> None:
     assert week_expression in reporter["with"]["issue_marker"]
     assert marker == guard_marker.replace("$WEEK", "<WEEK>")
     assert f"`{marker}`" in prompt
+
+
+@pytest.mark.parametrize("name", WEEKLY_WORKFLOWS)
+def test_reporter_integrity_steps(name: str, tmp_path: Path) -> None:
+    """Run the two inline scripts as the runner does: the check passes only on unchanged files."""
+    bash, sha256sum = shutil.which("bash"), shutil.which("sha256sum")
+    if bash is None or sha256sum is None:
+        pytest.skip("the integrity steps need bash and sha256sum")
+    workflow = yaml.safe_load((GITHUB_DIR / "workflows" / f"{name}.yml").read_text())
+    steps = {step.get("id"): step for step in workflow["jobs"][name]["steps"]}
+    copy = tmp_path / ".github/actions/report-refused-actions"
+    shutil.copytree(ACTION_DIR, copy)
+
+    def run(step: str, **env: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [bash, "-e", "-c", steps[step]["run"]],
+            cwd=tmp_path,
+            env={"PATH": f"{Path(bash).parent}:{Path(sha256sum).parent}:/usr/bin:/bin", **env},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    output = tmp_path / "output"
+    assert run("reporter_digest", GITHUB_OUTPUT=str(output)).returncode == 0
+    (expected,) = re.findall(r"^digest=([0-9a-f]{64})$", output.read_text(), re.MULTILINE)
+
+    unchanged = run("reporter_check", EXPECTED=expected)
+    assert (unchanged.returncode, unchanged.stdout) == (0, "")
+    assert run("reporter_check", EXPECTED="").returncode == 1
+    with (copy / "report.sh").open("a") as script:
+        script.write("true\n")
+    changed = run("reporter_check", EXPECTED=expected)
+    assert changed.returncode == 1 and changed.stdout.startswith("::error::")
+    shutil.copy(ACTION_DIR / "report.sh", copy / "report.sh")
+    assert run("reporter_check", EXPECTED=expected).returncode == 0
+    (copy / "action.yml").unlink()
+    assert run("reporter_check", EXPECTED=expected).returncode == 1
 
 
 def test_composite_passes_inputs_to_script() -> None:

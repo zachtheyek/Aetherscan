@@ -126,7 +126,8 @@ if it cannot open the requested PR.
 
 After a weekly run, check the job summary for refused actions. Unless the job was canceled,
 the reporter runs whenever the assistant step ran, including after a failure or when the
-execution path is missing. It reads a JSON Lines execution file as a list of its documents.
+execution path is missing. It reads an execution file of two or more JSON documents (JSON
+Lines) as the list of them.
 It merges refusal lists from all result messages and counts each action once by tool use
 ID, or by the whole entry when an ID is unavailable.
 The summary lists tool names with input key names or a one-line Bash command. Commands
@@ -139,16 +140,27 @@ refusals, the summary gets one line, `no refused actions`.
 The reporter needs `jq` and `gh`, which GitHub's runners carry. The script's unit tests
 skip without `jq`.
 
-The reporter runs from the checked-out tree after the assistant step, with the workflow
-token. Each weekly workflow sets `--permission-mode default` so calls outside its
-allow-list are refused regardless of the action's default. Newer versions of the action
-default to auto mode, where workspace file edits run without asking. The three allow-lists
-contain no file-writing tools. Adding `Edit`, `Write`, `MultiEdit`, `NotebookEdit`, or a
-Bash rule that can write files (such as `gh run download`, `gh pr checkout`, or
-`git checkout`) would let the assistant change the script that reports on it. The unit
-tests pin default permission mode and the exclusion of the named file-writing tools.
+The reporter is a script in the checked-out tree and runs after the assistant step, with the
+workflow token. Three things make that acceptable, and the unit tests pin each of them:
 
-If the week's issue is open, its footer gives the count, flags
+- Each weekly workflow sets `--permission-mode default`, so a call outside its allow-list is
+  refused whatever the action's default is. Newer versions of the action default to auto
+  mode, where file edits in the workspace run without asking (#571).
+- None of the three allow-lists has a way to write a file: no `Edit`, `Write`, `MultiEdit`
+  or `NotebookEdit`, no unrestricted `Bash`, and no Bash rule whose command writes files
+  (such as `gh run download`, `gh pr checkout` or `git checkout`). A rule like
+  `Bash(gh api:*)` does not allow redirecting the command's output either: with the pinned
+  CLI (2.1.220) in this mode, `echo x > file`, `echo x >> file`, `echo x | tee file` and
+  `echo $(echo x > file)` under `Bash(echo:*)` were each refused and wrote nothing (tried on
+  2026-12-28). Try that again when the action's pin moves.
+- A step before the assistant records a digest of the reporter's two files in a step
+  output, and a step after it compares them; the reporter runs only if they are unchanged,
+  and the job fails if they are not. The comparison uses no git, because git would read
+  the checkout's own configuration. It protects the reporter's files and nothing else: an
+  assistant that could write files could do other harm, which is why the first two points
+  are the boundary and this one is a check on them.
+
+If the count is known and the week's issue is open, its footer gives the count, flags
 potentially incomplete coverage, and links to the run. The reporter must use `GITHUB_TOKEN`
 because GitHub suppresses workflow runs caused by issue edits with that token, and an
 app or personal token would summon the assistant again by editing a documentation issue

@@ -64,6 +64,17 @@ jobs:
           # Used to read the current test + exercised code when diagnosing the top offender.
           fetch-depth: 1
 
+      # The reporter at the end of this job is a script in this checkout. Record what its
+      # files are now, in a step output that no later step can rewrite, so that they can
+      # be compared after the assistant step.
+      - name: Record the reporter's digest
+        id: reporter_digest
+        if: steps.guard.outputs.already_filed != 'true'
+        run: |
+          digest="$(cat .github/actions/report-refused-actions/action.yml \
+            .github/actions/report-refused-actions/report.sh | sha256sum | cut -d' ' -f1)"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
       - name: Run Claude Flaky Test Tracker
         id: claude
         if: steps.guard.outputs.already_filed != 'true'
@@ -168,6 +179,23 @@ jobs:
             --allowedTools "Bash(gh run list:*),Bash(gh run view:*),Bash(gh api:*),Bash(gh label list:*),Bash(gh issue list:*),Bash(gh issue create:*),Read,Glob,Grep"
             --model opus
 
+      # No allow-list here has a way to write a file (the unit tests pin that). This step
+      # makes it checked for the reporter itself: it runs only if its two files are what
+      # they were at checkout. No git on purpose: git would read the checkout's own
+      # configuration.
+      - name: Verify the reporter is unchanged
+        id: reporter_check
+        if: ${{ !cancelled() && steps.claude.conclusion != 'skipped' }}
+        env:
+          EXPECTED: ${{ steps.reporter_digest.outputs.digest }}
+        run: |
+          actual="$(cat .github/actions/report-refused-actions/action.yml \
+            .github/actions/report-refused-actions/report.sh | sha256sum | cut -d' ' -f1)"
+          if [[ -z "$EXPECTED" || "$actual" != "$EXPECTED" ]]; then
+            echo "::error::The reporter's files changed during the run; it will not be run."
+            exit 1
+          fi
+
       # Surface refused actions in the job summary and the weekly issue's footer.
       # The 2026-12-28 weekly runs succeeded with 13 (dependencies), 12 (flaky tests),
       # and 26 (docs) refusals. Report without failing for one more weekly run to see what
@@ -175,7 +203,7 @@ jobs:
       # Checkout and Claude share the week guard, so the local action is present whenever
       # Claude runs.
       - name: Report refused actions
-        if: ${{ !cancelled() && steps.claude.conclusion != 'skipped' }}
+        if: ${{ !cancelled() && steps.reporter_check.conclusion == 'success' }}
         uses: ./.github/actions/report-refused-actions
         with:
           execution_file: ${{ steps.claude.outputs.execution_file }}
