@@ -50,6 +50,61 @@ class FrameCategory:
     display_name: str
 
 
+# The smallest pool this pipeline's UMAP calls can fit. Measured in the release container
+# (umap-learn 0.5.7, n_components=2, seeded, fit then transform) for neighbour counts 2, 3,
+# 5, 15 and 50 and min_dist 0.0, 0.1 and 0.5: pools of 1, 2 and 3 raise (ValueError,
+# ValueError, TypeError); pools of 4, 5, 6, 8 and 16 fit, and so do pools of 4, 5 and 8
+# near-duplicate latents (#557).
+UMAP_MIN_FIT_POOL = 4
+
+
+def stratified_fit_indices(strata: np.ndarray, cap: int, rng: np.random.Generator) -> np.ndarray:
+    """Draw equal shares per stratum, with at least one draw per stratum for a positive cap.
+
+    The share is ``max(1, cap // number of strata)``. When ``strata`` (labels that compare
+    equal to themselves, as the training labels do) holds more than ``cap`` entries, at
+    least one stratum fills its share, so the largest number drawn from one stratum IS the
+    share. The caller in ``train.py`` relies on that: it samples only when the pooled
+    latents, which its labels are aligned with, exceed the cap.
+    """
+    classes = np.unique(strata)
+    if not classes.size:
+        return np.empty(0, dtype=np.intp)
+
+    per_class = max(1, cap // len(classes))
+    fit_indices = []
+    for cls in classes:
+        cls_idx = np.nonzero(strata == cls)[0]
+        n_take = min(per_class, len(cls_idx))
+        fit_indices.append(rng.choice(cls_idx, size=n_take, replace=False))
+    return np.concatenate(fit_indices)
+
+
+def umap_fit_pool_skip_message(size: int, level: str, *, available: int) -> str | None:
+    """Return the latent-GIF skip warning for a UMAP fit pool below the minimum size."""
+    minimum = UMAP_MIN_FIT_POOL
+    if size >= minimum:
+        return None
+    if available >= minimum:
+        # The cap is what limits the pool: with a cap of at least the latents available
+        # the pool keeps them all.
+        advice = (
+            f"Raise --latent-viz-umap-fit-max-samples ({available} latents were available "
+            "before sampling). The sampler divides the cap across the strata, so a small "
+            "raise may not be enough."
+        )
+    else:
+        advice = (
+            "Collect more latent snapshots (more epochs or a smaller "
+            "--latent-viz-step-interval), or increase --latent-viz-num-cadences-per-type."
+        )
+    noun = "latent" if size == 1 else "latents"
+    return (
+        f"The {level} UMAP fit pool has {size} {noun} and needs at least {minimum} "
+        f"— skipping GIF generation. {advice}"
+    )
+
+
 def batched_umap_transform(model, coords_list: list[np.ndarray]) -> list[np.ndarray]:
     """
     Project every snapshot's coords through `model` in ONE stacked .transform() call instead

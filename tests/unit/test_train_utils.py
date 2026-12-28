@@ -9,6 +9,7 @@ rf_plots overlap coordinator (plot_rf_diagnostics), and the training stage machi
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import os
@@ -2203,6 +2204,103 @@ class TestPlotFlushGates:
         pipeline = self._pipeline_with_db(flush_ok=False)
         with pytest.raises(RuntimeError, match="skipping the latent space GIF"):
             pipeline.plot_latent_space_gif(dir=str(tmp_path))
+
+
+class TestLatentGifFitPoolGate:
+    @pytest.fixture
+    def pipeline_and_sweep(self, monkeypatch, tmp_path):
+        pipeline = TrainingPipeline.__new__(TrainingPipeline)
+        pipeline.config = get_config()
+        pipeline.config.checkpoint.save_tag = "test_20260101_000000"
+        pipeline.config.data.num_observations = 2
+        pipeline.config.training.latent_viz_umap_n_neighbors = [5]
+        pipeline.config.training.latent_viz_umap_min_dist = [0.1]
+        pipeline.start_time = 0.0
+        pipeline.db = Mock()
+        pipeline.db.flush.return_value = True
+        pipeline.db.query_latent_snapshot_keys.return_value = [
+            {
+                "model_name": "vae",
+                "round_number": 1,
+                "epoch_number": 1,
+                "step_number": 1,
+                "snr_base": 1,
+                "snr_range": 1,
+            }
+        ]
+
+        mkdtemp = train.tempfile.mkdtemp
+        make_temp_dir = Mock(side_effect=lambda **kwargs: mkdtemp(dir=tmp_path, **kwargs))
+        sweep = Mock(return_value=[])
+        monkeypatch.setattr(train.tempfile, "mkdtemp", make_temp_dir)
+        monkeypatch.setattr(train, "run_umap_gif_sweep", sweep)
+        return pipeline, make_temp_dir, sweep
+
+    @staticmethod
+    def _set_snapshot(pipeline, cap, signal_types):
+        pipeline.config.training.latent_viz_umap_fit_max_samples = cap
+        pipeline.db.query_latent_snapshots.return_value = [
+            {"signal_type": signal_type, "latent_vector": json.dumps([[0, 1], [2, 3]])}
+            for signal_type in signal_types
+        ]
+
+    @pytest.mark.parametrize(
+        ("cap", "signal_types", "expected", "cap_limits_fit"),
+        [
+            pytest.param(
+                100,
+                ["false_no_signal", "false_with_rfi", "true_only_eti"],
+                [("cadence-level", 3)],
+                False,
+                id="cadence-too-small",
+            ),
+            pytest.param(
+                100,
+                ["false_no_signal"],
+                [("obs-level", 2), ("cadence-level", 1)],
+                False,
+                id="both-too-small",
+            ),
+            pytest.param(
+                2,
+                ["false_no_signal"] * 4,
+                [("obs-level", 2), ("cadence-level", 2)],
+                True,
+                id="both-limited-by-cap",
+            ),
+        ],
+    )
+    def test_undersized_pool_skips_sweep(
+        self, cap, signal_types, expected, cap_limits_fit, pipeline_and_sweep, caplog
+    ):
+        pipeline, make_temp_dir, sweep = pipeline_and_sweep
+        self._set_snapshot(pipeline, cap, signal_types)
+
+        assert pipeline.plot_latent_space_gif() is None
+        make_temp_dir.assert_not_called()
+        sweep.assert_not_called()
+        warnings = [
+            record.getMessage()
+            for record in caplog.records
+            if record.name == train.__name__
+            and record.levelno == logging.WARNING
+            and "skipping GIF generation" in record.getMessage()
+        ]
+        assert len(warnings) == len(expected)
+        for warning, (level, size) in zip(warnings, expected, strict=True):
+            noun = "latent" if size == 1 else "latents"
+            assert f"The {level} UMAP fit pool has {size} {noun} and needs" in warning
+            assert ("--latent-viz-umap-fit-max-samples" in warning) == cap_limits_fit
+
+    def test_pools_with_at_least_four_latents_reach_sweep(self, pipeline_and_sweep):
+        pipeline, make_temp_dir, sweep = pipeline_and_sweep
+        self._set_snapshot(
+            pipeline, 100, ["false_no_signal", "false_with_rfi", "true_only_eti", "true_eti_rfi"]
+        )
+
+        assert pipeline.plot_latent_space_gif() is None
+        make_temp_dir.assert_called_once_with(prefix="latent_gif_")
+        sweep.assert_called_once()
 
 
 class TestCheckPosteriorCollapse:

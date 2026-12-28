@@ -636,7 +636,7 @@ def _add_train_flags_to(parser):
         "--latent-viz-umap-fit-max-samples",
         type=int,
         default=None,
-        help="Maximum number of pooled latent vectors used to fit the UMAP model (remaining vectors are projected via transform; lower = faster, higher = more faithful embedding)",
+        help="Maximum number of pooled latent vectors used to fit the UMAP model; at least one per stratum is taken, so a cap below the number of strata (up to 8) is exceeded (remaining vectors are projected via transform; lower = faster, higher = more faithful embedding)",
     )
     parser.add_argument(
         "--latent-viz-umap-n-neighbors",
@@ -2198,8 +2198,8 @@ def collect_validation_errors(
         fit_max = _resolve(
             args, "latent_viz_umap_fit_max_samples", config.training.latent_viz_umap_fit_max_samples
         )
-        # NOTE: 1 is the bound for every run, not the floor of a given one. The sampler takes
-        # cap // strata latents per stratum, and the number of strata depends on the data (#557).
+        # The sampler takes at least one latent per stratum. A fit pool below four latents
+        # skips the latent GIFs with a warning (#557).
         require_positive(
             "training.latent_viz_umap_fit_max_samples",
             fit_max,
