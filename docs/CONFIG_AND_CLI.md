@@ -419,12 +419,13 @@ Three things to know:
    plots): a value its consumer would refuse is refused here.
    The sole exception is `--gpu-memory-limit-mb`, which is passed to TensorFlow as given.
    Zero fails at the first GPU operation, at startup.
-   `--latent-viz-umap-fit-max-samples` must be at least 1.
-   When the cap is below the number of strata present in a fit pool, the sampler takes
-   one latent per stratum and logs a warning. If either the observation-level or
-   cadence-level fit pool has fewer than four latents, the latent GIF stage is skipped
-   with a warning
-   ([#557](https://github.com/zachtheyek/Aetherscan/issues/557)).
+
+   `--latent-viz-umap-fit-max-samples` is no longer an exception
+   ([#557](https://github.com/zachtheyek/Aetherscan/issues/557)): its bound of 1 is a real
+   floor. The sampler takes at least one latent per stratum, so a cap below the number of
+   strata present in a fit pool is exceeded, with a warning; and a fit pool below four
+   latents, at the observation level or the cadence level, skips the latent GIFs with a
+   warning instead of failing.
 
 2. **`num_replicas` is resolved ahead of time** by `_resolve_num_replicas(args)`, in
    priority order: `args.num_replicas` if the user passed `--num-replicas`, else

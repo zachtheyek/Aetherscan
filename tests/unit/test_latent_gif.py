@@ -17,6 +17,7 @@ import pytest
 
 from aetherscan import latent_gif
 from aetherscan.latent_gif import (
+    UMAP_MIN_FIT_POOL,
     FrameCategory,
     batched_umap_transform,
     categories_for_mode,
@@ -32,20 +33,30 @@ from aetherscan.seeding import STREAM_UMAP
 def plot_latent_space_gif_node():
     path = Path(__file__).resolve().parents[2] / "src/aetherscan/train.py"
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    return next(
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.FunctionDef) and node.name == "plot_latent_space_gif"
+    found = next(
+        (
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef) and node.name == "plot_latent_space_gif"
+        ),
+        None,
     )
+    assert found is not None, "train.py no longer defines plot_latent_space_gif"
+    return found
 
 
 @pytest.fixture(scope="module")
 def build_stratified_fit_pool_node(plot_latent_space_gif_node):
-    return next(
-        node
-        for node in plot_latent_space_gif_node.body
-        if isinstance(node, ast.FunctionDef) and node.name == "_build_stratified_fit_pool"
+    found = next(
+        (
+            node
+            for node in plot_latent_space_gif_node.body
+            if isinstance(node, ast.FunctionDef) and node.name == "_build_stratified_fit_pool"
+        ),
+        None,
     )
+    assert found is not None, "plot_latent_space_gif no longer nests _build_stratified_fit_pool"
+    return found
 
 
 def test_stratified_fit_indices_match_previous_sampler():
@@ -67,7 +78,7 @@ def test_stratified_fit_indices_match_previous_sampler():
     assert rng.bit_generator.state == reference_rng.bit_generator.state
 
 
-def _run_fit_pool_sampler(node, strata, cap, level):
+def _run_fit_pool_sampler(node, strata, cap, level, rows=None):
     # Execute the production sampler in isolation without importing train.
     derive_rng = Mock(side_effect=lambda seed, *_: np.random.default_rng(seed))
     namespace = {
@@ -81,8 +92,19 @@ def _run_fit_pool_sampler(node, strata, cap, level):
     }
     sampler = ast.Module(body=[node], type_ignores=[])
     exec(compile(sampler, "train.py", "exec"), namespace)
-    coords = np.arange(len(strata)).reshape(-1, 1)
+    coords = np.arange(len(strata) if rows is None else rows).reshape(-1, 1)
     return namespace[node.name]([coords], [strata], level), derive_rng
+
+
+def test_fit_pool_sampler_with_no_strata_returns_an_empty_pool(build_stratified_fit_pool_node):
+    # Labels that do not match the pooled latents: five rows, no label. The sampler must hand
+    # back an empty pool for the size check to skip, not raise on an empty count.
+    fit_pool, _ = _run_fit_pool_sampler(
+        build_stratified_fit_pool_node, np.array([], dtype="U"), 2, "obs-level", rows=5
+    )
+    assert fit_pool.shape == (0, 1)
+    message = umap_fit_pool_skip_message(len(fit_pool), "obs-level", available=5)
+    assert message is not None and "has 0 latents" in message
 
 
 @pytest.mark.parametrize(("level", "subkey"), [("obs-level", 10), ("cadence-level", 11)])
@@ -132,17 +154,22 @@ def test_stratified_fit_indices_take_one_per_stratum_when_cap_is_too_low(
 @pytest.mark.parametrize("size", range(6))
 def test_umap_fit_pool_skip_message(size):
     message = umap_fit_pool_skip_message(size, "cadence-level", available=size)
-    if size >= 4:
+    if size >= UMAP_MIN_FIT_POOL:
         assert message is None
         return
     assert message is not None
     noun = "latent" if size == 1 else "latents"
     assert f"cadence-level UMAP fit pool has {size} {noun} and needs" in message
-    assert "at least 4" in message
+    assert f"at least {UMAP_MIN_FIT_POOL}" in message
     assert "--latent-viz-umap-fit-max-samples" not in message
     assert "more latent snapshots" in message
     assert "more epochs or a smaller --latent-viz-step-interval" in message
     assert "--latent-viz-num-cadences-per-type" in message
+
+
+def test_umap_minimum_fit_pool_is_four():
+    # The measured floor (see the constant's comment); the documents say four as well.
+    assert UMAP_MIN_FIT_POOL == 4
 
 
 def test_umap_fit_pool_skip_message_suggests_cap_when_enough_latents_are_available():

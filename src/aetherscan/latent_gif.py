@@ -50,8 +50,23 @@ class FrameCategory:
     display_name: str
 
 
+# The smallest pool this pipeline's UMAP calls can fit. Measured in the release container
+# (umap-learn 0.5.7, n_components=2, seeded, fit then transform) for neighbour counts 2, 3,
+# 5, 15 and 50 and min_dist 0.0, 0.1 and 0.5: pools of 1, 2 and 3 raise (ValueError,
+# ValueError, TypeError); pools of 4, 5, 6, 8 and 16 fit, and so do pools of 4, 5 and 8
+# near-duplicate latents (#557).
+UMAP_MIN_FIT_POOL = 4
+
+
 def stratified_fit_indices(strata: np.ndarray, cap: int, rng: np.random.Generator) -> np.ndarray:
-    """Draw equal shares per stratum, with at least one draw per stratum for a positive cap."""
+    """Draw equal shares per stratum, with at least one draw per stratum for a positive cap.
+
+    The share is ``max(1, cap // number of strata)``. When ``strata`` (labels that compare
+    equal to themselves, as the training labels do) holds more than ``cap`` entries, at
+    least one stratum fills its share, so the largest number drawn from one stratum IS the
+    share. The caller in ``train.py`` relies on that: it samples only when the pooled
+    latents, which its labels are aligned with, exceed the cap.
+    """
     classes = np.unique(strata)
     if not classes.size:
         return np.empty(0, dtype=np.intp)
@@ -67,7 +82,7 @@ def stratified_fit_indices(strata: np.ndarray, cap: int, rng: np.random.Generato
 
 def umap_fit_pool_skip_message(size: int, level: str, *, available: int) -> str | None:
     """Return the latent-GIF skip warning for a UMAP fit pool below the minimum size."""
-    minimum = 4
+    minimum = UMAP_MIN_FIT_POOL
     if size >= minimum:
         return None
     if available >= minimum:

@@ -636,7 +636,7 @@ def _add_train_flags_to(parser):
         "--latent-viz-umap-fit-max-samples",
         type=int,
         default=None,
-        help="Maximum number of pooled latent vectors used to fit the UMAP model (remaining vectors are projected via transform; lower = faster, higher = more faithful embedding)",
+        help="Maximum number of pooled latent vectors used to fit the UMAP model; at least one per stratum is taken, so a cap below the number of strata (up to 8) is exceeded (remaining vectors are projected via transform; lower = faster, higher = more faithful embedding)",
     )
     parser.add_argument(
         "--latent-viz-umap-n-neighbors",

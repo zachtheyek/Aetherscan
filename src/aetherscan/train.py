@@ -5936,8 +5936,9 @@ class TrainingPipeline:
 
             # The sampler represents every stratum, so its counts also give the shortfalls.
             n_strata = len(sampled_classes)
-            # The input exceeds the cap, so at least one stratum fills its share.
-            per_class = counts.max()
+            # The input exceeds the cap, so at least one stratum fills its share. (No
+            # strata at all leaves an empty pool, which the size check below skips.)
+            per_class = counts.max() if counts.size else 0
             if umap_fit_max < n_strata:
                 logger.warning(
                     f"--latent-viz-umap-fit-max-samples={umap_fit_max} is below the "
