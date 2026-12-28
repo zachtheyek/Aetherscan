@@ -884,9 +884,14 @@ def test_samples_beyond_float32_are_missing(observation, offsets, factor):
     missing[observation][3, channels] = np.nan  # One non-finite sample makes a channel unusable.
     p = replace(_small((1,)), max_passes=1)
     with np.errstate(over="raise"):
-        results = [_run(geom, cadence, p).to_dict() for cadence in (huge, missing)]
-    assert results[0] == results[1]
-    assert f"{len(offsets)} unusable channels." in " ".join(results[0]["reasons"])
+        results = [json.dumps(_run(geom, cadence, p).to_dict()) for cadence in (huge, missing)]
+    # The same record, except that the reason says which limit excluded the channels.
+    said = (
+        f"{len(offsets)} unusable channels ({len(offsets)} with a sample above the float32 range)."
+    )
+    plain = f"{len(offsets)} unusable channels."
+    assert said in results[0] and plain in results[1]
+    assert results[0].replace(said, plain) == results[1]
 
 
 def test_residual_beyond_float32_makes_its_row_unusable():
@@ -901,8 +906,16 @@ def test_residual_beyond_float32_makes_its_row_unusable():
     assert not any("Unusable rows" in reason for reason in clean.reasons)
 
 
-@pytest.mark.parametrize("scale", [1e-300, 2e-322, 1e300, None])
-def test_power_scale_outside_float32_makes_an_observation_unusable(scale):
+@pytest.mark.parametrize(
+    ("scale", "limit"),
+    [
+        (1e-300, "a time mean below the smallest normal float32 number"),
+        (2e-322, "a time mean below the smallest normal float32 number"),
+        (1e300, "a sample above the float32 range"),
+        (None, "a sample above the float32 range"),
+    ],
+)
+def test_power_scale_outside_float32_makes_an_observation_unusable(scale, limit):
     geom, data = _cadence()
     if scale is None:
         data[1] = 1e308  # Finite samples whose time mean overflows.
@@ -910,9 +923,9 @@ def test_power_scale_outside_float32_makes_an_observation_unusable(scale):
         data[1] *= scale
     with np.errstate(over="raise"):
         result = _run(geom, data, replace(_small((1,)), max_passes=1))
-    assert (
-        f"Observation 2 (OFF) unusable: all {geom.n_chan} channels are unusable" in result.reasons
-    )
+    n = geom.n_chan
+    reason = f"Observation 2 (OFF) unusable: all {n} channels are unusable ({n} with {limit})"
+    assert reason in result.reasons
     assert result.tracks[0].observations[1].status == "unusable"
     assert result.tier == "on_only_incomplete"
 
@@ -928,6 +941,37 @@ def test_tiny_scale_beside_an_ordinary_channel_does_not_overflow():
     with np.errstate(over="raise"):
         result = _run(geom, data, p)
     assert any(reason.startswith("Observation 1 (ON) unusable:") for reason in result.reasons)
+
+
+def test_reach_that_is_not_finite_is_refused():
+    geom, data = _cadence()
+    for absurd in ({"curvature_factor": 1e308}, {"max_drift_hz_s": 1e308}):
+        with pytest.raises(ValueError, match="finite reach"):
+            _run(geom, data, replace(_small((1,)), **absurd))
+    far = replace(geom, obs_start_s=tuple(k * 1e155 for k in range(6)))
+    with pytest.raises(ValueError, match="finite reach"):
+        _run(far, data, _small((1,)))
+
+
+def test_unusable_channel_reason_counts_each_scale_limit_once():
+    geom, data = _cadence()
+    raw = data[1].copy()
+    masked = np.zeros(geom.n_chan, dtype=bool)
+    c = 5000
+    raw[2, c] = -1e300  # A negative sample beyond the range.
+    raw[:, c + 1] = 0.0  # A zeroed channel.
+    raw[:, c + 2] = 1e-300
+    raw[0, c + 2] = 1e300  # Beyond both limits: counted once, as a sample above the range.
+    raw[3, c + 3] = np.inf  # Not finite: neither count.
+    raw[4, c + 4] = np.nan
+    raw[:, c + 5] = 1e300  # Masked: not counted.
+    masked[c + 5] = True
+    panel = tv._flatten(raw, masked, tv.VettingParams())
+    assert not panel.usable[c : c + 6].any() and panel.usable.sum() == geom.n_chan - 6
+    assert panel.reasons[0] == (
+        "6 unusable channels (2 with a sample above the float32 range, "
+        "1 with a time mean below the smallest normal float32 number)."
+    )
 
 
 def test_input_limits_at_their_bounds():
@@ -973,7 +1017,7 @@ def test_on_power_error_whose_square_overflows_gives_no_limits():
     offsets = np.arange(geom.n_chan) - geom.n_chan // 2
     flanks = (abs(offsets) > 0) & (abs(offsets) <= 16)
     obs = (1 + 1e-9 * rng.normal(size=data[2].shape)) * (3 * np.finfo(np.float32).tiny)
-    rng.random((16, 32))
+    rng.random((16, 32))  # Advance the stream to the state that reproduces the overflow.
     spikes = (abs(offsets) > 155) & (rng.random(offsets.size) < 0.27)
     obs[:, spikes] = 1e38 * (0.2 + 0.75 * rng.random(spikes.sum()))
     obs[:, flanks] = -(3e37 + 6e36 * rng.random((16, 32)))

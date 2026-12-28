@@ -322,10 +322,21 @@ def _relative_scale(z: NDArray, usable: NDArray, p: VettingParams) -> NDArray:
 def _flatten(raw: NDArray, masked: NDArray, p: VettingParams) -> _Panel:
     with np.errstate(over="ignore"):  # An overflowed mean is not finite: unusable.
         spec = raw.mean(axis=0, dtype=np.float64)
-    usable = ~masked & np.isfinite(spec) & (spec >= _SAMPLE_TINY)
-    usable &= np.abs(raw).max(axis=0) <= _SAMPLE_MAX
+    peak = np.abs(raw).max(axis=0)
+    usable = ~masked & np.isfinite(spec) & (spec >= _SAMPLE_TINY) & (peak <= _SAMPLE_MAX)
+    # The reason says how many channels each of the two scale limits excluded, apart
+    # from masks and gaps (a channel beyond both counts as a sample above the range).
+    scale = (
+        (~masked & np.isfinite(peak) & (peak > _SAMPLE_MAX), "a sample above the float32 range"),
+        (
+            ~masked & (peak <= _SAMPLE_MAX) & (spec < _SAMPLE_TINY),
+            "a time mean below the smallest normal float32 number",
+        ),
+    )
+    detail = ", ".join(f"{np.count_nonzero(m)} with {what}" for m, what in scale if m.any())
+    detail = f" ({detail})" if detail else ""
     if not usable.any():
-        raise ValueError(f"all {raw.shape[1]} channels are unusable")
+        raise ValueError(f"all {raw.shape[1]} channels are unusable{detail}")
     shape = _bandpass(np.where(usable, spec, np.nan), usable, p)
     if not np.isfinite(shape).all() or (shape <= 0).any():
         raise ValueError("no finite positive bandpass shape")
@@ -342,7 +353,7 @@ def _flatten(raw: NDArray, masked: NDArray, p: VettingParams) -> _Panel:
     rows = np.flatnonzero(valid)[good_noise]
     reasons = []
     if not usable.all():
-        reasons.append(f"{np.count_nonzero(~usable)} unusable channels.")
+        reasons.append(f"{np.count_nonzero(~usable)} unusable channels{detail}.")
     if rows.size < raw.shape[0]:
         missing = np.setdiff1d(np.arange(raw.shape[0]), rows) + 1
         reasons.append(f"Unusable rows (1-based): {', '.join(map(str, missing))}.")
@@ -1479,12 +1490,13 @@ def _measure(panels, roles, errors, seed_index, members, on_tests, off, context,
             )
         )
     records = _contrast(records, members, off, powers)
-    mean_members = tuple(k for k in sorted(members) if _has_measured_power(records[k]))
+    measured_on, on_mean = _on_mean(records, members)
+    mean_members = tuple(sorted(measured_on))
     if tier != "off_counterpart":
         if not any(_finite(records[k].power_ratio) for k in off):
             reasons.append(
                 "No measured positive mean ON power."
-                if _on_mean(records, members)[1] is None
+                if on_mean is None
                 else "No OFF power ratio measured."
             )
             tier = "on_only_incomplete"
@@ -1639,9 +1651,16 @@ def vet_event(
             candidate=candidate,
         )
     max_time = abs(midpoints - ref).max()
-    reach = math.ceil(params.max_drift_hz_s * (max_time + duration / 2) / df)
-    curve = math.ceil(params.position_slack_channels + 0.5 * jerk * max_time**2 / df)
-    required = search[1] - search[0] + 2 * (reach + curve + max(params.widths))
+    with np.errstate(over="ignore", invalid="ignore"):
+        reach = params.max_drift_hz_s * (max_time + duration / 2) / df
+        curve = params.position_slack_channels + 0.5 * jerk * max_time**2 / df
+    if not (math.isfinite(reach) and math.isfinite(curve)):
+        raise ValueError(
+            "Provide a drift range, a curvature factor and observation times with a finite reach"
+        )
+    required = (
+        search[1] - search[0] + 2 * (math.ceil(reach) + math.ceil(curve) + max(params.widths))
+    )
     if geometry.n_chan < required:
         raise ValueError(
             f"Provide at least {required} channels for this search, drift range and cadence"

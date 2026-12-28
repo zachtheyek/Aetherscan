@@ -578,12 +578,12 @@ ON member fail closed on a missing or non-finite quantity; a channel with a samp
 the largest finite float32 number in magnitude (about 3.4e38) or a time mean below the
 smallest normal one (about 1.2e-38) is unusable, and so is a row with a gain-corrected
 residual above the former; quantities in thermal units need a finite positive thermal
-error;
-control minima above the cap are refused; and some reasons are worded differently.
-**The tables below have not been re-measured on version 4.** Two
-facts about this run bear on the difference: none of its 30,951 `on_only` events rests on
-a missing or non-finite gate quantity, and none of its 30,954 `on_only` tracks has an ON
-member without a measured power.
+error; control minima above the cap and a search reach that is not finite are refused;
+an unused parameter (`chance_max`) is gone from the parameter record; and some reasons
+are worded differently. **The tables below have not been re-measured on version 4.**
+Two facts about this run bear on the difference: none of its 30,951 `on_only` events
+rests on a missing or non-finite gate quantity, and none of its 30,954 `on_only` tracks
+has an ON member without a measured power.
 
 Every cadence contains a stationary 1 Hz FWHM line at the central channel in three ONs,
 at S/N 30. Structured cells pair empty OFF injections with a line in all three OFFs at

@@ -50,16 +50,20 @@ with.
 **Flattening.** Each observation excludes masked channels and channels with invalid or
 nonpositive time means. For either dtype a channel is also excluded if one of its samples
 has a magnitude above the largest finite float32 number (about 3.4e38), or if its time
-mean is below the smallest normal float32 number (about 1.2e-38). The bandpass uses
-medians in 64-channel blocks, smoothed across nine
-blocks and interpolated. After dividing by the bandpass, each row's gain is a clipped mean.
-Rows need finite positive gain and scatter, and no gain-corrected residual above the
-largest finite float32 number in magnitude. These limits keep data that cannot be power
-spectra away from the
-arithmetic. They are not a proof against overflow: a cadence built to combine both ends
-of that range in one observation, or absurd geometry or parameters, can still make
-`vet_event` raise an arithmetic error instead of returning a record (#577). By default
-three quarters of the rows must survive.
+mean is below the smallest normal float32 number (about 1.2e-38); the reason that counts
+an observation's unusable channels says how many each of these two limits excluded (a
+zeroed channel counts under the second). The bandpass uses medians in
+64-channel blocks, smoothed across nine blocks and interpolated. After dividing by the
+bandpass, each row's gain is a clipped mean. Rows need finite positive gain and scatter,
+and no gain-corrected residual above the largest finite float32 number in magnitude. By
+default three quarters of the rows must survive.
+
+These limits keep data that cannot be power spectra away from the arithmetic. They are
+not a proof against overflow: a cadence built to combine both ends of that range in one
+observation, or extreme observation times, can still make `vet_event` raise an arithmetic
+error instead of returning a record (#577). The reach that sizes the slice is checked: if
+the drift range, the curvature factor and the observation times give one that is not
+finite, the call is refused like a slice too small for it.
 A noise map over overlapping 256-channel blocks is also computed; it enters no statistic,
 but an observation without a positive local noise scale is unusable. For local evidence
 the module restores the bandpass to the gain-corrected samples,
