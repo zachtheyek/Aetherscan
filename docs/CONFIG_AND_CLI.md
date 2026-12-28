@@ -371,7 +371,10 @@ Three things to know:
    block when fixes are available. Each round applies one step to a copy of the
    parsed arguments and rechecks every replica count. A step is a coordinated
    patch or the first simple fix in validation order that reaches an unseen state.
-   The search stops when no step is available or after 64 rounds. A remaining
+   The search stops when no step is available or after 64 rounds. The coordinated
+   search itself is consulted for at most eight distinct bases; past that a round
+   falls through to the simple proposals, and no note claims a search that did not
+   run. A remaining
    error is unresolved if a proposer addresses it or if its field, fix kind, and
    CLI flag identify a new error. A complete set has no unresolved errors. A
    partial set with proposed flags lists up to three unresolved errors and counts
