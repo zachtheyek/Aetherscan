@@ -12,6 +12,7 @@ import io
 import logging
 import os
 import re
+import stat
 import sys
 import threading
 from logging.handlers import QueueHandler, QueueListener
@@ -401,12 +402,17 @@ class Logger:
         # Return the same instance for all subsequent constructor calls
         return cls._instance
 
-    def __init__(self, save_tag: str | None = None):
+    def __init__(
+        self, save_tag: str | None = None, *, log_path: str | None = None, append: bool = False
+    ):
         """Initialize logger.
 
-        `save_tag` names this run's log file (aetherscan_{save_tag}.log). Callers pass the run's
-        resolved {command}_{datetime} tag (main() resolves it via cli.resolve_save_tag before
-        calling init_logger); when omitted, it falls back to config.checkpoint.save_tag directly.
+        `log_path` is this run's log file. main() passes it, derived from the effective output
+        root and the run's resolved {command}_{datetime} tag, because CLI overrides are not on
+        the config yet when the logger starts. When omitted, the path is
+        {config.output_path}/logs/aetherscan_{display tag}.log, with `save_tag` (falling back to
+        config.checkpoint.save_tag) as the tag. `append` continues the log of a tag this run
+        adopts instead of truncating it.
         """
         # Note, __init__ is triggered every time the class's constructor is called,
         # even if __new__ returned the existing singleton instance
@@ -421,20 +427,30 @@ class Logger:
             raise ValueError("get_config() returned None")
 
         # Per-run, tag-scoped log file: each run writes aetherscan_{display_tag}.log, so a new run
-        # no longer overwrites the previous run's log. main.py resolves the run's
-        # {command}_{datetime} tag onto config.checkpoint.save_tag before calling init_logger and
-        # passes it in here; the config value is the fallback for any other caller. The FILENAME
-        # carries the display tag ({command}_{machine}_{datetime}); the DB tag is unchanged.
-        tag = save_tag if save_tag is not None else self.config.checkpoint.save_tag
-        # Deferred import: logger is initialized early and importing db (which pulls in manager) at
-        # module top could cycle — mirror monitor.py's late get_system_metadata import.
-        from aetherscan.db import get_machine_name  # noqa: PLC0415
-        from aetherscan.display_tag import display_tag  # noqa: PLC0415
+        # no longer overwrites the previous run's log. main.py passes the path it derived from
+        # the effective output root and the run's resolved tag; the configured root and tag are
+        # the fallback for any other caller. The FILENAME carries the display tag
+        # ({command}_{machine}_{datetime}); the DB tag is unchanged.
+        if log_path is None:
+            # Deferred import: logger is initialized early and importing db (which pulls in
+            # manager) at module top could cycle — mirror monitor.py's late
+            # get_system_metadata import.
+            from aetherscan.db import get_machine_name  # noqa: PLC0415
+            from aetherscan.display_tag import display_tag  # noqa: PLC0415
 
-        self.log_path = log_path_for_tag(
-            self.config.output_path, display_tag(tag, get_machine_name())
-        )
-        os.makedirs(os.path.dirname(self.log_path), exist_ok=True)  # Create dir if it doesn't exist
+            tag = save_tag if save_tag is not None else self.config.checkpoint.save_tag
+            log_path = log_path_for_tag(
+                self.config.output_path, display_tag(tag, get_machine_name())
+            )
+        # The directory is created through the path as given, so the operating system decides
+        # what that path means: a root through a symlink and then ".." lands where a plain
+        # open() would, and a root that is not a directory fails here, before any file is
+        # touched. The file is then addressed through that directory's physical path, because
+        # logging.FileHandler normalises the path it is given without looking at symlinks and
+        # would otherwise open a different file from the one the given path reaches.
+        log_dir, log_name = os.path.split(log_path)
+        os.makedirs(log_dir, exist_ok=True)  # Create dir if it doesn't exist
+        self.log_path = os.path.join(os.path.realpath(log_dir, strict=True), log_name)
 
         # Create queue for worker processes (no size limit)
         self.log_queue = Queue(-1)
@@ -447,10 +463,32 @@ class Logger:
         # Create formatter
         formatter = logging.Formatter("%(asctime)s | %(name)s | %(levelname)s | %(message)s")
 
-        # Setup file handler (only used by main process via listener)
-        file_handler = logging.FileHandler(self.log_path, mode="w")
+        # Setup file handler (only used by main process via listener). Every writer of a log
+        # appends: a fresh tag's file is opened like an adopted one and emptied through the same
+        # descriptor, so the lines of a process that adopts this tag while this one still runs
+        # (a relaunch that is then refused) are not overwritten by this one's later writes.
+        file_handler = logging.FileHandler(self.log_path, mode="a")
+        stream = file_handler.stream
+        # A log that is not a regular file (a link to a pipe or a device) has nothing to empty
+        # and no end to continue from.
+        regular = stat.S_ISREG(os.fstat(stream.fileno()).st_mode)
+        if regular and not append:
+            stream.truncate(0)
         file_handler.setLevel(_parse_level(self.config.logger.file_level))
         file_handler.setFormatter(formatter)
+        if regular and append and stream.tell():
+            # The earlier attempt may have stopped mid-line. Keep the marker on its own line.
+            # Looking at the last byte only spares a blank line, so no error here stops the run.
+            separator = "\n"
+            with contextlib.suppress(OSError), open(self.log_path, "rb") as previous_log:
+                previous_log.seek(-1, os.SEEK_END)
+                if previous_log.read(1) == b"\n":
+                    separator = ""
+            message = f"--- New process continues this run's log (PID {os.getpid()}) ---"
+            marker = logging.LogRecord(logger.name, logging.INFO, __file__, 0, message, (), None)
+            # Write before the listener starts, even if the configured file level excludes INFO.
+            stream.write(f"{separator}{formatter.format(marker)}\n")
+            stream.flush()
 
         # Setup stream handler (only used by main process via listener)
         stream_handler = logging.StreamHandler(sys.stdout)
@@ -659,15 +697,17 @@ class Logger:
         )
 
 
-def init_logger(save_tag: str | None = None) -> Logger:
+def init_logger(
+    save_tag: str | None = None, *, log_path: str | None = None, append: bool = False
+) -> Logger:
     """
     Initialize global logger instance (call once at startup).
 
-    `save_tag` names this run's log file (aetherscan_{save_tag}.log). Pass the run's resolved
-    {command}_{datetime} tag (main() resolves it via cli.resolve_save_tag beforehand); when
-    omitted, the Logger falls back to config.checkpoint.save_tag.
+    Pass the effective `log_path` if CLI overrides have yet to be applied. Otherwise the path
+    comes from the configured output root and `save_tag`, which defaults to the configured tag.
+    Use `append` for a run that adopts an existing tag.
     """
-    logger_instance = Logger(save_tag=save_tag)
+    logger_instance = Logger(save_tag=save_tag, log_path=log_path, append=append)
 
     # Note, unlike other modules, due to dependency chains,
     # we wait to call register_logger() inside main.py:main()

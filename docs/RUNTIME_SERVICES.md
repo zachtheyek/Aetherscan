@@ -15,14 +15,14 @@ everything else.
 ### Queue architecture
 
 Naive logging from a process tree — dozens of pool workers plus a handful of main-process
-threads — interleaves output and contends on handler locks. Aetherscan funnels **every**
-record through one consumer instead:
+threads — interleaves output and contends on handler locks. Aetherscan funnels runtime log
+records through one consumer:
 
 ```
 main process:  logging.* → QueueHandler ─┐
 pool workers:  logging.* → QueueHandler ─┼→ multiprocessing.Queue → QueueListener thread
 producer tree: QueueHandler (own queue,  ─┘        │
-               relayed by RoundDataProducer)       ├→ FileHandler   logs/aetherscan_{tag}.log (mode="w")
+               relayed by RoundDataProducer)       ├→ FileHandler   logs/aetherscan_{display_tag}.log
                                                    ├→ StreamHandler stdout
                                                    └→ SlackHandler  (optional)
 ```
@@ -32,9 +32,19 @@ producer tree: QueueHandler (own queue,  ─┘        │
 thread that drains it into the real handlers, each with its own configured level
 (`logger.{console,file,slack}_level`, all INFO by default). Consequences:
 
-- Each run's log file is **tag-scoped** (`logs/aetherscan_{tag}.log`, named from the effective
-  `--save-tag`); `mode="w"` truncates at startup, so a same-tag rerun overwrites that tag's own
-  log while differently-tagged runs no longer clobber each other.
+- Each run writes `logs/aetherscan_{display_tag}.log` under `--output-path` when supplied,
+  otherwise under the configured output path. A fresh tag starts from an empty file. A training
+  relaunch that adopts a full `--load-tag` continues the same log. When that log has content,
+  the new process writes a continuation line with its timestamp and PID before starting the
+  queue listener. Every writer appends (a fresh tag's file is opened in append mode and
+  emptied), so if a relaunch adopts the tag of a run that is still alive, neither process
+  writes over the other's lines. That holds between processes of a version with this
+  behaviour: a run started by an earlier version opened its log without append mode and can
+  still write over what a relaunch appends. A run that an earlier version started with
+  `--output-path` left its log under the configured default; its first relaunch on this
+  version starts a new log under the override, and the earlier file stays where it was.
+- If logger initialization fails, startup writes one line to stderr with the attempted log
+  path when known, the exception's type and its message, then exits with status 1.
 - **Fork-started workers** inherit the queue: `init_worker_logging()` (called from every pool
   initializer) resets the worker's root logger to a single `QueueHandler` — and resets
   `sys.stdout`/`sys.stderr` to the real streams, because the inherited `StreamToLogger`
