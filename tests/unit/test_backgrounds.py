@@ -1404,6 +1404,25 @@ def test_a_shard_replaced_after_loading_is_refused_when_opened(tmp_path):
     assert len(arrays[2]) == 2
 
 
+def test_a_refused_shard_is_not_kept_open_by_its_exception(tmp_path, monkeypatch):
+    _tiny_compile(tmp_path, 2)
+    arrays, _ = backgrounds.load_background_shards(tmp_path)
+    np.save(tmp_path / "shard_000.npy", np.zeros((1, 3), dtype=np.float32))
+    opened = []
+    load = np.load
+
+    def tracking(path, *args, **kwargs):
+        array = load(path, *args, **kwargs)
+        opened.append(ref(array))
+        return array
+
+    monkeypatch.setattr(np, "load", tracking)
+    with pytest.raises(ValueError) as kept:
+        arrays[0]
+    assert kept.value.__traceback__ is not None, "the traceback and its frames are still held"
+    assert [alive() for alive in opened] == [None]
+
+
 @pytest.mark.parametrize("delta", [-1, 1])
 def test_load_background_shards_refuses_other_tool_versions(tmp_path, delta):
     expected = backgrounds.TOOL_VERSION

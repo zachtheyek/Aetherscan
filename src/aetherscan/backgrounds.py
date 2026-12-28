@@ -1226,9 +1226,12 @@ class ShardArrays:
             return ShardArrays(self._paths[index], self._rows[index])
         path, rows = self._paths[index], self._rows[index]
         array = np.load(path, mmap_mode="r", allow_pickle=False)
-        if len(array) != rows:
+        found = len(array)
+        if found != rows:
+            # Released before raising: a kept traceback would otherwise keep the map open.
+            del array
             raise ValueError(
-                f"Background shard {path.name} has {len(array)} rows where the loaded compile "
+                f"Background shard {path.name} has {found} rows where the loaded compile "
                 f"had {rows}: the directory changed while it was in use"
             )
         return array
