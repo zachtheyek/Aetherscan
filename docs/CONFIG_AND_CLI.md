@@ -368,8 +368,8 @@ Three things to know:
    proposer surface colocated in `cli.py` (`propose_simple_fix`,
    `_solve_cross_param_constraints`, `_check_cross_constraints`) to append a
    `Suggested fixes:` block to the error message when fixes are available. For a `train`
-   command with cross-replica batch or sample violations, the solver uses the same
-   effective CLI and config values as the checks. The standalone
+   command using the legacy generator with cross-replica batch or sample violations,
+   the solver uses the same effective CLI and config values as the checks. The standalone
    [`utils/find_optimal_configs.py`](#diagnosing-config-issues-with-find_optimal_configspy) script exercises the same proposer for ad-hoc
    "what config would work on N GPUs?" queries. The cross-parameter checks include, since
    #297, the RF train-split floor —
@@ -377,8 +377,7 @@ Three things to know:
    (deliberately not divisibility: the runtime split trims to a multiple of the effective
    batch, and the defaults rely on the trim) — because below one full batch the split
    trims to zero and the run dies at `rf_train` *after* the beta-VAE rounds already
-   trained; the same floor is mirrored in `_check_cross_constraints` so the suggested-fix
-   solver can never propose a config that dies there.
+   trained. `_check_cross_constraints` enforces the same legacy floor for suggestions.
 
    Training requires positive effective values for `--num-training-rounds`,
    `--epochs-per-round`, `--num-samples-beta-vae`, `--num-samples-rf`,
@@ -524,10 +523,14 @@ two purely divisibility-bound fields (`effective_batch_size`, `per_replica_val_b
 exactly from the structure — divisors of the train split, and divisors of the gcd of the
 val-side counts (val split, `num_samples_rf`, and `latent_viz_num_cadences_per_type * 4`)
 — while the data sizes and per-replica batch are only searched over small neighborhoods
-around the current values. Every candidate is confirmed by the latent-aware
-`_check_cross_constraints`, and the returned config is the L1-nearest satisfying
-combination. Both callers pass the effective `latent_viz_num_cadences_per_type * 4` as
-`latent_total`, so the solver includes the latent-viz divisibility check.
+around the current values. `_check_cross_constraints` checks every candidate against the
+legacy generator's marked replica rules and the multiple-of-4 rule on the two sample
+counts, so a count the solver keeps or proposes passes both; in the inline block its value
+for an option replaces a simple fix for the same option. Both callers pass the effective
+`latent_viz_num_cadences_per_type * 4` as `latent_total`, so the solver checks both its
+validation-split limit and its divisibility. The solver returns the L1-nearest satisfying
+combination within the search. Generator v2 uses row partitions, so both callers skip the
+coordinated search and still list its validation errors.
 
 Examples (from the script's docstring):
 

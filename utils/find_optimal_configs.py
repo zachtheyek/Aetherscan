@@ -36,7 +36,7 @@ from aetherscan.cli import (  # noqa: E402
     _add_inference_flags_to,
     _add_train_flags_to,
     _cross_param_base,
-    _has_cross_replica_errors,
+    _should_solve_cross_replica,
     _solve_cross_param_constraints,
     apply_args_to_config,
     cli_flag_for,
@@ -185,7 +185,7 @@ def main() -> int:
         for err in cross_param_errors:
             print(f"  ✗ {err.message}")
 
-    if _has_cross_replica_errors(all_errors):
+    if _should_solve_cross_replica(all_errors, args, config.training, report_skip=print):
         base = _cross_param_base(args, config.training)
         print(
             f"\n  Searching for a coordinated patch across {len(num_replicas_list)} replica count(s)..."
