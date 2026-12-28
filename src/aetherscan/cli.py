@@ -1758,6 +1758,31 @@ def collect_validation_errors(
     cmd = getattr(args, "command", None)
     errors: list[ValidationError] = []
 
+    def require_finite(field_name: str, value: float | None, *, flag: str | None = None) -> None:
+        """Report a non-finite float unless the option's own check already named it.
+        Call *after* every other check on the same flag: the dedup only looks backwards,
+        so an earlier call would double-report."""
+        if not isinstance(value, float) or isfinite(value):
+            return
+        option = cli_flag_for(field_name, flag)
+        if any(
+            error.cli_flag == option
+            and isinstance(error.current, float)
+            and not isfinite(error.current)
+            for error in errors
+        ):
+            return
+        extra: dict[str, Any] = {"flag": flag} if flag else {}
+        errors.append(
+            ValidationError(
+                field=field_name,
+                current=value,
+                message=f"{option} must be a finite number, got {value}",
+                fix_kind="format",
+                extra=extra,
+            )
+        )
+
     # Shared host-runtime flags (#303) — both subcommands
     nproc = _resolve(args, "n_processes", config.manager.n_processes)
     if nproc is not None and nproc < 1:
@@ -2421,7 +2446,7 @@ def collect_validation_errors(
         # Learning rate / patience
         blr = _resolve(args, "base_learning_rate", config.training.base_learning_rate)
         mlr = _resolve(args, "min_learning_rate", config.training.min_learning_rate)
-        if blr is not None and mlr is not None and blr < mlr:
+        if blr is not None and mlr is not None and isfinite(blr) and isfinite(mlr) and blr < mlr:
             errors.append(
                 ValidationError(
                     field="training.base_learning_rate",
@@ -2496,7 +2521,11 @@ def collect_validation_errors(
         # (effective_batch_size, per_replica_*_batch_size, num_samples_*, latent_viz_*)
         # plus num_replicas, so they live at the end of the Training section.
         # Mark these violations so both callers know when to run the solver.
-        if tvs is not None and all(v is not None and v > 0 for v in (prb, eb, prvb, lvc, nsb, nsr)):
+        if (
+            tvs is not None
+            and isfinite(tvs)
+            and all(v is not None and v > 0 for v in (prb, eb, prvb, lvc, nsb, nsr))
+        ):
             if num_replicas is None:
                 logger.warning(
                     "GPU count unknown (TF reports 0 GPUs or is unavailable) — skipping "
@@ -2775,6 +2804,32 @@ def collect_validation_errors(
                 )
             )
 
+        require_finite(
+            "beta_vae.beta", _resolve(args, "vae_beta", config.beta_vae.beta), flag="vae-beta"
+        )
+        require_finite(
+            "beta_vae.alpha", _resolve(args, "vae_alpha", config.beta_vae.alpha), flag="vae-alpha"
+        )
+        require_finite(
+            "data.freq_resolution", _resolve(args, "freq_resolution", config.data.freq_resolution)
+        )
+        require_finite(
+            "data.time_resolution", _resolve(args, "time_resolution", config.data.time_resolution)
+        )
+        require_finite(
+            "training.plot_injection_outlier_percentile",
+            _resolve(
+                args,
+                "plot_injection_outlier_percentile",
+                config.training.plot_injection_outlier_percentile,
+            ),
+        )
+        require_finite("training.latent_traversal_max_sigma", ltms)
+        require_finite("training.exponential_decay_rate", edr)
+        require_finite("training.base_learning_rate", blr)
+        require_finite("training.min_learning_rate", mlr)
+        require_finite("training.min_pct_improvement", mpi)
+
     # ============================================================================
     # INFERENCE-MODE CHECKS — match _add_inference_flags_to layout
     # ============================================================================
@@ -2900,26 +2955,29 @@ def collect_validation_errors(
                     max_val=1.0,
                 )
             )
-        elif decision_score == "mc_mean" and st is not None and ct is not None and st > ct:
-            errors.append(
-                ValidationError(
-                    field="inference.screening_threshold",
-                    current=st,
-                    message=(
-                        f"--screening-threshold ({st}) must not exceed "
-                        f"--classification-threshold ({ct}): the pass-1 screen must be the "
-                        "more permissive of the two (it can only ever REMOVE candidates)"
-                    ),
-                    fix_kind="cross_param",
+        elif st is not None and ct is not None and isfinite(ct) and st > ct:
+            # ct must be finite: a non-finite classification threshold compares False for
+            # nan but True for -inf, which would blame --screening-threshold for the other
+            # option's value. st is finite already — the range check above catches it.
+            if decision_score == "mc_mean":
+                errors.append(
+                    ValidationError(
+                        field="inference.screening_threshold",
+                        current=st,
+                        message=(
+                            f"--screening-threshold ({st}) must not exceed "
+                            f"--classification-threshold ({ct}): the pass-1 screen must be the "
+                            "more permissive of the two (it can only ever REMOVE candidates)"
+                        ),
+                        fix_kind="cross_param",
+                    )
                 )
-            )
-
-        elif decision_score == "deterministic" and st is not None and ct is not None and st > ct:
-            logger.warning(
-                f"Screening threshold ({st}) exceeds the classification threshold ({ct}). "
-                "Candidates above the classification threshold and at or below the screen "
-                "are kept and carry no Monte-Carlo spread."
-            )
+            elif decision_score == "deterministic":
+                logger.warning(
+                    f"Screening threshold ({st}) exceeds the classification threshold ({ct}). "
+                    "Candidates above the classification threshold and at or below the screen "
+                    "are kept and carry no Monte-Carlo spread."
+                )
 
         mc_draws = _resolve(args, "mc_draws", config.inference.mc_draws)
         min_draws = int(decision_score == "mc_mean")
@@ -3258,6 +3316,8 @@ def collect_validation_errors(
                 )
             )
 
+        require_finite("inference.stat_threshold", stat_threshold)
+
     return errors
 
 
@@ -3430,8 +3490,10 @@ def _solve_cross_param_constraints(
     a 4/5/6-GPU solve drops it to 64 rather than lifting the effective batch to lcm(128*{4,5,6})).
     Every candidate is confirmed with the shared :func:`_check_cross_constraints`, which stays the
     single source of truth."""
-    latent_total = base.get("latent_total")
     tvs = base["train_val_split"]
+    if not isfinite(tvs):
+        return None
+    latent_total = base.get("latent_total")
     b_nsb = base["num_samples_beta_vae"]
     b_nsr = base["num_samples_rf"]
     b_p = base["per_replica_batch_size"]
@@ -3532,18 +3594,28 @@ def propose_simple_fix(err: ValidationError) -> object | None:
     a violation cannot be auto-fixed (e.g. a missing file)."""
     if err.fix_kind == "clamp_low" and err.min_val is not None:
         # min_val is the bound; a check may name a better value to propose than the bound.
-        return err.extra.get("suggested", err.min_val)
-    if err.fix_kind == "clamp_high" and err.max_val is not None:
-        return err.max_val
-    if err.fix_kind == "range" and err.min_val is not None and err.max_val is not None:
+        suggestion = err.extra.get("suggested", err.min_val)
+    elif err.fix_kind == "clamp_high" and err.max_val is not None:
+        suggestion = err.max_val
+    elif err.fix_kind == "range" and err.min_val is not None and err.max_val is not None:
+        if any(
+            isinstance(value, float) and not isfinite(value)
+            for value in (err.current, err.min_val, err.max_val)
+        ):
+            return None
+        suggestion = err.min_val
         if isinstance(err.current, (int, float)):
-            return max(err.min_val, min(err.current, err.max_val))
-        return err.min_val
-    if err.fix_kind == "enum" and err.allowed:
-        return err.allowed[0]
-    if err.fix_kind == "divisibility" and err.divisor and isinstance(err.current, int):
-        return _round_to_multiple(err.current, err.divisor)
-    return None  # format / file_exists / cross_param handled separately
+            suggestion = max(err.min_val, min(err.current, err.max_val))
+    elif err.fix_kind == "enum" and err.allowed:
+        suggestion = err.allowed[0]
+    elif err.fix_kind == "divisibility" and err.divisor and isinstance(err.current, int):
+        suggestion = _round_to_multiple(err.current, err.divisor)
+    else:
+        return None  # format / file_exists / cross_param handled separately
+
+    if isinstance(suggestion, float) and not isfinite(suggestion):
+        return None
+    return suggestion
 
 
 def _format_proposal_value(val: object) -> str:
