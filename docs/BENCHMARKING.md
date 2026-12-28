@@ -99,8 +99,8 @@ are shown at full depth; the leaf component is what the report tool and resource
 | `train.round_{k:02d}` | `train.py` | Umbrella span for one round |
 | `train.round_{k:02d}.data_generation` | `train.py` (in-process) / `round_data.py` (producer) | `metadata.source` = `in-process` or `producer` |
 | `train.round_{k:02d}.epochs` | `train.py` | Round-level epoch span (`stage_timer`, nested under the round; per-epoch detail lives in `training_stats`) |
-| `train.round_{k:02d}.plots` | `train.py` | Per-round plots |
 | `train.round_{k:02d}.checkpoint_save` | `train.py` | `save_models(round_XX)` |
+| `train.round_{k:02d}.plots` | `train.py` | Per-round plots |
 | `train.vae_plots` | `train.py` | End-of-VAE plot stage |
 | `train.rf` (`.data_generation`, `.encode`, `.fit`) | `train.py` | RF training and its sub-stages |
 | `train.rf_plots` | `train.py` | RF plot stage |

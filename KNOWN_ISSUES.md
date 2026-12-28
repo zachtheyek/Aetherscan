@@ -1096,10 +1096,13 @@ one second forces the exit, and an interrupted cadence or file is not recorded a
 [Signal handling](docs/RUNTIME_SERVICES.md#signal-handling). The workaround above applies to the
 published v1.2.0. The kill script's process selection is addressed by
 [#473](https://github.com/zachtheyek/Aetherscan/issues/473), and a signal during a plot stage by
-[#494](https://github.com/zachtheyek/Aetherscan/issues/494). Still **open**: a
-training round interrupted during its plots, which is lost
-([#503](https://github.com/zachtheyek/Aetherscan/issues/503)), and the temporary stamp files of
-[entry 37](#37-interrupted-inference-can-leave-large-temporary-stamp-files).
+[#494](https://github.com/zachtheyek/Aetherscan/issues/494).
+[#503](https://github.com/zachtheyek/Aetherscan/issues/503) is fixed in the training pipeline.
+Training flushes queued foreground statistics, checkpoints the round, and records it before
+plotting. A full-tag relaunch requires the run's readable manifest and restarts at round 1
+under the same tag if the manifest records no completed rounds and does not mark the VAE
+stage done. A refused relaunch exits without retrying. The temporary stamp file issue in
+[entry 37](#37-interrupted-inference-can-leave-large-temporary-stamp-files) remains **open**.
 [Audit section 4](docs/audits/2026-12-pre-roadmap-audit.md#4-operations-and-robustness).
 
 ---

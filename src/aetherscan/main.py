@@ -67,10 +67,14 @@ from aetherscan.preprocessing import (
     derive_cadence_provenance,
     refusal_provenance_matches,
 )
-from aetherscan.run_state import inference_config_fingerprint
+from aetherscan.run_state import inference_config_fingerprint, run_state_path
 from aetherscan.seeding import cadence_content_key, legacy_file_content_key
 from aetherscan.tag_guards import enforce_tag_guards
-from aetherscan.train import run_training_pipeline
+from aetherscan.train import (
+    ResumeRefusedError,
+    load_training_resume_manifest,
+    run_training_pipeline,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -510,6 +514,10 @@ def train_command():
 
         except DatabaseWriteError as e:
             logger.error(f"Training stopped after a database failure: {e}")
+            sys.exit(1)
+
+        except ResumeRefusedError as e:
+            logger.error(str(e))
             sys.exit(1)
 
         except Exception as e:
@@ -1685,11 +1693,26 @@ def _run_command():
     config = get_config()
     if config is None:
         raise ValueError("get_config() returned None")
-    config.checkpoint.save_tag = resolve_save_tag(
+    load_tag = getattr(args, "load_tag", None)
+    save_tag = resolve_save_tag(
         getattr(args, "command", None),
         getattr(args, "save_tag", None),
-        getattr(args, "load_tag", None),
+        load_tag,
     )
+
+    # A full-tag training relaunch needs its own manifest. Check before opening the
+    # tag's log in truncating mode.
+    if args.command == "train" and load_tag is not None and load_tag == save_tag:
+        file_tag = display_tag(load_tag, get_machine_name())
+        # Match the --output-path precedence in apply_args_to_config.
+        output_path = args.output_path if args.output_path is not None else config.output_path
+        try:
+            load_training_resume_manifest(run_state_path(output_path, file_tag), load_tag)
+        except ResumeRefusedError as e:
+            sys.stderr.write(f"{e}\n")
+            sys.exit(1)
+
+    config.checkpoint.save_tag = save_tag
 
     # Initialize logger, naming the run's log file with the resolved save_tag.
     try:
