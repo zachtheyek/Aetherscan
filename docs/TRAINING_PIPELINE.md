@@ -793,10 +793,10 @@ without `--load-tag` or supply a tag with a readable manifest on this host. The 
 tag's advisory lock before checking the manifest or opening the log. A live run holds the tag
 in every stage and across retries, and startup refuses a second start even with `--force-tag`.
 On a local file system, forked children can keep the lock after the main process exits. Spawned
-children and those started by exec do not inherit it. A file system without `flock` support allows
-startup with a
-warning, so a second start can use the same tag. If the log already has content, the relaunch
-appends a continuation line with the time and the new process's PID before startup messages.
+children and those started by exec do not inherit it. A file system without `flock` support
+allows startup with a warning, so a second start can use the same tag. If the log already has
+content, the relaunch appends a continuation line with the time and the new process's PID before
+startup messages.
 The constructor checks for a stale round-data producer before updating the run's state.
 
 While the VAE stage is still unfinished, a manifest with no completed rounds restarts training
