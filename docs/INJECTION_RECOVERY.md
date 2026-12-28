@@ -19,7 +19,7 @@ AETHERSCAN_EXTRA_BINDS=/datag ./utils/run_container.sh python utils/injection_re
   --exclude-targets-file /path/to/excluded_targets.txt --exclude-groups SESSION_A SESSION_B \
   --encoder-path /path/to/vae_encoder_TAG.keras \
   --rf-path /path/to/random_forest_TAG.joblib --config-path /path/to/config_TAG.json \
-  --seed 11 --workers 4 --output-dir /path/to/recovery
+  --seed 11 --workers 8 --output-dir /path/to/recovery
 ```
 
 The three model files are local. Calibration, when active, loads the matching
@@ -79,24 +79,53 @@ channel work. `--workers` defaults to one and processes observation/channel read
 independently. Raw samples are read from the original files and overlays are rendered in
 memory for the current pass.
 
-Each injection reads at least three coarse-channel slices for energy detection in the
-ON observations, six more for its background plate, and six for each distinct covering
-stamp scored in the injected or baseline context. GBT-style files with chunks of shape
-`(1, 1, 1048576)` store one full coarse channel per time row, so even a narrow stamp
-read decompresses the full channel for each row read. The reader opens the file anew for
-each read, so the decompressed chunks cannot be reused. With one to three scored stamps
-this is about 15 to 27 coarse-channel slices per injection. Repeated injections in the
-same channel re-read it regardless of `--channels-per-pass`. Read reuse is tracked in
-[#542](https://github.com/zachtheyek/Aetherscan/issues/542).
+## What a run costs
 
-One measured run of 168 injections on one cadence took 28 minutes with eight workers
-on blpc3 (GlusterFS). The default grid averages about 1,260 injections per cadence.
-Extrapolating from that single measurement, with eight workers that would take about
-three to four hours per cadence, or roughly half a day per band at four cadences per
-band. A run with every default uses one worker and takes longer, by an amount bounded
-by the share of the run spent in energy detection: only that stage runs in the pool.
-The plate reads, the merge, the stamp reads and the scoring are serial in the parent
-either way, so that share is also all that raising `--workers` can buy.
+What is read. The baseline pass reads every coarse channel of the three ON observations
+once. Each injection then reads its own coarse channel of the three ON observations again
+for detection with the overlay, and spans of all six observations for its background plate
+and for each distinct covering stamp it scores. GBT-style files with chunks of shape
+`(1, 1, 1048576)` store one full coarse channel per time row, so a span read decompresses
+the same chunks as a whole-channel read: about 15 to 27 slice reads per injection with
+one to three scored stamps.
+
+What that costs was measured on blpc3 on one L-band cadence (512 coarse channels, six
+48 GB files on GlusterFS, release container, the released model), with 168 injections,
+while the machine carried a load of about 22:
+
+| stage | one worker | eight workers |
+|---|---|---|
+| whole run, files in the page cache | 742 s | 439 s |
+| opening the cadence: the PFB response, once per process and geometry | 180 s | 188 s |
+| baseline detection, 1,536 channel slices | 312 s | 80 s |
+| the 23 injection passes | 208 s | 125 s |
+| of which detection in the changed channels, 504 slices | 118 s | 34 s |
+| of which stamp extraction and scoring | 80 s | 80 s |
+| placing the 168 injections (their background plates) | 38 s | 38 s |
+
+- **Reading is cheap once the files are in the page cache and dominant when they are
+  not.** One coarse-channel slice (64 MB of float32, about 48 MB stored) took 0.065 s to
+  read and decompress warm and about 1.5 s cold, which is about 30 MB/s from the archive
+  for a single reader. With one worker, the first run to touch the files took 3,025 s and
+  later runs of the same grid 742 to 925 s. A first run reads the 16 time rows it uses
+  from every coarse channel of the three ON files (about 73 GB here) and three OFF slices
+  per injected channel.
+- **`--workers` parallelises detection**, which is the baseline pass and the changed
+  channels of each pass: about four times faster with eight workers on a busy machine. It
+  defaults to one. The PFB response, the plates, the stamps and the scoring run in the
+  parent either way.
+- **Keeping decompressed slices does not pay.** A read cache in the parent (tried for
+  [#542](https://github.com/zachtheyek/Aetherscan/issues/542), up to 8 GiB, records
+  byte-identical) took 821 s and 925 s against 791 s without it under the same
+  conditions: the operating system already keeps the stored bytes, a warm slice costs a
+  few hundredths of a second to decompress, and holding slices in the parent means
+  detection cannot use the pool.
+
+The default grid averages about 1,260 injections per cadence. From the per-injection cost
+above (about 1.0 s with eight workers, 1.5 s with one), that is about 25 minutes per
+cadence with eight workers and 40 with one when the files are cached, plus the first
+read of the files when they are not. A checkpoint is written per completed cadence, so
+an interruption costs at most one cadence.
 
 Each curve uses the verdict with that injection alone. The tool replaces its channel's
 hit lists in the clean cadence and runs the full merge. Separate coarse channels cannot
@@ -143,8 +172,9 @@ tests exercise staging order and size with synthetic arrays and do not test GPU 
 - **`checkpoints/`** holds the fingerprinted run manifest and one atomic checkpoint per
   completed cadence. The checkpoint unit is the whole cadence: an interruption or a
   read error partway through one discards that cadence's completed passes, and the
-  resume measures it again from its first injection. At three to four hours per
-  cadence that is worth knowing before a run on a shared node. Read errors are
+  resume measures it again from its first injection. A default cadence takes 25 to 40
+  minutes with its files cached and longer on a first read (see "What a run costs"),
+  which is worth knowing before a run on a shared node. Read errors are
   reported in the current summary and retried on resume. Re-run the command against
   the same directory after an interruption or read error. Use a fresh directory for
   changes to the model, completed inputs, or experiment settings. Use one CLI process
