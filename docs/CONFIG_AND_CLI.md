@@ -378,6 +378,19 @@ Three things to know:
    trained; the same floor is mirrored in `_check_cross_constraints` so the suggested-fix
    solver can never propose a config that dies there.
 
+   Training requires positive effective values for `--num-training-rounds`,
+   `--epochs-per-round`, `--num-samples-beta-vae`, `--num-samples-rf`,
+   `--per-replica-batch-size`, `--per-replica-val-batch-size`, `--effective-batch-size`,
+   `--signal-injection-chunk-size`, `--latent-viz-num-cadences-per-type`,
+   `--latent-viz-umap-fit-max-samples`, `--vae-latent-dim`, both entries of
+   `--vae-kernel-size`, `--rf-n-estimators`, `--num-observations`, `--time-bins`,
+   `--width-bin`, and `--downsample-factor`, even when the replica count is unknown.
+   Legacy background loading also requires positive `--num-target-backgrounds`,
+   `--background-load-chunk-size`, and `--max-chunks-per-file`.
+   `--latent-viz-step-interval` must be nonzero, and `--rf-n-jobs` must be `-1` or
+   between 1 and the host CPU count. An invalid training-round total is reported against
+   `--num-training-rounds` before validating the starting round against it.
+
 2. **`num_replicas` is resolved ahead of time** by `_resolve_num_replicas(args)`, in
    priority order: `args.num_replicas` if the user passed `--num-replicas`, else
    `config.gpu.num_replicas` if set on the singleton, else the count returned from

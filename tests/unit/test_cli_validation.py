@@ -9,6 +9,7 @@ import argparse
 import collections
 import json
 import logging
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -162,6 +163,23 @@ class TestCrossReplicaDivisibilityMatrix:
         # even for a config that would fail on any replica count.
         assert _cross_param_errors(_parse(["train", *_SMOKE_FLAGS_5_REPLICAS]), None) == []
 
+    @pytest.mark.parametrize(
+        "field", ["per_replica_batch_size", "effective_batch_size", "per_replica_val_batch_size"]
+    )
+    def test_batch_solver_handles_zero_configured_size(self, field):
+        base = {
+            "num_samples_beta_vae": 499200,
+            "num_samples_rf": 99840,
+            "train_val_split": 0.8,
+            "per_replica_batch_size": 128,
+            "effective_batch_size": 7680,
+            "per_replica_val_batch_size": 64,
+        }
+        base[field] = 0
+        solution = _solve_cross_param_constraints(base, [4], max_candidates=1)
+        assert solution is not None
+        assert solution[field] > 0
+
 
 class TestRfTrainSplitFloor:
     """#297: the RF stage trims its train split (num_samples_rf * train_val_split) to a
@@ -206,6 +224,148 @@ class TestRfTrainSplitFloor:
         }
         assert _check_cross_constraints(num_samples_rf=1600, **base) is False
         assert _check_cross_constraints(num_samples_rf=9600, **base) is True
+
+
+class TestTrainingSizeValidation:
+    @pytest.mark.parametrize("num_replicas", [None, 4])
+    @pytest.mark.parametrize("value", ["0", "-4"])
+    @pytest.mark.parametrize(
+        ("flag", "field"),
+        [
+            ("--num-training-rounds", "training.num_training_rounds"),
+            ("--epochs-per-round", "training.epochs_per_round"),
+            ("--num-samples-beta-vae", "training.num_samples_beta_vae"),
+            ("--num-samples-rf", "training.num_samples_rf"),
+            ("--per-replica-batch-size", "training.per_replica_batch_size"),
+            ("--per-replica-val-batch-size", "training.per_replica_val_batch_size"),
+            ("--effective-batch-size", "training.effective_batch_size"),
+            ("--signal-injection-chunk-size", "training.signal_injection_chunk_size"),
+            ("--latent-viz-num-cadences-per-type", "training.latent_viz_num_cadences_per_type"),
+            ("--latent-viz-umap-fit-max-samples", "training.latent_viz_umap_fit_max_samples"),
+            ("--vae-latent-dim", "beta_vae.latent_dim"),
+            ("--rf-n-estimators", "rf.n_estimators"),
+            ("--num-observations", "data.num_observations"),
+            ("--time-bins", "data.time_bins"),
+            ("--width-bin", "data.width_bin"),
+            ("--downsample-factor", "data.downsample_factor"),
+            ("--num-target-backgrounds", "data.num_target_backgrounds"),
+            ("--background-load-chunk-size", "data.background_load_chunk_size"),
+            ("--max-chunks-per-file", "data.max_chunks_per_file"),
+        ],
+    )
+    def test_nonpositive_size_rejected(self, flag, field, value, num_replicas):
+        errors = collect_validation_errors(_parse(["train", flag, value]), num_replicas)
+        field_errors = [e for e in errors if e.field == field]
+        assert len(field_errors) == 1
+        assert field_errors[0].message == f"{flag} must be >= 1, got {value}"
+        assert field_errors[0].fix_kind == "clamp_low"
+        assert f"      {flag} " in _build_suggestion_block(field_errors, num_replicas)
+
+    @pytest.mark.parametrize("kernel", [("0", "3"), ("3", "-1")])
+    def test_nonpositive_kernel_size_rejected(self, kernel):
+        errors = collect_validation_errors(_parse(["train", "--vae-kernel-size", *kernel]), None)
+        assert any(e.field == "beta_vae.kernel_size" for e in errors)
+
+    @pytest.mark.parametrize(
+        ("flag", "field"),
+        [
+            ("--rf-n-jobs", "rf.n_jobs"),
+            ("--latent-viz-step-interval", "training.latent_viz_step_interval"),
+        ],
+    )
+    def test_zero_rejected_for_nonzero_settings(self, flag, field):
+        errors = collect_validation_errors(_parse(["train", flag, "0"]), None)
+        assert any(e.field == field and e.fix_kind == "clamp_low" for e in errors)
+
+    def test_zero_rounds_reported_against_total(self, monkeypatch):
+        config = get_config()
+        for name in config.data.train_files:
+            Path(config.get_training_file_path(name)).touch()
+        monkeypatch.setattr(cli, "_resolve_num_replicas", lambda args: 4)
+
+        with pytest.raises(ValueError, match="--num-training-rounds must be >= 1, got 0") as exc:
+            cli.validate_args(_parse(["train", "--num-training-rounds", "0"]))
+        assert "--start-round" not in str(exc.value)
+        assert "      --num-training-rounds 1" in str(exc.value)
+
+        monkeypatch.setattr(config.training, "num_training_rounds", 0)
+        with pytest.raises(ValueError, match="--num-training-rounds must be >= 1, got 0"):
+            cli.validate_args(_parse(["train"]))
+        cli.validate_args(_parse(["train", "--num-training-rounds", "1"]))
+
+    def test_start_round_still_checked_for_valid_total(self):
+        errors = collect_validation_errors(
+            _parse(["train", "--num-training-rounds", "1", "--start-round", "2"]), None
+        )
+        assert any(e.field == "checkpoint.start_round" and e.max_val == 1 for e in errors)
+
+    @pytest.mark.parametrize(
+        "flags",
+        [
+            [],
+            ["--num-training-rounds", "1"],
+            [
+                "--num-training-rounds",
+                "1",
+                "--curriculum-schedule",
+                "step",
+                "--step-easy-rounds",
+                "0",
+                "--step-hard-rounds",
+                "1",
+            ],
+            [
+                "--rf-n-jobs",
+                "-1",
+                "--latent-viz-step-interval",
+                "-1",
+                "--retry-delay",
+                "0",
+                "--nccl-num-packs",
+                "0",
+                "--plot-injection-subsampling-count",
+                "0",
+                "--latent-viz-gif-max-frames",
+                "0",
+                "--latent-viz-gif-duration-ms",
+                "0",
+            ],
+        ],
+    )
+    def test_training_boundaries_and_defaults_validate(self, flags, monkeypatch):
+        config = get_config()
+        for name in config.data.train_files:
+            Path(config.get_training_file_path(name)).touch()
+        monkeypatch.setattr(cli, "_resolve_num_replicas", lambda args: 4)
+        cli.validate_args(_parse(["train", *flags]))
+
+    def test_v2_ignores_legacy_background_sizes(self):
+        errors = collect_validation_errors(
+            _parse(
+                [
+                    "train",
+                    "--generator",
+                    "v2",
+                    "--num-target-backgrounds",
+                    "0",
+                    "--background-load-chunk-size",
+                    "0",
+                    "--max-chunks-per-file",
+                    "0",
+                ]
+            ),
+            None,
+        )
+        assert errors == []
+
+    def test_deterministic_inference_accepts_zero_mc_draws(self, monkeypatch):
+        config = get_config()
+        for name in config.data.test_files:
+            Path(config.get_test_file_path(name)).touch()
+        monkeypatch.setattr(cli, "_resolve_num_replicas", lambda args: None)
+        cli.validate_args(
+            _parse(["inference", "--decision-score", "deterministic", "--mc-draws", "0"])
+        )
 
 
 class TestSemanticChecks:
