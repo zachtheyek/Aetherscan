@@ -121,9 +121,9 @@ response cache. It also runs for a cadence's own temporaries before writing its 
 
 The sweep matches `<target>.<scope>.<pid>.<start>.<hex>.tmp`, the owner-less
 `<target>.unowned.<pid>.<hex>.tmp` and the legacy `<target>.<pid>.<hex>.tmp`, with
-`.tmp.npy` for stamp arrays in every form and a 32-digit hex string. The scope includes the host name, PID namespace, and the first eight hex digits
-of the boot ID where available. The start token uses ticks since boot on Linux and
-centiseconds on systems without procfs.
+`.tmp.npy` for stamp arrays in every form and a 32-digit hex string. The scope includes the
+host name, PID namespace, and the first eight hex digits of the boot ID where available. The
+start token uses ticks since boot on Linux and centiseconds on systems without procfs.
 
 A writer in its own PID namespace, as with Docker by default, cannot be judged from another
 container, so its leftovers wait 24 hours. The Apptainer launch used here shares the host's

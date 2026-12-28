@@ -19,6 +19,15 @@ from aetherscan import owned_tmp
 from aetherscan.candidate_figures import write_candidate_snippet_sidecar
 
 _HEX = "0123456789abcdef0123456789abcdef"
+_REAL_TABLE_CHECK = owned_tmp.process_table_is_ours
+
+
+@pytest.fixture(autouse=True)
+def _the_process_table_is_ours(monkeypatch):
+    """The tests of names and sweeps are about owners, so the process table they read is taken
+    to be ours unless a test says otherwise. Run where /proc is not ours (the configuration
+    #539 is about), only the tests of the check itself then fail, and they say why."""
+    monkeypatch.setattr(owned_tmp, "process_table_is_ours", lambda: True)
 
 
 @pytest.mark.parametrize("npy_suffix", [True, False])
@@ -83,8 +92,6 @@ def test_proc_stat_parses_parentheses_and_matches_ticks_exactly(tmp_path, monkey
     monkeypatch.setattr(owned_tmp, "_USE_PROC_STAT", True)
 
     def read_stat(path):
-        if path == Path("/proc/self/status"):  # whose process table this is: ours
-            return f"Name:\tpython\nNStgid:\t{os.getpid()}\n".encode()
         assert path == Path(f"/proc/{os.getpid()}/stat")
         return b"42 (radio ) ( worker) R" + b" 0" * 18 + b" 12345 999"
 
@@ -534,6 +541,7 @@ def test_identities_are_refused_when_proc_numbers_processes_differently(monkeypa
     table is ours. No identity may be read otherwise, so that nothing is signalled on the
     strength of one."""
     pid = os.getpid()
+    monkeypatch.setattr(owned_tmp, "process_table_is_ours", _REAL_TABLE_CHECK)
     monkeypatch.setattr(owned_tmp, "_USE_PROC_STAT", True)
     monkeypatch.setattr(owned_tmp, "_process_start", lambda _pid: 4242)
 
@@ -578,7 +586,9 @@ def test_identities_are_refused_when_proc_numbers_processes_differently(monkeypa
 
 
 @pytest.mark.skipif(not Path("/proc/self/status").is_file(), reason="needs procfs")
-def test_the_real_process_table_is_ours():
-    """On the real /proc of the test machine (and of the release container)."""
+def test_the_real_process_table_is_ours(monkeypatch):
+    """On the real /proc of the test machine (and of the release container). If this fails,
+    the machine shows a /proc that is not its own, and that is the finding."""
+    monkeypatch.setattr(owned_tmp, "process_table_is_ours", _REAL_TABLE_CHECK)
     assert owned_tmp.process_table_is_ours()
     assert owned_tmp.process_identity(os.getpid()) is not None
