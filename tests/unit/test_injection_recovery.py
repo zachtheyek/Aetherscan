@@ -1,0 +1,951 @@
+"""CPU tests for physical injection, cascade replay, and recovery bookkeeping."""
+
+from __future__ import annotations
+
+import csv
+import json
+import pickle
+import runpy
+import shutil
+import signal
+import weakref
+from dataclasses import asdict, replace
+from functools import partial
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import h5py
+import numpy as np
+import pytest
+from scipy.stats import binomtest
+
+from aetherscan import injection_recovery as recovery
+from aetherscan import location_probe as probe
+from aetherscan import preprocessing as prep
+from aetherscan.config import InferenceConfig, ReproducibilityConfig, get_config
+from aetherscan.pfb import gen_coarse_channel_response
+from aetherscan.signal_model import InjectionSpec, SignalParams, StampGeometry, render_signal
+
+
+class ArrayReader:
+    def __init__(self, arrays):
+        self.arrays = arrays
+
+    def read_coarse_channel(self, path, time_bins, coarse_channel, coarse_width):
+        start = coarse_channel * coarse_width
+        return self.arrays[path][:time_bins, start : start + coarse_width]
+
+    def read_span(self, paths, time_bins, start, end):
+        for path in paths:
+            yield self.arrays[path][:time_bins, start:end]
+
+
+@pytest.fixture
+def arrays_context():
+    config = get_config()
+    config.data.width_bin = config.inference.stamp_width = 512
+    config.data.downsample_factor = 1
+    config.inference.stat_threshold = 1
+    config.inference.detection_window_size = 64
+    config.inference.detection_step_size = 32
+    config.inference.bandpass_method = "spline"
+    config.inference.spline_order = 3
+    axis = prep.CadenceGeometry(2048, 2, 4096, 1500.0, -3e-6, 2.0, (16,) * 6, (0,) * 6, (), ())
+    paths = [f"obs{i}" for i in range(6)]
+    rng = np.random.default_rng(20)
+    arrays = {path: rng.chisquare(4, (16, 4096)).astype(np.float32) for path in paths}
+    flatten, method, _ = probe.select_bandpass_flattener(config, axis)
+    time = StampGeometry(6, 16, 4096, -3, 2, (0, 40, 80, 120, 160, 200))
+    return probe.ProbeContext(
+        paths,
+        axis,
+        config,
+        flatten,
+        method,
+        {path: arr.dtype for path, arr in arrays.items()},
+        ArrayReader(arrays),
+    ), time
+
+
+def _fake_scorer(stamps, starts, config, paths):
+    n = len(stamps)
+    values = np.array([stamp[0, 0].mean() for stamp in stamps])
+    screened = values > 0.3
+    yes = values > 0.5
+    return SimpleNamespace(
+        raw=values,
+        screening=values,
+        screened=screened,
+        mc_mean=np.full(n, np.nan),
+        mc_std=np.full(n, np.nan),
+        decision=values,
+        candidates=yes,
+    ), np.zeros(n, dtype=bool)
+
+
+@pytest.mark.parametrize("dtype", ["uint8", "int16", "uint64", "float32", "float64"])
+def test_injecting_reads_match_across_boundary(dtype, tmp_path):
+    geometry = StampGeometry(6, 16, 32, -1, 1, (0, 20, 40, 60, 80, 100))
+    params = SignalParams(-15.0, -0.04, 4, 6, (1, 0, 1, 0, 1, 0), "eti")
+    overlay = recovery.Overlay(0, render_signal(params, geometry, 100))
+    paths = [str(i) for i in range(6)]
+    values = np.arange(512).reshape(16, 32) % 14
+    if dtype == "int16":
+        values -= 10
+    dtype = np.dtype(dtype)
+    array = values.astype(dtype)
+    if dtype == np.uint8:
+        array[0, 15] = 254
+    reader = recovery.InjectingReader(ArrayReader(dict.fromkeys(paths, array)), paths, (overlay,))
+    span = list(reader.read_span(paths, 16, 0, 32))
+    if dtype == np.uint64:
+        # No round-trip through a float at powers above the exact float64 integer range.
+        array[0, 15] = 2**64 - 2
+        reader_array = list(reader.read_span(paths, 16, 0, 32))[0]
+        assert reader_array[0, 15] == np.iinfo(dtype).max
+        array[0, 15] = 1
+        span = list(reader.read_span(paths, 16, 0, 32))
+    for path, data in zip(paths, span, strict=True):
+        actual = np.concatenate(
+            [reader.read_coarse_channel(path, 16, c, 16) for c in (0, 1)], axis=1
+        )
+        assert actual.dtype == dtype
+        assert actual.tobytes() == data.tobytes()
+        assert next(reader.read_span([path], 16, 13, 22)).tobytes() == data[:, 13:22].tobytes()
+    with h5py.File(tmp_path / "conversion.h5", "w") as handle:
+        dataset = handle.create_dataset("data", shape=array.shape, dtype=dtype)
+        dataset[:] = array + overlay.power[0]
+        np.testing.assert_array_equal(span[0], dataset[:])
+    assert np.any(span[0][:, :16] != array[:, :16])
+    assert np.any(span[0][:, 16:] != array[:, 16:])
+    assert span[1].tobytes() == array.tobytes()
+
+
+@pytest.mark.parametrize("dtype", ["uint8", "float32"])
+@pytest.mark.parametrize("delta", [-0.2, np.nan], ids=["negative", "nan"])
+def test_add_power_rejects_invalid_delta(dtype, delta):
+    with pytest.raises(ValueError, match="non-negative"):
+        recovery._add_power(np.array([3, 3], dtype=dtype), np.array([0.2, delta]))
+
+
+@pytest.mark.parametrize("dtype", ["uint8", "float32"])
+def test_add_power_accepts_negative_zero(dtype):
+    raw = np.array([3, 3], dtype=dtype)
+    assert recovery._add_power(raw, np.array([-0.0, -0.0])).tobytes() == raw.tobytes()
+
+
+def test_zero_amplitude_probe_parity(arrays_context, monkeypatch):
+    context, time = arrays_context
+    request = recovery.Request(recovery.Cell("eti", 30, (0, 0), (2, 5)), 0)
+    item, reason = recovery.place_injection(
+        context, time, InjectionSpec(matched_downsample=1), request, np.random.default_rng(52)
+    )
+    assert item is not None, reason
+    item = replace(item, line_power=0.0)
+    with recovery.energy_pool(context, workers=1) as execute:
+        blocks, cache = recovery.collect_hits(context, execute, None, {item.channel})
+        context.energy_cache.update(cache)
+        baseline = recovery.placed_starts(context, blocks)
+        (result,), joint, _ = recovery.measure_pass(
+            context, execute, blocks, baseline, [item], _fake_scorer, batch_size=4
+        )
+    assert joint == baseline
+    assert result["injected"] == result["joint"] == result["baseline"]
+    width = context.config.inference.stamp_width
+    frequency = context.axis.fch1 + context.axis.foff * item.reference
+    reference = probe.prepare_location(context, frequency)
+    actual = result["injected"]
+    assert actual["raw_hit"] == reference.ed_would_propose
+    assert actual["proposal_max_k2"] == reference.proposal_max_k2
+    starts = [start for start in baseline if start <= item.reference < start + width]
+    assert starts and actual["covering_starts"] == starts
+    locations = [
+        probe.prepare_location(
+            context, context.axis.fch1 + context.axis.foff * (start + width // 2)
+        )
+        for start in starts
+    ]
+    monkeypatch.setattr(
+        probe, "score_prepared_stamps", lambda *a, **k: _fake_scorer(*a[:2], *a[3:])
+    )
+    probe.score_locations(locations, None, context.config, context.h5_paths)
+    for stamp, expected in zip(actual["stamps"], locations, strict=True):
+        assert stamp["start"] == expected.stamp_start_bin
+        for name in (
+            "raw_rf_probability",
+            "screening_probability",
+            "mc_mean",
+            "mc_std",
+            "decision_probability",
+        ):
+            assert stamp[name] == recovery.finite(getattr(expected, name))
+        for name in ("screen_pass", "mc_pass", "is_candidate"):
+            assert stamp[name] == getattr(expected, name)
+
+
+@pytest.mark.parametrize("drift,edge", [(-0.8, "left"), (0.8, "right")])
+def test_matched_snr_and_reference_coverage(arrays_context, drift, edge):
+    context, time = arrays_context
+    context.config.data.downsample_factor = 8
+    width = context.config.inference.stamp_width
+    offset = int(width * context.config.inference.overlap_fraction)
+    margin = width + offset
+    spec = InjectionSpec(matched_downsample=8)
+    request = recovery.Request(recovery.Cell("eti", 30, (drift, drift), (2, 7)), 0)
+    injection, reason = recovery.place_injection(
+        context, time, spec, request, np.random.default_rng(52)
+    )
+    assert injection is not None, reason
+    plate = replace(time, n_chan=width)
+    signal = render_signal(injection.params, plate, injection.line_power)
+    averaged = signal.reshape(6, plate.n_rows, -1, 8).mean(axis=-1)
+    snr = np.linalg.norm(averaged[::2], axis=(1, 2)) / (injection.noise_ref / np.sqrt(8))
+    assert snr.mean() == pytest.approx(30, rel=1e-13)
+    local_bin = round(
+        (injection.params.f0_hz + drift * (time.obs_start_s[-1] + time.dt_s * time.n_rows) / 2)
+        / time.df_hz
+    )
+    assert injection.reference == injection.plate_start + local_bin
+    # A hit at either extreme of the placement envelope uses an actual emitted
+    # start that covers the reference, including the half-open pixel convention.
+    for coarse in (0, 1):
+        origin = coarse * context.axis.coarse_channel_width
+        ref = origin + (
+            margin if edge == "left" else context.axis.coarse_channel_width - margin - 1
+        )
+        centre = ref + (width // 2 + offset if edge == "left" else -width // 2 - offset + 1)
+        starts = recovery.placed_starts(
+            context, {(context.h5_paths[0], coarse): [(centre, 5.0, 0.0)]}
+        )
+        covering = recovery.covering_starts(starts, ref, width)
+        assert len(covering) == 1
+        assert covering[0] == (ref if edge == "left" else ref - width + 1)
+        assert all(
+            origin <= start < start + width <= origin + context.axis.coarse_channel_width
+            for start in covering
+        )
+
+
+@pytest.mark.parametrize("rule", ["deterministic", "mc_mean"])
+def test_production_float32_cutoff(arrays_context, monkeypatch, rule):
+    from aetherscan import inference, seeding  # noqa: PLC0415
+
+    context, _ = arrays_context
+    config = context.config
+    config.inference.decision_score = rule
+    config.inference.mc_draws = 2
+    config.beta_vae.latent_dim = 8
+    exact = np.float32(config.inference.classification_threshold)
+    probabilities = np.array([exact, np.nextafter(exact, np.float32(1))])
+    monkeypatch.setattr(seeding, "seed_tensorflow", lambda *_: None)
+    monkeypatch.setattr(
+        inference,
+        "_predict_forest_proba",
+        lambda *_: np.column_stack([1 - probabilities, probabilities]),
+    )
+    monkeypatch.setattr(
+        inference,
+        "_batched_mc_scores",
+        lambda *_: np.repeat(probabilities.astype(np.float64)[:, None], 2, axis=1),
+    )
+    dummy = np.zeros((12, 8), dtype=np.float32)
+    assets = probe.ScoringAssets(
+        SimpleNamespace(_distributed_encode=lambda _stamps: (dummy, dummy)),
+        SimpleNamespace(model=None),
+        None,
+    )
+    scores, mc_pass = probe.score_prepared_stamps(
+        np.zeros((2, 6, 16, 512), np.float32), [0, 8], assets, config, context.h5_paths
+    )
+    np.testing.assert_array_equal(scores.candidates, [False, True])
+    np.testing.assert_array_equal(scores.screened, [True, True])
+    np.testing.assert_array_equal(mc_pass, [False, True])
+
+
+def test_native_worker_and_joint_k2_parity(arrays_context, tmp_path):
+    context, _ = arrays_context
+    render = np.zeros((6, 16, 10))
+    render[:, 3, 3] = 1000
+    one = recovery.Overlay(900, render)
+    other = recovery.Overlay(2900, render)
+    path = context.h5_paths[0]
+    width = context.axis.coarse_channel_width
+    data = context.reader.arrays[path]
+    isolated = recovery.InjectingReader(context.reader, context.h5_paths, (one,))
+    joint = recovery.InjectingReader(context.reader, context.h5_paths, (one, other))
+    isolated_context = replace(context, reader=isolated, energy_cache={})
+    joint_context = replace(context, reader=joint, energy_cache={})
+    a = probe.energy_k2(isolated_context, path, 0)
+    b = probe.energy_k2(joint_context, path, 0)
+    np.testing.assert_array_equal(a, b)
+    # Workers receive a picklable context and do their own reads.
+    joint = pickle.loads(pickle.dumps(joint))
+    path_on_disk = tmp_path / "joint.h5"
+    with h5py.File(path_on_disk, "w") as handle:
+        pixels = next(joint.read_span([path], 16, 0, data.shape[-1]))
+        handle.create_dataset("data", data=pixels[:, None, :])
+    config = context.config.inference
+    hits, *_ = prep._energy_detect_channel_worker(
+        (
+            str(path_on_disk),
+            0,
+            width,
+            16,
+            context.bandpass_flatten,
+            config.detection_window_size,
+            config.detection_step_size,
+            config.stat_threshold,
+            False,
+        )
+    )
+    replay, _ = recovery._channel_hits(joint_context, (path, 0, None, True))
+    assert replay == hits
+
+
+def test_merge_can_absorb_the_covering_raw_hit(arrays_context):
+    context, _ = arrays_context
+    path = context.h5_paths[0]
+    context.config.inference.overlap_search = False
+    hits = {(path, 0): [(1024, 5.0, 0.0), (1152, 8.0, 0.0)]}
+    starts = recovery.placed_starts(context, hits)
+    assert recovery.covering_starts(starts, 800, 512) == []
+    assert (
+        recovery.verdict(SimpleNamespace(ed_would_propose=True, proposal_max_k2=5.0), [], {})[
+            "attribution"
+        ]
+        == "absorbed"
+    )
+
+
+def test_joint_merge_can_change_proposal_in_another_coarse_channel(arrays_context):
+    context, _ = arrays_context
+    path = context.h5_paths[0]
+    context.config.inference.overlap_search = False
+    baseline = {(path, 0): [], (path, 1): []}
+    right = {(path, 1): [(position, 8.0, 0.0) for position in range(2048, 2689, 160)]}
+    left = {(path, 0): [(1900, 8.0, 0.0)]}
+    isolated = recovery.placed_starts(context, baseline, right)
+    joint = recovery.placed_starts(context, baseline, {**left, **right})
+    assert recovery.covering_starts(isolated, 2816, 512) == [2432]
+    assert recovery.covering_starts(joint, 2816, 512) == []
+
+
+def test_results_stable_across_batch_sizes_order_and_resume(arrays_context, tmp_path):
+    context, time = arrays_context
+    cadences = [recovery.Cadence("L", {"name": str(i)}, (str(i),)) for i in range(2)]
+    cell = recovery.Cell("eti", 80, (0, 0), (2, 5))
+    spec = InjectionSpec(matched_downsample=1)
+    schedule = recovery.schedule(cadences, [cell], 4, 42)
+    assert schedule == recovery.schedule(cadences[::-1], [cell], 4, 42)
+
+    def measure(cadence, batch_size):
+        return recovery.measure_cadence(
+            cadence,
+            replace(context, energy_cache={}),
+            time,
+            schedule[cadence.identity],
+            spec,
+            42,
+            1,
+            2,
+            _fake_scorer,
+            batch_size,
+        )
+
+    pristine = tmp_path / "pristine"
+    interrupted = tmp_path / "interrupted"
+    pristine_outcomes = list(
+        recovery.checkpointed(pristine, {"seed": 42}, cadences, partial(measure, batch_size=1))
+    )
+
+    def crash_on_second(cadence):
+        if cadence == cadences[1]:
+            raise KeyboardInterrupt
+        return measure(cadence, 64)
+
+    with pytest.raises(KeyboardInterrupt):
+        list(recovery.checkpointed(interrupted, {"seed": 42}, cadences, crash_on_second))
+    resumed_outcomes = list(
+        recovery.checkpointed(
+            interrupted, {"seed": 42}, cadences[::-1], partial(measure, batch_size=64)
+        )
+    )
+    assert [outcome for _, outcome in pristine_outcomes] == [
+        outcome for _, outcome in resumed_outcomes
+    ]
+    for directory, outcomes in ((pristine, pristine_outcomes), (interrupted, resumed_outcomes)):
+        records = [item for _, outcome in outcomes for item in outcome["records"]]
+        assert len(records) == 4
+        assert all(row["injected"] == row["joint"] for row in records)
+        recovery.atomic_lines(directory / "records.jsonl", map(recovery.json_line, records))
+        summary = recovery.summarize(records, {"L"}, [cell], 4, {"seed": 42}, [], [])
+        recovery.atomic_lines(directory / "summary.json", [recovery.json_line(summary)])
+    for name in ("records.jsonl", "summary.json"):
+        assert (pristine / name).read_bytes() == (interrupted / name).read_bytes()
+    with pytest.raises(ValueError, match="Resume inputs differ"):
+        list(
+            recovery.checkpointed(
+                interrupted, {"seed": 43}, cadences, partial(measure, batch_size=1)
+            )
+        )
+
+
+def test_pass_local_rendering_matches_eager_records_and_bounds_overlays(
+    arrays_context, monkeypatch
+):
+    context, time = arrays_context
+    cadence = recovery.Cadence("L", {"target": "SYNTHETIC"}, tuple(context.h5_paths))
+    cell = recovery.Cell("eti", 80, (0, 0), (2, 5))
+    requests = [recovery.Request(cell, index) for index in range(8)]
+    spec = InjectionSpec(matched_downsample=1)
+    pass_size = 2
+
+    def measure():
+        outcome = recovery.measure_cadence(
+            cadence,
+            replace(context, energy_cache={}),
+            time,
+            requests,
+            spec,
+            42,
+            1,
+            pass_size,
+            _fake_scorer,
+            4,
+        )
+        assert not outcome["misses"]
+        assert len(outcome["records"]) == len(requests)
+        assert len({row["pass"] for row in outcome["records"]}) > 1
+        return b"".join(recovery.json_line(row).encode() for row in outcome["records"])
+
+    place = recovery.place_injection
+    eager = {}
+
+    def place_and_render(*args):
+        item, reason = place(*args)
+        if item is not None:
+            plate = replace(time, n_chan=context.config.inference.stamp_width)
+            power = render_signal(item.params, plate, item.line_power)[:, :, item.lo : item.hi]
+            eager[item.request.trial] = recovery.Overlay(item.plate_start + item.lo, power.copy())
+        return item, reason
+
+    with monkeypatch.context() as patch:
+        patch.setattr(recovery, "place_injection", place_and_render)
+        patch.setattr(recovery.Injection, "render", lambda item: eager[item.request.trial])
+        expected = measure()
+        assert len(eager) > pass_size
+    eager.clear()
+
+    render = recovery.Injection.render
+    rendered = []
+
+    def track_overlay(item):
+        overlay = render(item)
+        assert overlay.power.dtype == np.float64
+        rendered.append(weakref.ref(overlay.power))
+        assert sum(ref() is not None for ref in rendered) <= pass_size
+        return overlay
+
+    monkeypatch.setattr(recovery.Injection, "render", track_overlay)
+    assert measure() == expected
+    assert len(rendered) == len(requests)
+    assert all(ref() is None for ref in rendered)
+
+
+def test_parallel_energy_pool_uses_spawn_and_closes_workers(arrays_context, monkeypatch):
+    context, _ = arrays_context
+    pool = Mock()
+    pool.imap.return_value = iter([([], None)])
+    spawn = Mock()
+    spawn.Pool.return_value = pool
+    get_context = Mock(return_value=spawn)
+    monkeypatch.setattr(recovery.multiprocessing, "get_context", get_context)
+
+    tasks = [(context.h5_paths[0], 0, None, False)]
+    with recovery.energy_pool(context, workers=2) as execute:
+        assert list(execute(tasks)) == [([], None)]
+    get_context.assert_called_once_with("spawn")
+    spawn.Pool.assert_called_once_with(2, initializer=recovery._init_worker, initargs=(context,))
+    pool.imap.assert_called_once_with(recovery._worker_hits, tasks, chunksize=1)
+    assert pool.method_calls[-2:] == [("terminate", (), {}), ("join", (), {})]
+
+    handlers = {signum: signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM)}
+    monkeypatch.setattr(recovery, "_worker_context", None, raising=False)
+    try:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        recovery._init_worker(context)
+        assert signal.getsignal(signal.SIGINT) == signal.SIG_IGN
+        assert signal.getsignal(signal.SIGTERM) == signal.SIG_DFL
+    finally:
+        for signum, handler in handlers.items():
+            signal.signal(signum, handler)
+
+
+def test_summary_empty_partial_intervals_and_baseline():
+    cell = recovery.Cell("eti", 30, (0.0, 0.0), (2.0, 5.0))
+    hit = {"proposed": True, "candidate": True, "attribution": "candidate"}
+    no = {"proposed": False, "candidate": False, "attribution": "no_raw_hit"}
+    records = [
+        {"band": "L", "cell": asdict(cell), "injected": hit, "baseline": baseline, "joint": joint}
+        for baseline, joint in ((hit, hit), (no, no))
+    ]
+    summary = recovery.summarize(
+        records, {"L", "X"}, [cell], 5, {}, [{"path": "bad.h5", "detail": "unreadable"}], []
+    )
+    partial, empty = summary["cells"]
+    assert (partial["measured"], partial["missing"]) == (2, 3)
+    assert partial["candidate_given_proposed"]["ci95"] == list(binomtest(2, 2).proportion_ci())
+    assert partial["net_candidate"]["ci95"] == list(binomtest(1, 2).proportion_ci())
+    assert partial["baseline_candidate"]["count"] == 1
+    assert partial["interactions"] == {"either": 1, "proposed": 1, "candidate": 1}
+    assert empty["proposed"] == {"count": 0, "total": 0, "rate": None, "ci95": [None, None]}
+    assert empty["missing"] == 5
+    assert summary["read_errors"] == {"bad.h5": ["unreadable"]}
+
+
+def test_cli_catalog_exclusions_and_partial_outputs(tmp_path, monkeypatch, arrays_context):
+    context, time = arrays_context
+    config = context.config
+    catalog = tmp_path / "cadences.csv"
+    with catalog.open("w", newline="") as stream:
+        writer = csv.DictWriter(
+            stream,
+            fieldnames=[
+                *config.inference.cadence_group_by_cols,
+                config.inference.cadence_h5_path_col,
+            ],
+        )
+        writer.writeheader()
+        for j, (target, session) in enumerate(
+            (
+                ("KEPT", "GOOD"),
+                ("BLOCKED_TARGET", "other"),
+                ("OTHER", "blocked"),
+                ("MISSING", "good"),
+                ("NOT_SAMPLED", "good"),
+            )
+        ):
+            for i, (name, pixels) in enumerate(context.reader.arrays.items()):
+                relative = f"{j}_{name}.h5"
+                if j != 3:
+                    with h5py.File(tmp_path / relative, "w") as handle:
+                        dset = handle.create_dataset("data", data=pixels[:, None, :])
+                        dset.attrs.update(
+                            fch1=context.axis.fch1,
+                            foff=context.axis.foff,
+                            nchans=context.axis.nchans,
+                            nfpc=context.axis.coarse_channel_width,
+                            tstart=60000 + time.obs_start_s[i] / 86400,
+                            tsamp=time.dt_s,
+                        )
+                writer.writerow(
+                    {
+                        "Target": target,
+                        "Session": session,
+                        "Band": "L",
+                        "Frequency": "1500",
+                        "Cadence ID": j,
+                        config.inference.cadence_h5_path_col: relative,
+                    }
+                )
+    path = Path(__file__).resolve().parents[2] / "utils" / "injection_recovery.py"
+    cli = runpy.run_path(str(path))
+    monkeypatch.chdir(tmp_path)
+    config_path = tmp_path / "model.json"
+    config_path.write_text(json.dumps(config.to_dict()), encoding="utf-8")
+    for name in ("encoder.keras", "random_forest.joblib"):
+        (tmp_path / name).write_bytes(name.encode())
+    args = cli["build_parser"]().parse_args(
+        [
+            "--catalog",
+            str(catalog),
+            "--output-dir",
+            "recovery",
+            "--encoder-path",
+            "encoder.keras",
+            "--rf-path",
+            "random_forest.joblib",
+            "--config-path",
+            str(config_path),
+            "--exclude-targets",
+            "blocked-target",
+            "--exclude-groups",
+            "BLOCKED",
+            "--cadence",
+            "KEPT",
+            "L",
+            "GOOD",
+            "0",
+            "--cadence",
+            "MISSING",
+            "L",
+            "good",
+            "3",
+            "--snr",
+            "10",
+            "--kinds",
+            "eti",
+            "--injections-per-cell",
+            "2",
+            "--stat-threshold",
+            "1e30",
+            "--width-edges",
+            "1",
+            "200",
+            "--drift-edges",
+            "0",
+            "0.2",
+            "4",
+            "--seed",
+            "123",
+            "--inference-seed",
+            "456",
+            "--no-overlap-search",
+            "--overlap-fraction",
+            "0.25",
+            "--detection-window-size",
+            "96",
+            "--detection-step-size",
+            "48",
+            "--stamp-width",
+            "512",
+            "--no-store-downsampled-stamps",
+            "--spline-order",
+            "5",
+            "--pfb-taps-per-channel",
+            "4",
+        ]
+    )
+    cli["run"](args)
+    summary = json.loads((args.output_dir / "summary.json").read_text(encoding="utf-8"))
+    assert {row["reason"] for row in summary["skipped_cadences"]} == {
+        "excluded_group",
+        "excluded_target",
+        "ObservationReadError",
+    }
+    assert set(summary["read_errors"]) == {"3_obs0.h5"}
+    assert [row["target"] for row in summary["not_sampled_cadences"]] == ["NOT_SAMPLED"]
+    provenance = summary["provenance"]
+    assert provenance["tool_version"] == recovery.VERSION
+    assert (provenance["seed"], provenance["inference_seed"]) == (123, 456)
+    assert provenance["config"]["reproducibility"]["seed"] == 456
+    effective = provenance["config"]["inference"]
+    assert {name: effective[name] for name in cli["CASCADE_FIELDS"]} == {
+        "overlap_search": False,
+        "overlap_fraction": 0.25,
+        "detection_window_size": 96,
+        "detection_step_size": 48,
+        "stamp_width": 512,
+        "store_downsampled_stamps": False,
+        "spline_order": 5,
+        "pfb_taps_per_channel": 4,
+    }
+    assert all(row["requested"] == 2 and row["missing"] >= 1 for row in summary["cells"])
+    lines = (args.output_dir / "records.jsonl").read_text(encoding="utf-8").splitlines()
+    assert lines
+    assert all(json.loads(line)["paths"][0] == "0_obs0.h5" for line in lines)
+    assert (args.output_dir / "recovery_L.png").is_file()
+    checkpoints = set((args.output_dir / "checkpoints").glob("*.json"))
+    assert len(checkpoints) == 2  # One completed cadence plus the run manifest.
+    for i in range(6):
+        shutil.copyfile(f"0_obs{i}.h5", f"3_obs{i}.h5")
+    cli["run"](args)
+    resumed = json.loads((args.output_dir / "summary.json").read_text(encoding="utf-8"))
+    assert not resumed["read_errors"]
+    assert {row["reason"] for row in resumed["skipped_cadences"]} == {
+        "excluded_group",
+        "excluded_target",
+    }
+    assert len(set((args.output_dir / "checkpoints").glob("*.json")) - checkpoints) == 1
+    assert any(row["measured"] == 2 for row in resumed["cells"])
+
+    manifest = args.output_dir / "checkpoints" / "run.json"
+    original_manifest = manifest.read_text(encoding="utf-8")
+    stored = json.loads(original_manifest)
+    assert stored["tool_version"] == recovery.VERSION
+    manifest.write_text(
+        recovery.json_line({**stored, "tool_version": recovery.VERSION - 1}), encoding="utf-8"
+    )
+    records_path = args.output_dir / "records.jsonl"
+    original_records = records_path.read_bytes()
+    read_text = Path.read_text
+
+    def read_without_reusing_checkpoint(path, *args, **kwargs):
+        if path.parent == manifest.parent and path != manifest:
+            pytest.fail(f"Resume tried to reuse a checkpoint from another version: {path}")
+        return read_text(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_text", read_without_reusing_checkpoint)
+        with pytest.raises(ValueError, match="Resume inputs differ"):
+            cli["run"](args)
+    assert records_path.read_bytes() == original_records
+    manifest.write_text(original_manifest, encoding="utf-8")
+
+    Path("0_obs0.h5").write_bytes(b"changed completed input")
+    with pytest.raises(ValueError, match="Resume inputs differ"):
+        cli["run"](args)
+
+
+@pytest.mark.parametrize(
+    "dtype,step,method",
+    [
+        ("float32", -3e-6, "spline"),
+        ("int16", 3e-6, "spline"),
+        ("float32", 3e-6, "pfb"),
+        ("int16", -3e-6, "pfb"),
+    ],
+)
+def test_physical_cadence_parity(arrays_context, tmp_path, dtype, step, method):
+    original, time = arrays_context
+    config = original.config
+    settings = config.inference
+    settings.bandpass_method = method
+    settings.stat_threshold = 40
+    config.data.downsample_factor = 8
+    width = settings.stamp_width
+    coarse = original.axis.coarse_channel_width
+    nchans = original.axis.nchans
+    paths = []
+    for i, data in enumerate(original.reader.arrays.values()):
+        path = str(tmp_path / f"clean_{i}.h5")
+        pixels = (50 + data * 20) * (1 + 0.2 * np.cos(np.arange(nchans) * 2 * np.pi / coarse))
+        pixels[:, [100, 1200, 1950, 2300, 3400]] += 1500
+        with h5py.File(path, "w") as handle:
+            dset = handle.create_dataset("data", data=pixels[:, None, :].astype(dtype))
+            dset.attrs.update(
+                fch1=1500.0,
+                foff=step,
+                nchans=nchans,
+                nfpc=coarse,
+                tsamp=time.dt_s,
+                tstart=60000 + time.obs_start_s[i] / 86400,
+            )
+        paths.append(path)
+    cadence = recovery.Cadence("L", {"target": "SYNTHETIC"}, tuple(paths))
+    context, time = recovery.open_cadence(cadence, config)
+    spec = InjectionSpec(matched_downsample=8)
+    items = []
+    for channel, kind, drift in [(0, "eti", -0.6), (1, "rfi_all", 0.8)]:
+        request = recovery.Request(recovery.Cell(kind, 250, (drift, drift), (2, 5)), channel)
+        for attempt in range(20):
+            item, reason = recovery.place_injection(
+                context, time, spec, request, recovery.rng_for(29, channel, attempt)
+            )
+            if item is not None and item.channel == channel:
+                items.append(item)
+                break
+        else:
+            pytest.fail(
+                f"Could not place the synthetic track in coarse channel {channel}: {reason}"
+            )
+
+    if method == "pfb":
+        response = tmp_path / "response.npy"
+        np.save(response, gen_coarse_channel_response(coarse, 2, settings.pfb_taps_per_channel))
+        flatten = partial(prep._pfb_flatten_bandpass, response_path=str(response))
+    else:
+        flatten = partial(prep._spline_flatten_bandpass, spl_order=settings.spline_order)
+
+    def compare_with_files(label, tool_context, tool_starts, overlays):
+        # Apply the power independently, letting HDF5 perform the dtype conversion.
+        materialized = []
+        for index, path in enumerate(paths):
+            if not overlays:
+                materialized.append(path)
+                continue
+            copy = str(tmp_path / f"{label}_{index}.h5")
+            shutil.copyfile(path, copy)
+            with h5py.File(copy, "r+") as handle:
+                data = handle["data"]
+                for overlay in overlays:
+                    region = slice(overlay.start, overlay.start + overlay.power.shape[-1])
+                    data[:, 0, region] = data[:, 0, region] + overlay.power[index]
+            materialized.append(copy)
+        hits = []
+        for index in (0, 2, 4):
+            for channel in range(2):
+                found, _, _ = prep._energy_detect_channel_worker(
+                    (
+                        materialized[index],
+                        channel,
+                        coarse,
+                        16,
+                        flatten,
+                        64,
+                        32,
+                        settings.stat_threshold,
+                        False,
+                    )
+                )
+                hits.extend(found)
+        merged = prep.DataPreprocessor._deduplicate_hits(hits, width)
+        production = [
+            start
+            for start, _, _ in prep.stamp_starts_from_hits(
+                merged, width, settings.overlap_search, settings.overlap_fraction, nchans
+            )
+        ]
+        assert production and tool_starts == production
+        npy = tmp_path / f"{label}.npy"
+        pixels = np.lib.format.open_memmap(
+            npy, mode="w+", dtype=np.float32, shape=(len(production), 6, 16, width // 8)
+        )
+        del pixels
+        for index, path in enumerate(materialized):
+            prep._extract_stamps_worker((str(npy), index, path, production, 0, 16, width, 8, None))
+        expected = np.load(npy)
+        actual = np.stack([probe.extract_stamp(tool_context, s, s + width) for s in tool_starts])
+        np.testing.assert_array_equal(actual, expected)
+
+    overlays = {item.channel: item.render() for item in items}
+    with recovery.energy_pool(context, workers=1) as execute:
+        baseline_hits, cache = recovery.collect_hits(context, execute, None, overlays)
+        baseline = recovery.placed_starts(context, baseline_hits)
+        context.energy_cache.update(cache)
+        outcomes, joint, injected = recovery.measure_pass(
+            context, execute, baseline_hits, baseline, items, _fake_scorer, batch_size=8
+        )
+        changed, _ = recovery.collect_hits(context, execute, overlays, set())
+
+    assert all(row["joint"]["proposed"] and row["injected"]["proposed"] for row in outcomes)
+    compare_with_files("baseline", context, baseline, [])
+    compare_with_files("joint", injected, joint, list(overlays.values()))
+    for item, output in zip(items, outcomes, strict=True):
+        isolated = recovery.placed_starts(
+            context,
+            baseline_hits,
+            {key: value for key, value in changed.items() if key[1] == item.channel},
+        )
+        assert output["injected"]["covering_starts"] == [
+            start for start in isolated if start <= item.reference < start + width
+        ]
+        overlay = overlays[item.channel]
+        reader = recovery.InjectingReader(context.reader, paths, [overlay])
+        compare_with_files(
+            f"isolated_{item.channel}", replace(context, reader=reader), isolated, [overlay]
+        )
+
+
+def test_invalid_covering_stamp_attribution(arrays_context):
+    context, _ = arrays_context
+    for data in context.reader.arrays.values():
+        data[:, :512] = 0
+    scores = recovery.stamp_scores(context, [0, 512], _fake_scorer, batch_size=2)
+    raw = SimpleNamespace(ed_would_propose=True, proposal_max_k2=100)
+    invalid = recovery.verdict(raw, [0], scores)
+    assert invalid["proposed"] and not invalid["candidate"]
+    assert invalid["attribution"] == "invalid_stamp"
+    assert recovery.verdict(raw, [0, 512], scores)["attribution"] != "invalid_stamp"
+    assert scores[0].keys() == scores[512].keys()
+    assert scores[0]["error"] and scores[512]["error"] is None
+    for key in (
+        "raw_rf_probability",
+        "screening_probability",
+        "mc_mean",
+        "mc_std",
+        "decision_probability",
+    ):
+        assert scores[0][key] is None
+
+
+def _parse_recovery(config_path, *options):
+    path = Path(__file__).resolve().parents[2] / "utils" / "injection_recovery.py"
+    cli = runpy.run_path(str(path))
+    args = cli["build_parser"]().parse_args(
+        [
+            "--h5-files",
+            "a",
+            "b",
+            "c",
+            "d",
+            "e",
+            "f",
+            "--band",
+            "L",
+            "--output-dir",
+            "recovery",
+            "--encoder-path",
+            "encoder.keras",
+            "--rf-path",
+            "random_forest.joblib",
+            "--config-path",
+            str(config_path),
+            *options,
+        ]
+    )
+    return cli, args
+
+
+def test_cli_sampling_seed_leaves_production_stamp_scores_identical(tmp_path, monkeypatch):
+    from aetherscan import inference, seeding  # noqa: PLC0415
+
+    config = get_config()
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps(config.to_dict()), encoding="utf-8")
+    monkeypatch.setattr(seeding, "seed_tensorflow", lambda *_: None)
+
+    def predict(_forest, features):
+        probability = (np.tanh(features[:, 0]) + 3) / 5
+        return np.column_stack([1 - probability, probability])
+
+    monkeypatch.setattr(inference, "_predict_forest_proba", predict)
+    posteriors = np.zeros((6, config.beta_vae.latent_dim), np.float32)
+    assets = probe.ScoringAssets(
+        SimpleNamespace(_distributed_encode=lambda _stamps: (posteriors, posteriors)),
+        SimpleNamespace(model=None),
+        None,
+    )
+    stamps = np.zeros((1, 6, 16, 512), np.float32)
+
+    def score(*flags):
+        cli, args = _parse_recovery(config_path, "--decision-score", "mc_mean", *flags)
+        settings = cli["configure_inference"](args)
+        result, _ = probe.score_prepared_stamps(stamps, [256], assets, settings, args.h5_files[0])
+        assert np.isfinite(result.mc_mean).all()
+        return settings.reproducibility.seed, result.decision[0]
+
+    seed, first = score("--seed", "101")
+    assert seed == ReproducibilityConfig().seed
+    assert score("--seed", "202") == (seed, first)
+    override, third = score("--seed", "202", "--inference-seed", str(seed + 1))
+    assert override == seed + 1 and third != first
+
+
+def test_cli_cascade_defaults_match_production(tmp_path):
+    from aetherscan.cli import _resolve, setup_argument_parser  # noqa: PLC0415
+
+    config = get_config()
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps(config.to_dict()), encoding="utf-8")
+    cli, args = _parse_recovery(config_path)
+    production = setup_argument_parser().parse_args(["inference"])
+    configured = cli["configure_inference"](args)
+    defaults = InferenceConfig()
+    for name in cli["CASCADE_FIELDS"]:
+        assert getattr(args, name) == getattr(production, name)
+        assert getattr(configured.inference, name) == _resolve(
+            production, name, getattr(defaults, name)
+        )
+
+
+@pytest.mark.parametrize(
+    "flag,value",
+    [
+        ("--overlap-fraction", "1.1"),
+        ("--detection-window-size", "5000"),
+        ("--detection-step-size", "0"),
+        ("--detection-step-size", "257"),
+        ("--spline-order", "0"),
+        ("--pfb-taps-per-channel", "0"),
+        ("--stamp-width", "512"),
+    ],
+)
+def test_cli_cascade_validation(tmp_path, flag, value):
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps(get_config().to_dict()), encoding="utf-8")
+    cli, args = _parse_recovery(config_path, flag, value)
+    with pytest.raises(ValueError, match=flag if flag != "--stamp-width" else "stamp_width"):
+        cli["configure_inference"](args)

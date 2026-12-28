@@ -281,6 +281,10 @@ the assistant can drive; **CD** = automatic. Each step gates the next; do not re
    sanity-checks the weights on real data and captures the inference RAM/VRAM/disk numbers (from
    the always-on `system_resources` DB rows) that the README update in step 3 needs.
 
+   **Recovery curves (maintainer).** Run the [injection recovery tool](INJECTION_RECOVERY.md)
+   with the release model and operating point on held-out sessions before qualifying the weights.
+   Archive the per-band figures, `summary.json`, and `records.jsonl` with the release artifacts.
+
 3. **Release PR (agent drafts, maintainer merges).** One PR that:
    - bumps `version` in `pyproject.toml` to `X.Y.Z` — the single source of truth; CD enforces the
      pushed git tag equals `v` + this;
