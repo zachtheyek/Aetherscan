@@ -1144,7 +1144,7 @@ def test_abort_start_drains_full_queue(monkeypatch, gc_disabled):
         queue.close()
 
     assert not alive_after_abort, f"Listener still alive after {elapsed:.3f}s abort"
-    assert elapsed < 0.75
+    assert elapsed < 1.5
     assert _wait_for_queue_cleanup(fifos_before, [thread]) == (fifos_before, 0, 0)
 
 

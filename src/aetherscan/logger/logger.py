@@ -488,6 +488,10 @@ class Logger:
                 with contextlib.ExitStack() as rollback:
                     rollback.callback(setattr, self, "_initialized", False)
                     self._start(save_tag, log_path, append, rollback)
+                    # NOTE: keep this order. Releasing the listener BEFORE the commit means an
+                    # interrupt in between may have written a record and then rolls back
+                    # cleanly. Committing first would leave, for the same interrupt, a
+                    # singleton whose listener waits on `ready` for ever: no output at all.
                     self._initialized = True
                     self.log_listener.ready.set()
                     rollback.pop_all()
@@ -568,6 +572,8 @@ class Logger:
             append_marker = f"{separator}{formatter.format(marker)}\n"
 
         # Import before changing process logging. Kept lazy for callers that only derive paths.
+        # A caller that has not imported TensorFlow yet (main.py has) no longer gets the
+        # import's own log records in this run's log: they are emitted before the swap.
         import tensorflow as tf  # noqa: PLC0415
 
         # Setup stream handler (only used by main process via listener)
@@ -658,6 +664,8 @@ class Logger:
         os.environ["TF_CPP_MIN_LOG_LEVEL"] = "0"  # Show all TF logs
         tf_logger = tf.get_logger()
         rollback.callback(tf_logger.setLevel, tf_logger.level)
+        # The list itself, not a copy: start-up detaches it by assignment below and never
+        # mutates it, so it also keeps a handler another thread adds before the swap.
         rollback.callback(setattr, tf_logger, "handlers", tf_logger.handlers)
         rollback.callback(setattr, tf_logger, "propagate", tf_logger.propagate)
         tf_logger.setLevel(logging.INFO)
@@ -667,10 +675,15 @@ class Logger:
         # Capture Python warnings module output
         warnings_logger = logging.getLogger("py.warnings")
         rollback.callback(warnings_logger.setLevel, warnings_logger.level)
+        # Start-up itself adds no handler here, but the first warning that logging captures
+        # does (logging._showwarning gives this logger a NullHandler when it has none).
         rollback.callback(
             warnings_logger.handlers.__setitem__, slice(None), warnings_logger.handlers[:]
         )
-        rollback.callback(logging.captureWarnings, logging._warnings_showwarning is not None)
+        # Read defensively: this is a private name, and it is read on every start.
+        rollback.callback(
+            logging.captureWarnings, getattr(logging, "_warnings_showwarning", None) is not None
+        )
         logging.captureWarnings(True)
         warnings_logger.setLevel(logging.WARNING)
 

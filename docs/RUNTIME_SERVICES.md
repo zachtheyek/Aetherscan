@@ -40,7 +40,10 @@ thread that drains it into the real handlers, each with its own configured level
   appends (a fresh tag's file is opened in append mode and emptied), so if a relaunch adopts the
   tag of a run that is still alive, neither process writes over the other's lines. That holds
   between processes of a version with this behaviour: a run started by an earlier version opened
-  its log without append mode and can still write over what a relaunch appends. A run that an
+  its log without append mode and can still write over what a relaunch appends. It also has one
+  window: a fresh tag's file is emptied near the end of startup (just before the Slack summary
+  is attempted), not when it is opened, so what another process appends to that file between
+  the two (seconds, with a cold TensorFlow import) is emptied away with the rest. A run that an
   earlier version started with `--output-path` left its log under the configured default; its
   first relaunch on this version starts a new log under the override, and the earlier file stays
   where it was.
