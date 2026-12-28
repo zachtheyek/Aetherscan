@@ -79,14 +79,22 @@ channel work. `--workers` defaults to one and processes observation/channel read
 independently. Raw samples are read from the original files and overlays are rendered in
 memory for the current pass.
 
-Each injection reruns energy detection in the three ON observations. The decompressed
-read volume for those passes is about three times the injection count times the size of
-a coarse-channel slice, regardless of `--channels-per-pass`. Every injection placed in the
-same coarse channel re-reads that channel. One measured run of 168 injections on one
-cadence took 28 minutes with eight workers on blpc3 (GlusterFS). Extrapolating from that
-single measurement, the default grid averages about 1,260 injections per cadence and
-would take about three to four hours per cadence, or roughly half a day per band at four
-cadences per band.
+Each injection reads at least three coarse-channel slices for energy detection in the
+ON observations, six more for its background plate, and six for each distinct covering
+stamp scored in the injected or baseline context. GBT-style files with chunks of shape
+`(1, 1, 1048576)` store one full coarse channel per time row, so even a narrow stamp
+read decompresses the full channel for each row read. The reader opens the file anew for
+each read, so the decompressed chunks cannot be reused. With one to three scored stamps
+this is about 15 to 27 coarse-channel slices per injection. Repeated injections in the
+same channel re-read it regardless of `--channels-per-pass`. Read reuse is tracked in
+[#542](https://github.com/zachtheyek/Aetherscan/issues/542).
+
+One measured run of 168 injections on one cadence took 28 minutes with eight workers
+on blpc3 (GlusterFS). The default grid averages about 1,260 injections per cadence.
+Extrapolating from that single measurement, with eight workers that would take about
+three to four hours per cadence, or roughly half a day per band at four cadences per
+band. A run with every default uses one worker and is expected to take several times
+longer.
 
 Each curve uses the verdict with that injection alone. The tool replaces its channel's
 hit lists in the clean cadence and runs the full merge. Separate coarse channels cannot

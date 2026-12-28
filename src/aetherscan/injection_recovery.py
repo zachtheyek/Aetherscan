@@ -105,8 +105,8 @@ class Overlay:
 
 
 def _add_power(raw: np.ndarray, delta: np.ndarray) -> np.ndarray:
-    """Add non-negative power and round or saturate to the native dtype."""
-    if np.any(delta < 0):
+    """Require every delta to be >= 0, then round or saturate to the native dtype."""
+    if not np.all(delta >= 0):
         raise ValueError("Injected power must be non-negative")
     if not np.issubdtype(raw.dtype, np.integer):
         return (raw + delta).astype(raw.dtype)
@@ -462,6 +462,8 @@ _worker_context: probe.ProbeContext
 
 def _init_worker(context: probe.ProbeContext) -> None:
     global _worker_context  # noqa: PLW0603
+    # The parent handles Ctrl-C and terminates the pool.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
     _worker_context = context
 

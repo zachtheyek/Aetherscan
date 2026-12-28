@@ -7,6 +7,7 @@ import json
 import pickle
 import runpy
 import shutil
+import signal
 import weakref
 from dataclasses import asdict, replace
 from functools import partial
@@ -122,9 +123,16 @@ def test_injecting_reads_match_across_boundary(dtype, tmp_path):
 
 
 @pytest.mark.parametrize("dtype", ["uint8", "float32"])
-def test_add_power_rejects_negative_delta(dtype):
+@pytest.mark.parametrize("delta", [-0.2, np.nan], ids=["negative", "nan"])
+def test_add_power_rejects_invalid_delta(dtype, delta):
     with pytest.raises(ValueError, match="non-negative"):
-        recovery._add_power(np.array([3, 3], dtype=dtype), np.array([0.2, -0.2]))
+        recovery._add_power(np.array([3, 3], dtype=dtype), np.array([0.2, delta]))
+
+
+@pytest.mark.parametrize("dtype", ["uint8", "float32"])
+def test_add_power_accepts_negative_zero(dtype):
+    raw = np.array([3, 3], dtype=dtype)
+    assert recovery._add_power(raw, np.array([-0.0, -0.0])).tobytes() == raw.tobytes()
 
 
 def test_zero_amplitude_probe_parity(arrays_context, monkeypatch):
@@ -462,6 +470,18 @@ def test_parallel_energy_pool_uses_spawn_and_closes_workers(arrays_context, monk
     pool.imap.assert_called_once_with(recovery._worker_hits, tasks, chunksize=1)
     assert pool.method_calls[-2:] == [("terminate", (), {}), ("join", (), {})]
 
+    handlers = {signum: signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM)}
+    monkeypatch.setattr(recovery, "_worker_context", None, raising=False)
+    try:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        recovery._init_worker(context)
+        assert signal.getsignal(signal.SIGINT) == signal.SIG_IGN
+        assert signal.getsignal(signal.SIGTERM) == signal.SIG_DFL
+    finally:
+        for signum, handler in handlers.items():
+            signal.signal(signum, handler)
+
 
 def test_summary_empty_partial_intervals_and_baseline():
     cell = recovery.Cell("eti", 30, (0.0, 0.0), (2.0, 5.0))
@@ -608,6 +628,7 @@ def test_cli_catalog_exclusions_and_partial_outputs(tmp_path, monkeypatch, array
     assert set(summary["read_errors"]) == {"3_obs0.h5"}
     assert [row["target"] for row in summary["not_sampled_cadences"]] == ["NOT_SAMPLED"]
     provenance = summary["provenance"]
+    assert provenance["tool_version"] == recovery.VERSION
     assert (provenance["seed"], provenance["inference_seed"]) == (123, 456)
     assert provenance["config"]["reproducibility"]["seed"] == 456
     effective = provenance["config"]["inference"]
@@ -639,6 +660,30 @@ def test_cli_catalog_exclusions_and_partial_outputs(tmp_path, monkeypatch, array
     }
     assert len(set((args.output_dir / "checkpoints").glob("*.json")) - checkpoints) == 1
     assert any(row["measured"] == 2 for row in resumed["cells"])
+
+    manifest = args.output_dir / "checkpoints" / "run.json"
+    original_manifest = manifest.read_text(encoding="utf-8")
+    stored = json.loads(original_manifest)
+    assert stored["tool_version"] == recovery.VERSION
+    manifest.write_text(
+        recovery.json_line({**stored, "tool_version": recovery.VERSION - 1}), encoding="utf-8"
+    )
+    records_path = args.output_dir / "records.jsonl"
+    original_records = records_path.read_bytes()
+    read_text = Path.read_text
+
+    def read_without_reusing_checkpoint(path, *args, **kwargs):
+        if path.parent == manifest.parent and path != manifest:
+            pytest.fail(f"Resume tried to reuse a checkpoint from another version: {path}")
+        return read_text(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_text", read_without_reusing_checkpoint)
+        with pytest.raises(ValueError, match="Resume inputs differ"):
+            cli["run"](args)
+    assert records_path.read_bytes() == original_records
+    manifest.write_text(original_manifest, encoding="utf-8")
+
     Path("0_obs0.h5").write_bytes(b"changed completed input")
     with pytest.raises(ValueError, match="Resume inputs differ"):
         cli["run"](args)
