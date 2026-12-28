@@ -3238,6 +3238,8 @@ def _cross_param_base(
     args: argparse.Namespace | None, training: TrainingConfig
 ) -> dict[str, int | float]:
     """Resolve the effective training values used by the cross-replica solver."""
+    if getattr(args, "command", None) != "train":
+        args = None  # the inference subparser's --per-replica-batch-size is not this field
     base = {
         name: _resolve(args, name, getattr(training, name))
         for name in (*_CROSS_PARAM_FIELDS, "train_val_split")
@@ -3466,14 +3468,15 @@ def _format_proposal_value(val: object) -> str:
 
 
 def _build_suggestion_block(
-    errors: list[ValidationError], num_replicas: int | None, args: argparse.Namespace | None = None
+    errors: list[ValidationError], num_replicas: int | None, args: argparse.Namespace | None
 ) -> str:
     """Compose the 'Suggested fixes:' block appended to the ValueError message.
 
     Mirrors the proposer logic in utils/find_optimal_configs.py: simple violations get
     a per-field replacement value via :func:`propose_simple_fix`; cross-replica
     violations trigger a single grid search via :func:`_solve_cross_param_constraints`.
-    When args is omitted, the solver uses the current config values.
+    The solver starts from the values of the command line in `args`; pass None only when the
+    overrides are already on the config, to start from the config's values.
     Returns an empty string if nothing actionable was found.
     """
     config = get_config()

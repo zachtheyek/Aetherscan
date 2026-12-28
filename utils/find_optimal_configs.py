@@ -212,11 +212,12 @@ def main() -> int:
                 if cur != new:
                     proposals[f"training.{field}"] = (cli_flag_for(f"training.{field}"), new)
     # The solver covers the replica rules only. Say so for the others when something else
-    # is proposed (when nothing is, the closing line below says it).
+    # is proposed; when nothing at all is proposed, the final `else` below prints the one
+    # closing line instead, which is why this is guarded by `proposals`.
     unsolved = [e for e in cross_param_errors if not e.extra.get("cross_replica")]
     if unsolved and proposals:
         if len(unsolved) == len(cross_param_errors):
-            print("  No automated fixes proposed for these cross-parameter violations.")
+            print("\n  No automated fixes proposed for these cross-parameter violations.")
         else:
             print("\n  No automated fixes proposed for:")
             for err in unsolved:

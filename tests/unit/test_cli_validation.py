@@ -374,6 +374,17 @@ class TestCrossReplicaDivisibilityMatrix:
         assert cli._check_cross_constraints(**solution, num_replicas_list=[4]) is True
 
 
+def test_cross_param_base_takes_training_sizes_from_a_train_namespace_only():
+    # Both subcommands have --per-replica-batch-size; the inference one is a different field.
+    training = get_config().training
+    for command, expected in (("train", 100), ("inference", training.per_replica_batch_size)):
+        args = _parse([command, "--per-replica-batch-size", "100"])
+        assert cli._cross_param_base(args, training)["per_replica_batch_size"] == expected
+    assert cli._cross_param_base(None, training)["per_replica_batch_size"] == (
+        training.per_replica_batch_size
+    )
+
+
 def test_cross_replica_checks_mark_errors_for_the_solver():
     tree = ast.parse(Path(cli.__file__).read_text(encoding="utf-8"))
     validator = next(
@@ -517,7 +528,9 @@ class TestTrainingSizeValidation:
         assert error.message == f"{flag} must be >= 1, got {value}"
         assert (error.fix_kind, error.min_val) == ("clamp_low", 1)
         assert propose_simple_fix(error) == suggestion
-        assert f"      {flag} {suggestion}" in _build_suggestion_block(field_errors, num_replicas)
+        assert f"      {flag} {suggestion}" in _build_suggestion_block(
+            field_errors, num_replicas, None
+        )
         assert (
             collect_validation_errors(_parse(["train", flag, str(suggestion)]), num_replicas) == []
         )
@@ -884,7 +897,7 @@ def test_solver_proposals_name_real_options_on_both_surfaces(monkeypatch, capsys
     # option, and together a fix: applied to the command line they leave no violation.
     assert inline and inline == utility
     # The utility has now applied the overrides. The two-argument form still uses the singleton.
-    assert _build_suggestion_block(errors, 4).split("report):\n", 1)[1] == inline_block
+    assert _build_suggestion_block(errors, 4, None).split("report):\n", 1)[1] == inline_block
     for flag, _ in inline:
         assert destinations.get(flag) in solver_fields, flag
     fixed = _parse([*argv, *(part for pair in inline for part in pair)])
@@ -1270,7 +1283,7 @@ class TestSemanticChecks:
         stamp_errors = [e for e in errors if e.field == "inference.stamp_width"]
         assert len(stamp_errors) == 2
 
-        block = _build_suggestion_block(errors, None)
+        block = _build_suggestion_block(errors, None, None)
         assert "--stamp-width 4096" in block
         assert "--stamp-width 2048" in block
 
