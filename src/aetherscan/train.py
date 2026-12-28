@@ -80,6 +80,7 @@ from aetherscan.models import (
     prepare_latent_features,
 )
 from aetherscan.normalization import invert
+from aetherscan.owned_tmp import owned_tmp_path, sweep_abandoned_tmps
 from aetherscan.rf_metrics import compute_rf_eval_metrics
 from aetherscan.round_data import (
     RoundDataPaths,
@@ -1193,6 +1194,21 @@ def _silence_stderr():
             yield
     finally:
         logger.debug("Exiting _silence_stderr() — stderr restored")
+
+
+def _atomic_joblib_dump(payload: object, path: str) -> None:
+    """Publish a complete joblib after sweeping abandoned temporaries for this file."""
+    directory, filename = os.path.split(path)
+    sweep_abandoned_tmps(directory, stem=filename, context="SHAP artifacts: ")
+    with owned_tmp_path(path) as tmp_path:
+        joblib.dump(payload, tmp_path)
+        os.replace(tmp_path, path)
+
+
+def _exception_detail(error: Exception) -> str:
+    name = type(error).__name__
+    message = str(error)
+    return f"{name}: {message}" if message else name
 
 
 _SHAP_CACHE_KEYS = frozenset(
@@ -3905,78 +3921,85 @@ class TrainingPipeline:
         )
 
         if os.path.exists(shap_path):
-            cached = joblib.load(shap_path)
-            # #359 shape guard + #414 input fingerprint: the cache is keyed on {tag}
-            # alone — accept it only when it still lines up with the artifacts/config in
-            # hand AND records the identity of the inputs (eval matrix + labels + persisted
-            # RF) that produced it; otherwise fall through and recompute (the dump below
-            # overwrites the stale file).
-            if not _shap_cache_consistent(
-                cached,
-                n_val=n_val,
-                n_features=val_features.shape[1],
-                n_summary=n_summary,
-                n_interact=n_interact,
-            ):
+            try:
+                cached = joblib.load(shap_path)
+            except Exception as e:
+                raise_if_shutdown_requested(e)
                 logger.warning(
-                    f"Cached SHAP values at {shap_path} are inconsistent with the current "
-                    f"eval artifacts/config (stale cache under a reused tag?) — recomputing"
-                )
-            elif (recorded := cached.get("input_fingerprint")) is None:
-                if not model_loaded:
-                    # A plots-only rerun against a legacy cache with no RF anywhere:
-                    # nothing to verify against and nothing to migrate with — reuse
-                    # unverified (exactly what pre-#414 code did) rather than die.
-                    logger.warning(
-                        f"Cached SHAP values at {shap_path} predate the input fingerprint "
-                        f"(#414) and no model is loaded to recompute from; reusing the "
-                        f"legacy cache unverified"
-                    )
-                    self._rf_shap_cache[tag] = cached
-                    return cached
-                logger.warning(
-                    f"Cached SHAP values at {shap_path} predate the input fingerprint "
-                    f"(#414) and cannot be tied to the current model/data — recomputing "
-                    f"(one-time migration of a pre-#414 cache)"
+                    f"Cached SHAP values at {shap_path} cannot be read ({_exception_detail(e)})"
                 )
             else:
-                rf_digest = None
-                try:
-                    rf_digest = _rf_artifact_digest(rf_path)
-                except OSError as e:
-                    if model_loaded:
-                        # The RF artifact is gone/unreadable but the model itself is in
-                        # hand — recomputing (which re-dumps the artifact) is strictly
-                        # safer than serving a cache that might belong to an older model.
+                # #359 shape guard + #414 input fingerprint: the cache is keyed on {tag}
+                # alone — accept it only when it still lines up with the artifacts/config in
+                # hand AND records the identity of the inputs (eval matrix + labels + persisted
+                # RF) that produced it; otherwise fall through and recompute (the dump below
+                # overwrites the stale file).
+                if not _shap_cache_consistent(
+                    cached,
+                    n_val=n_val,
+                    n_features=val_features.shape[1],
+                    n_summary=n_summary,
+                    n_interact=n_interact,
+                ):
+                    logger.warning(
+                        f"Cached SHAP values at {shap_path} are inconsistent with the current "
+                        f"eval artifacts/config (stale cache under a reused tag?) — recomputing"
+                    )
+                elif (recorded := cached.get("input_fingerprint")) is None:
+                    if not model_loaded:
+                        # A plots-only rerun against a legacy cache with no RF anywhere:
+                        # nothing to verify against and nothing to migrate with — reuse
+                        # unverified (exactly what pre-#414 code did) rather than die.
                         logger.warning(
-                            f"Cached SHAP values at {shap_path}: RF artifact unreadable "
-                            f"({e}), so the input fingerprint cannot be verified — "
-                            f"recomputing from the in-process model"
+                            f"Cached SHAP values at {shap_path} predate the input fingerprint "
+                            f"(#414) and no model is loaded to recompute from; reusing the "
+                            f"legacy cache unverified"
                         )
-                    else:
-                        # Cannot-verify AND cannot-recompute: best-effort reuse (the
-                        # historical behavior) is the only non-fatal option.
-                        logger.warning(
-                            f"Cached SHAP values at {shap_path}: RF artifact unreadable "
-                            f"({e}) and no model is loaded to recompute from; reusing "
-                            f"the cache unverified"
-                        )
-                        self._rf_shap_cache[tag] = cached
-                        return cached
-                if rf_digest is not None:
-                    if recorded == _shap_input_fingerprint(
-                        train_features, val_features, val_binary_labels, rf_digest
-                    ):
-                        logger.info(f"Loading cached SHAP values from {shap_path}")
                         self._rf_shap_cache[tag] = cached
                         return cached
                     logger.warning(
-                        f"Cached SHAP values at {shap_path} were computed from DIFFERENT "
-                        f"inputs than the current eval artifacts/model (#414 "
-                        f"input-fingerprint mismatch: stale cache under a reused tag, or "
-                        f"the RF artifact was re-pickled — e.g. reloaded under a different "
-                        f"rf.n_jobs or a newer sklearn/joblib) — recomputing"
+                        f"Cached SHAP values at {shap_path} predate the input fingerprint "
+                        f"(#414) and cannot be tied to the current model/data — recomputing "
+                        f"(one-time migration of a pre-#414 cache)"
                     )
+                else:
+                    rf_digest = None
+                    try:
+                        rf_digest = _rf_artifact_digest(rf_path)
+                    except OSError as e:
+                        if model_loaded:
+                            # The RF artifact is gone/unreadable but the model itself is in
+                            # hand — recomputing (which re-dumps the artifact) is strictly
+                            # safer than serving a cache that might belong to an older model.
+                            logger.warning(
+                                f"Cached SHAP values at {shap_path}: RF artifact unreadable "
+                                f"({e}), so the input fingerprint cannot be verified — "
+                                f"recomputing from the in-process model"
+                            )
+                        else:
+                            # Cannot-verify AND cannot-recompute: best-effort reuse (the
+                            # historical behavior) is the only non-fatal option.
+                            logger.warning(
+                                f"Cached SHAP values at {shap_path}: RF artifact unreadable "
+                                f"({e}) and no model is loaded to recompute from; reusing "
+                                f"the cache unverified"
+                            )
+                            self._rf_shap_cache[tag] = cached
+                            return cached
+                    if rf_digest is not None:
+                        if recorded == _shap_input_fingerprint(
+                            train_features, val_features, val_binary_labels, rf_digest
+                        ):
+                            logger.info(f"Loading cached SHAP values from {shap_path}")
+                            self._rf_shap_cache[tag] = cached
+                            return cached
+                        logger.warning(
+                            f"Cached SHAP values at {shap_path} were computed from DIFFERENT "
+                            f"inputs than the current eval artifacts/model (#414 "
+                            f"input-fingerprint mismatch: stale cache under a reused tag, or "
+                            f"the RF artifact was re-pickled — e.g. reloaded under a different "
+                            f"rf.n_jobs or a newer sklearn/joblib) — recomputing"
+                        )
 
         # The compute path below dumps + explains the in-process RF, so it needs one loaded
         # regardless of WHY it's being entered (stale cache or no cache at all) — fail with a
@@ -4003,7 +4026,7 @@ class TrainingPipeline:
         # serial result. Workers load the RF from its persisted joblib, so make sure it is on disk.
         # Always (re)dump so the workers load exactly the in-process model — a stale on-disk RF under
         # a reused tag would otherwise silently diverge from the expected_value computed below.
-        joblib.dump(self.rf_model.model, rf_path)
+        _atomic_joblib_dump(self.rf_model.model, rf_path)
         # #414: fingerprint the inputs against the RF artifact JUST dumped — the same
         # canonical bytes a later reuse (with or without a model in memory) will verify.
         input_fingerprint = _shap_input_fingerprint(
@@ -4067,7 +4090,7 @@ class TrainingPipeline:
             "input_fingerprint": input_fingerprint,
         }
         os.makedirs(os.path.dirname(shap_path), exist_ok=True)
-        joblib.dump(result, shap_path)
+        _atomic_joblib_dump(result, shap_path)
         logger.info(f"Saved SHAP values to {shap_path}")
         self._rf_shap_cache[tag] = result
         return result
@@ -7245,48 +7268,59 @@ class TrainingPipeline:
         n_rows = len(shap_values)
         shap_fingerprint = _shap_content_fingerprint(shap_values)
         if os.path.exists(clustering_path):
-            cached = joblib.load(clustering_path)
-            # #359 guard: this joblib and the SHAP-values joblib are two disk caches keyed on
-            # the same {tag} but written at different times — if they split (one regenerated,
-            # the other stale), the cached embedding no longer matches shap_values row-for-row
-            # and the mask-indexing below raises IndexError (or, worse, plots silently wrong
-            # points). Neither row counts nor the seeded summary indices can prove identity
-            # (same seed + same n_val reproduce identical draws even when the matrix contents
-            # changed — e.g. a different latent variant winning the #282 sweep under a reused
-            # tag), so the cache persists a content fingerprint of the exact SHAP matrix it
-            # was fit on and must match it. Total over junk/older-schema payloads: any
-            # malformed cache is simply refit (which also self-heals pre-fingerprint caches).
-            # The dump below overwrites the stale file.
-            if (
-                isinstance(cached, dict)
-                and {"embedding", "cluster_labels", "shap_fingerprint"} <= set(cached)
-                and isinstance(cached["embedding"], np.ndarray)
-                and isinstance(cached["cluster_labels"], np.ndarray)
-                and cached["embedding"].shape == (n_rows, 2)
-                and len(cached["cluster_labels"]) == n_rows
-                and cached["shap_fingerprint"] == shap_fingerprint
-            ):
-                logger.info(f"Loading cached SHAP clustering from {clustering_path}")
-                embedding = cached["embedding"]
-                cluster_labels = cached["cluster_labels"]
-            else:
-                cached_rows = (
-                    len(cached["embedding"])
-                    if isinstance(cached, dict) and isinstance(cached.get("embedding"), np.ndarray)
-                    else "?"
-                )
-                labels_rows = (
-                    len(cached["cluster_labels"])
-                    if isinstance(cached, dict)
-                    and isinstance(cached.get("cluster_labels"), np.ndarray)
-                    else "?"
-                )
+            try:
+                cached = joblib.load(clustering_path)
+            except Exception as e:
+                raise_if_shutdown_requested(e)
                 logger.warning(
-                    f"Cached SHAP clustering at {clustering_path} does not match the current "
-                    f"SHAP values (embedding rows {cached_rows} / labels {labels_rows} vs "
-                    f"{n_rows}, or a stale/missing SHAP-content fingerprint; split cache "
-                    f"state under a reused tag?) — refitting"
+                    f"Cached SHAP clustering at {clustering_path} cannot be read"
+                    f" ({_exception_detail(e)}) — refitting"
                 )
+            else:
+                # #359 guard: this joblib and the SHAP-values joblib are two disk caches keyed on
+                # the same {tag} but written at different times — if they split (one regenerated,
+                # the other stale), the cached embedding no longer matches shap_values row-for-row
+                # and the mask-indexing below raises IndexError (or, worse, plots silently wrong
+                # points). Neither row counts nor the seeded summary indices can prove identity
+                # (same seed + same n_val reproduce identical draws even when the matrix contents
+                # changed — e.g. a different latent variant winning the #282 sweep under a reused
+                # tag), so the cache persists a content fingerprint of the exact SHAP matrix it
+                # was fit on and must match it. Total over junk/older-schema payloads: any
+                # malformed cache is simply refit (which also self-heals pre-fingerprint caches).
+                # The dump below overwrites the stale file.
+                if (
+                    isinstance(cached, dict)
+                    and {"embedding", "cluster_labels", "shap_fingerprint"} <= set(cached)
+                    and isinstance(cached["embedding"], np.ndarray)
+                    and isinstance(cached["cluster_labels"], np.ndarray)
+                    and cached["embedding"].shape == (n_rows, 2)
+                    and cached["cluster_labels"].shape[:1] == (n_rows,)
+                    and cached["shap_fingerprint"] == shap_fingerprint
+                ):
+                    logger.info(f"Loading cached SHAP clustering from {clustering_path}")
+                    embedding = cached["embedding"]
+                    cluster_labels = cached["cluster_labels"]
+                else:
+                    cached_rows = (
+                        cached_embedding.shape[0]
+                        if isinstance(cached, dict)
+                        and isinstance(cached_embedding := cached.get("embedding"), np.ndarray)
+                        and cached_embedding.ndim > 0
+                        else "?"
+                    )
+                    labels_rows = (
+                        cached_labels.shape[0]
+                        if isinstance(cached, dict)
+                        and isinstance(cached_labels := cached.get("cluster_labels"), np.ndarray)
+                        and cached_labels.ndim > 0
+                        else "?"
+                    )
+                    logger.warning(
+                        f"Cached SHAP clustering at {clustering_path} does not match the current "
+                        f"SHAP values (embedding rows {cached_rows} / labels {labels_rows} vs "
+                        f"{n_rows}, or a stale/missing SHAP-content fingerprint; split cache "
+                        f"state under a reused tag?) — refitting"
+                    )
         if embedding is None:
             logger.info("Fitting SHAP-space UMAP + KMeans on summary SHAP values")
             # NOTE: come back to this later (are these values of n_neighbors & min_dist appropriate always?)
@@ -7308,7 +7342,7 @@ class TrainingPipeline:
             # The fingerprint of the exact SHAP matrix this fit consumed rides along so the
             # guard above can tie the cache to its source payload (#359) — row counts and
             # seeded indices can coincide across regenerations; contents cannot.
-            joblib.dump(
+            _atomic_joblib_dump(
                 {
                     "embedding": embedding,
                     "cluster_labels": cluster_labels,

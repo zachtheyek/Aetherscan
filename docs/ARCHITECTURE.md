@@ -306,7 +306,9 @@ persistent state, not the loop:
 - **Training**: `run_state_{tag}.json` records completed rounds and pipeline stages
   (`vae_rounds → vae_plots → rf_train → rf_plots → final_save`); a rebuilt pipeline skips
   finished work, resumes mid-round-loop from the last checkpoint, and marks stale DB rows
-  superseded. Details in [`TRAINING_PIPELINE.md`](TRAINING_PIPELINE.md).
+  superseded. RF plotting publishes both SHAP caches and the SHAP worker forest re-dump
+  atomically. Unreadable SHAP caches are rebuilt when their inputs are available. Details in
+  [`TRAINING_PIPELINE.md`](TRAINING_PIPELINE.md).
 - **Inference**: preprocessing resumes off each cadence's on-disk `.npy`; the inference stage
   resumes off live `status='inferred'` rows in the `inference_cadences` DB manifest. One bad
   cadence never aborts the catalog. Details in

@@ -24,12 +24,12 @@ import joblib
 import numpy as np
 import pytest
 
-from aetherscan import data_generation, main, train
+from aetherscan import data_generation, main, owned_tmp, train
 from aetherscan.config import get_config
 from aetherscan.db import get_machine_name
 from aetherscan.db.db import DatabaseWriteError
 from aetherscan.display_tag import display_tag
-from aetherscan.manager.manager import ShutdownRequested
+from aetherscan.manager.manager import ResourceManager, ShutdownRequested
 from aetherscan.normalization import normalize
 from aetherscan.round_data import RoundDataPaths, load_round_arrays, validate_done_manifest
 from aetherscan.run_state import (
@@ -1305,6 +1305,21 @@ class TestPlotRfDiagnosticsOverlap:
         assert log == self.NON_SHAP[:2] + self.SHAP + self.NON_SHAP[2:]
 
 
+# A pickle cut off midway through its string payload.
+_TRUNCATED_JOBLIB = b"\x80\x04\x8c\x04te"
+
+
+def _deny_joblib_load(monkeypatch, target):
+    real_load = joblib.load
+
+    def load(path):
+        if Path(path) == target:
+            raise PermissionError(13, "Permission denied")
+        return real_load(path)
+
+    monkeypatch.setattr(joblib, "load", load)
+
+
 def _shap_payload(n_summary=8, n_interact=4, n_features=6, n_val=32):
     """A well-formed rf_shap_values_{tag} payload, indices drawn in-range for `n_val`."""
     rng = np.random.default_rng(0)
@@ -1366,6 +1381,10 @@ class TestShapCacheConsistent:
         wrong_type = _shap_payload()
         wrong_type["shap_values_summary"] = [[0.0] * 6] * 8  # list, not ndarray
         assert not _shap_cache_consistent(wrong_type, **kwargs)
+        for field in ("summary_indices", "interaction_indices"):
+            scalar_indices = _shap_payload()
+            scalar_indices[field] = np.array(0)
+            assert not _shap_cache_consistent(scalar_indices, **kwargs)
 
     def test_logloss_shape_mismatch_rejected(self):
         payload = _shap_payload(n_summary=8, n_features=6)
@@ -1706,6 +1725,124 @@ class TestComputeOrLoadShapValuesCacheGuard:
         with pytest.raises(RuntimeError, match="no trained RF is loaded"):
             TrainingPipeline._compute_or_load_shap_values(pipeline, self._artifacts())
 
+    @pytest.mark.parametrize(
+        "contents", [_TRUNCATED_JOBLIB, b"", None], ids=["truncated", "empty", "permission-denied"]
+    )
+    @pytest.mark.parametrize("model_loaded", [True, False], ids=["with-rf", "without-rf"])
+    def test_unreadable_shap_cache(self, contents, model_loaded, monkeypatch, caplog):
+        pipeline = self._pipeline()
+        if not model_loaded:
+            pipeline.rf_model = None
+        shap_path = Path(self._shap_path(pipeline.config))
+        shap_path.write_bytes(contents if contents is not None else b"")
+        calls = []
+        self._stub_compute(monkeypatch, calls)
+
+        with (
+            monkeypatch.context() as patch,
+            caplog.at_level(logging.WARNING, logger="aetherscan.train"),
+        ):
+            if contents is None:
+                _deny_joblib_load(patch, shap_path)
+            if model_loaded:
+                result = pipeline._compute_or_load_shap_values(self._artifacts())
+            else:
+                with pytest.raises(RuntimeError) as error:
+                    pipeline._compute_or_load_shap_values(self._artifacts())
+                assert (
+                    f"SHAP values for tag 'test_v1' need to be computed (no usable cache at "
+                    f"{shap_path}) but no trained RF is loaded" in str(error.value)
+                )
+                assert calls == []
+                assert shap_path.read_bytes() == (contents if contents is not None else b"")
+
+        if model_loaded:
+            assert calls == ["summary", "interaction", "logloss"]
+            cached = joblib.load(shap_path)
+            assert cached["input_fingerprint"] == result["input_fingerprint"]
+            np.testing.assert_array_equal(
+                cached["shap_values_summary"], result["shap_values_summary"]
+            )
+        warnings = [r.message for r in caplog.records if r.name == "aetherscan.train"]
+        detail = "PermissionError: [Errno 13] Permission denied" if contents is None else "EOFError"
+        assert warnings == [f"Cached SHAP values at {shap_path} cannot be read ({detail})"]
+
+    @pytest.mark.parametrize("artifact", ["shap", "forest"])
+    @pytest.mark.parametrize("has_previous", [True, False], ids=["previous", "absent"])
+    def test_failed_shap_write_preserves_final_path(self, artifact, has_previous, monkeypatch):
+        pipeline = self._pipeline()
+        self._stub_compute(monkeypatch, [])
+        if artifact == "shap":
+            target = Path(self._shap_path(pipeline.config))
+            previous = _shap_payload(n_summary=4)
+        else:
+            target = Path(self._rf_path(pipeline.config))
+            previous = {"stub": "previous rf"}
+        if has_previous:
+            joblib.dump(previous, target)
+            previous_bytes = target.read_bytes()
+
+        real_dump = joblib.dump
+
+        def fail_midway(payload, path):
+            destination = Path(path)
+            if destination == target or destination.name.startswith(f"{target.name}."):
+                destination.write_bytes(_TRUNCATED_JOBLIB)
+                raise OSError("interrupted dump")
+            return real_dump(payload, path)
+
+        monkeypatch.setattr(joblib, "dump", fail_midway)
+        with pytest.raises(OSError, match="interrupted dump"):
+            pipeline._compute_or_load_shap_values(self._artifacts())
+
+        assert not list(target.parent.glob("*.tmp"))
+        if has_previous:
+            assert target.read_bytes() == previous_bytes
+        else:
+            assert not target.exists()
+
+    def test_shap_write_sweeps_only_its_own_abandoned_temporary(self, monkeypatch):
+        pipeline = self._pipeline()
+        self._stub_compute(monkeypatch, [])
+        shap_path = Path(self._shap_path(pipeline.config))
+        rf_path = Path(self._rf_path(pipeline.config))
+        # The names nearest to the two files this call writes: a variant forest next to the
+        # forest, the clustering cache next to the values cache.
+        neighbours = [
+            rf_path.with_name(rf_path.name.replace(".joblib", "_z.joblib")),
+            shap_path.with_name(shap_path.name.replace("rf_shap_values", "rf_shap_clustering")),
+        ]
+        monkeypatch.setattr(owned_tmp, "process_table_is_ours", lambda: True)
+        monkeypatch.setattr(owned_tmp, "_process_start", lambda pid: 100)
+        abandoned = [Path(owned_tmp.build_tmp_path(str(path))) for path in (shap_path, rf_path)]
+        unrelated = [Path(owned_tmp.build_tmp_path(str(path))) for path in neighbours]
+        for path in (*abandoned, *unrelated):
+            path.write_bytes(_TRUNCATED_JOBLIB)
+        monkeypatch.setattr(owned_tmp, "_process_start", lambda pid: None)
+
+        pipeline._compute_or_load_shap_values(self._artifacts())
+
+        assert not any(path.exists() for path in abandoned)
+        assert [path.read_bytes() for path in unrelated] == [_TRUNCATED_JOBLIB] * 2
+
+    def test_unreadable_shap_cache_propagates_shutdown(self, monkeypatch, caplog):
+        pipeline = self._pipeline()
+        shap_path = Path(self._shap_path(pipeline.config))
+        shap_path.write_bytes(_TRUNCATED_JOBLIB)
+        calls = []
+        self._stub_compute(monkeypatch, calls)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                ResourceManager, "_instance", types.SimpleNamespace(_signal_exit_status=143)
+            )
+            with pytest.raises(ShutdownRequested) as interrupted:
+                pipeline._compute_or_load_shap_values(self._artifacts())
+
+        assert isinstance(interrupted.value.__cause__, EOFError)
+        assert calls == []
+        assert not caplog.records
+
 
 class TestShapClusteringCacheGuard:
     """plot_rf_shap_explanation_clustering (#359): a cached UMAP/KMeans joblib is accepted only
@@ -1867,6 +2004,82 @@ class TestShapClusteringCacheGuard:
 
         assert any("refitting" in r.message for r in caplog.records)
         assert fits == ["umap"]
+
+    @pytest.mark.parametrize(
+        "contents", [_TRUNCATED_JOBLIB, None], ids=["truncated", "permission-denied"]
+    )
+    def test_unreadable_clustering_cache_refit(self, contents, monkeypatch, caplog):
+        fits = []
+        pipeline, shap_data = self._pipeline(monkeypatch, umap_fits=fits)
+        clustering_path = Path(self._clustering_path(pipeline.config))
+        clustering_path.write_bytes(contents if contents is not None else b"")
+
+        with (
+            monkeypatch.context() as patch,
+            caplog.at_level(logging.WARNING, logger="aetherscan.train"),
+        ):
+            if contents is None:
+                _deny_joblib_load(patch, clustering_path)
+            pipeline.plot_rf_shap_explanation_clustering(tag="test_v1")
+
+        assert fits == ["umap"]
+        assert joblib.load(clustering_path)["shap_fingerprint"] == _shap_content_fingerprint(
+            shap_data["shap_values_summary"]
+        )
+        warnings = [r.message for r in caplog.records if r.name == "aetherscan.train"]
+        detail = "PermissionError: [Errno 13] Permission denied" if contents is None else "EOFError"
+        assert warnings == [
+            f"Cached SHAP clustering at {clustering_path} cannot be read ({detail}) — refitting"
+        ]
+
+    @pytest.mark.parametrize(
+        "scalar_fields",
+        [("cluster_labels",), ("embedding",), ("cluster_labels", "embedding")],
+        ids=["labels", "embedding", "both"],
+    )
+    def test_scalar_clustering_cache_arrays_are_refit(self, scalar_fields, monkeypatch, caplog):
+        fits = []
+        pipeline, shap_data = self._pipeline(monkeypatch, umap_fits=fits)
+        clustering_path = self._clustering_path(pipeline.config)
+        cached = {
+            "embedding": np.zeros((self.N_SUMMARY, 2), dtype=np.float32),
+            "cluster_labels": np.arange(self.N_SUMMARY) % 4,
+            "shap_fingerprint": _shap_content_fingerprint(shap_data["shap_values_summary"]),
+        }
+        for field in scalar_fields:
+            cached[field] = np.array(0)
+        joblib.dump(cached, clustering_path)
+
+        with caplog.at_level(logging.WARNING, logger="aetherscan.train"):
+            pipeline.plot_rf_shap_explanation_clustering(tag="test_v1")
+
+        assert fits == ["umap"]
+        refit = joblib.load(clustering_path)
+        assert refit["embedding"].shape == (self.N_SUMMARY, 2)
+        assert refit["cluster_labels"].shape == (self.N_SUMMARY,)
+        warnings = [r.message for r in caplog.records if r.name == "aetherscan.train"]
+        assert len(warnings) == 1
+        assert f"Cached SHAP clustering at {clustering_path} does not match" in warnings[0]
+        embedding_rows = "?" if "embedding" in scalar_fields else self.N_SUMMARY
+        labels_rows = "?" if "cluster_labels" in scalar_fields else self.N_SUMMARY
+        assert f"embedding rows {embedding_rows} / labels {labels_rows}" in warnings[0]
+
+    def test_unreadable_clustering_cache_propagates_shutdown(self, monkeypatch, caplog):
+        fits = []
+        pipeline, _ = self._pipeline(monkeypatch, umap_fits=fits)
+        clustering_path = Path(self._clustering_path(pipeline.config))
+        clustering_path.write_bytes(_TRUNCATED_JOBLIB)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                ResourceManager, "_instance", types.SimpleNamespace(_signal_exit_status=143)
+            )
+            with pytest.raises(ShutdownRequested) as interrupted:
+                pipeline.plot_rf_shap_explanation_clustering(tag="test_v1")
+
+        assert isinstance(interrupted.value.__cause__, EOFError)
+        assert fits == []
+        assert not caplog.records
 
     def test_matching_clustering_cache_used_without_refit(self, monkeypatch):
         fits = []

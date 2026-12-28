@@ -835,6 +835,8 @@ never recovered — artifacts can be lost loudly, but a broken plot can't cost a
 data-regeneration cycle. `rf_train` resumes cheaply too: if the tag's RF joblib + eval
 artifacts already exist from a previous attempt, they are loaded instead of regenerating
 ~`num_samples_rf` cadences and retraining (`try_load_rf_for_resume`).
+During `rf_plots`, atomic publication protects the saved forest when SHAP re-dumps it.
+On resume, unreadable SHAP caches are rebuilt when their inputs are available.
 
 ## Training plots — what each one shows
 
@@ -1023,7 +1025,11 @@ outcome, val partition indices).
 ### SHAP explainability performance (CPU multiprocessing; GPU is a documented alternative)
 
 The five SHAP figures share `rf_shap_values_{tag}.joblib`, computed once by
-`_compute_or_load_shap_values`. Both SHAP caches are **self-validating on load** (#359/#414):
+`_compute_or_load_shap_values`. Both this cache and `rf_shap_clustering_{tag}.joblib` are
+published atomically. If the values cache is unreadable, the pipeline logs a warning and
+recomputes it when a trained RF is loaded. It raises an error if no trained RF is loaded.
+If the clustering cache is unreadable, the pipeline warns and refits it from the summary
+values. Both caches are **self-validating on load** (#359/#414):
 the values cache passes shape/config checks *and* an `input_fingerprint` comparison — a sha256
 of the train + eval matrices, labels, and the persisted RF artifact's bytes — so a leftover
 cache from an older model or a changed val split recomputes with a warning instead of being
