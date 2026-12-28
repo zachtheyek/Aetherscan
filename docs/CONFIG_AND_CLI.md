@@ -383,13 +383,16 @@ Three things to know:
    `--per-replica-batch-size`, `--per-replica-val-batch-size`, `--effective-batch-size`,
    `--signal-injection-chunk-size`, `--latent-viz-num-cadences-per-type`,
    `--latent-viz-umap-fit-max-samples`, `--vae-latent-dim`, both entries of
-   `--vae-kernel-size`, `--rf-n-estimators`, `--num-observations`, `--time-bins`,
-   `--width-bin`, and `--downsample-factor`, even when the replica count is unknown.
+   `--vae-kernel-size`, `--vae-dense-layer-size`, `--rf-n-estimators`,
+   `--num-observations`, `--time-bins`, `--width-bin`, and `--downsample-factor`, even
+   when the replica count is unknown.
+   The downsampled frame width (`width_bin // downsample_factor`) must also be at least 1.
    Legacy background loading also requires positive `--num-target-backgrounds`,
    `--background-load-chunk-size`, and `--max-chunks-per-file`.
    `--latent-viz-step-interval` must be nonzero, and `--rf-n-jobs` must be `-1` or
-   between 1 and the host CPU count. An invalid training-round total is reported against
-   `--num-training-rounds` before validating the starting round against it.
+   between 1 and the host CPU count. The starting, easy, and hard round checks are
+   skipped until `--num-training-rounds` is valid. Cross-replica batch and sample checks
+   are skipped until the sizes they use are positive.
 
 2. **`num_replicas` is resolved ahead of time** by `_resolve_num_replicas(args)`, in
    priority order: `args.num_replicas` if the user passed `--num-replicas`, else

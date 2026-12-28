@@ -163,7 +163,7 @@ def main() -> int:
     cross_param_errors = [e for e in all_errors if e.fix_kind == "cross_param"]
     simple_errors = [e for e in all_errors if e.fix_kind != "cross_param"]
 
-    proposals: dict[str, object] = {}
+    proposals: dict[str, tuple[str, object]] = {}
 
     if simple_errors:
         print(f"\n{len(simple_errors)} simple violation(s):")
@@ -174,7 +174,7 @@ def main() -> int:
             )
             print(f"  ✗ {err.message}{fix_str}")
             if fix is not None:
-                proposals[err.field] = fix
+                proposals[err.field] = (err.cli_flag, fix)
 
     if cross_param_errors:
         print(f"\n{len(cross_param_errors)} cross-parameter violation(s):")
@@ -219,18 +219,13 @@ def main() -> int:
                 marker = "  " if cur == new else " *"
                 print(f"  {field:<35} {cur_s:<15} {new_s:<15} {delta}{marker}")
                 if cur != new:
-                    proposals[f"training.{field}"] = new
+                    flag = "--" + field.replace("_", "-")
+                    proposals[f"training.{field}"] = (flag, new)
 
     print(f"\n{_RULE}")
     if proposals:
         print("\nProposed pipeline CLI flags to apply all fixes:")
-        flag_parts = []
-        for field, value in proposals.items():
-            # Convert dotted config field → CLI flag form. Most fields drop the
-            # config-section prefix and use kebab-case.
-            short = field.split(".", 1)[-1]
-            flag = "--" + short.replace("_", "-")
-            flag_parts.append(f"{flag} {_format_value(value)}")
+        flag_parts = [f"{flag} {_format_value(value)}" for flag, value in proposals.values()]
         print("  " + " \\\n  ".join(flag_parts))
     else:
         print("\nNo automated fixes proposed (violations require manual resolution).")

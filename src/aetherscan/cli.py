@@ -22,7 +22,10 @@ from aetherscan.config import (
     LEGACY_NORMALIZATION,
     NORMALIZATION_CHOICES,
     TRANSFORM_VERSIONS,
+    BetaVAEConfig,
+    DataConfig,
     InferenceConfig,
+    TrainingConfig,
     get_config,
 )
 from aetherscan.run_state import (
@@ -106,6 +109,11 @@ class ValidationError:
     allowed: Any = None
     divisor: Any = None
     extra: dict = field(default_factory=dict)
+
+    @property
+    def cli_flag(self) -> str:
+        short = self.field.split(".", 1)[-1].replace("_", "-")
+        return f"--{self.extra.get('flag', short)}"
 
 
 def _resolve(args: argparse.Namespace, arg_name: str, default: Any) -> Any:
@@ -1803,6 +1811,8 @@ def collect_validation_errors(
     # TRAINING-MODE CHECKS — match _add_train_flags_to layout
     # ============================================================================
     if cmd == "train":
+        data_defaults = DataConfig()
+        training_defaults = TrainingConfig()
 
         def require_positive(
             field: str, value: int | None, *, flag: str | None = None, suggestion: int = 1
@@ -1838,22 +1848,40 @@ def collect_validation_errors(
         # constraint that lands on a BetaVAE field — gate on the BetaVAE field).
         wb = _resolve(args, "width_bin", config.data.width_bin)
         df = _resolve(args, "downsample_factor", config.data.downsample_factor)
-        require_positive("data.width_bin", wb)
-        require_positive("data.downsample_factor", df)
+        require_positive("data.width_bin", wb, suggestion=data_defaults.width_bin)
+        require_positive("data.downsample_factor", df, suggestion=data_defaults.downsample_factor)
         vds = _resolve(args, "vae_dense_layer_size", config.beta_vae.dense_layer_size)
-        if wb is not None and wb > 0 and df is not None and df > 0 and vds is not None:
-            expected = wb // df
-            if vds != expected:
-                errors.append(
-                    ValidationError(
-                        field="beta_vae.dense_layer_size",
-                        current=vds,
-                        message=f"--vae-dense-layer-size ({vds}) must equal width_bin // downsample_factor ({wb} // {df} = {expected})",
-                        fix_kind="range",
-                        min_val=expected,
-                        max_val=expected,
-                    )
+        frame_width = wb // df if wb is not None and wb > 0 and df is not None and df > 0 else None
+        require_positive(
+            "beta_vae.dense_layer_size",
+            vds,
+            flag="vae-dense-layer-size",
+            suggestion=frame_width or BetaVAEConfig().dense_layer_size,
+        )
+        if frame_width == 0:
+            # With the default width intact, the factor produced the empty frame.
+            frame_field = "downsample_factor" if wb == data_defaults.width_bin else "width_bin"
+            flag = frame_field.replace("_", "-")
+            errors.append(
+                ValidationError(
+                    field=f"data.{frame_field}",
+                    current=df if frame_field == "downsample_factor" else wb,
+                    message=f"--{flag} must yield a downsampled frame at least 1 bin wide, got {wb} // {df} = 0",
+                    fix_kind="format",
                 )
+            )
+        elif frame_width is not None and vds is not None and vds > 0 and vds != frame_width:
+            errors.append(
+                ValidationError(
+                    field="beta_vae.dense_layer_size",
+                    current=vds,
+                    message=f"--vae-dense-layer-size ({vds}) must equal width_bin // downsample_factor ({wb} // {df} = {frame_width})",
+                    fix_kind="range",
+                    min_val=frame_width,
+                    max_val=frame_width,
+                    extra={"flag": "vae-dense-layer-size"},
+                )
+            )
 
         # ---------------------------------------------------------- Random Forest
         n_estimators = _resolve(args, "rf_n_estimators", config.rf.n_estimators)
@@ -1894,6 +1922,7 @@ def collect_validation_errors(
                     fix_kind="range",
                     min_val=-1,
                     max_val=n_cores,
+                    extra={"flag": "rf-n-jobs"},
                 )
             )
 
@@ -1906,8 +1935,8 @@ def collect_validation_errors(
         # loading actual data files; validated at runtime by the data loader.
         nob = _resolve(args, "num_observations", config.data.num_observations)
         tb = _resolve(args, "time_bins", config.data.time_bins)
-        require_positive("data.num_observations", nob)
-        require_positive("data.time_bins", tb)
+        require_positive("data.num_observations", nob, suggestion=data_defaults.num_observations)
+        require_positive("data.time_bins", tb, suggestion=data_defaults.time_bins)
         data_path = _resolve(args, "data_path", config.data_path)
         is_v2 = _resolve(args, "generator", config.training.generator) == "v2"
         if not is_v2:
@@ -1975,7 +2004,9 @@ def collect_validation_errors(
 
         # NOTE: come back to this later (should we parametrize num_signal_types = 4 in config.py?)
         # num_samples_beta_vae divisible by 4 (balanced class generation)
-        require_positive("training.num_samples_beta_vae", nsb, suggestion=4)
+        require_positive(
+            "training.num_samples_beta_vae", nsb, suggestion=training_defaults.num_samples_beta_vae
+        )
         if nsb is not None and nsb > 0 and nsb % 4 != 0:
             errors.append(
                 ValidationError(
@@ -1987,7 +2018,9 @@ def collect_validation_errors(
                 )
             )
         # num_samples_rf must be divisible by 4 (class balance) AND by 2 (triplet batches).
-        require_positive("training.num_samples_rf", nsr, suggestion=4)
+        require_positive(
+            "training.num_samples_rf", nsr, suggestion=training_defaults.num_samples_rf
+        )
         if nsr is not None and nsr > 0 and nsr % 4 != 0:
             errors.append(
                 ValidationError(
@@ -2022,12 +2055,26 @@ def collect_validation_errors(
                 )
             )
 
-        require_positive("training.per_replica_batch_size", prb)
-        require_positive("training.effective_batch_size", eb)
-        require_positive("training.per_replica_val_batch_size", prvb)
+        require_positive(
+            "training.per_replica_batch_size",
+            prb,
+            suggestion=training_defaults.per_replica_batch_size,
+        )
+        require_positive(
+            "training.effective_batch_size", eb, suggestion=training_defaults.effective_batch_size
+        )
+        require_positive(
+            "training.per_replica_val_batch_size",
+            prvb,
+            suggestion=training_defaults.per_replica_val_batch_size,
+        )
 
         # signal_injection_chunk_size divisible by 4 (class balance)
-        require_positive("training.signal_injection_chunk_size", sic, suggestion=4)
+        require_positive(
+            "training.signal_injection_chunk_size",
+            sic,
+            suggestion=training_defaults.signal_injection_chunk_size,
+        )
         if sic is not None and sic > 0 and sic % 4 != 0:
             errors.append(
                 ValidationError(
@@ -2052,7 +2099,11 @@ def collect_validation_errors(
                 )
             )
 
-        require_positive("training.latent_viz_num_cadences_per_type", lvc)
+        require_positive(
+            "training.latent_viz_num_cadences_per_type",
+            lvc,
+            suggestion=training_defaults.latent_viz_num_cadences_per_type,
+        )
         interval = _resolve(
             args, "latent_viz_step_interval", config.training.latent_viz_step_interval
         )
@@ -2069,7 +2120,11 @@ def collect_validation_errors(
         fit_max = _resolve(
             args, "latent_viz_umap_fit_max_samples", config.training.latent_viz_umap_fit_max_samples
         )
-        require_positive("training.latent_viz_umap_fit_max_samples", fit_max)
+        require_positive(
+            "training.latent_viz_umap_fit_max_samples",
+            fit_max,
+            suggestion=training_defaults.latent_viz_umap_fit_max_samples,
+        )
 
         # Latent traversal: odd step count >= 3 (so the center column is the unperturbed
         # class-mean decode) and a strictly positive sigma range. No upper step bound:
@@ -2116,10 +2171,10 @@ def collect_validation_errors(
             # data_path was resolved in the Data block above; round data are generated
             # training data, so they live under the training-data root
             round_data_dir = config.get_training_file_path("round_data", data_path)
-        if all(v is not None and v > 0 for v in (nsb, nob, tb, wb, df)):
+        if frame_width and all(v is not None and v > 0 for v in (nsb, nob, tb)):
             element_bytes = 2 if config.training.round_array_dtype == "float16" else 4
             round_nbytes = _estimate_round_data_nbytes(
-                nsb, nob, tb, wb // df, bytes_per_element=element_bytes
+                nsb, nob, tb, frame_width, bytes_per_element=element_bytes
             )
             if is_v2:
                 from aetherscan.data_generation_v2 import INJECTION_DTYPE  # noqa: PLC0415
@@ -3349,12 +3404,12 @@ def _build_suggestion_block(errors: list[ValidationError], num_replicas: int | N
     # stamp_width equality and divisibility checks both firing) must not silently
     # overwrite each other's proposal — one flag line per violation is honest, even
     # when that repeats a flag with different candidate values.
-    proposals: dict[tuple[str, str], object] = {}
+    proposals: dict[tuple[str, str], tuple[str, object]] = {}
 
     for err in simple:
         fix = propose_simple_fix(err)
         if fix is not None:
-            proposals[(err.field, err.fix_kind)] = fix
+            proposals[(err.field, err.fix_kind)] = (err.cli_flag, fix)
 
     if cross and num_replicas is not None and config is not None:
         base = {
@@ -3370,18 +3425,15 @@ def _build_suggestion_block(errors: list[ValidationError], num_replicas: int | N
         if solution is not None:
             for f_name in _CROSS_PARAM_FIELDS + ("train_val_split",):
                 if solution[f_name] != base[f_name]:
-                    proposals[(f"training.{f_name}", "cross_param")] = solution[f_name]
+                    flag = "--" + f_name.replace("_", "-")
+                    proposals[(f"training.{f_name}", "cross_param")] = (flag, solution[f_name])
 
     if not proposals:
         return ""
 
-    flag_overrides = {err.field: err.extra["flag"] for err in simple if "flag" in err.extra}
-    flag_lines: list[str] = []
-    for (f_name, _fix_kind), value in proposals.items():
-        # Drop the config-section prefix and switch underscores to hyphens.
-        short = f_name.split(".", 1)[-1]
-        flag = "--" + flag_overrides.get(f_name, short.replace("_", "-"))
-        flag_lines.append(f"      {flag} {_format_proposal_value(value)}")
+    flag_lines = [
+        f"      {flag} {_format_proposal_value(value)}" for flag, value in proposals.values()
+    ]
 
     body = " \\\n".join(flag_lines)
     return (
