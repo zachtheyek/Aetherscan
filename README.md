@@ -403,9 +403,10 @@ PYTHONPATH=src python -m aetherscan.main train \
 
 Keep `/path/to/backgrounds` outside the checkout (compiled shards are large and only `outputs/`
 is gitignored). For the container it must be under a path the wrapper binds: the data, model
-or output path, or one named in `AETHERSCAN_EXTRA_BINDS`. The compiled set needs usable plates
-in all three session partitions. Use `--injection-spec` with a JSON file to override the v2
-injection defaults. See [Compiling training backgrounds](docs/TRAINING_DATA.md) and
+or output path, or one named in `AETHERSCAN_EXTRA_BINDS` (pass that prefix on the training
+command too). The compiled set needs usable plates in all three session partitions. Use
+`--injection-spec` with a JSON file to override the v2 injection defaults. See
+[Compiling training backgrounds](docs/TRAINING_DATA.md) and
 [Generator v2](docs/TRAINING_PIPELINE.md#generator-v2).
 
 ### Inference

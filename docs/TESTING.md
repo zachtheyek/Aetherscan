@@ -188,8 +188,9 @@ Two further gaps are accepted as-is (neither affects pipeline correctness):
 - **End-to-end training-loop resume after SIGTERM/SIGINT** remains a cluster coverage gap.
   `test_signal_shutdown.py` exercises real signals and cleanup in subprocesses, and
   `test_run_state.py` covers manifest resume. A full training run that is interrupted and
-  restarted from its persisted checkpoint and manifest still has no automated test. This
-  is the standing TODO at the top of [`tests/conftest.py`](../tests/conftest.py).
+  restarted from its persisted checkpoint and manifest still has no automated test. The
+  standing TODO at the top of [`tests/conftest.py`](../tests/conftest.py) still covers this
+  area.
 
 ## Markers
 
