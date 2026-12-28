@@ -1145,7 +1145,7 @@ def test_v2_replica_errors_skip_solver_on_both_surfaces(generator_flag, monkeypa
     assert runpy.run_path(str(script))["main"]() == 1
     output = capsys.readouterr().out
     assert error.message in output
-    assert output.count("No coordinated fix is computed for generator v2.") == 1
+    assert output.count("No coordinated fix is computed for generator v2 (its row") == 1
     assert "Proposed pipeline CLI flags" not in output
     solver.assert_not_called()
 

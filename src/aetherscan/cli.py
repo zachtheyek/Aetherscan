@@ -3245,7 +3245,7 @@ _CROSS_PARAM_FIELDS = (
 )
 
 
-def _has_cross_replica_errors(
+def _should_solve_cross_replica(
     errors: list[ValidationError],
     args: argparse.Namespace | None,
     training: TrainingConfig,
@@ -3260,7 +3260,10 @@ def _has_cross_replica_errors(
         return False
     if _resolve(args, "generator", training.generator) == "v2":
         if report_skip is not None:
-            report_skip("  No coordinated fix is computed for generator v2.")
+            report_skip(
+                "  No coordinated fix is computed for generator v2 "
+                "(its row partitions are not modelled by the solver)."
+            )
         return False
     return True
 
@@ -3427,6 +3430,8 @@ def _solve_cross_param_constraints(
     best_dist = float("inf")
     checked = 0
     for nsb in nsb_cands:
+        if nsb % 4 != 0:
+            continue
         train_samples = round(nsb * tvs)
         val_samples = round(nsb * (1 - tvs))
         train_divisors = _divisors(train_samples)
@@ -3519,6 +3524,8 @@ def _build_suggestion_block(
     violations trigger a single search via :func:`_solve_cross_param_constraints`.
     The solver starts from the values of the command line in `args`; pass None only when the
     overrides are already on the config, to start from the config's values.
+    Under generator v2 no coordinated fix is computed and this block does not say so: the
+    violations are listed above it, and the utility's report gives the reason.
     Returns an empty string if nothing actionable was found.
     """
     config = get_config()
@@ -3526,7 +3533,8 @@ def _build_suggestion_block(
     # Keyed on (field, fix_kind): distinct violations of the SAME field (e.g. the
     # stamp_width equality and divisibility checks both firing) must not silently
     # overwrite each other's proposal — one flag line per violation is honest, even
-    # when that repeats a flag with different candidate values.
+    # when that repeats a flag with different candidate values. The one exception is
+    # below: a value from the solver replaces the simple proposals for its option.
     proposals: dict[tuple[str, str], tuple[str, object]] = {}
 
     for err in simple:
@@ -3537,7 +3545,7 @@ def _build_suggestion_block(
     if (
         num_replicas is not None
         and config is not None
-        and _has_cross_replica_errors(errors, args, config.training)
+        and _should_solve_cross_replica(errors, args, config.training)
     ):
         base = _cross_param_base(args, config.training)
         solution = _solve_cross_param_constraints(base, [num_replicas])
@@ -3547,8 +3555,8 @@ def _build_suggestion_block(
                     field_name = f"training.{f_name}"
                     # The solver's value for an option replaces the simple proposals for it:
                     # it passes every size rule, and they were each computed for one.
-                    for key in [key for key in proposals if key[0] == field_name]:
-                        del proposals[key]
+                    for stale in [k for k in proposals if k[0] == field_name]:
+                        del proposals[stale]
                     proposals[(field_name, "cross_param")] = (
                         cli_flag_for(field_name),
                         solution[f_name],
