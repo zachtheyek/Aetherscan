@@ -572,6 +572,11 @@ digest `sha256:a9c108d2011b5ba507895a4757c242f4c67f2b82527fbafd46ee9badd8c038ff`
 for the measured inputs are `4f8e17b0fd0e` (module) and `7ccf477e2ec3` (benchmark before
 the table printer); the summary's is `fb5258f4e949cf43`.
 
+The module as committed differs from the measured file in two ways that leave this run's
+records as they are: a missing or non-finite quantity can no longer support an `on_only`
+verdict (none of the run's 30,951 `on_only` events rests on one), and an unused parameter
+is gone from the parameter record.
+
 Every cadence contains a stationary 1 Hz FWHM line at the central channel in three ONs,
 at S/N 30. Structured cells pair empty OFF injections with a line in all three OFFs at
 power ratio 0.1 (S/N 3). Clean cells also include ratios 0.05 and 0.2. “Empty” here refers
