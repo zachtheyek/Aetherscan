@@ -1700,19 +1700,24 @@ def apply_args_to_config(args: argparse.Namespace) -> None:
         config.inference.retry_delay = args.retry_delay
 
 
+def _legacy_split(samples: int, train_fraction: float) -> tuple[int, int]:
+    """Mirror ``train._training_indices`` for one legacy dataset.
+
+    Each of the four balanced labels has a separate truncated training count.
+    Validation takes the remainder after those per-label cuts.
+    """
+    train = 4 * int((samples // 4) * train_fraction)
+    return train, samples - train
+
+
 def _legacy_split_sizes(
     vae_samples: int, rf_samples: int, train_fraction: float
 ) -> tuple[int, int, int, int]:
-    """Legacy-generator split sizes: VAE train and validation, then RF train and validation.
-
-    Both splits mirror ``train._training_indices``: it truncates the training count
-    for each of four balanced labels. Validation is the remainder because it takes
-    all rows after those per-label cuts.
-    """
-    vae_train, rf_train = (
-        4 * int((samples // 4) * train_fraction) for samples in (vae_samples, rf_samples)
+    """Legacy-generator split sizes: VAE train and validation, then RF train and validation."""
+    return (
+        *_legacy_split(vae_samples, train_fraction),
+        *_legacy_split(rf_samples, train_fraction),
     )
-    return vae_train, vae_samples - vae_train, rf_train, rf_samples - rf_train
 
 
 def _legacy_split_text(
@@ -2544,13 +2549,16 @@ def collect_validation_errors(
                     train_bound = f"{nsb} * {tvs} = {train_samples}"
                     val_bound = f"{nsb} * {1 - tvs:.4f} = {val_count}"
                 else:
+                    # train_count, rf_train_bound, and rf_val_bound exist only in legacy mode.
                     train_count, train_bound = _legacy_split_text(
                         nsb, tvs, train_samples, fraction_format=""
                     )
                     val_count, val_bound = _legacy_split_text(
                         nsb, 1 - tvs, val_samples, validation=True
                     )
-                    _, rf_train_bound = _legacy_split_text(nsr, tvs, rf_train_samples)
+                    _, rf_train_bound = _legacy_split_text(
+                        nsr, tvs, rf_train_samples, fraction_format=""
+                    )
                     _, rf_val_bound = _legacy_split_text(
                         nsr, 1 - tvs, rf_val_samples, validation=True
                     )
@@ -3466,7 +3474,7 @@ def _solve_cross_param_constraints(
     for nsb in nsb_cands:
         if nsb % 4 != 0:
             continue
-        train_samples, val_samples, _, _ = _legacy_split_sizes(nsb, b_nsr, tvs)
+        train_samples, val_samples = _legacy_split(nsb, tvs)
         train_divisors = _divisors(train_samples)
         for p in p_cands:
             gtrains = [p * nr for nr in num_replicas_list]

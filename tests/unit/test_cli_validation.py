@@ -476,6 +476,24 @@ class TestLegacyVaeSplit:
         ):
             assert any(equation in message for message in messages), messages
 
+    def test_rf_train_equation_preserves_full_fraction(self):
+        # A fraction of 4097/8192 gives an exact cut for 8192 rows per label.
+        args = _parse(
+            [
+                "train",
+                "--num-samples-rf",
+                "32768",
+                "--train-val-split",
+                "0.5001220703125",
+                "--effective-batch-size",
+                "16389",
+            ]
+        )
+        assert any(
+            "num_samples_rf * train_val_split (32768 * 0.5001220703125 = 16388)" in error.message
+            for error in collect_validation_errors(args, 1)
+        )
+
     def test_latent_batch_limit(self):
         args = _parse(["train", *self._BOUNDARY_FLAGS])
         args.per_replica_val_batch_size = 4
@@ -1491,6 +1509,59 @@ class TestSemanticChecks:
         errors = collect_validation_errors(_parse(["train", "--generator", "v2", *argv]), 1)
         reported = [e for e in errors if e.field == "training.partition_period"]
         assert reported and all(e.fix_kind == "cross_param" for e in reported)
+
+    @pytest.mark.parametrize(
+        ("split", "vae_train", "vae_val", "rf_train", "rf_val"),
+        [
+            pytest.param("0.99", "99.0", "1.0", 102, 2, id="partition-fallback"),
+            pytest.param("0.0", "0.0", "100.0", 0, 104, id="partition-skipped"),
+        ],
+    )
+    def test_v2_estimated_split_messages(self, split, vae_train, vae_val, rf_train, rf_val):
+        # At 0.99 the VAE partition has no validation rows for period 20 and raises.
+        # At 0.0 the partition call is skipped, so the rounded RF val estimate is used.
+        args = _parse(
+            [
+                "train",
+                "--generator",
+                "v2",
+                "--num-samples-beta-vae",
+                "100",
+                "--num-samples-rf",
+                "104",
+                "--train-val-split",
+                split,
+                "--per-replica-batch-size",
+                "1",
+                "--effective-batch-size",
+                "104",
+                "--per-replica-val-batch-size",
+                "105",
+            ]
+        )
+        messages = [
+            error.message
+            for error in collect_validation_errors(args, 1)
+            if error.field
+            in {
+                "training.effective_batch_size",
+                "training.per_replica_val_batch_size",
+                "training.num_samples_rf",
+            }
+        ]
+        assert messages == [
+            "--effective-batch-size (104) must satisfy per_replica_batch_size * num_replicas "
+            "(1 * 1 = 1) <= effective_batch_size <= "
+            f"num_samples_beta_vae * train_val_split (100 * {split} = {vae_train})",
+            "--per-replica-val-batch-size * num_replicas (105 * 1 = 105) must be <= "
+            "num_samples_beta_vae * (1 - train_val_split) "
+            f"(100 * {1 - float(split):.4f} = {vae_val})",
+            f"v2 RF validation and test rows ({rf_val}) must be >= "
+            "per_replica_val_batch_size * num_replicas (105 * 1 = 105)",
+            f"v2 RF train rows ({rf_train}) must be >= --effective-batch-size (104) — "
+            "the RF train split trims to a multiple of the effective batch, "
+            "so below one batch it trims to zero and rf_train fails at runtime",
+        ]
 
     def test_save_tag_format_error(self):
         errors = collect_validation_errors(_parse(["train", "--save-tag", "bogus"]), None)

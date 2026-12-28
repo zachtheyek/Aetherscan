@@ -372,8 +372,9 @@ Three things to know:
    the solver uses the same effective CLI and config values as the checks. For the legacy
    VAE and RF, both use `4 * int((num_samples // 4) * train_val_split)` training rows,
    with `num_samples` taken from the respective dataset, and assign the remainder to
-   validation. These counts determine the batch limits and VAE divisibility checks. The standalone
-   [`utils/find_optimal_configs.py`](#diagnosing-config-issues-with-find_optimal_configspy) script exercises the same proposer for ad-hoc
+   validation, mirroring `train._training_indices`, which cuts each of the four balanced
+   labels separately. These counts determine the batch limits and VAE divisibility checks.
+   The standalone [`utils/find_optimal_configs.py`](#diagnosing-config-issues-with-find_optimal_configspy) script exercises the same proposer for ad-hoc
    "what config would work on N GPUs?" queries. The cross-parameter checks include, since
    #297, the requirement that the RF train split hold at least one effective batch
    (deliberately not divisibility: the runtime split trims to a multiple of the effective
