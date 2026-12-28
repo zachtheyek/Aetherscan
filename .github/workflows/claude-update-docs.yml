@@ -118,12 +118,11 @@ jobs:
           # 200 headroom over normal weekly traffic; warn loudly if we ever hit the cap,
           # because search-API ordering makes a silent truncation unrecoverable downstream.
           LIMIT=200
-          PR_LIST="$(gh pr list --state merged --base master --limit "$LIMIT" \
-                       --search "merged:>=$SINCE" --json number,title,mergedAt \
-                       --jq 'sort_by(.mergedAt) | .[] | "#\(.number) \(.title) (merged \(.mergedAt))"')"
-          # One line per PR (a title cannot contain a newline), so the count is the line count.
-          COUNT=0
-          [[ -n "$PR_LIST" ]] && COUNT="$(wc -l <<< "$PR_LIST" | tr -d ' ')"
+          # One query; the count and the list come from the same payload and cannot disagree.
+          PRS="$(gh pr list --state merged --base master --limit "$LIMIT" \
+                   --search "merged:>=$SINCE" --json number,title,mergedAt)"
+          COUNT="$(jq 'length' <<< "$PRS")"
+          PR_LIST="$(jq -r 'sort_by(.mergedAt) | .[] | "#\(.number) \(.title) (merged \(.mergedAt))"' <<< "$PRS")"
           if [[ "$COUNT" -ge "$LIMIT" ]]; then
             echo "::warning::Hit the --limit cap ($COUNT PRs) — the window may be truncated."
           fi

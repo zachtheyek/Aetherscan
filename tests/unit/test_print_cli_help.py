@@ -60,14 +60,22 @@ def test_print_cli_help_matches_parser(
     else:
         assert out.startswith("usage: [-h]")
         assert "{train,inference}" in out
+    if target == "all":
+        assert out.index("usage: train [-h]") < out.index("usage: inference [-h]")
 
 
 def _train_help_at(
     columns: str | None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> str:
     """The script's `train` output with COLUMNS unset (None) or set, loaded afresh each time."""
+    # Without COLUMNS argparse asks the terminal, and under pytest's capture that falls back
+    # to 80, the script's own default. Make the fallback 200 so the output shows which won.
+    monkeypatch.setattr(os, "get_terminal_size", lambda fd=1: os.terminal_size((200, 24)))
     if columns is None:
-        monkeypatch.delenv("COLUMNS", raising=False)
+        # setenv first so monkeypatch has an undo entry: the script's setdefault writes
+        # COLUMNS back into os.environ, and delenv alone would leave it set after teardown.
+        monkeypatch.setenv("COLUMNS", "80")
+        monkeypatch.delenv("COLUMNS")
     else:
         monkeypatch.setenv("COLUMNS", columns)
     spec = importlib.util.spec_from_file_location("print_cli_help_width", _SCRIPT)
