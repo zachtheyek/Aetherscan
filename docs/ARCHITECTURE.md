@@ -226,9 +226,10 @@ a DB row, `save_tag` included, changes:
 
 `round_XX` is the intermediate per-round checkpoint tag and is **load-only** (rejected on
 `--save-tag`). A full-tag training relaunch requires the run's own readable manifest.
-If it records no completed rounds, training restarts at round 1 with fresh weights under the
-same tag. Otherwise the resume plan selects the run's own final weights or, with a matching
-configuration, its last completed round. **Retries** are first-class: re-run with
+If it records no completed rounds and does not mark the VAE stage done, training restarts at
+round 1 with fresh weights under the same tag. Otherwise the resume plan selects the run's own
+final weights or, with a matching configuration, its last completed round, and refuses the
+relaunch when it has neither. **Retries** are first-class: re-run with
 `--load-tag {full-tag}` and the run-state manifest (training) / `inference_cadences` manifest
 (inference) make it resume in place rather than collide, with stale rows from dead attempts
 flagged `superseded` in the DB ([`DATABASE.md`](DATABASE.md)). Because model filenames carry the

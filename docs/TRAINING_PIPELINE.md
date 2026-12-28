@@ -808,7 +808,10 @@ done with zero completed rounds of its own. With a matching configuration and th
 final weights, a full-tag relaunch loads those weights and continues with the remaining stages.
 If the run was interrupted before it wrote final weights, the full-tag relaunch refuses because
 it cannot identify the original checkpoint. Start a new run with the same explicit checkpoint
-options.
+options (`--load-dir checkpoints --load-tag round_XX`); the refusal leaves that checkpoint in
+place. A run seeded before its last round and interrupted before its first completed round
+is not told apart from an unseeded one: the manifest does not record the seed, so a full-tag
+relaunch restarts it at round 1 with fresh weights under the same tag.
 
 ### Retry semantics
 

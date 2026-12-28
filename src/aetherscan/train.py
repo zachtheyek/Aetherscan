@@ -1527,12 +1527,15 @@ class TrainingPipeline:
             logger.info(f"Resuming run {load_tag!r} in place, starting round 1 with fresh weights")
             return None
         if resume_in_place and not _model_pair_exists(self.config.model_path, load_tag):
+            # Reachable with no completed round only when the VAE stage is recorded as done:
+            # the branch above claimed every other empty-manifest state. The message says so.
             if manifest is not None and not manifest.completed_rounds:
                 raise ResumeRefusedError(
                     f"Cannot resume run {load_tag!r}: the VAE stage is recorded as done, and the "
                     f"run has no completed round or final weights of its own. "
                     f"A full-tag relaunch cannot identify an explicit encoder checkpoint, so "
-                    f"start a new run with the same explicit checkpoint options."
+                    f"start a new run with the same explicit checkpoint options "
+                    f"(--load-dir checkpoints --load-tag round_XX)."
                 )
             if self._resumed and self._start_round > 1:
                 resume_tag = f"round_{self._start_round - 1:02d}"

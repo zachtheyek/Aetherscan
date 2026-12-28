@@ -266,11 +266,19 @@ class TestResumeLoadPlan:
             tmp_path, load_tag=tag, completed_rounds=[], stages_done=[STAGE_VAE_ROUNDS]
         )
         config = pipeline.config
+        # --start-round 2 with no completed round: master took its "start round > 1" branch
+        # here and loaded round_01 from checkpoints/, which is shared between runs, as "this
+        # run's last completed round". The refusal must come first and leave the pair alone.
         config.checkpoint.start_round = 2
         file_tag = display_tag(tag, get_machine_name())
         round_dir = Path(config.training.round_data_dir) / file_tag / "round_01"
         plots = Path(config.output_path) / "plots" / "training" / file_tag / "checkpoints"
-        for directory, filename in ((round_dir, "data.npy"), (plots, "loss_round_01.png")):
+        checkpoint_dir = Path(config.model_path) / "checkpoints"
+        for directory, filename in (
+            (round_dir, "data.npy"),
+            (plots, "loss_round_01.png"),
+            (checkpoint_dir, "vae_encoder_round_02.keras"),
+        ):
             directory.mkdir(parents=True)
             (directory / filename).write_bytes(b"previous output")
         before = _snapshot_tree(tmp_path)
@@ -283,7 +291,10 @@ class TestResumeLoadPlan:
             "the VAE stage is recorded as done, and the run has no completed round "
             "or final weights of its own."
         ) in message
-        assert "start a new run with the same explicit checkpoint options." in message
+        assert (
+            "start a new run with the same explicit checkpoint options "
+            "(--load-dir checkpoints --load-tag round_XX)."
+        ) in message
         assert _snapshot_tree(tmp_path) == before
 
     def test_seeded_resume_with_final_weights_loads_final(self, tmp_path):
