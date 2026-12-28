@@ -299,7 +299,7 @@ def test_nonfinite_float_options(command, action, count, index, value):
         if isinstance(action, argparse._AppendAction):
             parsed = parsed[0]
         parsed[index] = float(value)
-    [error] = [e for e in collect_validation_errors(args, 4) if flag in e.message]
+    [error] = [e for e in collect_validation_errors(args, 4) if e.cli_flag == flag]
     assert value in error.message
 
 
@@ -337,10 +337,26 @@ def test_finite_out_of_range_train_val_split_still_gets_a_clamped_fix():
 
 
 @pytest.mark.parametrize(
+    "argv,flag,suggestion",
+    [
+        (["train", "--latent-traversal-max-sigma=-inf"], "--latent-traversal-max-sigma", 3.0),
+        (["inference", "--stat-threshold=-inf"], "--stat-threshold", 1),
+        (
+            ["train", "--curriculum-schedule", "exponential", "--exponential-decay-rate=inf"],
+            "--exponential-decay-rate",
+            -0.01,
+        ),
+        (["train", "--min-pct-improvement=-inf"], "--min-pct-improvement", 0.0),
+    ],
+)
+def test_nonfinite_current_can_get_a_fixed_suggestion(argv, flag, suggestion):
+    [error] = [e for e in collect_validation_errors(_parse(argv), 4) if e.cli_flag == flag]
+    assert propose_simple_fix(error) == suggestion
+
+
+@pytest.mark.parametrize(
     "fix_kind,current,details",
     [
-        ("clamp_low", float("-inf"), {"min_val": 0.0}),
-        ("clamp_high", float("inf"), {"max_val": 1.0}),
         ("clamp_low", 0.0, {"min_val": float("inf")}),
         ("clamp_high", 2.0, {"max_val": float("-inf")}),
         ("range", 2.0, {"min_val": float("nan"), "max_val": 1.0}),
@@ -348,7 +364,7 @@ def test_finite_out_of_range_train_val_split_still_gets_a_clamped_fix():
         ("divisibility", 1, {"divisor": float("inf")}),
     ],
 )
-def test_simple_fix_rejects_nonfinite_current_or_suggestion(fix_kind, current, details):
+def test_simple_fix_rejects_nonfinite_suggestion(fix_kind, current, details):
     error = cli.ValidationError("training.train_val_split", current, "", fix_kind, **details)
     assert propose_simple_fix(error) is None
 

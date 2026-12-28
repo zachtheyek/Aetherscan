@@ -1759,10 +1759,18 @@ def collect_validation_errors(
     errors: list[ValidationError] = []
 
     def require_finite(field_name: str, value: float | None, *, flag: str | None = None) -> None:
+        """Report a non-finite float unless the option's own check already named it.
+        Call *after* every other check on the same flag: the dedup only looks backwards,
+        so an earlier call would double-report."""
         if not isinstance(value, float) or isfinite(value):
             return
         option = cli_flag_for(field_name, flag)
-        if any(error.cli_flag == option for error in errors):
+        if any(
+            error.cli_flag == option
+            and isinstance(error.current, float)
+            and not isfinite(error.current)
+            for error in errors
+        ):
             return
         extra: dict[str, Any] = {"flag": flag} if flag else {}
         errors.append(
@@ -2947,13 +2955,10 @@ def collect_validation_errors(
                     max_val=1.0,
                 )
             )
-        elif (
-            decision_score in ("mc_mean", "deterministic")
-            and st is not None
-            and ct is not None
-            and isfinite(ct)
-            and st > ct
-        ):
+        elif st is not None and ct is not None and isfinite(ct) and st > ct:
+            # ct must be finite: a non-finite classification threshold compares False for
+            # nan but True for -inf, which would blame --screening-threshold for the other
+            # option's value. st is finite already — the range check above catches it.
             if decision_score == "mc_mean":
                 errors.append(
                     ValidationError(
@@ -2967,7 +2972,7 @@ def collect_validation_errors(
                         fix_kind="cross_param",
                     )
                 )
-            else:
+            elif decision_score == "deterministic":
                 logger.warning(
                     f"Screening threshold ({st}) exceeds the classification threshold ({ct}). "
                     "Candidates above the classification threshold and at or below the screen "
@@ -3587,8 +3592,6 @@ def _round_to_multiple(val: int, divisor: int) -> int:
 def propose_simple_fix(err: ValidationError) -> object | None:
     """Suggest a single replacement value for a non-cross-param violation. Returns None when
     a violation cannot be auto-fixed (e.g. a missing file)."""
-    if isinstance(err.current, float) and not isfinite(err.current):
-        return None
     if err.fix_kind == "clamp_low" and err.min_val is not None:
         # min_val is the bound; a check may name a better value to propose than the bound.
         suggestion = err.extra.get("suggested", err.min_val)
@@ -3596,7 +3599,8 @@ def propose_simple_fix(err: ValidationError) -> object | None:
         suggestion = err.max_val
     elif err.fix_kind == "range" and err.min_val is not None and err.max_val is not None:
         if any(
-            isinstance(bound, float) and not isfinite(bound) for bound in (err.min_val, err.max_val)
+            isinstance(value, float) and not isfinite(value)
+            for value in (err.current, err.min_val, err.max_val)
         ):
             return None
         suggestion = err.min_val
