@@ -58,13 +58,12 @@ relaunch with a changed fingerprint depends on the manifest and checkpoints:
 - If the manifest records a completed round or the VAE stage is marked done, training refuses
   to resume when final weights are missing. The earlier attempt's manifest, database training
   rows, checkpoints, plots, and round data are preserved.
-  The CLI opens the tag's log in truncating mode before constructing the pipeline, overwriting
-  the earlier attempt's log. The stale-producer guard has already run by the time the
-  fingerprint check refuses the relaunch.
-  [#548](https://github.com/zachtheyek/Aetherscan/issues/548)
+  The CLI appends to the tag's log before constructing the pipeline. The stale-producer guard
+  has already run by the time the fingerprint check refuses the relaunch.
 - If the manifest records a completed round or the VAE stage is marked done, and final weights
   exist, training loads those weights and starts from the configured starting round (round 1 by
-  default). It resets the manifest and overwrites the earlier attempt's output under the same tag.
+  default). It resets the manifest and overwrites the earlier attempt's output under the same tag
+  (except its log, which is appended to).
   [#531](https://github.com/zachtheyek/Aetherscan/issues/531)
 
 The [background compiler and loader](TRAINING_DATA.md) retain raw power. v2 checks the
@@ -794,8 +793,9 @@ even when final weights are on disk. The manifest may be unavailable because the
 before the pipeline constructor wrote it, because the file is unreadable, or because it was
 written on another host whose name is part of the filename. In those cases, start a new run
 without `--load-tag` or supply a tag with a readable manifest on this host. The CLI checks for
-the manifest before opening the run's log. The constructor checks for a stale round-data
-producer before updating the run's state.
+the manifest before opening the run's log. If the log already has content, the relaunch
+appends a continuation line with the time and the new process's PID before startup messages.
+The constructor checks for a stale round-data producer before updating the run's state.
 
 While the VAE stage is still unfinished, a manifest with no completed rounds restarts training
 at round 1 with fresh weights under the same tag. In this case, `--start-round` has no effect

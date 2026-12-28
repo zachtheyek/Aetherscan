@@ -48,7 +48,7 @@ from aetherscan.inference import (
     validate_stamp_frequency_count,
 )
 from aetherscan.inference_viz import InferenceVizCollector, render_inference_visualizations
-from aetherscan.logger import get_logger, init_logger
+from aetherscan.logger import get_logger, init_logger, log_path_for_tag
 from aetherscan.manager import get_manager, init_manager, register_logger
 from aetherscan.manager.manager import (
     ShutdownRequested,
@@ -1662,9 +1662,10 @@ def _run_command():
 
     # Set up the CLI parser and parse arguments BEFORE init_logger so the logger can name this
     # run's log file with its effective save_tag (aetherscan_{save_tag}.log instead of a single
-    # overwritten aetherscan.log). Arg parsing has no dependency on the logger/manager; it is
-    # hoisted here only to resolve the tag. Like init_config above, these steps run before the
-    # logger exists and so cannot log.
+    # overwritten aetherscan.log) and place it under the effective output path. Arg parsing has
+    # no dependency on the logger/manager; it is hoisted here only to resolve the tag and
+    # --output-path. Like init_config above, these steps run before the logger exists and so
+    # cannot log.
     try:
         parser = setup_argument_parser()
     except Exception as e:
@@ -1699,15 +1700,16 @@ def _run_command():
         getattr(args, "save_tag", None),
         load_tag,
     )
+    adopts_tag = load_tag is not None and load_tag == save_tag
+    # Match the --output-path precedence in apply_args_to_config.
+    output_override = getattr(args, "output_path", None)
+    output_path = output_override if output_override is not None else config.output_path
 
-    # A full-tag training relaunch needs its own manifest. Check before opening the
-    # tag's log in truncating mode.
-    if args.command == "train" and load_tag is not None and load_tag == save_tag:
-        file_tag = display_tag(load_tag, get_machine_name())
-        # Match the --output-path precedence in apply_args_to_config.
-        output_path = args.output_path if args.output_path is not None else config.output_path
+    # A full-tag training relaunch needs its own manifest before the log is opened.
+    if args.command == "train" and adopts_tag:
+        file_tag = display_tag(save_tag, get_machine_name())
         try:
-            load_training_resume_manifest(run_state_path(output_path, file_tag), load_tag)
+            load_training_resume_manifest(run_state_path(output_path, file_tag), save_tag)
         except ResumeRefusedError as e:
             sys.stderr.write(f"{e}\n")
             sys.exit(1)
@@ -1715,13 +1717,20 @@ def _run_command():
     config.checkpoint.save_tag = save_tag
 
     # Initialize logger, naming the run's log file with the resolved save_tag.
+    log_path = None
+    startup_stderr = sys.stderr
     try:
         with block_shutdown_retry_for_children():
-            init_logger(save_tag=config.checkpoint.save_tag)
+            log_path = log_path_for_tag(output_path, display_tag(save_tag, get_machine_name()))
+            init_logger(log_path=log_path, append=adopts_tag)
         logger.info("Logger initialization successful, but not yet registered for cleanup.")
         logger.info("Awaiting resource manager initialization. Do not terminate the process!")
     except Exception as e:
-        # Note, can't log if init_logger() fails
+        location = f" at {log_path!r}" if log_path is not None else ""
+        reason = " ".join(str(e).splitlines())
+        startup_stderr.write(
+            f"Failed to initialize logger{location}: {type(e).__name__}: {reason}\n"
+        )
         sys.exit(1)
 
     # A full --load-tag resumes that run in place (its tag is adopted as the save_tag). If the user

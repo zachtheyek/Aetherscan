@@ -695,6 +695,56 @@ class TestLoggerUsesTaggedPath:
             shutdown_logger()
 
 
+class TestLoggerLogPathAndAppend:
+    """The constructor's own contract for `log_path` and `append` (main() is one caller)."""
+
+    def test_log_path_wins_over_the_tag(self, tmp_path):
+        path = tmp_path / "elsewhere" / "run.log"
+        try:
+            instance = Logger(save_tag="test_v30", log_path=str(path))
+            assert instance.log_path == str(path)
+            assert path.exists()
+        finally:
+            shutdown_logger()
+        from aetherscan.config import get_config  # noqa: PLC0415
+
+        assert not os.path.exists(log_path_for_tag(get_config().output_path, "test_v30"))
+
+    def test_append_creates_a_missing_directory_and_writes_no_marker(self, tmp_path):
+        path = tmp_path / "not" / "yet" / "there" / "run.log"
+        try:
+            Logger(log_path=str(path), append=True)
+        finally:
+            shutdown_logger()
+        assert "Logger initialized at" in path.read_text()
+        assert "New process continues" not in path.read_text()
+
+    def test_append_continues_and_fresh_empties(self, tmp_path):
+        path = tmp_path / "run.log"
+        path.write_text("Earlier attempt\n")
+        try:
+            Logger(log_path=str(path), append=True)
+        finally:
+            shutdown_logger()
+        lines = path.read_text().splitlines()
+        assert lines[0] == "Earlier attempt"
+        assert "New process continues this run's log" in lines[1]
+        try:
+            Logger(log_path=str(path))
+        finally:
+            shutdown_logger()
+        assert "Earlier attempt" not in path.read_text()
+
+    def test_a_bare_file_name_is_a_file_in_the_working_directory(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        try:
+            instance = Logger(log_path="run.log")
+            assert instance.log_path == "run.log"
+        finally:
+            shutdown_logger()
+        assert "Logger initialized at: run.log" in (tmp_path / "run.log").read_text()
+
+
 class TestLoggerStop:
     """Regression guard for the #221 interpreter-hang fix in Logger.stop()."""
 

@@ -461,8 +461,8 @@ energy-detection pool cannot hold up interpreter exit. See
 [`RUNTIME_SERVICES.md`](RUNTIME_SERVICES.md#signal-handling).
 
 State-based resume (stamp `.npy` for preprocessing, manifest rows for inference) lets the
-in-process retry loop pick up where the last pass died. A full relaunch mints a
-fresh datetime tag and starts clean on the scoring side — its preprocessing reuses the
+in-process retry loop pick up where the last pass died. A full relaunch mints a fresh datetime
+tag, opens a fresh log, and starts clean on the scoring side. Its preprocessing reuses the
 fingerprint-scoped stamp cache automatically (see the output-directory paragraph above).
 
 ## The GPU stage: `InferencePipeline.run_inference()`

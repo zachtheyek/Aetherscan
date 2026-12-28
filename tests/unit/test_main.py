@@ -7,21 +7,24 @@ preprocessing stubbed out, and the end-of-run benchmark-report Slack hook
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import os
 import sqlite3
 import sys
 import threading
+import time
 import types
 from concurrent.futures import Future
 from contextlib import nullcontext
+from datetime import datetime
 from pathlib import Path
 
 import numpy as np
 import pytest
 
-from aetherscan import main
+from aetherscan import cli, main
 from aetherscan.benchmark import stage_timer
 from aetherscan.candidate_figures import (
     candidate_frequency_range_mhz,
@@ -31,11 +34,13 @@ from aetherscan.candidate_figures import (
 from aetherscan.config import LEGACY_NORMALIZATION, get_config
 from aetherscan.data_generation import log_norm
 from aetherscan.db import get_db
+from aetherscan.display_tag import display_tag
 from aetherscan.inference import (
     InferencePipeline,
     PermanentCadenceInferenceError,
     ReferenceCloudReservoir,
 )
+from aetherscan.logger import get_logger, shutdown_logger
 from aetherscan.main import NonRetryableInferenceError, _run_streaming_csv_inference
 from aetherscan.manager import init_manager
 from aetherscan.preprocessing import (
@@ -54,9 +59,306 @@ from aetherscan.run_state import (
     TrainingRunState,
     inference_config_fingerprint,
     load_run_state,
+    run_state_path,
+    save_run_state,
 )
 from aetherscan.seeding import legacy_file_content_key
 from aetherscan.train import _execute_training_stages
+
+
+@pytest.fixture
+def startup_without_pipeline(monkeypatch):
+    monkeypatch.setattr(cli, "datetime", types.SimpleNamespace(now=lambda: datetime(2026, 1, 1)))
+    for hook in (
+        "load_dotenv",
+        "init_manager",
+        "register_logger",
+        "resolve_inference_artifacts",
+        "validate_args",
+        "init_db",
+        "init_monitor",
+        "get_manager",
+        "launch_dashboard",
+        "enforce_tag_guards",
+        "train_command",
+        "inference_command",
+    ):
+        monkeypatch.setattr(main, hook, lambda *args, **kwargs: None)
+
+
+@pytest.mark.parametrize(
+    "previous_log", [None, "", "Interrupted mid-line"], ids=["missing", "empty", "partial-line"]
+)
+def test_training_relaunch_keeps_all_attempts(monkeypatch, startup_without_pipeline, previous_log):
+    tag = "train_20260101_000000"
+    file_tag = display_tag(tag, main.get_machine_name())
+    output = get_config().output_path
+    path = Path(output) / "logs" / f"aetherscan_{file_tag}.log"
+    save_run_state(TrainingRunState(tag=tag, run_start_time=1.0), run_state_path(output, file_tag))
+    if previous_log is not None:
+        path.parent.mkdir()
+        path.write_text(previous_log)
+    monkeypatch.setattr(sys, "argv", ["aetherscan", "train", "--load-tag", tag])
+
+    previous_lines = (previous_log or "").splitlines()
+    marker_count = 0
+    for attempt in range(3):
+        monkeypatch.setattr(
+            main, "train_command", lambda attempt=attempt: main.logger.info(f"Attempt {attempt}")
+        )
+        try:
+            main.main()
+        finally:
+            shutdown_logger()
+
+        lines = path.read_text().splitlines()
+        assert lines[: len(previous_lines)] == previous_lines
+        if previous_lines:
+            marker_count += 1
+            marker = lines[len(previous_lines)]
+            timestamp, _, _, message = marker.split(" | ")
+            datetime.strptime(timestamp, "%Y-%m-%d %H:%M:%S,%f")
+            assert f"New process continues this run's log (PID {os.getpid()})" in message
+        assert sum("New process continues" in line for line in lines) == marker_count
+        assert lines[-1].endswith(f"Attempt {attempt}")
+        previous_lines = lines
+
+
+@pytest.mark.parametrize(
+    ("command_args", "tag"),
+    [
+        pytest.param(["inference"], "inf_20260101_000000", id="inference"),
+        pytest.param(
+            ["train", "--load-dir", "checkpoints", "--load-tag", "round_01"],
+            "train_20260101_000000",
+            id="round-checkpoint",
+        ),
+    ],
+)
+def test_startup_without_an_adopted_tag_truncates(
+    monkeypatch, startup_without_pipeline, command_args, tag
+):
+    file_tag = display_tag(tag, main.get_machine_name())
+    path = Path(get_config().output_path) / "logs" / f"aetherscan_{file_tag}.log"
+    path.parent.mkdir()
+    path.write_text("Earlier file contents\n")
+    monkeypatch.setattr(sys, "argv", ["aetherscan", *command_args])
+
+    try:
+        main.main()
+        assert get_config().checkpoint.save_tag == tag
+    finally:
+        shutdown_logger()
+
+    contents = path.read_text()
+    assert "Logger initialized at" in contents
+    assert "Earlier file contents" not in contents
+    assert "New process continues" not in contents
+
+
+def test_lines_appended_by_another_process_survive_the_first_writer(
+    monkeypatch, startup_without_pipeline
+):
+    """A relaunch that adopts a live run's tag appends to its log; the live run must not then
+    write over those lines (it did while a fresh log was opened without O_APPEND)."""
+    file_tag = display_tag("train_20260101_000000", main.get_machine_name())
+    path = Path(get_config().output_path) / "logs" / f"aetherscan_{file_tag}.log"
+
+    def command():
+        main.logger.info("First line of the running process")
+        deadline = time.monotonic() + 10
+        while "First line of the running process" not in path.read_text():
+            assert time.monotonic() < deadline, "the listener did not write the first line"
+            time.sleep(0.01)
+        with open(path, "a") as other_process:
+            other_process.write("Line appended by a relaunch\n")
+        main.logger.info("Second line of the running process")
+
+    monkeypatch.setattr(main, "train_command", command)
+    monkeypatch.setattr(sys, "argv", ["aetherscan", "train"])
+    try:
+        main.main()
+    finally:
+        shutdown_logger()
+
+    lines = path.read_text().splitlines()
+    # The other process's line is whole and in its place between this process's two.
+    assert "Line appended by a relaunch" in lines
+    other = lines.index("Line appended by a relaunch")
+    assert any("First line of the running process" in line for line in lines[:other])
+    assert any("Second line of the running process" in line for line in lines[other + 1 :])
+
+
+@pytest.mark.parametrize("use_override", [False, True])
+def test_startup_log_uses_effective_output_path(
+    monkeypatch, tmp_path, startup_without_pipeline, use_override
+):
+    config = get_config()
+    default = Path(config.output_path)
+    output = tmp_path / "override" if use_override else default
+    argv = ["aetherscan", "train"]
+    if use_override:
+        argv += ["--output-path", str(output)]
+    monkeypatch.setattr(sys, "argv", argv)
+    file_tag = display_tag("train_20260101_000000", main.get_machine_name())
+    log_path = output / "logs" / f"aetherscan_{file_tag}.log"
+    before_overrides = []
+    monkeypatch.setattr(
+        main,
+        "validate_args",
+        lambda args: before_overrides.append((config.output_path, get_logger().log_path)),
+    )
+
+    try:
+        main.main()
+    finally:
+        shutdown_logger()
+
+    # The log was opened under the effective path while the config still held the default.
+    assert before_overrides == [(str(default), str(log_path))]
+    assert config.output_path == str(output)
+    assert list((output / "logs").glob("*.log")) == [log_path]
+    if use_override:
+        assert list(default.iterdir()) == []
+
+
+def test_log_follows_an_output_path_through_a_symlink(
+    monkeypatch, tmp_path, startup_without_pipeline
+):
+    """`link/../out` is `real/out` to the file system and `out` to a lexical normalisation.
+    The log belongs where a plain open of the given path puts the run's other outputs."""
+    (tmp_path / "real" / "sub").mkdir(parents=True)
+    (tmp_path / "link").symlink_to(tmp_path / "real" / "sub")
+    given = f"{tmp_path}/link/../out"
+    monkeypatch.setattr(sys, "argv", ["aetherscan", "train", "--output-path", given])
+    file_tag = display_tag("train_20260101_000000", main.get_machine_name())
+
+    try:
+        main.main()
+        reported = get_logger().log_path
+    finally:
+        shutdown_logger()
+
+    physical = tmp_path / "real" / "out" / "logs" / f"aetherscan_{file_tag}.log"
+    assert "Logger initialized at" in physical.read_text()
+    assert not (tmp_path / "out").exists()
+    # The run reports the path it was given, which names that same file.
+    assert reported == f"{given}/logs/aetherscan_{file_tag}.log"
+    assert os.path.samefile(reported, physical)
+
+
+def test_an_output_path_that_is_not_a_directory_touches_no_other_log(
+    monkeypatch, tmp_path, capsys, startup_without_pipeline
+):
+    """`file/../out` is an error to the file system and `out` to a lexical normalisation. The
+    start must fail on the path as given and leave a same-named log under `out` alone."""
+    (tmp_path / "ordinary-file").write_text("not a directory")
+    file_tag = display_tag("train_20260101_000000", main.get_machine_name())
+    bystander = tmp_path / "out" / "logs" / f"aetherscan_{file_tag}.log"
+    bystander.parent.mkdir(parents=True)
+    bystander.write_text("Another run's log\n")
+    given = f"{tmp_path}/ordinary-file/../out"
+    monkeypatch.setattr(sys, "argv", ["aetherscan", "train", "--output-path", given])
+
+    with pytest.raises(SystemExit) as exc:
+        main.main()
+
+    assert exc.value.code == 1
+    [message] = capsys.readouterr().err.splitlines()
+    assert message.startswith("Failed to initialize logger at ")
+    assert "NotADirectoryError" in message
+    assert bystander.read_text() == "Another run's log\n"
+
+
+@pytest.mark.parametrize("adopts", [False, True], ids=["fresh", "adopted"])
+def test_log_that_is_a_pipe_is_opened_as_before(monkeypatch, startup_without_pipeline, adopts):
+    """A log name that is a pipe (or a device) has nothing to empty, no end to continue from and
+    cannot be truncated or sought; the run starts and writes to it, as it did before."""
+    tag = "train_20260101_000000"
+    file_tag = display_tag(tag, main.get_machine_name())
+    output = get_config().output_path
+    path = Path(output) / "logs" / f"aetherscan_{file_tag}.log"
+    path.parent.mkdir()
+    os.mkfifo(path)
+    argv = ["aetherscan", "train"]
+    if adopts:
+        save_run_state(
+            TrainingRunState(tag=tag, run_start_time=1.0), run_state_path(output, file_tag)
+        )
+        argv += ["--load-tag", tag]
+    monkeypatch.setattr(sys, "argv", argv)
+    # A reader that is already there, so that the logger's open does not wait for one, and a
+    # writer of the test's own, so that the reader sees the end only when the test says so.
+    # The reader drains while the run writes: a full pipe would block the logger's flush.
+    chunks: list[bytes] = []
+    reader = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        keepalive = os.open(path, os.O_WRONLY)
+        try:
+            os.set_blocking(reader, True)
+
+            def drain():
+                while chunk := os.read(reader, 1 << 16):
+                    chunks.append(chunk)
+
+            drainer = threading.Thread(target=drain, daemon=True)
+            drainer.start()
+            try:
+                main.main()
+            finally:
+                shutdown_logger()
+        finally:
+            # The end of the pipe for the reader, once the logger's descriptor is closed too.
+            os.close(keepalive)
+        drainer.join(timeout=10)
+    finally:
+        os.close(reader)
+
+    written = b"".join(chunks)
+    assert not drainer.is_alive()
+    assert b"Logger initialized at" in written
+    assert b"New process continues" not in written
+
+
+def test_logger_failure_after_stderr_was_replaced_reaches_the_original_stream(
+    monkeypatch, capsys, startup_without_pipeline
+):
+    """The logger replaces sys.stderr while it starts; a failure after that must still be told
+    to the stream the process started with, not to the replacement."""
+    replacement = io.StringIO()
+
+    def failing_init_logger(**kwargs):
+        sys.stderr = replacement
+        raise RuntimeError("listener did not start")
+
+    monkeypatch.setattr(main, "init_logger", failing_init_logger)
+    monkeypatch.setattr(sys, "argv", ["aetherscan", "train"])
+
+    with pytest.raises(SystemExit) as exc:
+        main.main()
+
+    assert exc.value.code == 1
+    assert replacement.getvalue() == ""
+    [message] = capsys.readouterr().err.splitlines()
+    assert message.startswith("Failed to initialize logger at ")
+    assert message.endswith(": RuntimeError: listener did not start")
+
+
+def test_startup_log_directory_failure_reports_path_and_exits(
+    monkeypatch, tmp_path, capsys, startup_without_pipeline
+):
+    (tmp_path / "logs").touch()
+    monkeypatch.setattr(sys, "argv", ["aetherscan", "train", "--output-path", str(tmp_path)])
+    file_tag = display_tag("train_20260101_000000", main.get_machine_name())
+    path = tmp_path / "logs" / f"aetherscan_{file_tag}.log"
+
+    with pytest.raises(SystemExit) as exc:
+        main.main()
+
+    assert exc.value.code == 1
+    [message] = capsys.readouterr().err.splitlines()
+    assert message.startswith(f"Failed to initialize logger at {str(path)!r}: FileExistsError: ")
+    assert "File exists" in message
 
 
 @pytest.mark.parametrize(("cli_width", "resolved_width"), [(None, 1033216), (516608, 516608)])

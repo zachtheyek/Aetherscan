@@ -646,7 +646,9 @@ def test_cli_checks_resume_manifest_at_selected_output_path(
     assert refused.value.code == 1
     assert producer_record.read_bytes() == b"unfinished record"
     if reaches_logger:
-        init_logger.assert_called_once_with(save_tag=tag)
+        output_path = override if use_override else Path(config.output_path)
+        log_path = output_path / "logs" / f"aetherscan_{file_tag}.log"
+        init_logger.assert_called_once_with(log_path=str(log_path), append=True)
     else:
         init_logger.assert_not_called()
         message = capsys.readouterr().err

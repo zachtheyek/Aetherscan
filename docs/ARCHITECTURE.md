@@ -154,11 +154,12 @@ The order is load-bearing — each step depends on the previous:
 2. `init_config()` — the `Config` singleton; everything else reads it.
 3. `setup_argument_parser()` / `parse_args()` — hoisted ahead of `init_logger()` (arg parsing
    has no logger/manager dependency) so the run's effective `--save-tag` is resolved in time to
-   name the per-tag log file `aetherscan_{tag}.log`. A pure CLI-syntax error therefore exits
+   name the per-tag log file `aetherscan_{tag}.log`, and `--output-path` in time to place it.
+   A pure CLI-syntax error therefore exits
    before any singleton or thread is created.
-4. `init_logger(save_tag=…)` — queue-based logging up before anything else wants to log; names
-   this run's log file from the tag `resolve_save_tag()` produced in step 3
-   (`{command}_{datetime}`, or the loaded tag when resuming in place via `--load-tag`).
+4. `init_logger(log_path=…, append=…)` — starts queue-based logging under the effective output
+   path (`--output-path` or the configured default). An in-place training relaunch checks for
+   its manifest before opening the adopted tag's log in append mode.
 5. `init_manager()` — the ResourceManager registers its `atexit` + `SIGINT`/`SIGTERM` handlers.
 6. `register_logger()` — hands the logger to the manager so it is stopped **last** during
    cleanup (you can log during teardown of everything else).
@@ -271,7 +272,7 @@ Three roots, set by `AETHERSCAN_{DATA,MODEL,OUTPUT}_PATH` (defaults under
 ├── run_state_{tag}.json               # training run manifest (stage machine + completed rounds)
 ├── inference_reference_cloud_{tag}.npz # MC-scored survey reference cloud (candidate uncertainty plot)
 ├── db/aetherscan.db                   # SQLite (WAL) — all stats/results tables
-├── logs/aetherscan_{tag}.log          # this run's log (mode="w": overwrites the same tag's log on rerun)
+├── logs/aetherscan_{display_tag}.log  # this run's log (appends when the run adopts a tag)
 ├── round_data/{tag}/round_XX/         # per-round training memmaps (deleted after the round trains)
 │   └── rf/                            #   plus the RF training dataset
 └── plots/
