@@ -328,8 +328,8 @@ main of a generating producer with eight workers (blpc3), and a producer could
 wait in its pool's teardown until it was signalled again. What the sweep, or
 `--tag`, reaps is an orphan from an older version, or a producer that was
 stopped (SIGSTOP) when its main died.
-A training start with the same tag stops such an orphan itself, first of all,
-before it touches anything of the tag. It knows the producer by the record
+A training start with the same tag stops such an orphan before updating the
+run's state. It knows the producer by the record
 that the producer's start leaves next to the pidfile (`producer.json`: the PID
 with its start time, and the same for the main that started it), so it never
 signals a process that merely holds the PID. It refuses to start while the
@@ -338,8 +338,17 @@ or a process cannot be inspected, or when part of the orphan's tree is still
 running after the kill; the error says which, and what to do. A pidfile
 without a record (from a version before the record) is never acted on with a
 signal: if its process could be the producer, the start is refused and the
-message gives the kill-script command for it. Nothing holds a tag in the
-stages without a producer, and the kill script still goes by the pidfile alone
+message gives the kill-script command for it. The per-tag advisory lock now
+covers every stage, including stages without a producer, and refuses a second
+start before log or manifest access. The lock is per output root and host.
+Starts with different output roots or on different hosts can acquire the same
+tag even if they share the model and data roots. Forked children can keep the
+lock after the main process exits on local file systems (measured on the
+cluster's XFS). Where `flock` is emulated with POSIX record locks, as on NFS,
+a forked child is not expected to keep it (not measured here). Spawned children
+and those started by exec do not inherit it. On a file system without `flock`
+support, startup warns and a second start can use the same tag. The kill
+script still goes by the pidfile alone
 ([#528](https://github.com/zachtheyek/Aetherscan/issues/528)).
 It exits 0 after a successful stop or preview, or when automatic selection
 finds nothing. It exits 1 if any selected processes survive or it cannot

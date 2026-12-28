@@ -7,6 +7,8 @@ preprocessing stubbed out, and the end-of-run benchmark-report Slack hook
 
 from __future__ import annotations
 
+import errno
+import fcntl
 import io
 import json
 import logging
@@ -20,11 +22,13 @@ from concurrent.futures import Future
 from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
+from unittest.mock import Mock
 
 import numpy as np
+import psutil
 import pytest
 
-from aetherscan import cli, main
+from aetherscan import cli, main, owned_tmp, tag_guards
 from aetherscan.benchmark import stage_timer
 from aetherscan.candidate_figures import (
     candidate_frequency_range_mhz,
@@ -87,6 +91,129 @@ def startup_without_pipeline(monkeypatch):
 
 
 @pytest.mark.parametrize(
+    ("command", "adopts", "force"),
+    [
+        pytest.param("train", False, False, id="fresh-train"),
+        pytest.param("train", True, False, id="adopted-train"),
+        pytest.param("train", True, True, id="force-adopted-train"),
+        pytest.param("inference", False, False, id="fresh-inference"),
+    ],
+)
+def test_startup_refuses_held_tag_before_manifest_and_logger(
+    monkeypatch, tmp_path, capsys, startup_without_pipeline, command, adopts, force
+):
+    prefix = "train" if command == "train" else "inf"
+    tag = f"{prefix}_20260101_000000"
+    file_tag = display_tag(tag, main.get_machine_name())
+    output = tmp_path / "overridden-output"
+    lock = output / "logs" / f"aetherscan_{file_tag}.lock"
+    lock.parent.mkdir(parents=True)
+    argv = ["aetherscan", command, "--output-path", str(output)]
+    if adopts:
+        argv += ["--load-tag", tag]
+    if force:
+        argv += ["--force-tag"]
+    monkeypatch.setattr(sys, "argv", argv)
+    init_logger, load_manifest = Mock(), Mock()
+    monkeypatch.setattr(main, "init_logger", init_logger)
+    monkeypatch.setattr(main, "load_training_resume_manifest", load_manifest)
+
+    with lock.open("w") as holder:
+        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(SystemExit) as exc:
+            main._run_command()
+
+    assert exc.value.code == 1
+    assert capsys.readouterr().err.splitlines() == [
+        f"Tag {tag!r} ({str(lock)!r}) is held by another process"
+    ]
+    init_logger.assert_not_called()
+    load_manifest.assert_not_called()
+
+
+@pytest.mark.parametrize("identity_failure", ["foreign-process-table", "access-denied"])
+def test_startup_with_unreadable_lock_identity_reaches_logger(
+    monkeypatch, tmp_path, capsys, startup_without_pipeline, identity_failure
+):
+    if identity_failure == "foreign-process-table":
+        monkeypatch.setattr(owned_tmp, "process_table_is_ours", lambda: False)
+    else:
+        monkeypatch.setattr(owned_tmp, "process_identity", Mock(side_effect=psutil.AccessDenied))
+    monkeypatch.setattr(sys, "argv", ["aetherscan", "train", "--output-path", str(tmp_path)])
+    init_logger = Mock()
+    monkeypatch.setattr(main, "init_logger", init_logger)
+    tag = "train_20260101_000000"
+    file_tag = display_tag(tag, main.get_machine_name())
+    log = tmp_path / "logs" / f"aetherscan_{file_tag}.log"
+    lock = log.with_suffix(".lock")
+
+    main._run_command()
+
+    init_logger.assert_called_once_with(log_path=str(log), append=False)
+    assert json.loads(lock.read_text())["start"] is None
+    assert not capsys.readouterr().err
+    with pytest.raises(SystemExit) as exc:
+        main._run_command()
+
+    assert exc.value.code == 1
+    assert capsys.readouterr().err.splitlines() == [
+        f"Tag {tag!r} ({str(lock)!r}) is held by another process"
+    ]
+    init_logger.assert_called_once()
+
+
+def test_startup_reports_machine_name_error_on_one_line(
+    monkeypatch, capsys, startup_without_pipeline
+):
+    monkeypatch.setattr(sys, "argv", ["aetherscan", "train"])
+    monkeypatch.setattr(main, "get_machine_name", Mock(side_effect=KeyError("uid not found")))
+    init_logger = Mock()
+    monkeypatch.setattr(main, "init_logger", init_logger)
+
+    with pytest.raises(SystemExit) as exc:
+        main._run_command()
+
+    assert exc.value.code == 1
+    assert capsys.readouterr().err.splitlines() == [
+        "Failed to hold tag 'train_20260101_000000': KeyError: 'uid not found'"
+    ]
+    init_logger.assert_not_called()
+
+
+@pytest.mark.parametrize("unsupported", [False, True], ids=["locking", "unsupported"])
+def test_startup_locks_before_manifest_and_logger_then_warns_once_if_unsupported(
+    monkeypatch, startup_without_pipeline, unsupported
+):
+    tag = "train_20260101_000000"
+    monkeypatch.setattr(sys, "argv", ["aetherscan", "train", "--load-tag", tag])
+    calls = Mock()
+    flock = fcntl.flock
+
+    def lock(fd, flags):
+        calls.lock(flags)
+        if unsupported:
+            raise OSError(errno.ENOLCK, "locking unavailable")
+        flock(fd, flags)
+
+    monkeypatch.setattr(fcntl, "flock", lock)
+    monkeypatch.setattr(main, "load_training_resume_manifest", lambda *args: calls.manifest())
+    monkeypatch.setattr(main, "init_logger", lambda **kwargs: calls.logger())
+    monkeypatch.setattr(main.logger, "warning", calls.warning)
+
+    main._run_command()
+
+    expected = Mock()
+    expected.lock(fcntl.LOCK_EX | fcntl.LOCK_NB)
+    expected.manifest()
+    expected.logger()
+    if unsupported:
+        expected.warning(
+            "this file system cannot hold a tag: a second start of the same tag will not be refused"
+        )
+    assert calls.mock_calls == expected.mock_calls
+
+
+@pytest.mark.parametrize(
     "previous_log", [None, "", "Interrupted mid-line"], ids=["missing", "empty", "partial-line"]
 )
 def test_training_relaunch_keeps_all_attempts(monkeypatch, startup_without_pipeline, previous_log):
@@ -110,6 +237,7 @@ def test_training_relaunch_keeps_all_attempts(monkeypatch, startup_without_pipel
             main.main()
         finally:
             shutdown_logger()
+            tag_guards._reset()  # Each relaunch simulates a new process.
 
         lines = path.read_text().splitlines()
         assert lines[: len(previous_lines)] == previous_lines
@@ -265,7 +393,7 @@ def test_an_output_path_that_is_not_a_directory_touches_no_other_log(
 
     assert exc.value.code == 1
     [message] = capsys.readouterr().err.splitlines()
-    assert message.startswith("Failed to initialize logger at ")
+    assert message.startswith("Failed to hold tag 'train_20260101_000000': ")
     assert "NotADirectoryError" in message
     assert bystander.read_text() == "Another run's log\n"
 
@@ -349,16 +477,13 @@ def test_startup_log_directory_failure_reports_path_and_exits(
 ):
     (tmp_path / "logs").touch()
     monkeypatch.setattr(sys, "argv", ["aetherscan", "train", "--output-path", str(tmp_path)])
-    file_tag = display_tag("train_20260101_000000", main.get_machine_name())
-    path = tmp_path / "logs" / f"aetherscan_{file_tag}.log"
-
     with pytest.raises(SystemExit) as exc:
         main.main()
 
     assert exc.value.code == 1
     [message] = capsys.readouterr().err.splitlines()
-    assert message.startswith(f"Failed to initialize logger at {str(path)!r}: FileExistsError: ")
-    assert "File exists" in message
+    assert message.startswith("Failed to hold tag 'train_20260101_000000': FileExistsError: ")
+    assert str(tmp_path / "logs") in message
 
 
 @pytest.mark.parametrize(("cli_width", "resolved_width"), [(None, 1033216), (516608, 516608)])

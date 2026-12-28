@@ -69,7 +69,7 @@ from aetherscan.preprocessing import (
 )
 from aetherscan.run_state import inference_config_fingerprint, run_state_path
 from aetherscan.seeding import cadence_content_key, legacy_file_content_key
-from aetherscan.tag_guards import enforce_tag_guards
+from aetherscan.tag_guards import TagHeldError, enforce_tag_guards, hold_tag
 from aetherscan.train import (
     ResumeRefusedError,
     load_training_resume_manifest,
@@ -1704,10 +1704,19 @@ def _run_command():
     # Match the --output-path precedence in apply_args_to_config.
     output_override = getattr(args, "output_path", None)
     output_path = output_override if output_override is not None else config.output_path
+    try:
+        file_tag = display_tag(save_tag, get_machine_name())
+        lock_warning = hold_tag(output_path, file_tag, command=args.command, tag=save_tag)
+    except TagHeldError as e:
+        sys.stderr.write(f"{e}\n")
+        sys.exit(1)
+    except Exception as e:
+        reason = " ".join(str(e).splitlines())
+        sys.stderr.write(f"Failed to hold tag {save_tag!r}: {type(e).__name__}: {reason}\n")
+        sys.exit(1)
 
     # A full-tag training relaunch needs its own manifest before the log is opened.
     if args.command == "train" and adopts_tag:
-        file_tag = display_tag(save_tag, get_machine_name())
         try:
             load_training_resume_manifest(run_state_path(output_path, file_tag), save_tag)
         except ResumeRefusedError as e:
@@ -1721,8 +1730,10 @@ def _run_command():
     startup_stderr = sys.stderr
     try:
         with block_shutdown_retry_for_children():
-            log_path = log_path_for_tag(output_path, display_tag(save_tag, get_machine_name()))
+            log_path = log_path_for_tag(output_path, file_tag)
             init_logger(log_path=log_path, append=adopts_tag)
+        if lock_warning is not None:
+            logger.warning(lock_warning)
         logger.info("Logger initialization successful, but not yet registered for cleanup.")
         logger.info("Awaiting resource manager initialization. Do not terminate the process!")
     except Exception as e:

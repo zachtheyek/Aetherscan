@@ -14,10 +14,14 @@ while staying out of the way of the two legitimate same-tag flows:
   streaming run. Only a completed run — evidenced by its saved config_{tag}.json, written at
   the very end of a successful pass — or stale legacy-path DB rows count as collisions.
 
-Because every resolved save-tag carries a fresh second-resolution {command}_{datetime} stamp,
-a fresh run can't collide by construction; the guards bite only if a completed run's tag is
-deliberately reused, and the resumable-run manifests above exempt the legitimate retry/resume
-flows. --force-tag consciously overrides every guard.
+Two starts in the same second can resolve to the same tag. hold_tag() takes a nonblocking
+advisory lock beside the log before a start can read or write the tag's state. The lock stays
+held for the process lifetime, including retries. It is scoped to the output root and host's
+display tag, so runs with different output roots or hosts can share model and data roots
+without contending for this lock. On local file systems a forked child can keep the lock after
+its parent exits; where flock is emulated with POSIX record locks (NFS) it is not expected to.
+Exec/spawn children do not inherit it. A file system without flock support allows the run to
+proceed with a warning. --force-tag overrides the completed-run guards only.
 
 enforce_tag_guards() is called from main() immediately before command dispatch
 (post-validation, post-DB-init, pre-any-work).
@@ -26,16 +30,111 @@ enforce_tag_guards() is called from main() immediately before command dispatch
 from __future__ import annotations
 
 import argparse
+import errno
+import fcntl
+import json
 import logging
 import os
 import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import TextIO
 
+import psutil
+
+from aetherscan import owned_tmp
 from aetherscan.config import get_config
 from aetherscan.db import get_db, get_machine_name
 from aetherscan.display_tag import display_tag
+from aetherscan.logger import log_path_for_tag
 from aetherscan.run_state import STAGE_FINAL_SAVE, load_run_state, run_state_path
 
 logger = logging.getLogger(__name__)
+_tag_locks: list[TextIO] = []
+
+
+class TagHeldError(RuntimeError):
+    """The tag's lock is held by a running process."""
+
+
+def _describe_lock_holder(lock: TextIO) -> str:
+    try:
+        lock.seek(0)
+        record = json.load(lock)
+        pid, start = record["pid"], record["start"]
+        started_at = datetime.fromisoformat(record["started_at"]).isoformat()
+        if (
+            record["scope"] != owned_tmp.owner_scope()
+            or not isinstance(pid, int)
+            or pid <= 0
+            or not isinstance(start, int)
+            or start < 0
+        ):
+            return "is held by another process"
+        if owned_tmp.process_is_live(pid, start):
+            return f"is held by PID {pid} (started {started_at})"
+    except (OSError, ValueError, KeyError, TypeError, IndexError, RecursionError, psutil.Error):
+        return "is held by another process"
+
+    return (
+        f"was last recorded for PID {pid}, which is no longer running; a process of that run "
+        "that has not exited yet, or a start that has only just taken the tag, still holds it. "
+        "Try again in a moment; if it stays held, stop the run's remaining processes with "
+        "utils/kill_pipeline.sh"
+    )
+
+
+def hold_tag(output_path: str, file_tag: str, *, command: str, tag: str) -> str | None:
+    """Hold the tag until exit, or return a warning when flock is unsupported."""
+    path = Path(log_path_for_tag(output_path, file_tag)).with_suffix(".lock")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock = path.open("a+", encoding="utf-8")
+    held = False
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as e:
+            if isinstance(e, BlockingIOError) or e.errno in (errno.EWOULDBLOCK, errno.EAGAIN):
+                raise TagHeldError(
+                    f"Tag {tag!r} ({str(path)!r}) {_describe_lock_holder(lock)}"
+                ) from e
+            if e.errno in (errno.ENOLCK, errno.ENOSYS, errno.EOPNOTSUPP, errno.ENOTSUP):
+                return (
+                    "this file system cannot hold a tag: a second start of the same tag "
+                    "will not be refused"
+                )
+            raise
+
+        pid = os.getpid()
+        try:
+            identity = owned_tmp.process_identity(pid)
+        except (OSError, psutil.Error, ValueError, IndexError):
+            identity = None
+        scope, start = identity if identity is not None else (owned_tmp.owner_scope(), None)
+        record = {
+            "pid": pid,
+            "start": start,
+            "scope": scope,
+            "command": command,
+            "tag": tag,
+            "started_at": datetime.now(timezone.utc).isoformat(),
+        }
+        lock.seek(0)
+        lock.truncate()
+        lock.write(f"{json.dumps(record)}\n")
+        lock.flush()
+        _tag_locks.append(lock)
+        held = True
+    finally:
+        if not held:
+            lock.close()
+    return None
+
+
+def _reset() -> None:
+    """Close the locks between tests, which simulate separate processes."""
+    while _tag_locks:
+        _tag_locks.pop().close()
 
 
 def find_train_tag_collisions(tag: str) -> list[str]:
@@ -153,8 +252,8 @@ def enforce_tag_guards(args: argparse.Namespace) -> None:
     """
     Fail-early save-tag dedup guards, dispatched by mode (see module docstring). Reads the
     post-apply config singleton for the effective tag/force values and `args` only to learn
-    whether --save-tag was explicitly provided (default datetime tags are immune by
-    construction, so the local guards are skipped for them).
+    whether --save-tag was explicitly provided (the local completed-run guards are skipped
+    for default datetime tags).
     """
     config = get_config()
     if config is None:

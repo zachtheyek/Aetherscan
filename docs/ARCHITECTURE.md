@@ -157,9 +157,10 @@ The order is load-bearing — each step depends on the previous:
    name the per-tag log file `aetherscan_{tag}.log`, and `--output-path` in time to place it.
    A pure CLI-syntax error therefore exits
    before any singleton or thread is created.
-4. `init_logger(log_path=…, append=…)` — starts queue-based logging under the effective output
-   path (`--output-path` or the configured default). An in-place training relaunch checks for
-   its manifest before opening the adopted tag's log in append mode.
+4. `hold_tag()` acquires the per-tag lock under the effective output path (`--output-path` or
+   the configured default). A held lock refuses startup before any manifest or log access,
+   even with `--force-tag`. An in-place training relaunch then checks its manifest, and
+   `init_logger(log_path=…, append=…)` starts queue-based logging.
 5. `init_manager()` — the ResourceManager registers its `atexit` + `SIGINT`/`SIGTERM` handlers.
 6. `register_logger()` — hands the logger to the manager so it is stopped **last** during
    cleanup (you can log during teardown of everything else).
@@ -230,10 +231,10 @@ a DB row, `save_tag` included, changes:
 If it records no completed rounds and does not mark the VAE stage done, training restarts at
 round 1 with fresh weights under the same tag. Otherwise the resume plan selects the run's own
 final weights or, with a matching configuration, its last completed round, and refuses the
-relaunch when it has neither. **Retries** are first-class: re-run with
-`--load-tag {full-tag}` and the run-state manifest (training) / `inference_cadences` manifest
-(inference) make it resume in place rather than collide, with stale rows from dead attempts
-flagged `superseded` in the DB ([`DATABASE.md`](DATABASE.md)). Because model filenames carry the
+relaunch when it has neither. Training relaunches resume in place with `--load-tag {full-tag}`
+and the run-state manifest. Inference uses the `inference_cadences` manifest for in-process
+retries. Stale rows from failed attempts are flagged `superseded` in the DB
+([`DATABASE.md`](DATABASE.md)). Because model filenames carry the
 display tag, `--load-tag` resolves against **this host's** display tag — a run's artifacts copied
 from another host are not found by `--load-tag`; load them with explicit
 `--encoder-path`/`--rf-path`/`--config-path`, or via the HuggingFace path (fixed filenames).
@@ -273,6 +274,7 @@ Three roots, set by `AETHERSCAN_{DATA,MODEL,OUTPUT}_PATH` (defaults under
 ├── inference_reference_cloud_{tag}.npz # MC-scored survey reference cloud (candidate uncertainty plot)
 ├── db/aetherscan.db                   # SQLite (WAL) — all stats/results tables
 ├── logs/aetherscan_{display_tag}.log  # this run's log (appends when the run adopts a tag)
+├── logs/aetherscan_{display_tag}.lock # advisory lock file with the last holder's JSON record
 ├── round_data/{tag}/round_XX/         # per-round training memmaps (deleted after the round trains)
 │   └── rf/                            #   plus the RF training dataset
 └── plots/
@@ -290,6 +292,14 @@ Three roots, set by `AETHERSCAN_{DATA,MODEL,OUTPUT}_PATH` (defaults under
 > off the plain tag. The UMAP joblibs (`umap_*_{tag}.joblib`) are the one deliberate exception —
 > they keep the **plain** tag so a cross-host reader (inference on another node) can reconstruct
 > their path from the *training* run's DB tag.
+
+The tag lock file stays on disk, and each output root and host has its own lock for the tag.
+Starts on different hosts or with `--output-path` values that select different roots can both
+acquire the same tag even if they share the model and data roots. On local file systems, forked
+children can keep the lock after the parent exits (measured on the cluster's XFS). Where
+`flock` is emulated with POSIX record locks, as on NFS, a forked child is not expected to keep
+it (not measured here). Children started by spawn or exec do not inherit it. If the file
+system lacks `flock` support, startup proceeds with a warning and a second start can use the same tag.
 
 Startup hygiene: `train.py:archive_directory()` moves (fresh run) or copies (resume) existing
 checkpoints/plots into `archive/<timestamp>/` and deletes `round_XX`-stamped files at or above
