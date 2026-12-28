@@ -106,8 +106,8 @@ while the machine carried a load of about 22:
 - **Reading is cheap once the files are in the page cache and dominant when they are
   not.** One coarse-channel slice (64 MB of float32, about 48 MB stored) took 0.065 s to
   read and decompress warm and about 1.5 s cold, which is about 30 MB/s from the archive
-  for a single reader. With one worker, the first run to touch the files took 3,025 s and
-  later runs of the same grid 742 to 925 s. A first run reads the 16 time rows it uses
+  for a single reader. With one worker, a run that found the files cold took 3,025 s and
+  later runs of the same grid 742 to 925 s. A cold run reads the 16 time rows it uses
   from every coarse channel of the three ON files (about 73 GB here) and three OFF slices
   per injected channel.
 - **`--workers` parallelises detection**, which is the baseline pass and the changed
