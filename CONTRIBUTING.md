@@ -234,9 +234,9 @@ Aetherscan/
 │   ├── hf_tag_release.py            # Bless trained weights as a release tag on HF
 │   ├── kill_pipeline.sh             # Stop a running pipeline (main + workers)
 │   ├── perband_report.py            # Render the per-band inference-performance plot
-│   ├── compile_backgrounds.py      # Compile backgrounds from an inference catalog
+│   ├── compile_backgrounds.py       # Compile backgrounds from an inference catalog
 │   ├── probe_candidate_location.py  # Trace a (cadence, frequency) location through the scoring cascade
-│   ├── injection_recovery.py      # Measure recovery curves on held-out cadences
+│   ├── injection_recovery.py        # Measure recovery curves on held-out cadences
 │   ├── print_cli_help.py            # CLI reference regen helper
 │   ├── run_container.sh             # Apptainer/SingularityCE wrapper
 │   ├── start_tmux_session.sh        # tmux session template helper

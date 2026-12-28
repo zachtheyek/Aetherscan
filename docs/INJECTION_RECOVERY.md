@@ -93,8 +93,10 @@ One measured run of 168 injections on one cadence took 28 minutes with eight wor
 on blpc3 (GlusterFS). The default grid averages about 1,260 injections per cadence.
 Extrapolating from that single measurement, with eight workers that would take about
 three to four hours per cadence, or roughly half a day per band at four cadences per
-band. A run with every default uses one worker and is expected to take several times
-longer.
+band. A run with every default uses one worker and takes longer, by an amount bounded
+by the share of the run spent in energy detection: only that stage runs in the pool.
+The plate reads, the merge, the stamp reads and the scoring are serial in the parent
+either way, so that share is also all that raising `--workers` can buy.
 
 Each curve uses the verdict with that injection alone. The tool replaces its channel's
 hit lists in the clean cadence and runs the full merge. Separate coarse channels cannot
@@ -124,7 +126,9 @@ tests exercise staging order and size with synthetic arrays and do not test GPU 
   `invalid_stamp`, `screened_out`, `failed_decision`, and `candidate`. The S/N cell
   denotes the requested value. The signal's `f0_hz` is relative to the recorded
   `plate_start_bin`. Every stamp has the same keys. Unavailable scores are JSON `null`,
-  and `error` is `null` for a valid stamp.
+  and `error` is `null` for a valid stamp. Under the deterministic rule `screened_out`
+  and `failed_decision` partition the non-candidates by the screen value, which that
+  rule does not use as a gate.
 - **`summary.json`** gives counts and exact 95% binomial intervals for proposals, raw
   candidates, candidates given a proposal, baseline candidates, and net candidates.
   Net candidates are injected candidates whose matching baseline is clear, divided by
@@ -137,10 +141,14 @@ tests exercise staging order and size with synthetic arrays and do not test GPU 
 - **`recovery_<band>.png`** plots the proposed, raw candidate, and net candidate curves
   by signed drift and FWHM, with the net candidate interval shaded.
 - **`checkpoints/`** holds the fingerprinted run manifest and one atomic checkpoint per
-  completed cadence. Read errors are reported in the current summary and retried on
-  resume. Re-run the command against the same directory after an interruption or read
-  error. Use a fresh directory for changes to the model, completed inputs, or experiment
-  settings. Use one CLI process per output directory.
+  completed cadence. The checkpoint unit is the whole cadence: an interruption or a
+  read error partway through one discards that cadence's completed passes, and the
+  resume measures it again from its first injection. At three to four hours per
+  cadence that is worth knowing before a run on a shared node. Read errors are
+  reported in the current summary and retried on resume. Re-run the command against
+  the same directory after an interruption or read error. Use a fresh directory for
+  changes to the model, completed inputs, or experiment settings. Use one CLI process
+  per output directory.
 
 The summary records artifact and catalog SHA-256 digests, effective config, the selected
 cadences, sampling and inference seeds, Git commit when available, and the tool version.

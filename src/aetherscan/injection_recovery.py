@@ -631,9 +631,9 @@ def measure_pass(
     batch_size: int,
 ) -> tuple[list[dict[str, Any]], list[int], probe.ProbeContext]:
     """Return isolated curves and the joint pass for a physical-file cross-check."""
-    overlays = {item.channel: item.render() for item in injections}
-    if len(overlays) != len(injections):
+    if len({item.channel for item in injections}) != len(injections):
         raise ValueError("Each injection in a pass must occupy a different coarse channel")
+    overlays = {item.channel: item.render() for item in injections}
     changes, cache = collect_hits(context, execute, overlays, overlays)
     joint_starts = placed_starts(context, baseline_hits, changes)
     injected = replace(
