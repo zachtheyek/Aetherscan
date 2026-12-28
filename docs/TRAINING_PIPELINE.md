@@ -55,8 +55,11 @@ relaunch with a changed fingerprint depends on the manifest and checkpoints:
 
 - With no completed rounds, training restarts at round 1 with fresh weights under the same tag.
 - With completed rounds and no final weights, training refuses to resume. The earlier attempt's
-  manifest, database training rows, checkpoints, plots, and round data are preserved. The
-  fingerprint check runs during pipeline construction, after the CLI opens the run's log.
+  manifest, database training rows, checkpoints, plots, and round data are preserved.
+  The CLI opens the tag's log in truncating mode before constructing the pipeline, overwriting
+  the earlier attempt's log. The stale-producer guard has already run by the time the
+  fingerprint check refuses the relaunch.
+  [#548](https://github.com/zachtheyek/Aetherscan/issues/548)
 - With completed rounds and final weights, training loads the final weights and starts from
   the configured starting round (round 1 by default). It resets the manifest and overwrites
   the earlier attempt's output under the same tag.
@@ -147,9 +150,12 @@ before the resume point can remain on disk for inspection.
    KL rows (`kl_dim_NN`), adaptive LR update. At round end `check_posterior_collapse()`
    WARNs loudly (never fails) when latent dims are going dark — see
    [the playbook](#posterior_collapse_tagpng--the-collapse-playbook).
-6. **Checkpoint** — flush queued foreground database writes, then
-   `save_models(tag="round_XX", dir="checkpoints")`. Record the round in the run manifest
-   (`completed_rounds`) after saving the checkpoint.
+6. **Checkpoint** — attempt a non-strict flush of queued foreground database writes. A
+   failed writer stops the round before saving or recording it. If the writer is still
+   catching up, training warns that the pending statistics can be lost to a hard kill
+   before the writer commits them, then continues. Save the checkpoint with
+   `save_models(tag="round_XX", dir="checkpoints")` and record the round in the run
+   manifest (`completed_rounds`).
 7. **Per-round plots** — loss curves, training stability, injection stats (tagged
    `round_XX`, saved under `plots/training/{save_tag}/checkpoints/`; the injection queries
    are scoped to this round only), plus the latent traversal when

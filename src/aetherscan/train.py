@@ -2278,12 +2278,14 @@ class TrainingPipeline:
                 tag=f"round_{round_idx + 1:02d}",
             )
 
-            # Commit the queued epoch stats before a checkpoint can make this round skippable.
+            # Give the writer a chance to commit the queued epoch stats before checkpointing.
             # Leave row-loss reporting to the plots' strict flushes.
             if not self.db.flush():
                 self.db.raise_if_failed()
-                raise RuntimeError(
-                    f"Database flush failed before checkpointing round {round_number}"
+                logger.warning(
+                    f"Round {round_number}'s last statistics rows are still queued. "
+                    f"They will be written when the writer catches up. "
+                    f"A hard kill before then can lose those rows."
                 )
 
             with stage_timer("checkpoint_save"):

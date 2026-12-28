@@ -388,13 +388,41 @@ def test_round_flushes_saves_and_marks_completion_before_first_plot(round_pipeli
     pipeline.db.flush.assert_called_once_with()
 
 
-def test_round_is_not_completed_when_database_flush_fails(round_pipeline):
+def test_round_completes_when_database_flush_times_out(round_pipeline, caplog):
     pipeline = round_pipeline()
     pipeline.db.flush.return_value = False
 
-    with pytest.raises(RuntimeError, match="Database flush failed before checkpointing round 1"):
+    pipeline.train_beta_vae()
+
+    assert _round_checkpoint_state(pipeline) == (
+        [("vae_decoder_round_01.keras", b"decoder"), ("vae_encoder_round_01.keras", b"encoder")],
+        [1],
+    )
+    pipeline.db.flush.assert_called_once_with()
+    pipeline.plot_beta_vae_loss_curves.assert_called_once()
+    pipeline.plot_beta_vae_training_stability.assert_called_once()
+    pipeline.plot_injection_stats.assert_called_once()
+    warnings = [
+        record.message
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+        and "statistics rows are still queued" in record.message
+    ]
+    assert len(warnings) == 1
+    assert "writer catches up" in warnings[0]
+    assert "hard kill" in warnings[0]
+
+
+def test_round_stops_when_database_writer_has_failed(round_pipeline):
+    pipeline = round_pipeline()
+    pipeline.db.flush.return_value = False
+    error = DatabaseWriteError("writer failed")
+    pipeline.db.raise_if_failed.side_effect = error
+
+    with pytest.raises(DatabaseWriteError) as failed:
         pipeline.train_beta_vae()
 
+    assert failed.value is error
     assert _round_checkpoint_state(pipeline) == ([], [])
     pipeline.plot_beta_vae_loss_curves.assert_not_called()
 
