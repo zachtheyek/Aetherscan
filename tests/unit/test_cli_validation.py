@@ -10,6 +10,8 @@ import ast
 import collections
 import json
 import logging
+import random
+import re
 import runpy
 import sys
 from pathlib import Path
@@ -417,6 +419,144 @@ def test_cross_replica_checks_mark_errors_for_the_solver():
         found += marked
     # Not vacuous: the block holds ten checks today, and a helper that hid them would show here.
     assert found >= 10
+
+
+def test_legacy_checker_matches_marked_replica_errors():
+    rng = random.Random(565)
+    defaults = _parse(["train", "--generator", "legacy"])
+    smoke = _parse(["train", "--generator", "legacy", *_SMOKE_FLAGS_5_REPLICAS])
+    training = get_config().training
+    outcomes = collections.Counter()
+    alone = set()
+
+    def check(args, replicas):
+        marked = [
+            error
+            for error in collect_validation_errors(args, replicas)
+            if error.extra.get("cross_replica") is True
+        ]
+        base = cli._cross_param_base(args, training)
+        # A count that is not a multiple of 4 is a rule of its own in the validator; the
+        # checker keeps it for both counts because the solver varies them.
+        multiples = base["num_samples_beta_vae"] % 4 == 0 and base["num_samples_rf"] % 4 == 0
+        expected = not marked and multiples
+        assert _check_cross_constraints(**base, num_replicas_list=[replicas]) is expected, (
+            replicas,
+            base,
+        )
+        outcomes[expected] += 1
+        # A marked rule stands alone when it is the checker's only reason to refuse.
+        if len(marked) == 1 and multiples:
+            alone.add(re.sub(r"\d+(?:\.\d+)?", "N", marked[0].message))
+
+    for replicas in range(1, 9):
+        for center in (defaults, smoke):
+            base = cli._cross_param_base(center, training)
+            global_train = base["per_replica_batch_size"] * replicas
+            global_val = base["per_replica_val_batch_size"] * replicas
+            effective = global_train * max(1, round(base["effective_batch_size"] / global_train))
+            # At a 4/5 split, multiples of 5 * effective preserve both VAE divisors.
+            sample_unit = 5 * effective
+            vae_units = max(1, round(base["num_samples_beta_vae"] / sample_unit))
+            rf_units = max(1, round(base["num_samples_rf"] / sample_unit))
+            latent_unit = global_val // 4
+            latent_units = min(
+                base["latent_total"] // global_val, vae_units * effective // global_val
+            )
+            valid = vars(center) | {
+                "train_val_split": 0.8,
+                "effective_batch_size": effective,
+                "num_samples_beta_vae": vae_units * sample_unit,
+                "num_samples_rf": rf_units * sample_unit,
+                "latent_viz_num_cadences_per_type": max(1, latent_units // 2) * latent_unit,
+            }
+            for _ in range(8):
+                counts = {
+                    "num_samples_beta_vae": (vae_units + rng.randrange(4)) * sample_unit,
+                    "num_samples_rf": (rf_units + rng.randrange(4)) * sample_unit,
+                }
+                check(argparse.Namespace(**(valid | counts)), replicas)
+
+            nsb = valid["num_samples_beta_vae"]
+            for changes in (
+                {"effective_batch_size": global_train - 1},
+                {"effective_batch_size": nsb + 1},
+                {"per_replica_val_batch_size": nsb},
+                {"num_samples_rf": global_val},
+                {"num_samples_rf": 5 * global_val, "effective_batch_size": 5 * effective},
+                {"latent_viz_num_cadences_per_type": nsb // 4 + 1},
+                {"effective_batch_size": effective + 1},
+                {"num_samples_beta_vae": nsb + 4},
+                {"num_samples_rf": valid["num_samples_rf"] + 1},
+                {"num_samples_rf": valid["num_samples_rf"] + 4},
+                {"latent_viz_num_cadences_per_type": valid["latent_viz_num_cadences_per_type"] + 1},
+            ):
+                check(argparse.Namespace(**(valid | changes)), replicas)
+
+    # Small boundary cases exercise rounding and keep unrelated RF balance checks out of parity.
+    edge = vars(defaults) | {
+        "train_val_split": 0.8,
+        "num_samples_beta_vae": 24,
+        "num_samples_rf": 4,
+        "per_replica_batch_size": 1,
+        "effective_batch_size": 1,
+        "per_replica_val_batch_size": 1,
+        "latent_viz_num_cadences_per_type": 1,
+    }
+    for changes in (
+        {},  # RF validation rounds up to one sample.
+        {"num_samples_rf": 3},  # An odd RF total with no marked error: the checker refuses it.
+        {"num_samples_rf": 6},  # Even, not a multiple of 4, no marked error: refused too.
+        {"num_samples_beta_vae": 26},  # The same for the VAE count.
+        {"num_samples_rf": 2},  # RF validation rounds down to zero samples.
+        {"num_samples_beta_vae": 100, "num_samples_rf": 100, "per_replica_val_batch_size": 20},
+        {"train_val_split": 0.82, "num_samples_rf": 100, "effective_batch_size": 20},
+        {
+            "train_val_split": 0.82,
+            "num_samples_beta_vae": 244,
+            "num_samples_rf": 24,
+            "effective_batch_size": 20,
+        },
+        # Isolate the latent limit, then four of the divisibility checks (the forest's two
+        # rules follow, with counts that are multiples of 4).
+        {"num_samples_beta_vae": 20},
+        {"train_val_split": 0.75, "per_replica_batch_size": 2, "effective_batch_size": 3},
+        {"effective_batch_size": 2},
+        {
+            "train_val_split": 0.75,
+            "num_samples_beta_vae": 28,
+            "num_samples_rf": 8,
+            "per_replica_val_batch_size": 2,
+        },
+        {"train_val_split": 0.75, "num_samples_rf": 12, "per_replica_val_batch_size": 3},
+        # The RF validation floor alone with a multiple of 4: 12 rows leave 3 for validation.
+        {
+            "train_val_split": 0.75,
+            "num_samples_beta_vae": 32,
+            "num_samples_rf": 12,
+            "per_replica_val_batch_size": 4,
+        },
+        # The RF divisibility rule alone with a multiple of 4.
+        {
+            "train_val_split": 0.75,
+            "num_samples_beta_vae": 32,
+            "num_samples_rf": 36,
+            "per_replica_val_batch_size": 8,
+            "latent_viz_num_cadences_per_type": 2,
+        },
+    ):
+        check(argparse.Namespace(**(edge | changes)), 1)
+
+    # Both outcomes in number, and every marked legacy rule alone at least once: a rule the
+    # checker lacked could otherwise hide behind another one that the same sizes break.
+    assert min(outcomes[True], outcomes[False]) >= 100, outcomes
+    # Nine of the ten: the validation-batch limit cannot stand alone, because sizes that
+    # break it also break one of the two latent rules.
+    assert len(alone) == 9, sorted(alone)
+    # So that limit is pinned where the checker is asked without a latent total: a
+    # validation split of 4.8 rows rounds to 5, which a global batch of 5 divides but exceeds.
+    assert _check_cross_constraints(24, 40, 0.8, 1, 1, 1, [1])
+    assert not _check_cross_constraints(24, 40, 0.8, 1, 1, 5, [1])
 
 
 class TestRfTrainSplitFloor:
@@ -856,16 +996,70 @@ def test_validate_args_suggests_fixes_when_defaults_also_violate_constraints(mon
     ]
 
 
-def test_solver_proposals_name_real_options_on_both_surfaces(monkeypatch, capsys):
+@pytest.mark.parametrize(
+    ("flags", "replicas", "violation", "error_kinds"),
+    [
+        pytest.param(
+            _SMOKE_FLAGS_5_REPLICAS, 4, "must be divisible by", ["cross_param"] * 4, id="smoke"
+        ),
+        pytest.param(
+            ["--effective-batch-size", "520", "--num-samples-rf", "1024"],
+            4,
+            "num_samples_rf * (1 - train_val_split)",
+            None,
+            id="rf-validation-floor",
+        ),
+        pytest.param(
+            ["--latent-viz-num-cadences-per-type", "25024"],
+            4,
+            "num_samples_beta_vae * (1 - train_val_split)",
+            None,
+            id="latent-validation-limit",
+        ),
+        # The count also breaks a simple rule. On one replica the solver could keep it and fit
+        # the validation batch to it, which the simple fix would then break: it must move the
+        # count to a value that passes both, and its value is the one proposal for that option.
+        pytest.param(
+            ["--num-samples-rf", "99870"],
+            1,
+            "must be divisible by per_replica_val_batch_size",
+            ["cross_param", "divisibility"],
+            id="count-not-a-multiple-of-four",
+        ),
+        # The same far from the solver's grid, where no grid count fits the latent batch: the
+        # count's neighbouring multiples of 4 have to be candidates.
+        pytest.param(
+            [
+                "--num-samples-beta-vae",
+                "625006",
+                "--per-replica-batch-size",
+                "1",
+                "--effective-batch-size",
+                "1",
+                "--latent-viz-num-cadences-per-type",
+                "31000",
+            ],
+            1,
+            "must be divisible by per_replica_val_batch_size",
+            None,
+            id="count-off-the-grid",
+        ),
+    ],
+)
+def test_solver_proposals_name_real_options_on_both_surfaces(
+    flags, replicas, violation, error_kinds, monkeypatch, capsys
+):
     """A cross-replica violation: each emitter prints the solver's fix under options that exist."""
     config = get_config()
     for name in config.data.train_files:
         Path(config.get_training_file_path(name)).touch()
-    argv = ["train", *_SMOKE_FLAGS_5_REPLICAS]  # valid on five replicas, not on four
+    argv = ["train", *flags]
     args = _parse(argv)
-    monkeypatch.setattr(cli, "_resolve_num_replicas", lambda args: 4)
-    errors = collect_validation_errors(args, 4)
-    assert len(errors) == 4 and all(e.fix_kind == "cross_param" for e in errors)
+    monkeypatch.setattr(cli, "_resolve_num_replicas", lambda args: replicas)
+    errors = collect_validation_errors(args, replicas)
+    if error_kinds is not None:
+        assert sorted(e.fix_kind for e in errors) == error_kinds
+    assert any(e.extra.get("cross_replica") is True and violation in e.message for e in errors)
     train = next(
         action.choices
         for action in setup_argument_parser()._actions
@@ -887,7 +1081,7 @@ def test_solver_proposals_name_real_options_on_both_surfaces(monkeypatch, capsys
     inline = proposals(inline_block.splitlines())
     script = Path(__file__).resolve().parents[2] / "utils" / "find_optimal_configs.py"
     monkeypatch.setattr(sys, "path", sys.path.copy())
-    monkeypatch.setattr(sys, "argv", [str(script), "--num-gpus", "4", *argv])
+    monkeypatch.setattr(sys, "argv", [str(script), "--num-gpus", str(replicas), *argv])
     assert runpy.run_path(str(script))["main"]() == 1
     printed = capsys.readouterr().out.split("Proposed pipeline CLI flags to apply all fixes:\n", 1)[
         1
@@ -897,11 +1091,63 @@ def test_solver_proposals_name_real_options_on_both_surfaces(monkeypatch, capsys
     # option, and together a fix: applied to the command line they leave no violation.
     assert inline and inline == utility
     # The utility has now applied the overrides. The two-argument form still uses the singleton.
-    assert _build_suggestion_block(errors, 4, None).split("report):\n", 1)[1] == inline_block
+    assert _build_suggestion_block(errors, replicas, None).split("report):\n", 1)[1] == inline_block
+    assert len({flag for flag, _ in inline}) == len(inline)
     for flag, _ in inline:
         assert destinations.get(flag) in solver_fields, flag
     fixed = _parse([*argv, *(part for pair in inline for part in pair)])
-    assert collect_validation_errors(fixed, 4) == []
+    assert collect_validation_errors(fixed, replicas) == []
+
+
+@pytest.mark.parametrize(
+    ("field", "count", "others"),
+    [
+        ("num_samples_rf", 99866, {}),
+        ("num_samples_rf", 99869, {}),
+        (
+            "num_samples_beta_vae",
+            625006,
+            {"per_replica_batch_size": 1, "effective_batch_size": 1, "latent_total": 124000},
+        ),
+    ],
+)
+def test_solver_moves_a_count_to_a_neighbouring_multiple_of_four(field, count, others):
+    """The check refuses such a count; the grid alone would move it by hundreds of rows or fail."""
+    defaults = _parse(["train", "--generator", "legacy"])
+    base = cli._cross_param_base(defaults, get_config().training) | {field: count} | others
+    solution = _solve_cross_param_constraints(base, [1])
+    assert solution is not None
+    assert solution[field] % 4 == 0 and abs(solution[field] - count) < 4
+    assert _check_cross_constraints(
+        **solution, num_replicas_list=[1], latent_total=base["latent_total"]
+    )
+
+
+@pytest.mark.parametrize("generator_flag", [["--generator", "v2"], []], ids=["cli", "config"])
+def test_v2_replica_errors_skip_solver_on_both_surfaces(generator_flag, monkeypatch, capsys):
+    if not generator_flag:
+        monkeypatch.setattr(get_config().training, "generator", "v2")
+    argv = ["train", *generator_flag, "--effective-batch-size", "520"]
+    args = _parse(argv)
+    monkeypatch.setattr(cli, "_resolve_num_replicas", lambda args: 4)
+    solver = Mock(wraps=cli._solve_cross_param_constraints)
+    monkeypatch.setattr(cli, "_solve_cross_param_constraints", solver)
+    [error] = [e for e in collect_validation_errors(args, 4) if e.extra.get("cross_replica")]
+
+    with pytest.raises(ValueError) as exc:
+        cli.validate_args(args)
+    assert error.message in str(exc.value)
+    assert "Suggested fixes" not in str(exc.value)
+
+    script = Path(__file__).resolve().parents[2] / "utils" / "find_optimal_configs.py"
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setattr(sys, "argv", [str(script), "--num-gpus", "4", *argv])
+    assert runpy.run_path(str(script))["main"]() == 1
+    output = capsys.readouterr().out
+    assert error.message in output
+    assert output.count("No coordinated fix is computed for generator v2.") == 1
+    assert "Proposed pipeline CLI flags" not in output
+    solver.assert_not_called()
 
 
 @pytest.mark.parametrize(

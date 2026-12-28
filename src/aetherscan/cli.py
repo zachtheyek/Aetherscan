@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import shutil
+from collections.abc import Callable
 from dataclasses import dataclass, field, is_dataclass
 from dataclasses import fields as dataclass_fields
 from datetime import datetime
@@ -1699,6 +1700,25 @@ def apply_args_to_config(args: argparse.Namespace) -> None:
         config.inference.retry_delay = args.retry_delay
 
 
+def _legacy_split_sizes(
+    vae_samples: int, rf_samples: int, train_fraction: float
+) -> tuple[float, float, int, int]:
+    """Legacy-generator split sizes: VAE train and validation, then RF train and validation.
+
+    The VAE sizes are the raw products: the limits compare against them as they are, and
+    the divisibility checks round them. The RF train count truncates, as the runtime does
+    per label (#297; see the comment at the validator's RF train floor); the RF validation
+    count rounds.
+    """
+    val_fraction = 1 - train_fraction
+    return (
+        vae_samples * train_fraction,
+        vae_samples * val_fraction,
+        int(rf_samples * train_fraction),
+        round(rf_samples * val_fraction),
+    )
+
+
 # NOTE: come back to this later (make sure these checks are both comprehensive and implemented correctly)
 def collect_validation_errors(
     args: argparse.Namespace, num_replicas: int | None
@@ -2470,10 +2490,9 @@ def collect_validation_errors(
                 # cross-replica section to avoid div-by-zero.
                 pass
             else:
-                train_samples = nsb * tvs
-                val_samples = nsb * (1 - tvs)
-                rf_val_samples = round(nsr * (1 - tvs))
-                rf_train_samples = int(nsr * tvs)
+                train_samples, val_samples, rf_train_samples, rf_val_samples = _legacy_split_sizes(
+                    nsb, nsr, tvs
+                )
                 if is_v2 and 0 < tvs < 1:
                     from aetherscan.data_generation_v2 import TRAIN, partition_rows  # noqa: PLC0415
 
@@ -3226,12 +3245,24 @@ _CROSS_PARAM_FIELDS = (
 )
 
 
-def _has_cross_replica_errors(errors: list[ValidationError]) -> bool:
-    """Whether the training replica checks reported anything for the solver."""
-    return any(
+def _has_cross_replica_errors(
+    errors: list[ValidationError],
+    args: argparse.Namespace | None,
+    training: TrainingConfig,
+    *,
+    report_skip: Callable[[str], None] | None = None,
+) -> bool:
+    """Whether there are marked training errors the legacy solver should run for."""
+    if not any(
         error.fix_kind == "cross_param" and error.extra.get("cross_replica") is True
         for error in errors
-    )
+    ):
+        return False
+    if _resolve(args, "generator", training.generator) == "v2":
+        if report_skip is not None:
+            report_skip("  No coordinated fix is computed for generator v2.")
+        return False
+    return True
 
 
 def _cross_param_base(
@@ -3276,12 +3307,14 @@ def _check_cross_constraints(
     num_replicas_list: list[int],
     latent_total: int | None = None,
 ) -> bool:
-    """Return True iff the six-tuple satisfies all cross-replica constraints for every
-    num_replicas in the list. Mirrors the cross-replica checks in
-    :func:`collect_validation_errors`. When ``latent_total`` (= latent_viz_num_cadences_per_type
-    * 4) is supplied, the latent-viz divisibility check is included too, so a returned solution is
-    valid against every cross-replica constraint the pipeline enforces — pass None to skip it (e.g.
-    when the caller doesn't vary anything the latent batch depends on)."""
+    """Whether these sizes pass the legacy replica checks of :func:`collect_validation_errors`
+    (the errors it marks ``cross_replica``) for every replica count in the list, and both
+    sample counts are multiples of 4.
+
+    Candidates need positive batch/sample sizes, a split in [0, 1], and positive replica
+    counts. Both latent-viz rules apply when ``latent_total`` (cadences per type * 4) is
+    supplied. Generator v2 uses row partitions and is outside the solver's scope.
+    """
     if not (0 <= train_val_split <= 1):
         return False
     sizes = (
@@ -3293,33 +3326,36 @@ def _check_cross_constraints(
     )
     if min(sizes) < 1:
         return False
-    if num_samples_rf % 2 != 0:
+    # Not replica rules (the validator reports a count that is not a multiple of 4 on its
+    # own), but the solver varies both counts, and a count it keeps or proposes must pass
+    # them too: otherwise its other sizes are fitted to a count that the simple fix moves.
+    if num_samples_beta_vae % 4 != 0 or num_samples_rf % 4 != 0:
         return False
+    train_samples, val_samples, rf_train_samples, rf_val_samples = _legacy_split_sizes(
+        num_samples_beta_vae, num_samples_rf, train_val_split
+    )
+    # round() rather than int(): `num_samples_beta_vae * (1 - train_val_split)` suffers
+    # IEEE-754 noise (e.g. 499200 * 0.2 = 99839.999...) and int() would truncate to 99839.
+    train_samples_i = round(train_samples)
+    val_samples_i = round(val_samples)
     for nr in num_replicas_list:
         gtrain = per_replica_batch_size * nr
         gval = per_replica_val_batch_size * nr
-        # round() rather than int() — `num_samples_beta_vae * (1 - train_val_split)`
-        # suffers IEEE-754 noise (e.g. 499200 * 0.2 = 99839.999...) and int() would
-        # truncate to 99839.
-        train_samples = round(num_samples_beta_vae * train_val_split)
-        val_samples = round(num_samples_beta_vae * (1 - train_val_split))
-        if not (gtrain <= effective_batch_size <= num_samples_beta_vae * train_val_split):
+        if not (gtrain <= effective_batch_size <= train_samples):
             return False
-        if gval > num_samples_beta_vae * (1 - train_val_split):
+        if gval > val_samples:
             return False
-        if gval > num_samples_rf:
+        if gval > rf_val_samples:
             return False
-        # RF train-split floor (#297): mirrors collect_validation_errors — the RF stage
-        # trims its train split to a multiple of the effective batch, so it needs at
-        # least one full effective batch after the split. int() matches the validator
-        # (the runtime truncates per label; see the comment there).
-        if effective_batch_size > int(num_samples_rf * train_val_split):
+        if effective_batch_size > rf_train_samples:
+            return False
+        if latent_total is not None and latent_total > val_samples:
             return False
         if effective_batch_size % gtrain != 0:
             return False
-        if train_samples % effective_batch_size != 0:
+        if train_samples_i % effective_batch_size != 0:
             return False
-        if val_samples % gval != 0:
+        if val_samples_i % gval != 0:
             return False
         if num_samples_rf % gval != 0:
             return False
@@ -3333,10 +3369,9 @@ def _solve_cross_param_constraints(
     num_replicas_list: list[int],
     max_candidates: int = 5_000_000,
 ) -> dict[str, int | float] | None:
-    """Find the batch/sample configuration nearest (L1) to ``base`` that satisfies every
-    cross-replica constraint for all replica counts in ``num_replicas_list``, or None if none
-    exists. ``base`` may carry an optional ``latent_total`` key (= latent_viz_num_cadences_per_type
-    * 4) so the latent-viz constraint is honored.
+    """Find the batch/sample configuration nearest (L1) to ``base`` that satisfies the legacy
+    replica constraints for all counts in ``num_replicas_list``, or None if the search finds none.
+    ``base`` may carry ``latent_total`` (cadences per type * 4) to include both latent-viz rules.
 
     Rather than a blind grid (which both explodes past the candidate budget and steps over the only
     valid values), the effective batch and per-replica val batch — the two purely divisibility-bound
@@ -3375,7 +3410,14 @@ def _solve_cross_param_constraints(
 
     def _neighborhood(field: str) -> list[int]:
         lo, hi, step = _SEARCH_RANGES[field]
-        return sorted(value for value in {base[field]} | set(range(lo, hi + 1, step)) if value > 0)
+        seeds = {base[field]}
+        if field in ("num_samples_beta_vae", "num_samples_rf") and base[field] % 4 != 0:
+            # The check refuses a sample count that is not a multiple of 4, so this base cannot
+            # be kept. Its two neighbours that are multiples are candidates too: the grid alone
+            # can be far from the base, or hold nothing that fits the other sizes.
+            below = base[field] - base[field] % 4
+            seeds |= {below, below + 4}
+        return sorted(value for value in seeds | set(range(lo, hi + 1, step)) if value > 0)
 
     nsb_cands = _neighborhood("num_samples_beta_vae")
     nsr_cands = _neighborhood("num_samples_rf")
@@ -3398,7 +3440,7 @@ def _solve_cross_param_constraints(
             if not e_cands:
                 continue
             for nsr in nsr_cands:
-                if nsr % 2 != 0:
+                if nsr % 4 != 0:
                     continue
                 g = gcd(val_samples, nsr)
                 if latent_total is not None:
@@ -3473,8 +3515,8 @@ def _build_suggestion_block(
     """Compose the 'Suggested fixes:' block appended to the ValueError message.
 
     Mirrors the proposer logic in utils/find_optimal_configs.py: simple violations get
-    a per-field replacement value via :func:`propose_simple_fix`; cross-replica
-    violations trigger a single grid search via :func:`_solve_cross_param_constraints`.
+    a per-field replacement value via :func:`propose_simple_fix`. Legacy cross-replica
+    violations trigger a single search via :func:`_solve_cross_param_constraints`.
     The solver starts from the values of the command line in `args`; pass None only when the
     overrides are already on the config, to start from the config's values.
     Returns an empty string if nothing actionable was found.
@@ -3492,13 +3534,21 @@ def _build_suggestion_block(
         if fix is not None:
             proposals[(err.field, err.fix_kind)] = (err.cli_flag, fix)
 
-    if num_replicas is not None and config is not None and _has_cross_replica_errors(errors):
+    if (
+        num_replicas is not None
+        and config is not None
+        and _has_cross_replica_errors(errors, args, config.training)
+    ):
         base = _cross_param_base(args, config.training)
         solution = _solve_cross_param_constraints(base, [num_replicas])
         if solution is not None:
             for f_name in _CROSS_PARAM_FIELDS + ("train_val_split",):
                 if solution[f_name] != base[f_name]:
                     field_name = f"training.{f_name}"
+                    # The solver's value for an option replaces the simple proposals for it:
+                    # it passes every size rule, and they were each computed for one.
+                    for key in [key for key in proposals if key[0] == field_name]:
+                        del proposals[key]
                     proposals[(field_name, "cross_param")] = (
                         cli_flag_for(field_name),
                         solution[f_name],

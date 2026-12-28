@@ -185,7 +185,7 @@ def main() -> int:
         for err in cross_param_errors:
             print(f"  ✗ {err.message}")
 
-    if _has_cross_replica_errors(all_errors):
+    if _has_cross_replica_errors(all_errors, args, config.training, report_skip=print):
         base = _cross_param_base(args, config.training)
         print(
             f"\n  Searching for a coordinated patch across {len(num_replicas_list)} replica count(s)..."
