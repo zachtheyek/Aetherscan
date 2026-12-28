@@ -70,23 +70,34 @@ If you suspect a token has been compromised, rotate immediately:
 4. Click "Revoke Tokens"
 5. Reinstall the Aetherscan app and generate a new token with the following scopes: `channels:read`, `chat:write`, `files:write`, `groups:read`, `incoming-webhook`
 6. Update `SLACK_BOT_TOKEN` in all deployment environments
-7. Verify the new token by asking Slack. Run this from the repository root, with `SLACK_BOT_TOKEN` and `SLACK_CHANNEL` set the way the pipeline reads them (exported, or in the gitignored `.env`); on the conda path, drop the `./utils/run_container.sh` prefix:
+7. Verify the new token by asking Slack, with the command below:
 
-   ```bash
-   ./utils/run_container.sh python -c '
-   import os
-   from dotenv import find_dotenv, load_dotenv
-   from slack_sdk import WebClient
+```bash
+./utils/run_container.sh python -c '
+import os
+import sys
+from dotenv import find_dotenv, load_dotenv
+from slack_sdk import WebClient
 
-   load_dotenv(find_dotenv(usecwd=True))
-   client = WebClient(token=os.environ["SLACK_BOT_TOKEN"])
-   who = client.auth_test()
-   client.chat_postMessage(channel=os.environ["SLACK_CHANNEL"], text="Aetherscan: Slack token check")
-   print("Slack accepted the token for", who.get("team"), "as", who.get("user"), "and the test line was posted")
-   '
-   ```
+load_dotenv(find_dotenv(usecwd=True))
+client = WebClient(token=os.environ.get("SLACK_BOT_TOKEN", ""))
+who = client.auth_test()
+channel = os.environ.get("SLACK_CHANNEL")
+if not channel:
+    sys.exit("No channel: set SLACK_CHANNEL, or put the value of config.logger.slack_channel here")
+client.conversations_list(types="public_channel,private_channel", limit=1)
+client.chat_postMessage(channel=channel, text="Aetherscan: Slack token check")
+print("Slack accepted the token for", who.get("team"), "as", who.get("user"), "and the test line was posted")
+'
+```
 
-   It makes the two requests the pipeline depends on. `auth.test` fails with `invalid_auth` when Slack does not accept the token (`not_authed` when none is set). `chat.postMessage` then posts one line to the channel, the same call the pipeline's run summary makes, so it also shows a missing `chat:write` scope (`missing_scope`) or an app that is not in the channel (`not_in_channel`, `channel_not_found`). A failure raises `SlackApiError` with that code and prints no final line. Printing the CLI help, which this step used to suggest, sends nothing to Slack and succeeds with any token.
+Run it from the repository root, with `SLACK_BOT_TOKEN` and `SLACK_CHANNEL` exported or in the gitignored `.env`; on the conda path, drop the `./utils/run_container.sh` prefix. It makes three requests the pipeline depends on:
+
+- `auth.test` asks whether Slack accepts the token. It fails with `invalid_auth` when Slack does not, and with `not_authed` when no token is set.
+- `conversations.list` is the listing the pipeline uses to find the channel's ID before it uploads a plot (`channels:read`, `groups:read`).
+- `chat.postMessage` posts one line to the channel, the call the pipeline's run summary makes (`chat:write`, and the app being a member of the channel).
+
+A request that fails raises `SlackApiError` with Slack's error code (`missing_scope`, `not_in_channel`, `channel_not_found`, ...), and the final line is not printed. The check does not exercise `files:write`; the first plot a run uploads does. Printing the CLI help, which this step used to suggest, sends nothing to Slack and succeeds with any token.
 
 ---
 
