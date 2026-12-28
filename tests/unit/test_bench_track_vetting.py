@@ -1,8 +1,23 @@
 from __future__ import annotations
 
+import importlib.util
+import sys
+from pathlib import Path
+
 import pytest
 
-from benchmarks.bench_track_vetting import ROUND4, published_tables, round4_class
+# The benchmark is a script, not a package: load it from its file, as the other benchmark tests
+# do. The suite runs under bare `pytest`, where the repository root is not importable.
+_BENCH_PATH = Path(__file__).resolve().parents[2] / "benchmarks" / "bench_track_vetting.py"
+_bench = sys.modules.get("bench_track_vetting")
+if _bench is None:
+    _spec = importlib.util.spec_from_file_location("bench_track_vetting", _BENCH_PATH)
+    _bench = importlib.util.module_from_spec(_spec)
+    sys.modules["bench_track_vetting"] = _bench
+    _spec.loader.exec_module(_bench)
+ROUND4 = _bench.ROUND4
+published_tables = _bench.published_tables
+round4_class = _bench.round4_class
 
 
 def test_round4_classes():

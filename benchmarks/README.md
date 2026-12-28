@@ -569,8 +569,8 @@ On 2026-12-28 the release-container run completed 372 synthetic scenarios × 500
 cadences, or 186,000 event records. It exited 0 after 5 h 48 min with 14 single-threaded
 workers. The image was the release image `ghcr.io/zachtheyek/aetherscan:v1.2.0` (manifest
 digest `sha256:a9c108d2011b5ba507895a4757c242f4c67f2b82527fbafd46ee9badd8c038ff`). SHA-256 prefixes
-for the measured inputs are `4f8e17b0fd0e` (module), `7ccf477e2ec3` (benchmark before
-the table printer), `5a5df18bf70b` (module unit tests) and `fb5258f4e949cf43` (summary).
+for the measured inputs are `4f8e17b0fd0e` (module) and `7ccf477e2ec3` (benchmark before
+the table printer); the summary's is `fb5258f4e949cf43`.
 
 Every cadence contains a stationary 1 Hz FWHM line at the central channel in three ONs,
 at S/N 30. Structured cells pair empty OFF injections with a line in all three OFFs at

@@ -1,23 +1,34 @@
 from __future__ import annotations
 
+import importlib.util
 import json
 import math
+import sys
 from dataclasses import replace
+from pathlib import Path
 
 import numpy as np
 import pytest
 
 from aetherscan import track_vetting as tv
 from aetherscan.signal_model import SignalParams, StampGeometry, add_signal
-from benchmarks.bench_track_vetting import (
-    SKY,
-    _counterpart_summary,
-    background,
-    geometry,
-    render,
-    run_event,
-    scenario_summary,
-)
+
+# The benchmark is a script, not a package: load it from its file, as the other benchmark tests
+# do. The suite runs under bare `pytest`, where the repository root is not importable.
+_BENCH_PATH = Path(__file__).resolve().parents[2] / "benchmarks" / "bench_track_vetting.py"
+_bench = sys.modules.get("bench_track_vetting")
+if _bench is None:
+    _spec = importlib.util.spec_from_file_location("bench_track_vetting", _BENCH_PATH)
+    _bench = importlib.util.module_from_spec(_spec)
+    sys.modules["bench_track_vetting"] = _bench
+    _spec.loader.exec_module(_bench)
+SKY = _bench.SKY
+_counterpart_summary = _bench._counterpart_summary
+background = _bench.background
+geometry = _bench.geometry
+render = _bench.render
+run_event = _bench.run_event
+scenario_summary = _bench.scenario_summary
 
 _ON = (0, 2, 4)
 _OFF = (1, 3, 5)
