@@ -115,6 +115,60 @@ the guard step greps existing issues/comments for the marker (`gh ... --json bod
 `grep`), and the prompt instructs the assistant to put the marker as the **first line** of
 anything it posts — deterministic idempotence without trusting the model to check.
 
+Each weekly audit puts its entire report in one issue body. The dependency and flaky-test
+prompts prohibit comments and edits after filing, even though their `gh api` access can
+perform both. The docs audit's allow-list permits issue creation and has no tool for
+posting comments or editing issues. Keep the body under 60,000 characters (GitHub allows
+65,536). If detail exceeds that budget, retain full detail for required changes, give one
+line per remaining finding, and say what detail was left out.
+The docs audit also asks the follow-up assistant to comment on the issue with its blocker
+if it cannot open the requested PR.
+
+After a weekly run, check the job summary for refused actions. Unless the job was canceled,
+the reporter runs whenever the assistant step ran, including after a failure or when the
+execution path is missing. It reads an execution file of two or more JSON documents (JSON
+Lines) as the list of them.
+It merges refusal lists from all result messages and counts each action once by tool use
+ID, or by the whole entry when an ID is unavailable.
+The summary lists tool names with input key names or a one-line Bash command. Commands
+cut at 200 characters end with `[truncated]`. The run annotation gives the count.
+If the count is unknown, the annotation reads `Refused actions unknown. See the job summary.`
+The summary gives the reason and, when the JSON has an unexpected shape or lacks a result
+with a refusal list, describes its structure without printing the transcript. With zero
+refusals, the summary gets one line, `no refused actions`.
+
+The reporter needs `jq` and `gh`, which GitHub's runners carry. The script's unit tests
+skip without `jq`.
+
+The reporter is a script in the checked-out tree and runs after the assistant step, with the
+workflow token. Three things make that acceptable, and the unit tests pin each of them:
+
+- Each weekly workflow sets `--permission-mode default`, so a call outside its allow-list is
+  refused whatever the action's default is. Newer versions of the action default to auto
+  mode, where file edits in the workspace run without asking (#571).
+- None of the three allow-lists has a way to write a file: no `Edit`, `Write`, `MultiEdit`
+  or `NotebookEdit`, no unrestricted `Bash`, and no Bash rule whose command writes files
+  (such as `gh run download`, `gh pr checkout` or `git checkout`). A rule like
+  `Bash(gh api:*)` does not allow redirecting the command's output either: with the pinned
+  CLI (2.1.220) in this mode, `echo x > file`, `echo x >> file`, `echo x | tee file` and
+  `echo $(echo x > file)` under `Bash(echo:*)` were each refused and wrote nothing (tried on
+  2026-12-28). Try that again when the action's pin moves.
+- A step before the assistant records a digest of the reporter's two files in a step
+  output, and a step after it compares them; the reporter runs only if they are unchanged,
+  and the job fails if they are not. The comparison uses no git, because git would read
+  the checkout's own configuration. It protects the reporter's files and nothing else: an
+  assistant that could write files could do other harm, which is why the first two points
+  are the boundary and this one is a check on them.
+
+If the count is known and the week's issue is open, its footer gives the count, flags
+potentially incomplete coverage, and links to the run. The reporter must use `GITHUB_TOKEN`
+because GitHub suppresses workflow runs caused by issue edits with that token, and an
+app or personal token would summon the assistant again by editing a documentation issue
+whose body contains the assistant's handle. On 2026-12-28, the dependency, flaky-test, and
+docs runs succeeded with 13, 12, and 26 refusals respectively, and their logs showed only
+the counts. The reporter leaves the run's result alone for one more weekly run so
+maintainers can see which actions were refused before making refusals fail a run.
+
 Two more conventions ride on the weekly trio (#413). **Staggered crons**: the three weeklies
 run an hour apart (dependency-check 01:00 → flaky-test-tracker 02:00 → update-docs 03:00 UTC
 Mondays) so they don't wake simultaneously and compete for runners/API capacity; keep any new

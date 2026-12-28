@@ -80,6 +80,7 @@ tests/
 │   ├── test_signal_shutdown.py      # POSIX signal exit status, lock handoffs, bounded cleanup and escalation
 │   ├── test_kill_pipeline.py        # utils/kill_pipeline.sh against small real process trees:
 │   │                                #   selection, orphans, escalation (scoped; see Isolation)
+│   ├── test_report_refused_actions.py # weekly workflow wiring and reporter tests (script cases use jq and fake gh)
 │   ├── test_monitor.py              # get_process_tree_stats cache: reuse/eviction/PSS, RAM-only path, outer guard
 │   ├── test_benchmark.py            # stage_timer nesting/failures, report tree math + suggestions
 │   ├── test_bench_common.py         # benchmarks/_common.py default_bench_data_dir: env-var + fallback parity with config.data_path
