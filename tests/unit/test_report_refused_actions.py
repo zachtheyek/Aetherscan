@@ -459,6 +459,8 @@ def test_weekly_reporter_wiring(name: str) -> None:
     # The Bash rules the guide names as able to write files.
     writers = ("Bash(gh run download", "Bash(gh pr checkout", "Bash(git checkout")
     assert not [tool for tool in tools if tool.startswith(writers)]
+    # And for rules nobody has thought of yet: every Bash rule is a `gh` command.
+    assert all(tool.startswith("Bash(gh ") for tool in tools if tool.startswith("Bash"))
     (reporter,) = [step for step in steps if step.get("name") == "Report refused actions"]
     assert steps.index(assistant) < steps.index(reporter)
     assert reporter["uses"] == "./.github/actions/report-refused-actions"
@@ -502,8 +504,13 @@ def test_weekly_reporter_wiring(name: str) -> None:
 
 
 @pytest.mark.parametrize("name", WEEKLY_WORKFLOWS)
-def test_reporter_integrity_steps(name: str, tmp_path: Path) -> None:
-    """Run the two inline scripts as the runner does: the check passes only on unchanged files."""
+@pytest.mark.parametrize("flags", ["-e", "-eo pipefail"], ids=["default-shell", "shell-bash"])
+def test_reporter_integrity_steps(name: str, flags: str, tmp_path: Path) -> None:
+    """Run the two inline scripts under the runner's shells: the check passes only on unchanged files.
+
+    A `run:` step without `shell:` is `bash -e {0}`; with `shell: bash` it is
+    `bash --noprofile --norc -eo pipefail {0}`. The steps name no shell, and must hold in both.
+    """
     bash, sha256sum = shutil.which("bash"), shutil.which("sha256sum")
     if bash is None or sha256sum is None:
         pytest.skip("the integrity steps need bash and sha256sum")
@@ -514,7 +521,7 @@ def test_reporter_integrity_steps(name: str, tmp_path: Path) -> None:
 
     def run(step: str, **env: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [bash, "-e", "-c", steps[step]["run"]],
+            [bash, "--noprofile", "--norc", *flags.split(), "-c", steps[step]["run"]],
             cwd=tmp_path,
             env={"PATH": f"{Path(bash).parent}:{Path(sha256sum).parent}:/usr/bin:/bin", **env},
             capture_output=True,
