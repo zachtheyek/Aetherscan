@@ -20,6 +20,7 @@ from pathlib import Path
 from select import select
 from threading import Event
 from unittest.mock import Mock
+from weakref import ref
 
 import h5py
 import hdf5plugin
@@ -1324,6 +1325,102 @@ def test_reader_crash_before_ready_retried_then_skipped(catalog, tmp_path, monke
     assert skip["reason"] == "reader_crashed"
     assert skip["path"] == str(catalog[1]["Alpha"][0])
     assert "closed" in skip["detail"]
+
+
+def _tiny_compile(root, shards):
+    """A completed compile with one two-row shard per name; only what the loader reads."""
+    manifest = {"complete": True, "tool_version": backgrounds.TOOL_VERSION, "shards": []}
+    for number in range(shards):
+        name = f"shard_{number:03d}"
+        np.save(root / f"{name}.npy", np.full((2, 3), number, dtype=np.float32))
+        (root / f"{name}.csv").write_text(
+            f"plate_id,source_id\n{number}a,{name}\n{number}b,{name}\n"
+        )
+        manifest["shards"].append({"npy": f"{name}.npy", "csv": f"{name}.csv"})
+    (root / "manifest.json").write_text(json.dumps(manifest))
+
+
+def test_load_background_shards_keeps_no_shard_open(tmp_path, monkeypatch):
+    """#552: a live memory map holds a file descriptor, and a full compile has more shards
+    than a process may have files open; the loader's arrays are opened when they are used."""
+    _tiny_compile(tmp_path, 5)
+    opened, most = [], [0]
+    load = np.load
+
+    def tracking(path, *args, **kwargs):
+        array = load(path, *args, **kwargs)
+        opened[:] = [alive for alive in opened if alive() is not None]
+        opened.append(ref(array))
+        most[0] = max(most[0], len(opened))
+        return array
+
+    monkeypatch.setattr(np, "load", tracking)
+    arrays, table = backgrounds.load_background_shards(tmp_path)
+    assert most[0] == 1, "the row-count check opens the shards one after another"
+    assert [alive() for alive in opened] == [None], "nothing is left open by the loader"
+    assert len(arrays) == 5 and len(table) == 10
+    assert table.plate_id.tolist()[:4] == ["0a", "0b", "1a", "1b"]
+
+    third = arrays[2]
+    assert isinstance(third, np.memmap) and not third.flags.writeable
+    np.testing.assert_array_equal(third, np.full((2, 3), 2, dtype=np.float32))
+    np.testing.assert_array_equal(arrays[-1], np.full((2, 3), 4, dtype=np.float32))
+    assert [int(array[0, 0]) for array in arrays] == [0, 1, 2, 3, 4]
+    assert [int(array[0, 0]) for array in arrays[1:3]] == [1, 2]
+    with pytest.raises(IndexError):
+        arrays[5]
+    assert arrays[1] is not arrays[1], "every index is a fresh map"
+    with pytest.raises(TypeError, match="membership is not defined"):
+        third in arrays  # noqa: B015
+    del third
+    assert all(alive() is None for alive in opened), "a map lives only as long as its user holds it"
+
+
+def test_loaded_shards_survive_a_change_of_working_directory(tmp_path, monkeypatch):
+    compile_dir = tmp_path / "compile"
+    compile_dir.mkdir()
+    _tiny_compile(compile_dir, 2)
+    monkeypatch.chdir(tmp_path)
+    arrays, _ = backgrounds.load_background_shards("compile")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    np.testing.assert_array_equal(arrays[1], np.full((2, 3), 1, dtype=np.float32))
+
+
+def test_a_shard_replaced_after_loading_is_refused_when_opened(tmp_path):
+    """Rows are matched to the metadata table by position, so a shard that no longer has
+    the rows it was loaded with must not be read as if nothing had happened."""
+    _tiny_compile(tmp_path, 3)
+    arrays, _ = backgrounds.load_background_shards(tmp_path)
+    np.save(tmp_path / "shard_001.npy", np.zeros((3, 3), dtype=np.float32))
+    np.testing.assert_array_equal(arrays[0], np.zeros((2, 3), dtype=np.float32))
+    with pytest.raises(
+        ValueError, match=r"shard_001\.npy has a row count of 3 where the loaded compile had 2"
+    ):
+        arrays[1]
+    with pytest.raises(ValueError, match="changed while it was in use"):
+        list(arrays)
+    assert len(arrays[2]) == 2
+
+
+def test_a_refused_shard_is_not_kept_open_by_its_exception(tmp_path, monkeypatch):
+    _tiny_compile(tmp_path, 2)
+    arrays, _ = backgrounds.load_background_shards(tmp_path)
+    np.save(tmp_path / "shard_000.npy", np.zeros((1, 3), dtype=np.float32))
+    opened = []
+    load = np.load
+
+    def tracking(path, *args, **kwargs):
+        array = load(path, *args, **kwargs)
+        opened.append(ref(array))
+        return array
+
+    monkeypatch.setattr(np, "load", tracking)
+    with pytest.raises(ValueError) as kept:
+        arrays[0]
+    assert kept.value.__traceback__ is not None, "the traceback and its frames are still held"
+    assert [alive() for alive in opened] == [None]
 
 
 @pytest.mark.parametrize("delta", [-1, 1])

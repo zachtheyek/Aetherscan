@@ -17,7 +17,7 @@ import subprocess
 import sys
 from bisect import bisect_right
 from collections import Counter, defaultdict, deque
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager, suppress
 from multiprocessing.connection import Connection
@@ -1193,8 +1193,61 @@ def compile_backgrounds(
         return _run_compile(catalog, out_dir, args, settings)
 
 
-def load_background_shards(out_dir: str | Path) -> tuple[list[np.memmap], pd.DataFrame]:
-    """Open a completed compile's arrays read-only and concatenate its CSV rows."""
+class ShardArrays:
+    """The arrays of a completed compile in manifest order, each opened when it is used.
+
+    Indexing or iterating memory-maps that shard read-only. Nothing is kept open here: a
+    live map holds a file descriptor, a compile of a full catalog has more shards than a
+    process may have files open (1,024 by default), and no reader needs them together.
+
+    Every index is a fresh map (``shards[i] is shards[i]`` is false), so hold on to the one
+    in use; for repeated random access keep a few open, as the generation workers do
+    (``_PlateReader`` in ``data_generation_v2``). Each open THROUGH THIS OBJECT checks that
+    the shard still has the number of rows it had when the compile was loaded, because rows
+    are matched to the metadata table by position: a shard that was replaced by one of
+    another length is refused instead of misread. Readers that open shards by path, the
+    workers among them, have no such check; a compile is expected not to change while it
+    is in use.
+
+    Supports ``len()``, integer and slice indexing, and iteration. Membership and search
+    are not defined for arrays.
+    """
+
+    def __init__(self, paths: Iterable[str | Path], rows: Iterable[int]) -> None:
+        # Absolute, so that a result loaded from a relative directory survives a chdir.
+        self._paths = tuple(Path(path).absolute() for path in paths)
+        self._rows = tuple(int(count) for count in rows)
+        if len(self._paths) != len(self._rows):
+            raise ValueError("ShardArrays needs one row count per shard")
+
+    def __len__(self) -> int:
+        return len(self._paths)
+
+    def __getitem__(self, index: int | slice) -> np.memmap | ShardArrays:
+        if isinstance(index, slice):
+            return ShardArrays(self._paths[index], self._rows[index])
+        path, rows = self._paths[index], self._rows[index]
+        array = np.load(path, mmap_mode="r", allow_pickle=False)
+        found = len(array)
+        if found != rows:
+            # Released before raising: a kept traceback would otherwise keep the map open.
+            del array
+            raise ValueError(
+                f"Background shard {path.name} has a row count of {found} where the loaded "
+                f"compile had {rows}: the directory changed while it was in use"
+            )
+        return array
+
+    def __iter__(self) -> Iterator[np.memmap]:
+        for index in range(len(self)):
+            yield self[index]
+
+    def __contains__(self, item: object) -> bool:
+        raise TypeError("ShardArrays holds arrays: membership is not defined; compare shard paths")
+
+
+def load_background_shards(out_dir: str | Path) -> tuple[ShardArrays, pd.DataFrame]:
+    """Return a completed compile's arrays, opened on demand, and its concatenated CSV rows."""
     import pandas as pd  # noqa: PLC0415
 
     out_dir = Path(out_dir)
@@ -1212,14 +1265,16 @@ def load_background_shards(out_dir: str | Path) -> tuple[list[np.memmap], pd.Dat
             f"{'shard' if count == 1 else 'shards'}. "
             "Run the compiler again with the same arguments to resume."
         )
-    arrays, tables = [], []
+    paths, counts, tables = [], [], []
     dtype = dict.fromkeys(
         ("plate_id", "source_id", "partition_group", "partition_stratum", *_CATALOG_FIELDS),
         str,
     )
     dtype.update(hit_window_start="Int64", hit_observation="Int64")
     for shard in manifest["shards"]:
-        array = np.load(out_dir / shard["npy"], mmap_mode="r", allow_pickle=False)
+        path = out_dir / shard["npy"]
+        # Opened for its length and released at once (#552): one descriptor at a time.
+        rows = len(np.load(path, mmap_mode="r", allow_pickle=False))
         table = pd.read_csv(
             out_dir / shard["csv"],
             dtype=dtype,
@@ -1232,8 +1287,10 @@ def load_background_shards(out_dir: str | Path) -> tuple[list[np.memmap], pd.Dat
                 "max_k2_all": [""],
             },
         )
-        if len(array) != len(table):
+        if rows != len(table):
             raise ValueError(f"Data and metadata row counts differ for {shard['npy']}")
-        arrays.append(array)
+        paths.append(path)
+        counts.append(rows)
         tables.append(table)
-    return arrays, pd.concat(tables, ignore_index=True) if tables else pd.DataFrame(columns=_FIELDS)
+    metadata = pd.concat(tables, ignore_index=True) if tables else pd.DataFrame(columns=_FIELDS)
+    return ShardArrays(paths, counts), metadata

@@ -168,8 +168,16 @@ metadata["partition"] = metadata["partition_group"].map(partitions)
 ```
 
 The loader requires a completed output directory whose tool version matches the loader's.
-Resume an interrupted compile with the same arguments before loading. The loader opens
-read-only memmaps and concatenates their CSV rows in manifest order.
+Resume an interrupted compile with the same arguments before loading. The loader
+concatenates the shards' CSV rows in manifest order and returns the arrays as a read-only
+sequence: `shards[i]`, or iterating, memory-maps that shard, and nothing stays open in
+between. Every index is a fresh map, so keep the one in use. A full catalog compiles to
+more shards than a process may have files open (1,024 by default), so hold only the
+shards in use: training start-up reads them one after another, and each generation worker
+keeps eight open (nine while it swaps one in). A compile is expected not to change while
+it is in use. The sequence refuses a shard whose row count differs from the one it was
+loaded with, which covers training start-up; the generation workers reopen shards by path
+for the whole run and rely on the directory staying as it was.
 The default probabilities are 70% train, 15% validation, and 15% test. The initial
 assignment hashes each group with the salt independently. A group belongs to the stratum
 where it has the most distinct cadences, with alphabetical ties. A stratum with at least
