@@ -10,7 +10,7 @@ import logging
 import os
 import re
 import shutil
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, is_dataclass
 from dataclasses import fields as dataclass_fields
 from datetime import datetime
@@ -3627,66 +3627,202 @@ def _format_proposal_value(val: object) -> str:
     return str(val)
 
 
-def _build_suggestion_block(
-    errors: list[ValidationError], num_replicas: int | None, args: argparse.Namespace | None
-) -> str:
-    """Compose the 'Suggested fixes:' block appended to the ValueError message.
+_MAX_SUGGESTION_ROUNDS = 64
+# The coordinated search is the expensive part of a round (about half a second when it
+# finds nothing), and every change to a replica-coupled option gives it a new base: its
+# calls get a bound of their own.
+_MAX_SUGGESTION_SOLVES = 8
+_PARTIAL_SUGGESTION = "These changes do not resolve every problem above."
 
-    Mirrors the proposer logic in utils/find_optimal_configs.py: simple violations get
-    a per-field replacement value via :func:`propose_simple_fix`. Legacy cross-replica
-    violations trigger a single search via :func:`_solve_cross_param_constraints`.
-    The solver starts from the values of the command line in `args`; pass None only when the
-    overrides are already on the config, to start from the config's values.
-    Under generator v2 no coordinated fix is computed and this block does not say so: the
-    violations are listed above it, and the utility's report gives the reason.
-    Returns an empty string if nothing actionable was found.
+
+@dataclass
+class SuggestionResult:
+    """Proposed overrides, all remaining errors, and the subset that makes a set partial."""
+
+    flags: dict[str, object]
+    remaining: list[ValidationError]
+    unresolved: list[ValidationError]
+    notes: list[str]
+    searched: bool
+    coordinated: bool
+
+    @property
+    def complete(self) -> bool:
+        return not self.unresolved
+
+    def flag_strings(self) -> list[str]:
+        """The proposed overrides as they are typed on a command line, one per option."""
+        strings = []
+        for flag, value in self.flags.items():
+            formatted = _format_proposal_value(value)
+            # argparse accepts negative scientific notation as a value in the --flag=value
+            # form only.
+            negative_exponent = (
+                isinstance(value, float) and formatted.startswith("-") and "e" in formatted
+            )
+            strings.append(f"{flag}{'=' if negative_exponent else ' '}{formatted}")
+        return strings
+
+    def status_lines(self) -> list[str]:
+        """What both surfaces print under the flags: the partial block, then the notes."""
+        lines = []
+        if self.flags and self.unresolved:
+            lines.append(_PARTIAL_SUGGESTION)
+            lines.extend(f"  - {error.message}" for error in self.unresolved[:3])
+            if (extra := len(self.unresolved) - 3) > 0:
+                lines.append(f"  - {extra} more problem(s) remain.")
+        lines.extend(self.notes)
+        return lines
+
+
+def _collect_replica_errors(
+    args: argparse.Namespace, replica_counts: Sequence[int | None]
+) -> list[ValidationError]:
+    """Every violation across the requested replica counts, deduped by message (first wins)."""
+    by_message: dict[str, ValidationError] = {}
+    for count in replica_counts:
+        for error in collect_validation_errors(args, count):
+            by_message.setdefault(error.message, error)
+    return list(by_message.values())
+
+
+def build_suggestion_set(
+    args: argparse.Namespace,
+    replica_counts: Sequence[int | None],
+    errors: list[ValidationError],
+) -> SuggestionResult:
+    """Apply one coordinated patch or one simple fix per round and recheck every replica count.
+
+    An error is unresolved if a proposer addresses it or if its field, fix kind, and
+    flag identify a new error. A complete set has no unresolved errors.
     """
     config = get_config()
-    simple = [e for e in errors if e.fix_kind != "cross_param"]
-    # Keyed on (field, fix_kind): distinct violations of the SAME field (e.g. the
-    # stamp_width equality and divisibility checks both firing) must not silently
-    # overwrite each other's proposal — one flag line per violation is honest, even
-    # when that repeats a flag with different candidate values. The one exception is
-    # below: a value from the solver replaces the simple proposals for its option.
-    proposals: dict[tuple[str, str], tuple[str, object]] = {}
+    if config is None:
+        raise ValueError("get_config() returned None")
+    training = config.training
+    solver_counts = [count for count in replica_counts if count is not None]
+    command_parser = argparse.ArgumentParser(add_help=False)
+    if getattr(args, "command", None) == "train":
+        _add_train_flags_to(command_parser)
+    else:
+        _add_inference_flags_to(command_parser)
+    options = {
+        option: action.dest
+        for action in command_parser._actions
+        for option in action.option_strings
+    }
 
-    for err in simple:
-        fix = propose_simple_fix(err)
-        if fix is not None:
-            proposals[(err.field, err.fix_kind)] = (err.cli_flag, fix)
+    original_errors = {(error.field, error.fix_kind, error.cli_flag) for error in errors}
+    candidate = argparse.Namespace(**vars(args))
+    flags: dict[str, object] = {}
+    seen: set[tuple[tuple[str, str], ...]] = {()}
+    solutions: dict[tuple[int | float, ...], dict[str, int | float] | None] = {}
+    coordinated = False
 
-    if (
-        num_replicas is not None
-        and config is not None
-        and _should_solve_cross_replica(errors, args, config.training)
+    def take_step(proposals: dict[str, object]) -> bool:
+        nonlocal flags, candidate
+        updated_flags = flags.copy()
+        updated = argparse.Namespace(**vars(candidate))
+        for option, proposal in proposals.items():
+            dest = options.get(option)
+            if dest is None:
+                # Not an option of this subcommand. The step is refused as a whole (a
+                # coordinated patch is not applied in part) and the error stays
+                # unresolved: the validation report must not end in a KeyError because
+                # a check named a flag its parser does not have.
+                return False
+            # Recheck the value that is actually printed on the command line.
+            value = (
+                float(_format_proposal_value(proposal)) if isinstance(proposal, float) else proposal
+            )
+            if value == getattr(args, dest, None):
+                updated_flags.pop(option, None)
+            else:
+                updated_flags[option] = value
+            setattr(updated, dest, value)
+
+        state = tuple(
+            sorted(
+                (option, _format_proposal_value(value)) for option, value in updated_flags.items()
+            )
+        )
+        if state in seen:
+            return False
+        seen.add(state)
+        flags, candidate = updated_flags, updated
+        return True
+
+    for _ in range(_MAX_SUGGESTION_ROUNDS):
+        if not errors:
+            break
+        took_step = False
+        if solver_counts and _should_solve_cross_replica(errors, candidate, training):
+            base = _cross_param_base(candidate, training)
+            key = tuple(base.values())
+            if key not in solutions and len(solutions) < _MAX_SUGGESTION_SOLVES:
+                solutions[key] = _solve_cross_param_constraints(base, solver_counts)
+            solution = solutions.get(key)
+            if solution is not None:
+                took_step = take_step(
+                    {
+                        cli_flag_for(f"training.{name}"): solution[name]
+                        for name in (*_CROSS_PARAM_FIELDS, "train_val_split")
+                        if solution[name] != base[name]
+                    }
+                )
+                coordinated |= took_step
+
+        if not took_step:
+            for error in errors:
+                proposal = propose_simple_fix(error)
+                if proposal is not None and take_step({error.cli_flag: proposal}):
+                    break
+            else:
+                break
+        errors = _collect_replica_errors(candidate, replica_counts)
+
+    notes: list[str] = []
+    if solver_counts and _should_solve_cross_replica(
+        errors, candidate, training, report_skip=notes.append
     ):
-        base = _cross_param_base(args, config.training)
-        solution = _solve_cross_param_constraints(base, [num_replicas])
-        if solution is not None:
-            for f_name in _CROSS_PARAM_FIELDS + ("train_val_split",):
-                if solution[f_name] != base[f_name]:
-                    field_name = f"training.{f_name}"
-                    # The solver's value for an option replaces the simple proposals for it:
-                    # it passes every size rule, and they were each computed for one.
-                    for stale in [k for k in proposals if k[0] == field_name]:
-                        del proposals[stale]
-                    proposals[(field_name, "cross_param")] = (
-                        cli_flag_for(field_name),
-                        solution[f_name],
-                    )
+        key = tuple(_cross_param_base(candidate, training).values())
+        if key in solutions and solutions[key] is None:
+            notes.append("No valid configuration found within search ranges.")
 
-    if not proposals:
-        return ""
-
-    flag_lines = [
-        f"      {flag} {_format_proposal_value(value)}" for flag, value in proposals.values()
+    unresolved = [
+        error
+        for error in errors
+        if propose_simple_fix(error) is not None
+        or (solver_counts and _should_solve_cross_replica([error], candidate, training))
+        or (error.field, error.fix_kind, error.cli_flag) not in original_errors
     ]
-
-    body = " \\\n".join(flag_lines)
-    return (
-        "\n\nSuggested fixes (run `python utils/find_optimal_configs.py` for the full "
-        "report):\n" + body
+    return SuggestionResult(
+        flags=flags,
+        remaining=errors,
+        unresolved=unresolved,
+        notes=[note.strip() for note in notes],
+        searched=bool(solutions),
+        coordinated=coordinated,
     )
+
+
+def _build_suggestion_block(
+    errors: list[ValidationError], num_replicas: int | None, args: argparse.Namespace
+) -> str:
+    """Show the shared suggestion set and its validation outcome in the error message.
+
+    A complete set leaves only errors that already needed manual resolution. A
+    partial set names unresolved errors below the proposed flags, when there are any.
+    """
+    result = build_suggestion_set(args, [num_replicas], errors)
+    lines = result.status_lines()
+    if result.flags:
+        lines = [
+            "Suggested fixes (run `python utils/find_optimal_configs.py` for the full report):",
+            " \\\n".join(f"      {flag}" for flag in result.flag_strings()),
+            *lines,
+        ]
+    return "\n\n" + "\n".join(lines) if lines else ""
 
 
 def validate_args(args: argparse.Namespace) -> None:
@@ -3695,12 +3831,13 @@ def validate_args(args: argparse.Namespace) -> None:
     apply_args_to_config(). Delegates to _resolve_num_replicas() (which also fails fast on a
     replica count that's unusable on this host) and collect_validation_errors(), and raises
     ValueError if any failures came back. On failure the ValueError message includes a list of
-    suggested CLI flags from the same proposer surface that powers utils/find_optimal_configs.py.
+    CLI flags from build_suggestion_set(), also used by utils/find_optimal_configs.py.
+    The function validates one step per round. A complete set leaves only preexisting
+    errors with no proposal. A partial set lists unresolved errors below the flags.
     Syntax and type checks are handled earlier by argparse itself in ArgumentParser.parse_args
     (called from main.py:main).
     """
     num_replicas = _resolve_num_replicas(args)
-    # NOTE: come back to this later (should we log a help message to use utils/find_optimal_configs.py if the inline `Suggested fixes: ` block isn't enough? alternatively, why don't we make it such that validate_args and the utility script share the exact same proposer surface -- e.g. bounded grid search on both, not just utility script. then, the purpose of the utility script would simply be to test hypothetical configurations? update docs/CONFIG_AND_CLI.md if any changes.)
     errors = collect_validation_errors(args, num_replicas)
     if errors:
         violation_block = "\n".join(f"  - {e.message}" for e in errors)

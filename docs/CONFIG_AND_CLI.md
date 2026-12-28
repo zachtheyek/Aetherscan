@@ -367,16 +367,25 @@ Three things to know:
 1. **`collect_validation_errors(args, num_replicas)`** returns a list of structured
    `ValidationError` objects (with `field`, `current`, `message`, `fix_kind`, ...). The
    `validate_args` wrapper turns the list into a single `ValueError`, and uses the
-   proposer surface colocated in `cli.py` (`propose_simple_fix`,
-   `_solve_cross_param_constraints`, `_check_cross_constraints`) to append a
-   `Suggested fixes:` block to the error message when fixes are available. For a `train`
+   shared `build_suggestion_set` function in `cli.py` to append a `Suggested fixes`
+   block when fixes are available. Each round applies one step to a copy of the
+   parsed arguments and rechecks every replica count. A step is a coordinated
+   patch or the first simple fix in validation order that reaches an unseen state.
+   The search stops when no step is available or after 64 rounds. The coordinated
+   search itself is consulted for at most eight distinct bases; past that a round
+   falls through to the simple proposals, and no note claims a search that did not
+   run. A remaining
+   error is unresolved if a proposer addresses it or if its field, fix kind, and
+   CLI flag identify a new error. A complete set has no unresolved errors. A
+   partial set with proposed flags lists up to three unresolved errors and counts
+   any others. For a `train`
    command using the legacy generator with cross-replica batch or sample violations,
    the solver uses the same effective CLI and config values as the checks. For the legacy
    VAE and RF, both use `4 * int((num_samples // 4) * train_val_split)` training rows,
    with `num_samples` taken from the respective dataset, and assign the remainder to
    validation, mirroring `train._training_indices`, which cuts each of the four balanced
    labels separately. These counts determine the batch limits and VAE divisibility checks.
-   The standalone [`utils/find_optimal_configs.py`](#diagnosing-config-issues-with-find_optimal_configspy) script exercises the same proposer for ad-hoc
+   The standalone [`utils/find_optimal_configs.py`](#diagnosing-config-issues-with-find_optimal_configspy) script calls the same function for ad-hoc
    "what config would work on N GPUs?" queries. The cross-parameter checks include, since
    #297, the requirement that the RF train split hold at least one effective batch
    (deliberately not divisibility: the runtime split trims to a multiple of the effective
@@ -505,17 +514,20 @@ When adding `--my-new-flag`:
 
 [`utils/find_optimal_configs.py`](../utils/find_optimal_configs.py) is a standalone
 diagnostic that validates the singleton config (defaults plus CLI overrides) against
-`collect_validation_errors` and proposes fixes where available. The
-proposer surface itself lives in `cli.py` (`propose_simple_fix`,
-`_solve_cross_param_constraints`, `_check_cross_constraints`), so the script and
-`validate_args` share the same suggestion logic — the script is just the CLI/printing
-wrapper around it.
+`collect_validation_errors` and calls the same `build_suggestion_set` function as
+the inline validation message. The function rechecks every requested replica count
+after each step. The utility labels individual hints as suggestions for that
+violation alone. It labels the resulting flag set as partial when unresolved
+errors remain and lists up to three of those errors. A complete set leaves only
+preexisting errors with no proposal. Both surfaces show solver notes only for
+replica violations that remain after the final step, even when there are no
+proposed flags.
 
 **When to reach for it**:
 
 - `validate_args` rejected your config and the inline `Suggested fixes:` block isn't
-  enough — `find_optimal_configs.py` prints the full violation list, the grid-search
-  delta table for cross-replica patches, and every proposed CLI flag.
+  enough — `find_optimal_configs.py` prints the full violation list, the
+  replica-coupled options of the proposed set as a table, and every proposed CLI flag.
 - You're exploring ahead of time: "what would work on 4 _and_ 6 GPUs?" Pass
   `--num-gpus 4,6` and the cross-replica solver finds a six-tuple of batch/sample
   parameters that satisfies the constraints under both replica counts simultaneously.
@@ -531,12 +543,13 @@ val-side counts (val split, `num_samples_rf`, and `latent_viz_num_cadences_per_t
 — while the data sizes and per-replica batch are only searched over small neighborhoods
 around the current values. `_check_cross_constraints` checks every candidate against the
 legacy generator's marked replica rules and the multiple-of-4 rule on the two sample
-counts, so a count the solver keeps or proposes passes both; in the inline block its value
-for an option replaces a simple fix for the same option. Both callers pass the effective
+counts. Each round tries the coordinated patch as a single step before considering
+individual fixes. The utility's replica-coupled options table shows the final
+values after all rounds. The shared function passes the effective
 `latent_viz_num_cadences_per_type * 4` as `latent_total`, so the solver checks both its
 validation-split limit and its divisibility. The solver returns the L1-nearest satisfying
-combination within the search. Generator v2 uses row partitions, so both callers skip the
-coordinated search and still list its validation errors.
+combination within the search. Generator v2 uses row partitions, so the shared function
+skips the coordinated search for that generator.
 
 Examples (from the script's docstring):
 
