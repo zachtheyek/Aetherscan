@@ -31,11 +31,13 @@ _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(_SCRIPT_DIR), "src"))
 
 from aetherscan.cli import (  # noqa: E402
+    _CROSS_PARAM_FIELDS,
     ValidationError,
     _add_inference_flags_to,
     _add_train_flags_to,
     _solve_cross_param_constraints,
     apply_args_to_config,
+    cli_flag_for,
     collect_validation_errors,
     propose_simple_fix,
 )
@@ -163,7 +165,7 @@ def main() -> int:
     cross_param_errors = [e for e in all_errors if e.fix_kind == "cross_param"]
     simple_errors = [e for e in all_errors if e.fix_kind != "cross_param"]
 
-    proposals: dict[str, object] = {}
+    proposals: dict[str, tuple[str, object]] = {}
 
     if simple_errors:
         print(f"\n{len(simple_errors)} simple violation(s):")
@@ -174,7 +176,7 @@ def main() -> int:
             )
             print(f"  ✗ {err.message}{fix_str}")
             if fix is not None:
-                proposals[err.field] = fix
+                proposals[err.field] = (err.cli_flag, fix)
 
     if cross_param_errors:
         print(f"\n{len(cross_param_errors)} cross-parameter violation(s):")
@@ -200,14 +202,8 @@ def main() -> int:
             print(f"\n  {_RULE}")
             print(f"  {'Parameter':<35} {'Current':<15} {'Proposed':<15} {'Delta'}")
             print(f"  {_RULE}")
-            for field in (
-                "num_samples_beta_vae",
-                "num_samples_rf",
-                "train_val_split",
-                "per_replica_batch_size",
-                "effective_batch_size",
-                "per_replica_val_batch_size",
-            ):
+            # The same fields, from the same tuple, as the validator's inline suggestions.
+            for field in (*_CROSS_PARAM_FIELDS, "train_val_split"):
                 cur = base[field]
                 new = solution[field]
                 if field == "train_val_split":
@@ -219,18 +215,12 @@ def main() -> int:
                 marker = "  " if cur == new else " *"
                 print(f"  {field:<35} {cur_s:<15} {new_s:<15} {delta}{marker}")
                 if cur != new:
-                    proposals[f"training.{field}"] = new
+                    proposals[f"training.{field}"] = (cli_flag_for(f"training.{field}"), new)
 
     print(f"\n{_RULE}")
     if proposals:
         print("\nProposed pipeline CLI flags to apply all fixes:")
-        flag_parts = []
-        for field, value in proposals.items():
-            # Convert dotted config field → CLI flag form. Most fields drop the
-            # config-section prefix and use kebab-case.
-            short = field.split(".", 1)[-1]
-            flag = "--" + short.replace("_", "-")
-            flag_parts.append(f"{flag} {_format_value(value)}")
+        flag_parts = [f"{flag} {_format_value(value)}" for flag, value in proposals.values()]
         print("  " + " \\\n  ".join(flag_parts))
     else:
         print("\nNo automated fixes proposed (violations require manual resolution).")

@@ -6,9 +6,13 @@ apply_saved_config precedence (defaults < saved config < CLI args)."""
 from __future__ import annotations
 
 import argparse
+import ast
 import collections
 import json
 import logging
+import runpy
+import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -23,10 +27,17 @@ from aetherscan.cli import (
     apply_args_to_config,
     apply_saved_config,
     collect_validation_errors,
+    propose_simple_fix,
     resolve_save_tag,
     setup_argument_parser,
 )
-from aetherscan.config import TRANSFORM_VERSIONS, get_config
+from aetherscan.config import (
+    TRANSFORM_VERSIONS,
+    BetaVAEConfig,
+    DataConfig,
+    TrainingConfig,
+    get_config,
+)
 from aetherscan.normalization import normalize_for_inference, normalize_for_training
 
 # The blpc3 smoke config from the repo's known-good runbook: divisible for exactly 5 replicas.
@@ -65,6 +76,185 @@ def _ample_disk_space(monkeypatch):
     the check itself (TestRoundDataFlags) patch their own values on top."""
     usage = collections.namedtuple("usage", ["total", "used", "free"])
     monkeypatch.setattr(cli.shutil, "disk_usage", lambda path: usage(2**60, 0, 2**60))
+
+
+def test_validation_error_flags_match_their_subcommand_and_destination():
+    """Every error the validator can construct names a flag its own subcommand has.
+
+    ValidationError.cli_flag is what both suggestion surfaces print. This walks the syntax
+    tree of collect_validation_errors(), takes every ValidationError(...) it constructs, and
+    checks that the flag is an option of the subcommand(s) the check runs for AND that the
+    option's argparse destination is the error's own field (so --seed for rf.seed fails).
+
+    If this fails after adding a check: give the error extra={"flag": "<the real option>"}
+    when the option's name differs from the field's, and list the destination in
+    renamed_destinations below. A field built dynamically must come from a literal tuple in
+    a for loop, or from the require_positive helper, for the walk to resolve it.
+    """
+    tree = ast.parse(Path(cli.__file__).read_text(encoding="utf-8"))
+    validator = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "collect_validation_errors"
+    )
+    parents = {child: node for node in ast.walk(validator) for child in ast.iter_child_nodes(node)}
+    remaining = {
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "ValidationError"
+    }
+
+    def field_values(node, expression):
+        if isinstance(expression, ast.Constant):
+            return [ast.literal_eval(expression)]
+        prefix = ""
+        if isinstance(expression, ast.JoinedStr):
+            literal, formatted = expression.values
+            prefix = ast.literal_eval(literal)
+            assert isinstance(formatted, ast.FormattedValue) and formatted.format_spec is None
+            expression = formatted.value
+        assert isinstance(expression, ast.Name)
+        while not isinstance(node, ast.For):
+            node = parents[node]
+        targets = node.target.elts if isinstance(node.target, ast.Tuple) else [node.target]
+        index = next(
+            i
+            for i, target in enumerate(targets)
+            if isinstance(target, ast.Name) and target.id == expression.id
+        )
+        rows = node.iter
+        if isinstance(rows, ast.Name):
+            rows = next(
+                stmt.value
+                for stmt in ast.walk(validator)
+                if isinstance(stmt, ast.Assign)
+                and any(
+                    isinstance(target, ast.Name) and target.id == rows.id for target in stmt.targets
+                )
+            )
+        assert isinstance(rows, ast.Tuple)
+        return [
+            prefix
+            + ast.literal_eval(row.elts[index] if isinstance(node.target, ast.Tuple) else row)
+            for row in rows.elts
+        ]
+
+    positive_checks = [
+        (node, next((kw.value for kw in node.keywords if kw.arg == "flag"), ast.Constant(None)))
+        for node in ast.walk(validator)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "require_positive"
+    ]
+    subparsers = next(
+        action.choices
+        for action in setup_argument_parser()._actions
+        if isinstance(action, argparse._SubParsersAction)
+    )
+    destinations = {
+        command: {
+            option: action.dest for action in parser._actions for option in action.option_strings
+        }
+        for command, parser in subparsers.items()
+    }
+    # Config field names with intentionally different argparse destinations.
+    renamed_destinations = {
+        "beta_vae.dense_layer_size": "vae_dense_layer_size",
+        "beta_vae.kernel_size": "vae_kernel_size",
+        "beta_vae.latent_dim": "vae_latent_dim",
+        "hf.repo_id": "hf_repo_id",
+        "inference.report_exclude_frequency_ranges": "report_exclude_frequency_range",
+        "rf.max_features": "rf_max_features",
+        "rf.n_estimators": "rf_n_estimators",
+        "rf.n_jobs": "rf_n_jobs",
+        "rf.seed": "rf_seed",
+        "training.reduction_factor": "lr_reduction_factor",
+    }
+    issues = []
+    for statement in validator.body:
+        commands = tuple(subparsers)
+        if isinstance(statement, ast.If):
+            commands = (
+                tuple(
+                    command
+                    for command in subparsers
+                    if ast.unparse(statement.test) == f"cmd == {command!r}"
+                )
+                or commands
+            )
+        for node in ast.walk(statement):
+            if node not in remaining:
+                continue
+            remaining.remove(node)
+            kwargs = {kw.arg: kw.value for kw in node.keywords}
+            extra = kwargs.get("extra", ast.Dict(keys=[], values=[]))
+            if isinstance(extra, ast.Name):
+                # The positivity helper: its field and flag are those of its call sites.
+                helper = parents[node]
+                while not isinstance(helper, ast.FunctionDef):
+                    helper = parents[helper]
+                assert helper.name == "require_positive"
+                assert ast.unparse(kwargs["field"]) == "field_name"
+                assert any(
+                    ast.unparse(line) == "extra: dict[str, Any] = {'flag': flag} if flag else {}"
+                    for line in ast.walk(helper)
+                    if isinstance(line, ast.AnnAssign)
+                ), "require_positive no longer builds its flag override from its flag parameter"
+                cases = [
+                    (field, ast.literal_eval(flag))
+                    for call, flag in positive_checks
+                    for field in field_values(call, call.args[0])
+                ]
+                assert cases
+            else:
+                assert isinstance(extra, ast.Dict)
+                flag = next(
+                    (
+                        ast.literal_eval(value)
+                        for key, value in zip(extra.keys, extra.values, strict=True)
+                        if ast.literal_eval(key) == "flag"
+                    ),
+                    None,
+                )
+                cases = [(field, flag) for field in field_values(node, kwargs["field"])]
+            for field, flag in cases:
+                error = cli.ValidationError(
+                    field, None, "", "", extra={"flag": flag} if flag else {}
+                )
+                if field == "training.partition_period":
+                    # This internal v2 partitioning setting has no CLI option.
+                    # The solver can adjust other fields but never proposes a value for this one.
+                    error.fix_kind = ast.literal_eval(kwargs["fix_kind"])
+                    assert error.fix_kind == "cross_param" and flag is None
+                    assert "partition_period" not in cli._CROSS_PARAM_FIELDS
+                    assert propose_simple_fix(error) is None
+                    continue
+                dest = renamed_destinations.get(field, field.split(".", 1)[1])
+                for command in commands:
+                    actual = destinations[command].get(error.cli_flag)
+                    if actual != dest:
+                        issues.append(
+                            f"{command}:{field} uses {error.cli_flag} ({actual}), expected {dest}"
+                        )
+    # The solver's proposals are not built from an error. cli_flag_for must give each of its
+    # names a real option; that both emitters print what it gives is checked by
+    # test_solver_proposals_name_real_options_on_both_surfaces.
+    for name in (*cli._CROSS_PARAM_FIELDS, "train_val_split"):
+        flag = cli.cli_flag_for(f"training.{name}")
+        actual = destinations["train"].get(flag)
+        if actual != name:
+            issues.append(f"train:training.{name} (solver) uses {flag} ({actual}), expected {name}")
+    assert not remaining, "ValidationError calls outside the audited validator"
+    assert not issues, "\n".join(issues)
+
+
+def test_cli_flag_falls_back_to_the_field_name_when_no_flag_is_given():
+    assert cli.cli_flag_for("training.effective_batch_size") == "--effective-batch-size"
+    assert cli.cli_flag_for("rf.seed", "rf-seed") == "--rf-seed"
+    for extra in ({}, {"flag": None}, {"flag": ""}):
+        assert cli.ValidationError("rf.n_jobs", 0, "", "format", extra=extra).cli_flag == "--n-jobs"
 
 
 class TestTagPattern:
@@ -162,6 +352,26 @@ class TestCrossReplicaDivisibilityMatrix:
         # even for a config that would fail on any replica count.
         assert _cross_param_errors(_parse(["train", *_SMOKE_FLAGS_5_REPLICAS]), None) == []
 
+    @pytest.mark.parametrize(
+        "field", ["per_replica_batch_size", "effective_batch_size", "per_replica_val_batch_size"]
+    )
+    def test_batch_solver_handles_zero_configured_size(self, field):
+        base = {
+            "num_samples_beta_vae": 499200,
+            "num_samples_rf": 99840,
+            "train_val_split": 0.8,
+            "per_replica_batch_size": 128,
+            "effective_batch_size": 7680,
+            "per_replica_val_batch_size": 64,
+        }
+        base[field] = 0
+        # The guard: a zero size is not a candidate (and is never taken modulo anything).
+        assert cli._check_cross_constraints(**base, num_replicas_list=[4]) is False
+        solution = _solve_cross_param_constraints(base, [4])
+        assert solution is not None
+        assert solution[field] > 0
+        assert cli._check_cross_constraints(**solution, num_replicas_list=[4]) is True
+
 
 class TestRfTrainSplitFloor:
     """#297: the RF stage trims its train split (num_samples_rf * train_val_split) to a
@@ -206,6 +416,386 @@ class TestRfTrainSplitFloor:
         }
         assert _check_cross_constraints(num_samples_rf=1600, **base) is False
         assert _check_cross_constraints(num_samples_rf=9600, **base) is True
+
+
+class TestTrainingSizeValidation:
+    _DATA = DataConfig()
+    _TRAINING = TrainingConfig()
+    _SIZE_OPTIONS = [
+        ("--num-training-rounds", "training.num_training_rounds", 1),
+        ("--epochs-per-round", "training.epochs_per_round", 1),
+        ("--num-samples-beta-vae", "training.num_samples_beta_vae", _TRAINING.num_samples_beta_vae),
+        ("--num-samples-rf", "training.num_samples_rf", _TRAINING.num_samples_rf),
+        (
+            "--per-replica-batch-size",
+            "training.per_replica_batch_size",
+            _TRAINING.per_replica_batch_size,
+        ),
+        (
+            "--per-replica-val-batch-size",
+            "training.per_replica_val_batch_size",
+            _TRAINING.per_replica_val_batch_size,
+        ),
+        ("--effective-batch-size", "training.effective_batch_size", _TRAINING.effective_batch_size),
+        (
+            "--signal-injection-chunk-size",
+            "training.signal_injection_chunk_size",
+            _TRAINING.signal_injection_chunk_size,
+        ),
+        (
+            "--latent-viz-num-cadences-per-type",
+            "training.latent_viz_num_cadences_per_type",
+            _TRAINING.latent_viz_num_cadences_per_type,
+        ),
+        (
+            "--latent-viz-umap-fit-max-samples",
+            "training.latent_viz_umap_fit_max_samples",
+            _TRAINING.latent_viz_umap_fit_max_samples,
+        ),
+        ("--vae-latent-dim", "beta_vae.latent_dim", 1),
+        ("--vae-dense-layer-size", "beta_vae.dense_layer_size", BetaVAEConfig().dense_layer_size),
+        ("--rf-n-estimators", "rf.n_estimators", 1),
+        ("--num-observations", "data.num_observations", _DATA.num_observations),
+        ("--time-bins", "data.time_bins", _DATA.time_bins),
+        ("--width-bin", "data.width_bin", _DATA.width_bin),
+        ("--downsample-factor", "data.downsample_factor", _DATA.downsample_factor),
+        ("--num-target-backgrounds", "data.num_target_backgrounds", 1),
+        ("--background-load-chunk-size", "data.background_load_chunk_size", 1),
+        ("--max-chunks-per-file", "data.max_chunks_per_file", 1),
+    ]
+
+    @pytest.mark.parametrize("num_replicas", [None, 4])
+    @pytest.mark.parametrize("value", ["0", "-4"])
+    @pytest.mark.parametrize(("flag", "field", "suggestion"), _SIZE_OPTIONS)
+    def test_nonpositive_size_rejected(self, flag, field, suggestion, value, num_replicas):
+        config = get_config()
+        for name in config.data.train_files:
+            Path(config.get_training_file_path(name)).touch()
+        args = _parse(["train", flag, value])
+        # The standalone utility applies overrides before asking for suggestions.
+        apply_args_to_config(args)
+        errors = collect_validation_errors(args, num_replicas)
+        field_errors = [e for e in errors if e.field == field]
+        assert len(field_errors) == 1
+        error = field_errors[0]
+        assert error.cli_flag == flag
+        assert error.message == f"{flag} must be >= 1, got {value}"
+        assert (error.fix_kind, error.min_val) == ("clamp_low", 1)
+        assert propose_simple_fix(error) == suggestion
+        assert f"      {flag} {suggestion}" in _build_suggestion_block(field_errors, num_replicas)
+        assert (
+            collect_validation_errors(_parse(["train", flag, str(suggestion)]), num_replicas) == []
+        )
+
+    @pytest.mark.parametrize(
+        ("argv", "field"),
+        [
+            ([flag, "1"], field)
+            for flag, field, _ in _SIZE_OPTIONS
+            if flag not in {"--width-bin", "--vae-dense-layer-size"}
+        ]
+        + [
+            (
+                ["--width-bin", "1", "--downsample-factor", "1", "--vae-dense-layer-size", "1"],
+                "data.width_bin",
+            ),
+            (
+                ["--vae-dense-layer-size", "1", "--width-bin", str(_DATA.downsample_factor)],
+                "beta_vae.dense_layer_size",
+            ),
+            (["--vae-kernel-size", "1", "1"], "beta_vae.kernel_size"),
+            (["--rf-n-jobs", "1"], "rf.n_jobs"),
+            (["--latent-viz-step-interval", "1"], "training.latent_viz_step_interval"),
+        ],
+    )
+    def test_one_is_accepted_by_size_bound(self, argv, field):
+        errors = collect_validation_errors(_parse(["train", *argv]), 4)
+        # Batch and sample divisibility can require coordinated changes.
+        assert not any(
+            e.field == field and e.fix_kind not in {"cross_param", "divisibility"} for e in errors
+        )
+
+    @pytest.mark.parametrize(
+        ("argv", "division"),
+        [
+            (["--width-bin", "4", "--vae-dense-layer-size", "0"], "4 // 8"),
+            (["--downsample-factor", "8192"], "4096 // 8192"),
+            (["--width-bin", "4", "--downsample-factor", "16"], "4 // 16"),
+        ],
+    )
+    def test_zero_width_frame_is_rejected(self, argv, division):
+        errors = collect_validation_errors(_parse(["train", *argv]), 4)
+        frame_errors = [
+            e for e in errors if e.field in {"data.width_bin", "data.downsample_factor"}
+        ]
+        assert [(e.field, e.message) for e in frame_errors] == [
+            (
+                "data.width_bin",
+                "The downsampled frame (--width-bin // --downsample-factor) "
+                f"must be at least 1 bin wide, got {division} = 0",
+            )
+        ]
+        dense_errors = [e for e in errors if e.field == "beta_vae.dense_layer_size"]
+        if "--vae-dense-layer-size" in argv:
+            assert len(dense_errors) == 1
+            assert dense_errors[0].message == "--vae-dense-layer-size must be >= 1, got 0"
+        else:
+            assert dense_errors == []
+
+    @pytest.mark.parametrize("kernel", [("0", "3"), ("3", "-1")])
+    def test_nonpositive_kernel_size_rejected(self, kernel):
+        errors = collect_validation_errors(_parse(["train", "--vae-kernel-size", *kernel]), None)
+        assert any(e.field == "beta_vae.kernel_size" for e in errors)
+
+    @pytest.mark.parametrize(
+        ("flag", "field"),
+        [
+            ("--rf-n-jobs", "rf.n_jobs"),
+            ("--latent-viz-step-interval", "training.latent_viz_step_interval"),
+        ],
+    )
+    def test_zero_rejected_for_nonzero_settings(self, flag, field):
+        errors = collect_validation_errors(_parse(["train", flag, "0"]), None)
+        assert any(e.field == field and e.fix_kind == "clamp_low" for e in errors)
+
+    def test_dense_layer_suggestion_is_the_frame_width_when_there_is_one(self):
+        # 2048 // 8 = 256: not the default (512), which the default-width case cannot tell apart.
+        argv = ["train", "--width-bin", "2048", "--vae-dense-layer-size", "0"]
+        errors = collect_validation_errors(_parse(argv), 4)
+        (error,) = [e for e in errors if e.field == "beta_vae.dense_layer_size"]
+        assert (error.fix_kind, error.min_val, propose_simple_fix(error)) == ("clamp_low", 1, 256)
+
+    def test_rf_jobs_range_message_does_not_offer_zero(self, monkeypatch):
+        monkeypatch.setattr(cli.os, "cpu_count", lambda: 4)
+        errors = collect_validation_errors(_parse(["train", "--rf-n-jobs", "-2"]), 4)
+        assert [e.message for e in errors if e.field == "rf.n_jobs"] == [
+            "--rf-n-jobs must be -1 or between 1 and cpu_count (4), got -2"
+        ]
+
+    @pytest.mark.parametrize(
+        ("argv", "field", "message"),
+        [
+            (
+                ["--latent-viz-umap-n-neighbors", "1", "15"],
+                "training.latent_viz_umap_n_neighbors",
+                "--latent-viz-umap-n-neighbors entries must be >= 2, got [1, 15]",
+            ),
+            (
+                ["--latent-viz-umap-n-neighbors", "0"],
+                "training.latent_viz_umap_n_neighbors",
+                "--latent-viz-umap-n-neighbors entries must be >= 2, got [0]",
+            ),
+            (
+                ["--latent-viz-umap-min-dist", "-0.1", "0.5"],
+                "training.latent_viz_umap_min_dist",
+                "--latent-viz-umap-min-dist entries must be between 0 and 1, got [-0.1, 0.5]",
+            ),
+            (
+                ["--latent-viz-umap-min-dist", "1.01"],
+                "training.latent_viz_umap_min_dist",
+                "--latent-viz-umap-min-dist entries must be between 0 and 1, got [1.01]",
+            ),
+        ],
+    )
+    def test_umap_sweep_values_umap_would_refuse_are_rejected(self, argv, field, message):
+        # umap-learn raises for these when the first latent plot fits, after a round trained.
+        errors = collect_validation_errors(_parse(["train", *argv]), 4)
+        assert [(e.message, e.fix_kind) for e in errors if e.field == field] == [
+            (message, "format")
+        ]
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["--latent-viz-umap-n-neighbors", "2", "500"],
+            ["--latent-viz-umap-min-dist", "0", "1"],
+        ],
+    )
+    def test_umap_sweep_values_at_the_bounds_are_accepted(self, argv):
+        errors = collect_validation_errors(_parse(["train", *argv]), 4)
+        assert not [e for e in errors if e.field.startswith("training.latent_viz_umap")]
+
+    @pytest.mark.parametrize("schedule", ["exponential", "step"])
+    def test_zero_rounds_reported_against_total(self, schedule, monkeypatch):
+        config = get_config()
+        for name in config.data.train_files:
+            Path(config.get_training_file_path(name)).touch()
+        monkeypatch.setattr(cli, "_resolve_num_replicas", lambda args: 4)
+
+        with pytest.raises(ValueError, match="--num-training-rounds must be >= 1, got 0") as exc:
+            cli.validate_args(
+                _parse(["train", "--num-training-rounds", "0", "--curriculum-schedule", schedule])
+            )
+        assert "--start-round" not in str(exc.value)
+        assert "--step-easy-rounds" not in str(exc.value)
+        assert "--step-hard-rounds" not in str(exc.value)
+        assert "      --num-training-rounds 1" in str(exc.value)
+
+        monkeypatch.setattr(config.training, "num_training_rounds", 0)
+        with pytest.raises(ValueError, match="--num-training-rounds must be >= 1, got 0"):
+            cli.validate_args(_parse(["train"]))
+        cli.validate_args(_parse(["train", "--num-training-rounds", "1"]))
+
+    def test_start_round_still_checked_for_valid_total(self):
+        errors = collect_validation_errors(
+            _parse(["train", "--num-training-rounds", "1", "--start-round", "2"]), None
+        )
+        assert any(e.field == "checkpoint.start_round" and e.max_val == 1 for e in errors)
+
+    @pytest.mark.parametrize(
+        "flags",
+        [
+            [],
+            ["--num-training-rounds", "1"],
+            [
+                "--num-training-rounds",
+                "1",
+                "--curriculum-schedule",
+                "step",
+                "--step-easy-rounds",
+                "0",
+                "--step-hard-rounds",
+                "1",
+            ],
+            [
+                "--rf-n-jobs",
+                "-1",
+                "--latent-viz-step-interval",
+                "-1",
+                "--retry-delay",
+                "0",
+                "--nccl-num-packs",
+                "0",
+                "--plot-injection-subsampling-count",
+                "0",
+                "--latent-viz-gif-max-frames",
+                "0",
+                "--latent-viz-gif-duration-ms",
+                "0",
+            ],
+        ],
+    )
+    def test_training_boundaries_and_defaults_validate(self, flags, monkeypatch):
+        config = get_config()
+        for name in config.data.train_files:
+            Path(config.get_training_file_path(name)).touch()
+        monkeypatch.setattr(cli, "_resolve_num_replicas", lambda args: 4)
+        cli.validate_args(_parse(["train", *flags]))
+
+    def test_v2_ignores_legacy_background_sizes(self):
+        errors = collect_validation_errors(
+            _parse(
+                [
+                    "train",
+                    "--generator",
+                    "v2",
+                    "--num-target-backgrounds",
+                    "0",
+                    "--background-load-chunk-size",
+                    "0",
+                    "--max-chunks-per-file",
+                    "0",
+                ]
+            ),
+            None,
+        )
+        assert errors == []
+
+    def test_deterministic_inference_accepts_zero_mc_draws(self, monkeypatch):
+        config = get_config()
+        for name in config.data.test_files:
+            Path(config.get_test_file_path(name)).touch()
+        monkeypatch.setattr(cli, "_resolve_num_replicas", lambda args: None)
+        cli.validate_args(
+            _parse(["inference", "--decision-score", "deterministic", "--mc-draws", "0"])
+        )
+
+
+@pytest.mark.parametrize(
+    ("argv", "field", "kind", "fix"),
+    [
+        (["--vae-latent-dim", "0"], "beta_vae.latent_dim", "clamp_low", "--vae-latent-dim 1"),
+        (["--rf-n-estimators", "0"], "rf.n_estimators", "clamp_low", "--rf-n-estimators 1"),
+        (["--rf-n-jobs", "0"], "rf.n_jobs", "clamp_low", "--rf-n-jobs 1"),
+        (["--rf-n-jobs", "-2"], "rf.n_jobs", "range", "--rf-n-jobs -1"),
+        (["--rf-n-jobs", "5"], "rf.n_jobs", "range", "--rf-n-jobs 4"),
+        (
+            ["--width-bin", "2048"],
+            "beta_vae.dense_layer_size",
+            "range",
+            "--vae-dense-layer-size 256",
+        ),
+        (["--rf-seed", "-1"], "rf.seed", "clamp_low", "--rf-seed 0"),
+    ],
+)
+def test_custom_suggestion_flags_match_utility_output(argv, field, kind, fix, monkeypatch, capsys):
+    config = get_config()
+    for name in config.data.train_files:
+        Path(config.get_training_file_path(name)).touch()
+    monkeypatch.setattr(cli, "_resolve_num_replicas", lambda args: 1)
+    monkeypatch.setattr(cli.os, "cpu_count", lambda: 4)
+    args = _parse(["train", *argv])
+    errors = collect_validation_errors(args, 1)
+    assert [(e.field, e.fix_kind) for e in errors] == [(field, kind)]
+    # The message and the suggestion name the same option.
+    assert errors[0].cli_flag == fix.split()[0]
+    assert errors[0].cli_flag in errors[0].message
+    with pytest.raises(ValueError) as exc:
+        cli.validate_args(args)
+    assert str(exc.value).split("report):\n", 1)[1].splitlines() == [f"      {fix}"]
+
+    script = Path(__file__).resolve().parents[2] / "utils" / "find_optimal_configs.py"
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setattr(sys, "argv", [str(script), "train", *argv])
+    main = runpy.run_path(str(script))["main"]
+    assert main() == 1
+    suggestions = capsys.readouterr().out.split(
+        "Proposed pipeline CLI flags to apply all fixes:\n", 1
+    )[1]
+    assert suggestions.splitlines() == [f"  {fix}"]
+
+
+def test_solver_proposals_name_real_options_on_both_surfaces(monkeypatch, capsys):
+    """A cross-replica violation: each emitter prints the solver's fix under options that exist."""
+    config = get_config()
+    for name in config.data.train_files:
+        Path(config.get_training_file_path(name)).touch()
+    argv = ["train", *_SMOKE_FLAGS_5_REPLICAS]  # valid on five replicas, not on four
+    args = _parse(argv)
+    # The standalone utility applies overrides before asking for suggestions.
+    apply_args_to_config(args)
+    errors = collect_validation_errors(args, 4)
+    assert errors and all(e.fix_kind == "cross_param" for e in errors)
+    train = next(
+        action.choices
+        for action in setup_argument_parser()._actions
+        if isinstance(action, argparse._SubParsersAction)
+    )["train"]
+    destinations = {
+        option: action.dest for action in train._actions for option in action.option_strings
+    }
+    solver_fields = {*cli._CROSS_PARAM_FIELDS, "train_val_split"}
+
+    def proposals(lines):
+        # One "--flag value" per line; every line but the last ends in a continuation.
+        return sorted(tuple(line.split()[:2]) for line in lines)
+
+    inline = proposals(_build_suggestion_block(errors, 4).split("report):\n", 1)[1].splitlines())
+    script = Path(__file__).resolve().parents[2] / "utils" / "find_optimal_configs.py"
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setattr(sys, "argv", [str(script), "--num-gpus", "4", *argv])
+    assert runpy.run_path(str(script))["main"]() == 1
+    printed = capsys.readouterr().out.split("Proposed pipeline CLI flags to apply all fixes:\n", 1)[
+        1
+    ]
+    utility = proposals(printed.splitlines())
+    # The same options with the same values on both surfaces, each a solver field's own
+    # option, and together a fix: applied to the command line they leave no violation.
+    assert inline and inline == utility
+    for flag, _ in inline:
+        assert destinations.get(flag) in solver_fields, flag
+    fixed = _parse([*argv, *(part for pair in inline for part in pair)])
+    assert collect_validation_errors(fixed, 4) == []
 
 
 class TestSemanticChecks:

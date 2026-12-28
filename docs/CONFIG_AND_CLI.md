@@ -378,6 +378,48 @@ Three things to know:
    trained; the same floor is mirrored in `_check_cross_constraints` so the suggested-fix
    solver can never propose a config that dies there.
 
+   Training requires positive effective values for `--num-training-rounds`,
+   `--epochs-per-round`, `--num-samples-beta-vae`, `--num-samples-rf`,
+   `--per-replica-batch-size`, `--per-replica-val-batch-size`, `--effective-batch-size`,
+   `--signal-injection-chunk-size`, `--latent-viz-num-cadences-per-type`,
+   `--latent-viz-umap-fit-max-samples`, `--vae-latent-dim`, both entries of
+   `--vae-kernel-size`, `--vae-dense-layer-size`, `--rf-n-estimators`,
+   `--num-observations`, `--time-bins`, `--width-bin`, and `--downsample-factor`, even
+   when the replica count is unknown.
+   The downsampled frame (`--width-bin // --downsample-factor`) must be at least 1 bin wide.
+   Legacy background loading also requires positive `--num-target-backgrounds`,
+   `--background-load-chunk-size`, and `--max-chunks-per-file`.
+   `--latent-viz-step-interval` must be nonzero, and `--rf-n-jobs` must be `-1` or
+   between 1 and the host CPU count. The two UMAP sweeps are held to what umap-learn
+   accepts, since it would otherwise refuse them at the first latent plot, after a round
+   has trained: every `--latent-viz-umap-n-neighbors` entry at least 2, every
+   `--latent-viz-umap-min-dist` entry between 0 and 1. Inference needs neither: it only
+   projects through the models that training fitted and saved. The starting, easy, and
+   hard round
+   checks are skipped until `--num-training-rounds` is valid. Cross-replica batch and
+   sample checks are skipped until the sizes they use are positive.
+
+   The fix suggested for a size below 1 is not always 1. For the sizes that other checks
+   couple together (the batch sizes, the sample counts, the widths and the frame shape) a
+   value of 1 can fail those checks on the next attempt, so the suggestion is the option's
+   default. Whether the default passes depends on the sizes it is coupled to and on the
+   replica count; when it does not, the next validation reports the coupling, and
+   `utils/find_optimal_configs.py` proposes a coordinated fix. For
+   `--vae-dense-layer-size` the suggestion is the downsampled frame width when that is at
+   least 1, and the default otherwise.
+
+   These bounds hold for every training run, including one that would not reach the code
+   an option feeds (a run seeded past its last round skips the VAE stage and its latent
+   plots): a value its consumer would refuse is refused here. Two options are exceptions.
+   `--gpu-memory-limit-mb` is passed to TensorFlow as given, and zero fails at the first
+   GPU operation, at start-up. `--latent-viz-umap-fit-max-samples` is held to 1, which is
+   not the floor of a given run: the fit pool takes the cap divided by the number of
+   strata present in the latent snapshots (up to eight: four signal types, ON and OFF)
+   from each stratum, so a cap below that number leaves the pool empty and the latent
+   plots fail after a round has trained. The number depends on the data, so it is not
+   checked here
+   ([#557](https://github.com/zachtheyek/Aetherscan/issues/557)).
+
 2. **`num_replicas` is resolved ahead of time** by `_resolve_num_replicas(args)`, in
    priority order: `args.num_replicas` if the user passed `--num-replicas`, else
    `config.gpu.num_replicas` if set on the singleton, else the count returned from

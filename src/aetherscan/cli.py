@@ -22,7 +22,10 @@ from aetherscan.config import (
     LEGACY_NORMALIZATION,
     NORMALIZATION_CHOICES,
     TRANSFORM_VERSIONS,
+    BetaVAEConfig,
+    DataConfig,
     InferenceConfig,
+    TrainingConfig,
     get_config,
 )
 from aetherscan.run_state import (
@@ -93,6 +96,11 @@ _BANDPASS_METHODS = {"pfb", "spline"}
 _HF_REPO_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]+$")
 
 
+def cli_flag_for(field_name: str, flag: str | None = None) -> str:
+    """The option of a dotted config field: the given name, else the field's own in kebab case."""
+    return f"--{flag or field_name.split('.', 1)[-1].replace('_', '-')}"
+
+
 @dataclass
 class ValidationError:
     """A single validation failure with enough structure for utility scripts to propose fixes."""
@@ -106,6 +114,10 @@ class ValidationError:
     allowed: Any = None
     divisor: Any = None
     extra: dict = field(default_factory=dict)
+
+    @property
+    def cli_flag(self) -> str:
+        return cli_flag_for(self.field, self.extra.get("flag"))
 
 
 def _resolve(args: argparse.Namespace, arg_name: str, default: Any) -> Any:
@@ -1756,6 +1768,7 @@ def collect_validation_errors(
                 current=hf_repo_id,
                 message=f"--hf-repo-id must be a HuggingFace repo id of the form namespace/name, got {hf_repo_id!r}",
                 fix_kind="format",
+                extra={"flag": "hf-repo-id"},
             )
         )
 
@@ -1785,45 +1798,89 @@ def collect_validation_errors(
             )
         )
 
-    # Same bound for the deprecated explicit RF override (train-only flag; _resolve falls
-    # back to the config default on the inference namespace)
-    rf_seed = _resolve(args, "rf_seed", config.rf.seed)
-    if rf_seed is not None and rf_seed < 0:
-        errors.append(
-            ValidationError(
-                field="rf.seed",
-                current=rf_seed,
-                message=f"--rf-seed must be a non-negative integer, got {rf_seed}",
-                fix_kind="clamp_low",
-                min_val=0,
-            )
-        )
-
     # ============================================================================
     # TRAINING-MODE CHECKS — match _add_train_flags_to layout
     # ============================================================================
     if cmd == "train":
+        data_defaults = DataConfig()
+        training_defaults = TrainingConfig()
+
+        def require_positive(
+            field_name: str, value: int | None, *, flag: str | None = None, suggestion: int = 1
+        ) -> None:
+            if value is not None and value < 1:
+                extra: dict[str, Any] = {"flag": flag} if flag else {}
+                if suggestion != 1:
+                    # 1 meets this bound but fails the checks that couple the size to
+                    # others, so the proposed fix is another value (see propose_simple_fix).
+                    extra["suggested"] = suggestion
+                errors.append(
+                    ValidationError(
+                        field=field_name,
+                        current=value,
+                        message=f"{cli_flag_for(field_name, flag)} must be >= 1, got {value}",
+                        fix_kind="clamp_low",
+                        min_val=1,
+                        extra=extra,
+                    )
+                )
+
         # ---------------------------------------------------------------- BetaVAE
+        latent_dim = _resolve(args, "vae_latent_dim", config.beta_vae.latent_dim)
+        require_positive("beta_vae.latent_dim", latent_dim, flag="vae-latent-dim")
+        kernel_size = _resolve(args, "vae_kernel_size", config.beta_vae.kernel_size)
+        if kernel_size is not None and any(size < 1 for size in kernel_size):
+            errors.append(
+                ValidationError(
+                    field="beta_vae.kernel_size",
+                    current=kernel_size,
+                    message=f"--vae-kernel-size entries must be >= 1, got {kernel_size}",
+                    fix_kind="format",
+                    extra={"flag": "vae-kernel-size"},
+                )
+            )
+
         # --vae-dense-layer-size must match width_bin // downsample_factor (a Data
         # constraint that lands on a BetaVAE field — gate on the BetaVAE field).
         wb = _resolve(args, "width_bin", config.data.width_bin)
         df = _resolve(args, "downsample_factor", config.data.downsample_factor)
+        require_positive("data.width_bin", wb, suggestion=data_defaults.width_bin)
+        require_positive("data.downsample_factor", df, suggestion=data_defaults.downsample_factor)
         vds = _resolve(args, "vae_dense_layer_size", config.beta_vae.dense_layer_size)
-        if wb and df and vds is not None:
-            expected = wb // df
-            if vds != expected:
-                errors.append(
-                    ValidationError(
-                        field="beta_vae.dense_layer_size",
-                        current=vds,
-                        message=f"--vae-dense-layer-size ({vds}) must equal width_bin // downsample_factor ({wb} // {df} = {expected})",
-                        fix_kind="range",
-                        min_val=expected,
-                        max_val=expected,
-                    )
+        frame_width = wb // df if wb is not None and wb > 0 and df is not None and df > 0 else None
+        require_positive(
+            "beta_vae.dense_layer_size",
+            vds,
+            flag="vae-dense-layer-size",
+            suggestion=frame_width or BetaVAEConfig().dense_layer_size,
+        )
+        if frame_width == 0:
+            # NOTE: the field is the frame's numerator by convention, not the option at fault
+            # (either may be). Choose between them before giving this an automatic fix.
+            errors.append(
+                ValidationError(
+                    field="data.width_bin",
+                    current=wb,
+                    message=f"The downsampled frame (--width-bin // --downsample-factor) must be at least 1 bin wide, got {wb} // {df} = 0",
+                    fix_kind="format",
                 )
+            )
+        elif frame_width is not None and vds is not None and vds > 0 and vds != frame_width:
+            errors.append(
+                ValidationError(
+                    field="beta_vae.dense_layer_size",
+                    current=vds,
+                    message=f"--vae-dense-layer-size ({vds}) must equal width_bin // downsample_factor ({wb} // {df} = {frame_width})",
+                    fix_kind="range",
+                    min_val=frame_width,
+                    max_val=frame_width,
+                    extra={"flag": "vae-dense-layer-size"},
+                )
+            )
 
         # ---------------------------------------------------------- Random Forest
+        n_estimators = _resolve(args, "rf_n_estimators", config.rf.n_estimators)
+        require_positive("rf.n_estimators", n_estimators, flag="rf-n-estimators")
         rfmf = _resolve(args, "rf_max_features", config.rf.max_features)
         if rfmf is not None and not (
             rfmf in _RF_MAX_FEATURES_STR_VALUES or isinstance(rfmf, (int, float))
@@ -1835,20 +1892,49 @@ def collect_validation_errors(
                     message=f"--rf-max-features must be one of {sorted(_RF_MAX_FEATURES_STR_VALUES)} or a number, got {rfmf!r}",
                     fix_kind="enum",
                     allowed=sorted(_RF_MAX_FEATURES_STR_VALUES),
+                    extra={"flag": "rf-max-features"},
                 )
             )
 
         rfj = _resolve(args, "rf_n_jobs", config.rf.n_jobs)
         n_cores = os.cpu_count() or 1
-        if rfj is not None and not (-1 <= rfj <= n_cores):
+        if rfj == 0:
             errors.append(
                 ValidationError(
                     field="rf.n_jobs",
                     current=rfj,
-                    message=f"--rf-n-jobs must satisfy -1 <= n_jobs <= cpu_count ({n_cores}), got {rfj}",
+                    message=f"--rf-n-jobs must be -1 or at least 1, got {rfj}",
+                    fix_kind="clamp_low",
+                    min_val=1,
+                    extra={"flag": "rf-n-jobs"},
+                )
+            )
+        elif rfj is not None and not (-1 <= rfj <= n_cores):
+            errors.append(
+                ValidationError(
+                    field="rf.n_jobs",
+                    current=rfj,
+                    message=f"--rf-n-jobs must be -1 or between 1 and cpu_count ({n_cores}), got {rfj}",
                     fix_kind="range",
                     min_val=-1,
                     max_val=n_cores,
+                    extra={"flag": "rf-n-jobs"},
+                )
+            )
+
+        # The deprecated explicit RF seed: same bound as the root seed. A training check,
+        # because --rf-seed is a train-only flag and the value is read only when the forest
+        # is fitted.
+        rf_seed = _resolve(args, "rf_seed", config.rf.seed)
+        if rf_seed is not None and rf_seed < 0:
+            errors.append(
+                ValidationError(
+                    field="rf.seed",
+                    current=rf_seed,
+                    message=f"--rf-seed must be a non-negative integer, got {rf_seed}",
+                    fix_kind="clamp_low",
+                    min_val=0,
+                    extra={"flag": "rf-seed"},
                 )
             )
 
@@ -1859,9 +1945,19 @@ def collect_validation_errors(
         # -------------------------------------------------------------------- Data
         # TODO: Deferred -- time_bin & width_bin must match data shape — requires
         # loading actual data files; validated at runtime by the data loader.
+        nob = _resolve(args, "num_observations", config.data.num_observations)
+        tb = _resolve(args, "time_bins", config.data.time_bins)
+        require_positive("data.num_observations", nob, suggestion=data_defaults.num_observations)
+        require_positive("data.time_bins", tb, suggestion=data_defaults.time_bins)
         data_path = _resolve(args, "data_path", config.data_path)
         is_v2 = _resolve(args, "generator", config.training.generator) == "v2"
         if not is_v2:
+            for name in (
+                "num_target_backgrounds",
+                "background_load_chunk_size",
+                "max_chunks_per_file",
+            ):
+                require_positive(f"data.{name}", _resolve(args, name, getattr(config.data, name)))
             for name, field in (
                 ("background_dir", "data.background_dir"),
                 ("injection_spec", "training.injection_spec"),
@@ -1914,9 +2010,16 @@ def collect_validation_errors(
         )
         cs = _resolve(args, "curriculum_schedule", config.training.curriculum_schedule)
 
+        require_positive("training.num_training_rounds", ntr)
+        epochs = _resolve(args, "epochs_per_round", config.training.epochs_per_round)
+        require_positive("training.epochs_per_round", epochs)
+
         # NOTE: come back to this later (should we parametrize num_signal_types = 4 in config.py?)
         # num_samples_beta_vae divisible by 4 (balanced class generation)
-        if nsb is not None and nsb % 4 != 0:
+        require_positive(
+            "training.num_samples_beta_vae", nsb, suggestion=training_defaults.num_samples_beta_vae
+        )
+        if nsb is not None and nsb > 0 and nsb % 4 != 0:
             errors.append(
                 ValidationError(
                     field="training.num_samples_beta_vae",
@@ -1927,7 +2030,10 @@ def collect_validation_errors(
                 )
             )
         # num_samples_rf must be divisible by 4 (class balance) AND by 2 (triplet batches).
-        if nsr is not None and nsr % 4 != 0:
+        require_positive(
+            "training.num_samples_rf", nsr, suggestion=training_defaults.num_samples_rf
+        )
+        if nsr is not None and nsr > 0 and nsr % 4 != 0:
             errors.append(
                 ValidationError(
                     field="training.num_samples_rf",
@@ -1937,7 +2043,7 @@ def collect_validation_errors(
                     divisor=4,
                 )
             )
-        if nsr is not None and nsr % 2 != 0:
+        if nsr is not None and nsr > 0 and nsr % 2 != 0:
             errors.append(
                 ValidationError(
                     field="training.num_samples_rf",
@@ -1961,8 +2067,27 @@ def collect_validation_errors(
                 )
             )
 
+        require_positive(
+            "training.per_replica_batch_size",
+            prb,
+            suggestion=training_defaults.per_replica_batch_size,
+        )
+        require_positive(
+            "training.effective_batch_size", eb, suggestion=training_defaults.effective_batch_size
+        )
+        require_positive(
+            "training.per_replica_val_batch_size",
+            prvb,
+            suggestion=training_defaults.per_replica_val_batch_size,
+        )
+
         # signal_injection_chunk_size divisible by 4 (class balance)
-        if sic is not None and sic % 4 != 0:
+        require_positive(
+            "training.signal_injection_chunk_size",
+            sic,
+            suggestion=training_defaults.signal_injection_chunk_size,
+        )
+        if sic is not None and sic > 0 and sic % 4 != 0:
             errors.append(
                 ValidationError(
                     field="training.signal_injection_chunk_size",
@@ -1983,6 +2108,61 @@ def collect_validation_errors(
                     message=f"--data-gen-task-size must be >= 1, got {dgts}",
                     fix_kind="clamp_low",
                     min_val=1,
+                )
+            )
+
+        require_positive(
+            "training.latent_viz_num_cadences_per_type",
+            lvc,
+            suggestion=training_defaults.latent_viz_num_cadences_per_type,
+        )
+        interval = _resolve(
+            args, "latent_viz_step_interval", config.training.latent_viz_step_interval
+        )
+        if interval == 0:
+            errors.append(
+                ValidationError(
+                    field="training.latent_viz_step_interval",
+                    current=interval,
+                    message=f"--latent-viz-step-interval must be nonzero, got {interval}",
+                    fix_kind="clamp_low",
+                    min_val=1,
+                )
+            )
+        fit_max = _resolve(
+            args, "latent_viz_umap_fit_max_samples", config.training.latent_viz_umap_fit_max_samples
+        )
+        # NOTE: 1 is the bound for every run, not the floor of a given one. The sampler takes
+        # cap // strata latents per stratum, and the number of strata depends on the data (#557).
+        require_positive(
+            "training.latent_viz_umap_fit_max_samples",
+            fit_max,
+            suggestion=training_defaults.latent_viz_umap_fit_max_samples,
+        )
+        # umap-learn refuses these when the first latent plot fits, which is after a round
+        # has trained (n_neighbors < 2; min_dist below 0 or above its spread, left at 1).
+        umap_neighbors = _resolve(
+            args, "latent_viz_umap_n_neighbors", config.training.latent_viz_umap_n_neighbors
+        )
+        if umap_neighbors is not None and any(count < 2 for count in umap_neighbors):
+            errors.append(
+                ValidationError(
+                    field="training.latent_viz_umap_n_neighbors",
+                    current=umap_neighbors,
+                    message=f"--latent-viz-umap-n-neighbors entries must be >= 2, got {umap_neighbors}",
+                    fix_kind="format",
+                )
+            )
+        umap_min_dist = _resolve(
+            args, "latent_viz_umap_min_dist", config.training.latent_viz_umap_min_dist
+        )
+        if umap_min_dist is not None and not all(0 <= dist <= 1 for dist in umap_min_dist):
+            errors.append(
+                ValidationError(
+                    field="training.latent_viz_umap_min_dist",
+                    current=umap_min_dist,
+                    message=f"--latent-viz-umap-min-dist entries must be between 0 and 1, got {umap_min_dist}",
+                    fix_kind="format",
                 )
             )
 
@@ -2025,18 +2205,16 @@ def collect_validation_errors(
         # 2.2x one round's estimated size free; 1.1x when overlap is disabled. Estimated from
         # sample counts only — actual usage tracks the estimate closely since the arrays are
         # fixed-shape (float32; halved under training.round_array_dtype="float16").
-        nob = _resolve(args, "num_observations", config.data.num_observations)
-        tb = _resolve(args, "time_bins", config.data.time_bins)
         overlap = _resolve(args, "overlap_data_generation", config.training.overlap_data_generation)
         round_data_dir = _resolve(args, "round_data_dir", config.training.round_data_dir)
         if round_data_dir is None:
             # data_path was resolved in the Data block above; round data are generated
             # training data, so they live under the training-data root
             round_data_dir = config.get_training_file_path("round_data", data_path)
-        if all(v is not None for v in (nsb, nob, tb, wb)) and df:
+        if frame_width and all(v is not None and v > 0 for v in (nsb, nob, tb)):
             element_bytes = 2 if config.training.round_array_dtype == "float16" else 4
             round_nbytes = _estimate_round_data_nbytes(
-                nsb, nob, tb, wb // df, bytes_per_element=element_bytes
+                nsb, nob, tb, frame_width, bytes_per_element=element_bytes
             )
             if is_v2:
                 from aetherscan.data_generation_v2 import INJECTION_DTYPE  # noqa: PLC0415
@@ -2145,7 +2323,13 @@ def collect_validation_errors(
         shr = _resolve(args, "step_hard_rounds", config.training.step_hard_rounds)
         # step_easy_rounds / step_hard_rounds only apply to the step schedule; skip their
         # range checks otherwise.
-        if cs == "step" and ntr is not None and ser is not None and not (0 <= ser <= ntr):
+        if (
+            cs == "step"
+            and ntr is not None
+            and ntr >= 1
+            and ser is not None
+            and not (0 <= ser <= ntr)
+        ):
             errors.append(
                 ValidationError(
                     field="training.step_easy_rounds",
@@ -2156,7 +2340,13 @@ def collect_validation_errors(
                     max_val=ntr,
                 )
             )
-        if cs == "step" and ntr is not None and shr is not None and not (0 <= shr <= ntr):
+        if (
+            cs == "step"
+            and ntr is not None
+            and ntr >= 1
+            and shr is not None
+            and not (0 <= shr <= ntr)
+        ):
             errors.append(
                 ValidationError(
                     field="training.step_hard_rounds",
@@ -2172,6 +2362,7 @@ def collect_validation_errors(
         if (
             cs == "step"
             and ntr is not None
+            and ntr >= 1
             and ser is not None
             and shr is not None
             and ser + shr != ntr
@@ -2231,6 +2422,7 @@ def collect_validation_errors(
                     fix_kind="range",
                     min_val=0.01,
                     max_val=0.99,
+                    extra={"flag": "lr-reduction-factor"},
                 )
             )
 
@@ -2262,7 +2454,7 @@ def collect_validation_errors(
         # Cross-replica batch / sample constraints. Tied to multiple Training fields
         # (effective_batch_size, per_replica_*_batch_size, num_samples_*, latent_viz_*)
         # plus num_replicas, so they live at the end of the Training section.
-        if all(v is not None for v in (prb, eb, prvb, lvc, nsb, nsr, tvs)):
+        if tvs is not None and all(v is not None and v > 0 for v in (prb, eb, prvb, lvc, nsb, nsr)):
             if num_replicas is None:
                 logger.warning(
                     "GPU count unknown (TF reports 0 GPUs or is unavailable) — skipping "
@@ -2281,7 +2473,7 @@ def collect_validation_errors(
                 val_samples = nsb * (1 - tvs)
                 rf_val_samples = round(nsr * (1 - tvs))
                 rf_train_samples = int(nsr * tvs)
-                if is_v2 and min(nsb, nsr) > 0 and 0 < tvs < 1:
+                if is_v2 and 0 < tvs < 1:
                     from aetherscan.data_generation_v2 import TRAIN, partition_rows  # noqa: PLC0415
 
                     period = config.training.partition_period
@@ -2484,7 +2676,7 @@ def collect_validation_errors(
             )
 
         sr = _resolve(args, "start_round", config.checkpoint.start_round)
-        if sr is not None and ntr is not None and not (1 <= sr <= ntr):
+        if sr is not None and ntr is not None and ntr >= 1 and not (1 <= sr <= ntr):
             errors.append(
                 ValidationError(
                     field="checkpoint.start_round",
@@ -2722,6 +2914,7 @@ def collect_validation_errors(
                         current=exclude_ranges,
                         message=f"--report-exclude-frequency-range invalid: {e}",
                         fix_kind="format",
+                        extra={"flag": "report-exclude-frequency-range"},
                     )
                 )
 
@@ -3056,6 +3249,15 @@ def _check_cross_constraints(
     when the caller doesn't vary anything the latent batch depends on)."""
     if not (0 <= train_val_split <= 1):
         return False
+    sizes = (
+        num_samples_beta_vae,
+        num_samples_rf,
+        per_replica_batch_size,
+        effective_batch_size,
+        per_replica_val_batch_size,
+    )
+    if min(sizes) < 1:
+        return False
     if num_samples_rf % 2 != 0:
         return False
     for nr in num_replicas_list:
@@ -3138,7 +3340,7 @@ def _solve_cross_param_constraints(
 
     def _neighborhood(field: str) -> list[int]:
         lo, hi, step = _SEARCH_RANGES[field]
-        return sorted({base[field]} | set(range(lo, hi + 1, step)))
+        return sorted(value for value in {base[field]} | set(range(lo, hi + 1, step)) if value > 0)
 
     nsb_cands = _neighborhood("num_samples_beta_vae")
     nsr_cands = _neighborhood("num_samples_rf")
@@ -3206,7 +3408,8 @@ def propose_simple_fix(err: ValidationError) -> object | None:
     """Suggest a single replacement value for a non-cross-param violation. Returns None when
     a violation cannot be auto-fixed (e.g. a missing file)."""
     if err.fix_kind == "clamp_low" and err.min_val is not None:
-        return err.min_val
+        # min_val is the bound; a check may name a better value to propose than the bound.
+        return err.extra.get("suggested", err.min_val)
     if err.fix_kind == "clamp_high" and err.max_val is not None:
         return err.max_val
     if err.fix_kind == "range" and err.min_val is not None and err.max_val is not None:
@@ -3244,12 +3447,12 @@ def _build_suggestion_block(errors: list[ValidationError], num_replicas: int | N
     # stamp_width equality and divisibility checks both firing) must not silently
     # overwrite each other's proposal — one flag line per violation is honest, even
     # when that repeats a flag with different candidate values.
-    proposals: dict[tuple[str, str], object] = {}
+    proposals: dict[tuple[str, str], tuple[str, object]] = {}
 
     for err in simple:
         fix = propose_simple_fix(err)
         if fix is not None:
-            proposals[(err.field, err.fix_kind)] = fix
+            proposals[(err.field, err.fix_kind)] = (err.cli_flag, fix)
 
     if cross and num_replicas is not None and config is not None:
         base = {
@@ -3265,17 +3468,18 @@ def _build_suggestion_block(errors: list[ValidationError], num_replicas: int | N
         if solution is not None:
             for f_name in _CROSS_PARAM_FIELDS + ("train_val_split",):
                 if solution[f_name] != base[f_name]:
-                    proposals[(f"training.{f_name}", "cross_param")] = solution[f_name]
+                    field_name = f"training.{f_name}"
+                    proposals[(field_name, "cross_param")] = (
+                        cli_flag_for(field_name),
+                        solution[f_name],
+                    )
 
     if not proposals:
         return ""
 
-    flag_lines: list[str] = []
-    for (f_name, _fix_kind), value in proposals.items():
-        # Drop the config-section prefix and switch underscores to hyphens.
-        short = f_name.split(".", 1)[-1]
-        flag = "--" + short.replace("_", "-")
-        flag_lines.append(f"      {flag} {_format_proposal_value(value)}")
+    flag_lines = [
+        f"      {flag} {_format_proposal_value(value)}" for flag, value in proposals.values()
+    ]
 
     body = " \\\n".join(flag_lines)
     return (
