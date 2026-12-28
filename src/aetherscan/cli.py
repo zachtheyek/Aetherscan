@@ -1764,6 +1764,7 @@ def collect_validation_errors(
                 current=hf_repo_id,
                 message=f"--hf-repo-id must be a HuggingFace repo id of the form namespace/name, got {hf_repo_id!r}",
                 fix_kind="format",
+                extra={"flag": "hf-repo-id"},
             )
         )
 
@@ -1790,20 +1791,6 @@ def collect_validation_errors(
                 current=args.seed,
                 message="--unseeded and --seed are mutually exclusive: pass one or the other",
                 fix_kind="cross_param",
-            )
-        )
-
-    # Same bound for the deprecated explicit RF override (train-only flag; _resolve falls
-    # back to the config default on the inference namespace)
-    rf_seed = _resolve(args, "rf_seed", config.rf.seed)
-    if rf_seed is not None and rf_seed < 0:
-        errors.append(
-            ValidationError(
-                field="rf.seed",
-                current=rf_seed,
-                message=f"--rf-seed must be a non-negative integer, got {rf_seed}",
-                fix_kind="clamp_low",
-                min_val=0,
             )
         )
 
@@ -1841,6 +1828,7 @@ def collect_validation_errors(
                     current=kernel_size,
                     message=f"--vae-kernel-size entries must be >= 1, got {kernel_size}",
                     fix_kind="format",
+                    extra={"flag": "vae-kernel-size"},
                 )
             )
 
@@ -1859,14 +1847,11 @@ def collect_validation_errors(
             suggestion=frame_width or BetaVAEConfig().dense_layer_size,
         )
         if frame_width == 0:
-            # With the default width intact, the factor produced the empty frame.
-            frame_field = "downsample_factor" if wb == data_defaults.width_bin else "width_bin"
-            flag = frame_field.replace("_", "-")
             errors.append(
                 ValidationError(
-                    field=f"data.{frame_field}",
-                    current=df if frame_field == "downsample_factor" else wb,
-                    message=f"--{flag} must yield a downsampled frame at least 1 bin wide, got {wb} // {df} = 0",
+                    field="data.width_bin",
+                    current=wb,
+                    message=f"The downsampled frame (--width-bin // --downsample-factor) must be at least 1 bin wide, got {wb} // {df} = 0",
                     fix_kind="format",
                 )
             )
@@ -1897,6 +1882,7 @@ def collect_validation_errors(
                     message=f"--rf-max-features must be one of {sorted(_RF_MAX_FEATURES_STR_VALUES)} or a number, got {rfmf!r}",
                     fix_kind="enum",
                     allowed=sorted(_RF_MAX_FEATURES_STR_VALUES),
+                    extra={"flag": "rf-max-features"},
                 )
             )
 
@@ -1923,6 +1909,22 @@ def collect_validation_errors(
                     min_val=-1,
                     max_val=n_cores,
                     extra={"flag": "rf-n-jobs"},
+                )
+            )
+
+        # The deprecated explicit RF seed: same bound as the root seed. A training check,
+        # because --rf-seed is a train-only flag and the value is read only when the forest
+        # is fitted.
+        rf_seed = _resolve(args, "rf_seed", config.rf.seed)
+        if rf_seed is not None and rf_seed < 0:
+            errors.append(
+                ValidationError(
+                    field="rf.seed",
+                    current=rf_seed,
+                    message=f"--rf-seed must be a non-negative integer, got {rf_seed}",
+                    fix_kind="clamp_low",
+                    min_val=0,
+                    extra={"flag": "rf-seed"},
                 )
             )
 
@@ -2382,6 +2384,7 @@ def collect_validation_errors(
                     fix_kind="range",
                     min_val=0.01,
                     max_val=0.99,
+                    extra={"flag": "lr-reduction-factor"},
                 )
             )
 
@@ -2873,6 +2876,7 @@ def collect_validation_errors(
                         current=exclude_ranges,
                         message=f"--report-exclude-frequency-range invalid: {e}",
                         fix_kind="format",
+                        extra={"flag": "report-exclude-frequency-range"},
                     )
                 )
 

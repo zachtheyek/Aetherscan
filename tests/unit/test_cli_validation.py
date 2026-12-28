@@ -6,6 +6,7 @@ apply_saved_config precedence (defaults < saved config < CLI args)."""
 from __future__ import annotations
 
 import argparse
+import ast
 import collections
 import json
 import logging
@@ -75,6 +76,162 @@ def _ample_disk_space(monkeypatch):
     the check itself (TestRoundDataFlags) patch their own values on top."""
     usage = collections.namedtuple("usage", ["total", "used", "free"])
     monkeypatch.setattr(cli.shutil, "disk_usage", lambda path: usage(2**60, 0, 2**60))
+
+
+def test_validation_error_flags_match_their_subcommand_and_destination():
+    """Every error the validator can construct names a flag its own subcommand has.
+
+    ValidationError.cli_flag is what both suggestion surfaces print. This walks the syntax
+    tree of collect_validation_errors(), takes every ValidationError(...) it constructs, and
+    checks that the flag is an option of the subcommand(s) the check runs for AND that the
+    option's argparse destination is the error's own field (so --seed for rf.seed fails).
+
+    If this fails after adding a check: give the error extra={"flag": "<the real option>"}
+    when the option's name differs from the field's, and list the destination in
+    renamed_destinations below. A field built dynamically must come from a literal tuple in
+    a for loop, or from the require_positive helper, for the walk to resolve it.
+    """
+    tree = ast.parse(Path(cli.__file__).read_text(encoding="utf-8"))
+    validator = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "collect_validation_errors"
+    )
+    parents = {child: node for node in ast.walk(validator) for child in ast.iter_child_nodes(node)}
+    remaining = {
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "ValidationError"
+    }
+
+    def field_values(node, expression):
+        if isinstance(expression, ast.Constant):
+            return [ast.literal_eval(expression)]
+        prefix = ""
+        if isinstance(expression, ast.JoinedStr):
+            literal, formatted = expression.values
+            prefix = ast.literal_eval(literal)
+            assert isinstance(formatted, ast.FormattedValue) and formatted.format_spec is None
+            expression = formatted.value
+        assert isinstance(expression, ast.Name)
+        while not isinstance(node, ast.For):
+            node = parents[node]
+        targets = node.target.elts if isinstance(node.target, ast.Tuple) else [node.target]
+        index = next(
+            i
+            for i, target in enumerate(targets)
+            if isinstance(target, ast.Name) and target.id == expression.id
+        )
+        rows = node.iter
+        if isinstance(rows, ast.Name):
+            rows = next(
+                stmt.value
+                for stmt in ast.walk(validator)
+                if isinstance(stmt, ast.Assign)
+                and any(
+                    isinstance(target, ast.Name) and target.id == rows.id for target in stmt.targets
+                )
+            )
+        assert isinstance(rows, ast.Tuple)
+        return [
+            prefix
+            + ast.literal_eval(row.elts[index] if isinstance(node.target, ast.Tuple) else row)
+            for row in rows.elts
+        ]
+
+    positive_checks = [
+        (node, next((kw.value for kw in node.keywords if kw.arg == "flag"), ast.Constant(None)))
+        for node in ast.walk(validator)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "require_positive"
+    ]
+    subparsers = next(
+        action.choices
+        for action in setup_argument_parser()._actions
+        if isinstance(action, argparse._SubParsersAction)
+    )
+    destinations = {
+        command: {
+            option: action.dest for action in parser._actions for option in action.option_strings
+        }
+        for command, parser in subparsers.items()
+    }
+    # Config field names with intentionally different argparse destinations.
+    renamed_destinations = {
+        "beta_vae.dense_layer_size": "vae_dense_layer_size",
+        "beta_vae.kernel_size": "vae_kernel_size",
+        "beta_vae.latent_dim": "vae_latent_dim",
+        "hf.repo_id": "hf_repo_id",
+        "inference.report_exclude_frequency_ranges": "report_exclude_frequency_range",
+        "rf.max_features": "rf_max_features",
+        "rf.n_estimators": "rf_n_estimators",
+        "rf.n_jobs": "rf_n_jobs",
+        "rf.seed": "rf_seed",
+        "training.reduction_factor": "lr_reduction_factor",
+    }
+    issues = []
+    for statement in validator.body:
+        commands = tuple(subparsers)
+        if isinstance(statement, ast.If):
+            commands = (
+                tuple(
+                    command
+                    for command in subparsers
+                    if ast.unparse(statement.test) == f"cmd == {command!r}"
+                )
+                or commands
+            )
+        for node in ast.walk(statement):
+            if node not in remaining:
+                continue
+            remaining.remove(node)
+            kwargs = {kw.arg: kw.value for kw in node.keywords}
+            extra = kwargs.get("extra", ast.Dict(keys=[], values=[]))
+            if isinstance(extra, ast.IfExp):
+                # The positivity helper forwards the literal flag supplied at its call sites.
+                assert ast.unparse(extra) == "{'flag': flag} if flag else {}"
+                assert ast.unparse(kwargs["field"]) == "field"
+                cases = [
+                    (field, ast.literal_eval(flag))
+                    for call, flag in positive_checks
+                    for field in field_values(call, call.args[0])
+                ]
+                assert cases
+            else:
+                assert isinstance(extra, ast.Dict)
+                flag = next(
+                    (
+                        ast.literal_eval(value)
+                        for key, value in zip(extra.keys, extra.values, strict=True)
+                        if ast.literal_eval(key) == "flag"
+                    ),
+                    None,
+                )
+                cases = [(field, flag) for field in field_values(node, kwargs["field"])]
+            for field, flag in cases:
+                error = cli.ValidationError(
+                    field, None, "", "", extra={"flag": flag} if flag else {}
+                )
+                if field == "training.partition_period":
+                    # This internal v2 partitioning setting has no CLI option.
+                    # The solver can adjust other fields but never proposes a value for this one.
+                    error.fix_kind = ast.literal_eval(kwargs["fix_kind"])
+                    assert error.fix_kind == "cross_param" and flag is None
+                    assert "partition_period" not in cli._CROSS_PARAM_FIELDS
+                    assert propose_simple_fix(error) is None
+                    continue
+                dest = renamed_destinations.get(field, field.split(".", 1)[1])
+                for command in commands:
+                    actual = destinations[command].get(error.cli_flag)
+                    if actual != dest:
+                        issues.append(
+                            f"{command}:{field} uses {error.cli_flag} ({actual}), expected {dest}"
+                        )
+    assert not remaining, "ValidationError calls outside the audited validator"
+    assert not issues, "\n".join(issues)
 
 
 class TestTagPattern:
@@ -332,17 +489,25 @@ class TestTrainingSizeValidation:
         )
 
     @pytest.mark.parametrize(
-        ("argv", "frame_field"),
+        ("argv", "division"),
         [
-            (["--width-bin", "4", "--vae-dense-layer-size", "0"], "data.width_bin"),
-            (["--downsample-factor", "8192"], "data.downsample_factor"),
+            (["--width-bin", "4", "--vae-dense-layer-size", "0"], "4 // 8"),
+            (["--downsample-factor", "8192"], "4096 // 8192"),
+            (["--width-bin", "4", "--downsample-factor", "16"], "4 // 16"),
         ],
     )
-    def test_zero_width_frame_is_rejected(self, argv, frame_field):
+    def test_zero_width_frame_is_rejected(self, argv, division):
         errors = collect_validation_errors(_parse(["train", *argv]), 4)
-        frame_errors = [e for e in errors if e.field == frame_field]
-        assert len(frame_errors) == 1
-        assert "must yield a downsampled frame at least 1 bin wide" in frame_errors[0].message
+        frame_errors = [
+            e for e in errors if e.field in {"data.width_bin", "data.downsample_factor"}
+        ]
+        assert [(e.field, e.message) for e in frame_errors] == [
+            (
+                "data.width_bin",
+                "The downsampled frame (--width-bin // --downsample-factor) "
+                f"must be at least 1 bin wide, got {division} = 0",
+            )
+        ]
         dense_errors = [e for e in errors if e.field == "beta_vae.dense_layer_size"]
         if "--vae-dense-layer-size" in argv:
             assert len(dense_errors) == 1
@@ -463,28 +628,44 @@ class TestTrainingSizeValidation:
 
 
 @pytest.mark.parametrize(
-    ("flag", "value", "suggestion"),
+    ("argv", "field", "kind", "fix"),
     [
-        ("--vae-latent-dim", "0", 1),
-        ("--rf-n-estimators", "0", 1),
-        ("--rf-n-jobs", "0", 1),
-        ("--rf-n-jobs", "-2", -1),
-        ("--rf-n-jobs", "5", 4),
+        (["--vae-latent-dim", "0"], "beta_vae.latent_dim", "clamp_low", "--vae-latent-dim 1"),
+        (["--rf-n-estimators", "0"], "rf.n_estimators", "clamp_low", "--rf-n-estimators 1"),
+        (["--rf-n-jobs", "0"], "rf.n_jobs", "clamp_low", "--rf-n-jobs 1"),
+        (["--rf-n-jobs", "-2"], "rf.n_jobs", "range", "--rf-n-jobs -1"),
+        (["--rf-n-jobs", "5"], "rf.n_jobs", "range", "--rf-n-jobs 4"),
+        (
+            ["--width-bin", "2048"],
+            "beta_vae.dense_layer_size",
+            "range",
+            "--vae-dense-layer-size 256",
+        ),
+        (["--rf-seed", "-1"], "rf.seed", "clamp_low", "--rf-seed 0"),
     ],
 )
-def test_custom_suggestion_flags_match_utility_output(flag, value, suggestion, monkeypatch, capsys):
+def test_custom_suggestion_flags_match_utility_output(argv, field, kind, fix, monkeypatch, capsys):
+    config = get_config()
+    for name in config.data.train_files:
+        Path(config.get_training_file_path(name)).touch()
+    monkeypatch.setattr(cli, "_resolve_num_replicas", lambda args: 1)
+    monkeypatch.setattr(cli.os, "cpu_count", lambda: 4)
+    args = _parse(["train", *argv])
+    errors = collect_validation_errors(args, 1)
+    assert [(e.field, e.fix_kind) for e in errors] == [(field, kind)]
+    with pytest.raises(ValueError) as exc:
+        cli.validate_args(args)
+    assert str(exc.value).split("report):\n", 1)[1].splitlines() == [f"      {fix}"]
+
     script = Path(__file__).resolve().parents[2] / "utils" / "find_optimal_configs.py"
     monkeypatch.setattr(sys, "path", sys.path.copy())
-    monkeypatch.setattr(sys, "argv", [str(script), "train", flag, value])
-    monkeypatch.setattr(cli.os, "cpu_count", lambda: 4)
+    monkeypatch.setattr(sys, "argv", [str(script), "train", *argv])
     main = runpy.run_path(str(script))["main"]
     assert main() == 1
-    assert capsys.readouterr().out.rstrip().splitlines()[-1] == f"  {flag} {suggestion}"
-
-    errors = collect_validation_errors(_parse(["train", flag, value]), 1)
-    assert (
-        _build_suggestion_block(errors, 1).rstrip().splitlines()[-1] == f"      {flag} {suggestion}"
-    )
+    suggestions = capsys.readouterr().out.split(
+        "Proposed pipeline CLI flags to apply all fixes:\n", 1
+    )[1]
+    assert suggestions.splitlines() == [f"  {fix}"]
 
 
 class TestSemanticChecks:

@@ -386,7 +386,7 @@ Three things to know:
    `--vae-kernel-size`, `--vae-dense-layer-size`, `--rf-n-estimators`,
    `--num-observations`, `--time-bins`, `--width-bin`, and `--downsample-factor`, even
    when the replica count is unknown.
-   The downsampled frame width (`width_bin // downsample_factor`) must also be at least 1.
+   The downsampled frame (`--width-bin // --downsample-factor`) must be at least 1 bin wide.
    Legacy background loading also requires positive `--num-target-backgrounds`,
    `--background-load-chunk-size`, and `--max-chunks-per-file`.
    `--latent-viz-step-interval` must be nonzero, and `--rf-n-jobs` must be `-1` or
