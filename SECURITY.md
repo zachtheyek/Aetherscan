@@ -86,7 +86,7 @@ channel = os.environ.get("SLACK_CHANNEL")
 if not channel:
     sys.exit("No channel: set SLACK_CHANNEL, or put the value of config.logger.slack_channel here")
 client.conversations_list(types="public_channel,private_channel", limit=1)
-client.chat_postMessage(channel=channel, text="Aetherscan: Slack token check")
+client.chat_postMessage(channel=channel, text="Aetherscan: Slack token check", username="Aetherscan")
 print("Slack accepted the token for", who.get("team"), "as", who.get("user"), "and the test line was posted")
 '
 ```
@@ -94,8 +94,8 @@ print("Slack accepted the token for", who.get("team"), "as", who.get("user"), "a
 Run it from the repository root, with `SLACK_BOT_TOKEN` and `SLACK_CHANNEL` exported or in the gitignored `.env`; on the conda path, drop the `./utils/run_container.sh` prefix. It makes three requests the pipeline depends on:
 
 - `auth.test` asks whether Slack accepts the token. It fails with `invalid_auth` when Slack does not, and with `not_authed` when no token is set.
-- `conversations.list` is the listing the pipeline uses to find the channel's ID before it uploads a plot (`channels:read`, `groups:read`).
-- `chat.postMessage` posts one line to the channel, the call the pipeline's run summary makes (`chat:write`, and the app being a member of the channel).
+- `conversations.list` is the listing the pipeline uses to find the channel's ID from its name, before it uploads a plot (`channels:read`, `groups:read`). The pipeline skips it when `SLACK_CHANNEL` is already an ID; the check makes the request either way, because step 5 asks for both scopes.
+- `chat.postMessage` posts one line to the channel under the pipeline's default `username`, the call the pipeline's run summary makes (`chat:write`, and the app being a member of the channel).
 
 A request that fails raises `SlackApiError` with Slack's error code (`missing_scope`, `not_in_channel`, `channel_not_found`, ...), and the final line is not printed. The check does not exercise `files:write`; the first plot a run uploads does. Printing the CLI help, which this step used to suggest, sends nothing to Slack and succeeds with any token.
 
