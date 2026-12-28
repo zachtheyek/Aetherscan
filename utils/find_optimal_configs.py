@@ -35,6 +35,8 @@ from aetherscan.cli import (  # noqa: E402
     ValidationError,
     _add_inference_flags_to,
     _add_train_flags_to,
+    _cross_param_base,
+    _has_cross_replica_errors,
     _solve_cross_param_constraints,
     apply_args_to_config,
     cli_flag_for,
@@ -161,7 +163,7 @@ def main() -> int:
         print("All config values valid for every requested replica count.")
         return 0
 
-    # Partition: cross-param (solver) vs simple (clamp / enum / etc.)
+    # Group violations for the report.
     cross_param_errors = [e for e in all_errors if e.fix_kind == "cross_param"]
     simple_errors = [e for e in all_errors if e.fix_kind != "cross_param"]
 
@@ -182,16 +184,9 @@ def main() -> int:
         print(f"\n{len(cross_param_errors)} cross-parameter violation(s):")
         for err in cross_param_errors:
             print(f"  ✗ {err.message}")
-        # Run the grid search once for all cross-param violations
-        base = {
-            "num_samples_beta_vae": config.training.num_samples_beta_vae,
-            "num_samples_rf": config.training.num_samples_rf,
-            "train_val_split": config.training.train_val_split,
-            "per_replica_batch_size": config.training.per_replica_batch_size,
-            "effective_batch_size": config.training.effective_batch_size,
-            "per_replica_val_batch_size": config.training.per_replica_val_batch_size,
-            "latent_total": config.training.latent_viz_num_cadences_per_type * 4,
-        }
+
+    if _has_cross_replica_errors(all_errors):
+        base = _cross_param_base(args, config.training)
         print(
             f"\n  Searching for a coordinated patch across {len(num_replicas_list)} replica count(s)..."
         )
@@ -216,6 +211,17 @@ def main() -> int:
                 print(f"  {field:<35} {cur_s:<15} {new_s:<15} {delta}{marker}")
                 if cur != new:
                     proposals[f"training.{field}"] = (cli_flag_for(f"training.{field}"), new)
+    # The solver covers the replica rules only. Say so for the others when something else
+    # is proposed; when nothing at all is proposed, the final `else` below prints the one
+    # closing line instead, which is why this is guarded by `proposals`.
+    unsolved = [e for e in cross_param_errors if not e.extra.get("cross_replica")]
+    if unsolved and proposals:
+        if len(unsolved) == len(cross_param_errors):
+            print("\n  No automated fixes proposed for these cross-parameter violations.")
+        else:
+            print("\n  No automated fixes proposed for:")
+            for err in unsolved:
+                print(f"  ✗ {err.message}")
 
     print(f"\n{_RULE}")
     if proposals:

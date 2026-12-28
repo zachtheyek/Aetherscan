@@ -120,7 +120,7 @@ class ValidationError:
         return cli_flag_for(self.field, self.extra.get("flag"))
 
 
-def _resolve(args: argparse.Namespace, arg_name: str, default: Any) -> Any:
+def _resolve(args: argparse.Namespace | None, arg_name: str, default: Any) -> Any:
     """Return `args.<arg_name>` if present and not None, otherwise `default` (typically the config value at startup time)."""
     val = getattr(args, arg_name, None)
     return val if val is not None else default
@@ -2454,6 +2454,7 @@ def collect_validation_errors(
         # Cross-replica batch / sample constraints. Tied to multiple Training fields
         # (effective_batch_size, per_replica_*_batch_size, num_samples_*, latent_viz_*)
         # plus num_replicas, so they live at the end of the Training section.
+        # Mark these violations so both callers know when to run the solver.
         if tvs is not None and all(v is not None and v > 0 for v in (prb, eb, prvb, lvc, nsb, nsr)):
             if num_replicas is None:
                 logger.warning(
@@ -2507,6 +2508,7 @@ def collect_validation_errors(
                             message=f"--effective-batch-size ({eb}) must satisfy per_replica_batch_size * num_replicas ({prb} * {num_replicas} = {global_train_batch}) <= effective_batch_size <= num_samples_beta_vae * train_val_split ({nsb} * {tvs} = {train_samples})",
                             fix_kind="cross_param",
                             extra={
+                                "cross_replica": True,
                                 "per_replica_batch_size": prb,
                                 "num_replicas": num_replicas,
                                 "num_samples_beta_vae": nsb,
@@ -2521,6 +2523,7 @@ def collect_validation_errors(
                             current=prvb,
                             message=f"--per-replica-val-batch-size * num_replicas ({prvb} * {num_replicas} = {global_val_batch}) must be <= num_samples_beta_vae * (1 - train_val_split) ({nsb} * {1 - tvs:.4f} = {val_samples})",
                             fix_kind="cross_param",
+                            extra={"cross_replica": True},
                         )
                     )
                 # The RF splits num_samples_rf by train_val_split (like the beta-VAE), so the
@@ -2542,6 +2545,7 @@ def collect_validation_errors(
                             current=nsr,
                             message=f"{allocation} must be >= per_replica_val_batch_size * num_replicas ({prvb} * {num_replicas} = {global_val_batch})",
                             fix_kind="cross_param",
+                            extra={"cross_replica": True},
                         )
                     )
                 # The RF's TRAIN split is trimmed to a multiple of effective_batch_size at
@@ -2569,6 +2573,7 @@ def collect_validation_errors(
                             current=nsr,
                             message=f"{allocation} must be >= --effective-batch-size ({eb}) — the RF train split trims to a multiple of the effective batch, so below one batch it trims to zero and rf_train fails at runtime",
                             fix_kind="cross_param",
+                            extra={"cross_replica": True},
                         )
                     )
                 if latent_total > val_samples:
@@ -2578,6 +2583,7 @@ def collect_validation_errors(
                             current=lvc,
                             message=f"--latent-viz-num-cadences-per-type * 4 ({lvc} * 4 = {latent_total}) must be <= num_samples_beta_vae * (1 - train_val_split) ({val_samples})",
                             fix_kind="cross_param",
+                            extra={"cross_replica": True},
                         )
                     )
                 if eb % global_train_batch != 0:
@@ -2588,6 +2594,7 @@ def collect_validation_errors(
                             message=f"--effective-batch-size ({eb}) must be divisible by per_replica_batch_size * num_replicas ({global_train_batch})",
                             fix_kind="cross_param",
                             divisor=global_train_batch,
+                            extra={"cross_replica": True},
                         )
                     )
                 # Round to int — train_samples/val_samples come from `nsb * tvs` and
@@ -2604,6 +2611,7 @@ def collect_validation_errors(
                             message=f"num_samples_beta_vae * train_val_split ({train_samples_i}) must be divisible by --effective-batch-size ({eb})",
                             fix_kind="cross_param",
                             divisor=eb,
+                            extra={"cross_replica": True},
                         )
                     )
                 if not is_v2 and val_samples_i % global_val_batch != 0:
@@ -2614,6 +2622,7 @@ def collect_validation_errors(
                             message=f"num_samples_beta_vae * (1 - train_val_split) ({val_samples_i}) must be divisible by per_replica_val_batch_size * num_replicas ({global_val_batch})",
                             fix_kind="cross_param",
                             divisor=global_val_batch,
+                            extra={"cross_replica": True},
                         )
                     )
                 if not is_v2 and nsr % global_val_batch != 0:
@@ -2624,6 +2633,7 @@ def collect_validation_errors(
                             message=f"--num-samples-rf ({nsr}) must be divisible by per_replica_val_batch_size * num_replicas ({global_val_batch})",
                             fix_kind="cross_param",
                             divisor=global_val_batch,
+                            extra={"cross_replica": True},
                         )
                     )
                 if latent_total % global_val_batch != 0:
@@ -2634,6 +2644,7 @@ def collect_validation_errors(
                             message=f"--latent-viz-num-cadences-per-type * 4 ({latent_total}) must be divisible by per_replica_val_batch_size * num_replicas ({global_val_batch})",
                             fix_kind="cross_param",
                             divisor=global_val_batch,
+                            extra={"cross_replica": True},
                         )
                     )
 
@@ -3215,6 +3226,30 @@ _CROSS_PARAM_FIELDS = (
 )
 
 
+def _has_cross_replica_errors(errors: list[ValidationError]) -> bool:
+    """Whether the training replica checks reported anything for the solver."""
+    return any(
+        error.fix_kind == "cross_param" and error.extra.get("cross_replica") is True
+        for error in errors
+    )
+
+
+def _cross_param_base(
+    args: argparse.Namespace | None, training: TrainingConfig
+) -> dict[str, int | float]:
+    """Resolve the effective training values used by the cross-replica solver."""
+    if getattr(args, "command", None) != "train":
+        args = None  # the inference subparser's --per-replica-batch-size is not this field
+    base = {
+        name: _resolve(args, name, getattr(training, name))
+        for name in (*_CROSS_PARAM_FIELDS, "train_val_split")
+    }
+    base["latent_total"] = 4 * _resolve(
+        args, "latent_viz_num_cadences_per_type", training.latent_viz_num_cadences_per_type
+    )
+    return base
+
+
 def _divisors(n: int) -> list[int]:
     """Sorted positive divisors of ``n`` (empty for n < 1)."""
     if n < 1:
@@ -3432,17 +3467,20 @@ def _format_proposal_value(val: object) -> str:
     return str(val)
 
 
-def _build_suggestion_block(errors: list[ValidationError], num_replicas: int | None) -> str:
+def _build_suggestion_block(
+    errors: list[ValidationError], num_replicas: int | None, args: argparse.Namespace | None
+) -> str:
     """Compose the 'Suggested fixes:' block appended to the ValueError message.
 
     Mirrors the proposer logic in utils/find_optimal_configs.py: simple violations get
     a per-field replacement value via :func:`propose_simple_fix`; cross-replica
     violations trigger a single grid search via :func:`_solve_cross_param_constraints`.
+    The solver starts from the values of the command line in `args`; pass None only when the
+    overrides are already on the config, to start from the config's values.
     Returns an empty string if nothing actionable was found.
     """
     config = get_config()
     simple = [e for e in errors if e.fix_kind != "cross_param"]
-    cross = [e for e in errors if e.fix_kind == "cross_param"]
     # Keyed on (field, fix_kind): distinct violations of the SAME field (e.g. the
     # stamp_width equality and divisibility checks both firing) must not silently
     # overwrite each other's proposal — one flag line per violation is honest, even
@@ -3454,16 +3492,8 @@ def _build_suggestion_block(errors: list[ValidationError], num_replicas: int | N
         if fix is not None:
             proposals[(err.field, err.fix_kind)] = (err.cli_flag, fix)
 
-    if cross and num_replicas is not None and config is not None:
-        base = {
-            "num_samples_beta_vae": config.training.num_samples_beta_vae,
-            "num_samples_rf": config.training.num_samples_rf,
-            "train_val_split": config.training.train_val_split,
-            "per_replica_batch_size": config.training.per_replica_batch_size,
-            "effective_batch_size": config.training.effective_batch_size,
-            "per_replica_val_batch_size": config.training.per_replica_val_batch_size,
-            "latent_total": config.training.latent_viz_num_cadences_per_type * 4,
-        }
+    if num_replicas is not None and config is not None and _has_cross_replica_errors(errors):
+        base = _cross_param_base(args, config.training)
         solution = _solve_cross_param_constraints(base, [num_replicas])
         if solution is not None:
             for f_name in _CROSS_PARAM_FIELDS + ("train_val_split",):
@@ -3503,5 +3533,5 @@ def validate_args(args: argparse.Namespace) -> None:
     errors = collect_validation_errors(args, num_replicas)
     if errors:
         violation_block = "\n".join(f"  - {e.message}" for e in errors)
-        suggestions = _build_suggestion_block(errors, num_replicas)
+        suggestions = _build_suggestion_block(errors, num_replicas, args)
         raise ValueError(f"Invalid arguments detected:\n{violation_block}{suggestions}")
