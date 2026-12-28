@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """
 Validate the Aetherscan config (defaults from src/aetherscan/config.py, plus any pipeline
-CLI flags supplied as overrides) and propose optimal values for every violated constraint.
+CLI flags supplied as overrides) and show the revalidated flags from build_suggestion_set(),
+which also supplies the pipeline's inline suggestions. Each round rechecks a coordinated patch
+or a single simple fix. A complete set leaves only preexisting problems with no proposal.
+A partial set lists unresolved errors below the flags when there are proposed changes.
 
 The script accepts the same flag surface as the pipeline's `train` and `inference`
 subcommands — overrides applied here merge into the singleton config exactly as they would
@@ -32,15 +35,16 @@ sys.path.insert(0, os.path.join(os.path.dirname(_SCRIPT_DIR), "src"))
 
 from aetherscan.cli import (  # noqa: E402
     _CROSS_PARAM_FIELDS,
-    ValidationError,
     _add_inference_flags_to,
     _add_train_flags_to,
+    _collect_replica_errors,
     _cross_param_base,
-    _should_solve_cross_replica,
-    _solve_cross_param_constraints,
+    _format_proposal_value,
+    _format_suggestion_flag,
+    _suggestion_status_lines,
     apply_args_to_config,
+    build_suggestion_set,
     cli_flag_for,
-    collect_validation_errors,
     propose_simple_fix,
 )
 from aetherscan.config import get_config, init_config  # noqa: E402
@@ -80,12 +84,6 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-# The constraint solver and per-error fix proposer live in
-# src/aetherscan/cli.py — see _check_cross_constraints, _solve_cross_param_constraints,
-# and propose_simple_fix imported above. Keeping them colocated with the
-# validation logic lets validate_args reuse the same proposer surface.
-
-
 # ---------------------------------------------------------------------------
 # Output formatting
 # ---------------------------------------------------------------------------
@@ -98,14 +96,6 @@ def _print_header(mode: str, num_replicas_list: list[int]) -> None:
     print(_BAR)
     print(f"Aetherscan Config Sanity Check  —  mode: {mode}  —  num_replicas: {num_replicas_list}")
     print(_BAR)
-
-
-def _format_value(val: object) -> str:
-    if isinstance(val, float):
-        return f"{val:g}"
-    if isinstance(val, list):
-        return "[" + ", ".join(str(x) for x in val) + "]"
-    return str(val)
 
 
 # ---------------------------------------------------------------------------
@@ -149,15 +139,7 @@ def main() -> int:
 
     _print_header(args.command, num_replicas_list)
 
-    # Collect violations across every replica count, dedup by message
-    all_errors: list[ValidationError] = []
-    seen: set[str] = set()
-    for nr in num_replicas_list:
-        for err in collect_validation_errors(args, nr):
-            if err.message in seen:
-                continue
-            seen.add(err.message)
-            all_errors.append(err)
+    all_errors = _collect_replica_errors(args, num_replicas_list)
 
     if not all_errors:
         print("All config values valid for every requested replica count.")
@@ -167,55 +149,49 @@ def main() -> int:
     cross_param_errors = [e for e in all_errors if e.fix_kind == "cross_param"]
     simple_errors = [e for e in all_errors if e.fix_kind != "cross_param"]
 
-    proposals: dict[str, tuple[str, object]] = {}
-
     if simple_errors:
         print(f"\n{len(simple_errors)} simple violation(s):")
         for err in simple_errors:
             fix = propose_simple_fix(err)
             fix_str = (
-                f"  →  suggested: {_format_value(fix)}" if fix is not None else "  (no auto-fix)"
+                f"  → suggested for this violation alone: {_format_proposal_value(fix)}"
+                if fix is not None
+                else "  (no auto-fix)"
             )
             print(f"  ✗ {err.message}{fix_str}")
-            if fix is not None:
-                proposals[err.field] = (err.cli_flag, fix)
 
     if cross_param_errors:
         print(f"\n{len(cross_param_errors)} cross-parameter violation(s):")
         for err in cross_param_errors:
             print(f"  ✗ {err.message}")
 
-    if _should_solve_cross_replica(all_errors, args, config.training, report_skip=print):
-        base = _cross_param_base(args, config.training)
+    result = build_suggestion_set(args, num_replicas_list, all_errors)
+    if result.searched:
         print(
-            f"\n  Searching for a coordinated patch across {len(num_replicas_list)} replica count(s)..."
+            f"\n  Searched for a coordinated patch across {len(num_replicas_list)} replica count(s)."
         )
-        solution = _solve_cross_param_constraints(base, num_replicas_list)
-        if solution is None:
-            print("  [solver] No valid configuration found within search ranges.")
-        else:
-            print(f"\n  {_RULE}")
-            print(f"  {'Parameter':<35} {'Current':<15} {'Proposed':<15} {'Delta'}")
-            print(f"  {_RULE}")
-            # The same fields, from the same tuple, as the validator's inline suggestions.
-            for field in (*_CROSS_PARAM_FIELDS, "train_val_split"):
-                cur = base[field]
-                new = solution[field]
-                if field == "train_val_split":
-                    delta = f"{new - cur:+.4f}"
-                    cur_s, new_s = f"{cur:.4f}", f"{new:.4f}"
-                else:
-                    delta = f"{new - cur:+d}"
-                    cur_s, new_s = str(cur), str(new)
-                marker = "  " if cur == new else " *"
-                print(f"  {field:<35} {cur_s:<15} {new_s:<15} {delta}{marker}")
-                if cur != new:
-                    proposals[f"training.{field}"] = (cli_flag_for(f"training.{field}"), new)
+    if result.coordinated:
+        base = _cross_param_base(args, config.training)
+        print("\n  Replica-coupled options in the proposed set:")
+        print(f"  {_RULE}")
+        print(f"  {'Parameter':<35} {'Current':<15} {'Proposed':<15} {'Delta'}")
+        print(f"  {_RULE}")
+        for field in (*_CROSS_PARAM_FIELDS, "train_val_split"):
+            cur = base[field]
+            new = result.flags.get(cli_flag_for(f"training.{field}"), cur)
+            if field == "train_val_split":
+                delta = f"{new - cur:+.4f}"
+                cur_s, new_s = f"{cur:.4f}", f"{new:.4f}"
+            else:
+                delta = f"{new - cur:+d}"
+                cur_s, new_s = str(cur), str(new)
+            marker = "  " if cur == new else " *"
+            print(f"  {field:<35} {cur_s:<15} {new_s:<15} {delta}{marker}")
     # The solver covers the replica rules only. Say so for the others when something else
     # is proposed; when nothing at all is proposed, the final `else` below prints the one
-    # closing line instead, which is why this is guarded by `proposals`.
+    # closing line instead, which is why this is guarded by `result.flags`.
     unsolved = [e for e in cross_param_errors if not e.extra.get("cross_replica")]
-    if unsolved and proposals:
+    if unsolved and result.flags:
         if len(unsolved) == len(cross_param_errors):
             print("\n  No automated fixes proposed for these cross-parameter violations.")
         else:
@@ -224,12 +200,18 @@ def main() -> int:
                 print(f"  ✗ {err.message}")
 
     print(f"\n{_RULE}")
-    if proposals:
-        print("\nProposed pipeline CLI flags to apply all fixes:")
-        flag_parts = [f"{flag} {_format_value(value)}" for flag, value in proposals.values()]
+    if result.flags:
+        if result.complete:
+            print("\nProposed pipeline CLI flags to apply all fixes:")
+        else:
+            print("\nProposed pipeline CLI flags (partial, see below):")
+        flag_parts = [_format_suggestion_flag(flag, value) for flag, value in result.flags.items()]
         print("  " + " \\\n  ".join(flag_parts))
     else:
         print("\nNo automated fixes proposed (violations require manual resolution).")
+
+    for line in _suggestion_status_lines(result):
+        print(line)
 
     return 1
 

@@ -13,6 +13,7 @@ import logging
 import random
 import re
 import runpy
+import shlex
 import sys
 from pathlib import Path
 from unittest.mock import Mock
@@ -37,6 +38,7 @@ from aetherscan.cli import (
 from aetherscan.config import (
     TRANSFORM_VERSIONS,
     BetaVAEConfig,
+    Config,
     DataConfig,
     TrainingConfig,
     get_config,
@@ -1109,7 +1111,7 @@ class TestTrainingSizeValidation:
         assert (error.fix_kind, error.min_val) == ("clamp_low", 1)
         assert propose_simple_fix(error) == suggestion
         assert f"      {flag} {suggestion}" in _build_suggestion_block(
-            field_errors, num_replicas, None
+            field_errors, num_replicas, args
         )
         assert (
             collect_validation_errors(_parse(["train", flag, str(suggestion)]), num_replicas) == []
@@ -1254,9 +1256,10 @@ class TestTrainingSizeValidation:
             cli.validate_args(
                 _parse(["train", "--num-training-rounds", "0", "--curriculum-schedule", schedule])
             )
-        assert "--start-round" not in str(exc.value)
-        assert "--step-easy-rounds" not in str(exc.value)
-        assert "--step-hard-rounds" not in str(exc.value)
+        original_errors = str(exc.value).split("\n\n", 1)[0]
+        assert "--start-round" not in original_errors
+        assert "--step-easy-rounds" not in original_errors
+        assert "--step-hard-rounds" not in original_errors
         assert "      --num-training-rounds 1" in str(exc.value)
 
         monkeypatch.setattr(config.training, "num_training_rounds", 0)
@@ -1531,8 +1534,6 @@ def test_solver_proposals_name_real_options_on_both_surfaces(
     # The same options with the same values on both surfaces, each a solver field's own
     # option, and together a fix: applied to the command line they leave no violation.
     assert inline and inline == utility
-    # The utility has now applied the overrides. The two-argument form still uses the singleton.
-    assert _build_suggestion_block(errors, replicas, None).split("report):\n", 1)[1] == inline_block
     assert len({flag for flag, _ in inline}) == len(inline)
     for flag, _ in inline:
         assert destinations.get(flag) in solver_fields, flag
@@ -1586,9 +1587,420 @@ def test_v2_replica_errors_skip_solver_on_both_surfaces(generator_flag, monkeypa
     assert runpy.run_path(str(script))["main"]() == 1
     output = capsys.readouterr().out
     assert error.message in output
-    assert output.count("No coordinated fix is computed for generator v2 (its row") == 1
+    note = (
+        "No coordinated fix is computed for generator v2 "
+        "(its row partitions are not modelled by the solver)."
+    )
+    assert str(exc.value).splitlines().count(note) == 1
+    assert output.splitlines().count(note) == 1
     assert "Proposed pipeline CLI flags" not in output
     solver.assert_not_called()
+
+
+@pytest.fixture
+def suggestion_inputs(make_inference_csv):
+    config = get_config()
+    for name in config.data.train_files:
+        Path(config.get_training_file_path(name)).touch()
+    return make_inference_csv("suggestions.csv").name
+
+
+def _suggestion_argv(body):
+    return [
+        token
+        for line in body.splitlines()
+        if line.lstrip().startswith("--")
+        for token in shlex.split(line.strip().rstrip("\\"))
+    ]
+
+
+@pytest.fixture
+def printed_suggestion_blocks(monkeypatch, capsys):
+    script = Path(__file__).resolve().parents[2] / "utils" / "find_optimal_configs.py"
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    main = runpy.run_path(str(script))["main"]
+
+    def run(argv, replicas):
+        with monkeypatch.context() as isolated:
+            isolated.setattr(cli, "_resolve_num_replicas", lambda args: replicas)
+            with pytest.raises(ValueError, match="Invalid arguments detected") as exc:
+                cli.validate_args(_parse(argv))
+            inline = str(exc.value).partition("\n\n")[2]
+            inline = inline.removeprefix(
+                "Suggested fixes (run `python utils/find_optimal_configs.py` for the full report):\n"
+            )
+            isolated.setattr(Config, "_instance", None)
+            isolated.setattr(sys, "argv", [str(script), "--num-gpus", str(replicas), *argv])
+            assert main() == 1
+            output = capsys.readouterr().out
+        _, _, closing = output.rpartition("-" * 80 + "\n")
+        heading, _, utility = closing.strip().partition("\n")
+        return inline, utility, heading, output
+
+    return run
+
+
+@pytest.mark.parametrize(
+    ("replicas", "command", "expected", "partial"),
+    [
+        pytest.param(
+            1,
+            "train --num-samples-rf 99869 --per-replica-val-batch-size 1",
+            "--num-samples-rf 99868",
+            False,
+            id="two-rf-rules",
+        ),
+        pytest.param(
+            3,
+            "train --num-samples-rf 99870 --per-replica-val-batch-size 1",
+            "--num-samples-rf 102528",
+            False,
+            id="new-replica-error",
+        ),
+        pytest.param(
+            1,
+            "inference --inference-files suggestions.csv --stamp-width 4101",
+            "--stamp-width 4096",
+            False,
+            id="two-stamp-rules",
+        ),
+        pytest.param(
+            1,
+            "train --num-samples-beta-vae 625001 --train-val-split .5 "
+            "--per-replica-batch-size 3 --effective-batch-size 3 --per-replica-val-batch-size 1 "
+            "--latent-viz-num-cadences-per-type 76000",
+            "--num-samples-beta-vae 625000",
+            True,
+            id="exhausted-grid",
+        ),
+        pytest.param(
+            1,
+            "inference --inference-files suggestions.csv --stamp-width 0",
+            "--stamp-width 4096",
+            False,
+            id="zero-stamp-width",
+        ),
+        pytest.param(
+            1,
+            "inference --inference-files suggestions.csv --stamp-width -8",
+            "--stamp-width 4096",
+            False,
+            id="negative-stamp-width",
+        ),
+        pytest.param(
+            1,
+            "train --num-samples-beta-vae 625000 --train-val-split .5 "
+            "--per-replica-batch-size 3 --effective-batch-size 3 --per-replica-val-batch-size 1 "
+            "--latent-viz-num-cadences-per-type 76000",
+            "",
+            True,
+            id="exhausted-grid-without-changes",
+        ),
+        pytest.param(
+            1,
+            "train --generator v2 --num-samples-beta-vae 1092 --num-samples-rf 1351 "
+            "--per-replica-val-batch-size 16 --latent-viz-num-cadences-per-type 10 "
+            "--train-val-split=1 --curriculum-schedule bogus",
+            "--num-samples-rf 1352 --curriculum-schedule exponential",
+            False,
+            id="preexisting-v2-error-with-changed-message",
+        ),
+        pytest.param(
+            1,
+            "inference --inference-files suggestions.csv --stamp-width 100 "
+            "--detection-window-size 120 --detection-step-size 150",
+            "--stamp-width 4096 --detection-step-size 120",
+            False,
+            id="chained-detection-rules",
+        ),
+        pytest.param(
+            1,
+            "inference --inference-files suggestions.csv --hf-repo-id invalid --overlap-fraction 2",
+            "--overlap-fraction 1",
+            False,
+            id="preexisting-manual-error",
+        ),
+    ],
+)
+def test_inline_and_utility_print_the_same_revalidated_set(
+    replicas,
+    command,
+    expected,
+    partial,
+    suggestion_inputs,
+    printed_suggestion_blocks,
+):
+    argv = shlex.split(command)
+    inline, utility, heading, output = printed_suggestion_blocks(argv, replicas)
+    assert [line.strip() for line in inline.splitlines()] == [
+        line.strip() for line in utility.splitlines()
+    ]
+    assert _suggestion_argv(inline) == shlex.split(expected)
+    remaining = collect_validation_errors(_parse([*argv, *_suggestion_argv(inline)]), replicas)
+
+    assert ("These changes do not resolve every problem above." in inline) == bool(
+        partial and expected
+    )
+    if partial:
+        [error] = remaining
+        assert (error.message in inline) == bool(expected)
+        assert inline.count("No valid configuration found within search ranges.") == 1
+        assert heading == (
+            "Proposed pipeline CLI flags (partial, see below):"
+            if expected
+            else "No automated fixes proposed (violations require manual resolution)."
+        )
+    else:
+        assert heading == "Proposed pipeline CLI flags to apply all fixes:"
+        if "--hf-repo-id" in argv:
+            [error] = remaining
+            assert error.fix_kind == "format" and propose_simple_fix(error) is None
+        elif "v2" in argv:
+            assert any("1352" in error.message for error in remaining)
+        else:
+            assert not remaining
+    if "4101" in argv:
+        assert "suggested for this violation alone: 4104" in output
+    if "102528" in expected:
+        assert "Searched for a coordinated patch across 1 replica count(s)." in output
+        assert "Replica-coupled options in the proposed set:" in output
+
+
+def test_revalidated_suggestions_property(suggestion_inputs, printed_suggestion_blocks):
+    rng = random.Random(572)
+    parser = setup_argument_parser()
+    for index in range(120):
+        replicas = index % 8 + 1
+        generator = "legacy" if (index // 8) % 2 == 0 else "v2"
+        if index % 3:
+            argv = [
+                "train",
+                f"--generator={generator}",
+                "--n-processes=0",
+                f"--num-samples-rf={rng.randrange(150, 350)}",
+                f"--num-samples-beta-vae={rng.randrange(150, 350)}",
+                f"--effective-batch-size={rng.choice([3, 4, 16, 32])}",
+                f"--per-replica-batch-size={rng.choice([-1, 0, 1, 2, 3, 4])}",
+                f"--per-replica-val-batch-size={rng.choice([1, 2, 3, 4])}",
+                "--latent-viz-num-cadences-per-type=5",
+            ]
+        else:
+            argv = [
+                "inference",
+                f"--inference-files={suggestion_inputs}",
+                "--n-processes=0",
+                f"--stamp-width={rng.choice([-8, 0, rng.randrange(4080, 4112)])}",
+                f"--detection-window-size={rng.randrange(4080, 4112)}",
+                f"--overlap-fraction={rng.choice([-1, 0, 1, 2])}",
+            ]
+        args = parser.parse_args(argv)
+        errors = collect_validation_errors(args, replicas)
+        assert errors
+        keys = {(error.field, error.fix_kind, error.cli_flag) for error in errors}
+        inline, utility, heading, _ = printed_suggestion_blocks(argv, replicas)
+        assert [line.strip() for line in inline.splitlines()] == [
+            line.strip() for line in utility.splitlines()
+        ]
+        for block in (inline, utility):
+            tokens = _suggestion_argv(block)
+            assert tokens
+            fixed = parser.parse_args([*argv, *tokens])
+            remaining = collect_validation_errors(fixed, replicas)
+            unresolved = [
+                error.message
+                for error in remaining
+                if propose_simple_fix(error) is not None
+                or cli._should_solve_cross_replica([error], fixed, get_config().training)
+                or (error.field, error.fix_kind, error.cli_flag) not in keys
+            ]
+            assert ("These changes do not resolve every problem above." in block) == bool(
+                unresolved
+            ), argv
+            assert ("partial, see below" in heading) == bool(unresolved), argv
+            listed = [
+                line.strip().removeprefix("- ")
+                for line in block.splitlines()
+                if line.strip().startswith("- ") and "more problem(s) remain." not in line
+            ]
+            assert listed == unresolved[:3], argv
+
+
+def test_utility_suggestions_hold_for_every_requested_replica_count(
+    suggestion_inputs, monkeypatch, capsys
+):
+    # The utility checks one set against several replica counts at once (--num-gpus a,b):
+    # its header must say "partial" exactly when a count still has an unresolved error.
+    script = Path(__file__).resolve().parents[2] / "utils" / "find_optimal_configs.py"
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    main = runpy.run_path(str(script))["main"]
+    rng = random.Random(5722)
+    parser = setup_argument_parser()
+    complete = partial = 0
+    for _ in range(24):
+        counts = sorted(rng.sample(range(1, 9), 2))
+        argv = [
+            "train",
+            "--n-processes=0",
+            f"--num-samples-rf={rng.randrange(99860, 99880)}",
+            f"--per-replica-val-batch-size={rng.choice([1, 2, 3])}",
+            f"--effective-batch-size={rng.choice([3072, 3073, 4096])}",
+        ]
+        args = parser.parse_args(argv)
+        keys = {
+            (error.field, error.fix_kind, error.cli_flag)
+            for count in counts
+            for error in collect_validation_errors(args, count)
+        }
+        if not keys:
+            continue
+        with monkeypatch.context() as isolated:
+            isolated.setattr(Config, "_instance", None)
+            isolated.setattr(
+                sys, "argv", [str(script), "--num-gpus", ",".join(map(str, counts)), *argv]
+            )
+            assert main() == 1
+            output = capsys.readouterr().out
+        _, _, closing = output.rpartition("-" * 80 + "\n")
+        heading, _, block = closing.strip().partition("\n")
+        tokens = _suggestion_argv(block)
+        if not tokens:
+            continue
+        fixed = parser.parse_args([*argv, *tokens])
+        unresolved = [
+            error.message
+            for count in counts
+            for error in collect_validation_errors(fixed, count)
+            if propose_simple_fix(error) is not None
+            or cli._should_solve_cross_replica([error], fixed, get_config().training)
+            or (error.field, error.fix_kind, error.cli_flag) not in keys
+        ]
+        assert ("partial, see below" in heading) == bool(unresolved), (argv, counts)
+        assert ("These changes do not resolve every problem above." in block) == bool(unresolved), (
+            argv,
+            counts,
+        )
+        complete += not unresolved
+        partial += bool(unresolved)
+    # The sample must exercise the claim, not skip past it.
+    assert complete >= 10, (complete, partial)
+
+
+def test_suggestions_accept_a_namespace_missing_a_proposed_destination(suggestion_inputs):
+    args = argparse.Namespace(command="inference", inference_files=[suggestion_inputs])
+    get_config().inference.stamp_width = 0
+    result = cli.build_suggestion_set(args, [1], collect_validation_errors(args, 1))
+    assert result.flags == {"--stamp-width": 4096}
+    assert result.complete
+
+
+@pytest.mark.parametrize("find_final_patch", [True, False], ids=["patch-found", "search-exhausted"])
+def test_search_note_describes_the_final_solver_base(
+    find_final_patch, suggestion_inputs, monkeypatch
+):
+    args = _parse(["train", "--num-samples-rf", "99869", "--per-replica-val-batch-size", "1"])
+
+    def solve(base, replica_counts):
+        if find_final_patch and base["num_samples_rf"] == 99868:
+            return {**base, "num_samples_rf": 102528}
+        return None
+
+    solver = Mock(side_effect=solve)
+    monkeypatch.setattr(cli, "_solve_cross_param_constraints", solver)
+    result = cli.build_suggestion_set(args, [3], collect_validation_errors(args, 3))
+
+    assert [call.args[0]["num_samples_rf"] for call in solver.call_args_list] == [99869, 99868]
+    assert result.searched
+    assert result.coordinated == find_final_patch
+    assert result.complete == find_final_patch
+    assert result.flags == {"--num-samples-rf": 102528 if find_final_patch else 99868}
+    assert result.notes == (
+        [] if find_final_patch else ["No valid configuration found within search ranges."]
+    )
+
+
+def test_v2_skip_note_disappears_when_a_simple_fix_clears_the_replica_error():
+    args = _parse(
+        shlex.split(
+            "train --generator v2 --num-samples-beta-vae 400 --num-samples-rf 19 "
+            "--per-replica-batch-size 1 --effective-batch-size 1 "
+            "--per-replica-val-batch-size 6 --latent-viz-num-cadences-per-type 3"
+        )
+    )
+    errors = collect_validation_errors(args, 1)
+    [replica_error] = [error for error in errors if error.extra.get("cross_replica")]
+    assert "v2 RF validation and test rows (5)" in replica_error.message
+
+    result = cli.build_suggestion_set(args, [1], errors)
+
+    assert result.flags == {"--num-samples-rf": 20}
+    assert not result.remaining
+    assert not result.notes
+    assert not result.searched
+
+
+def test_suggestion_round_applies_only_the_first_simple_proposal(monkeypatch):
+    args = _parse(["inference", "--n-processes", "0", "--stamp-width", "0"])
+    errors = [
+        cli.ValidationError("manager.n_processes", 0, "processes", "clamp_low"),
+        cli.ValidationError("inference.stamp_width", 0, "stamp width", "clamp_low"),
+    ]
+    monkeypatch.setattr(cli, "_MAX_SUGGESTION_ROUNDS", 1)
+    monkeypatch.setattr(cli, "propose_simple_fix", lambda error: 1)
+    recheck = Mock(return_value=errors[1:])
+    monkeypatch.setattr(cli, "collect_validation_errors", recheck)
+
+    result = cli.build_suggestion_set(args, [1], errors)
+
+    assert result.flags == {"--n-processes": 1}
+    assert not result.complete
+    (candidate, _), _ = recheck.call_args
+    assert (candidate.n_processes, candidate.stamp_width) == (1, 0)
+
+
+def test_suggestion_loop_stops_on_a_repeated_state(suggestion_inputs, monkeypatch):
+    monkeypatch.setattr(get_config().data, "width_bin", 4097)
+    args = _parse(["inference", "--inference-files", suggestion_inputs, "--stamp-width", "4099"])
+    errors = collect_validation_errors(args, 1)
+    collect = Mock(wraps=collect_validation_errors)
+    monkeypatch.setattr(cli, "collect_validation_errors", collect)
+
+    result = cli.build_suggestion_set(args, [1], errors)
+
+    assert not result.complete
+    assert collect.call_count == 2
+    assert result.flags == {"--stamp-width": 4096}
+    assert "must equal" in result.unresolved[0].message
+    assert args.stamp_width == 4099
+
+
+def test_suggestion_loop_bounds_distinct_states_and_lists_three_errors(monkeypatch):
+    args = _parse(["inference", "--n-processes", "0"])
+
+    def collect(candidate, replicas):
+        value = candidate.n_processes
+        return [
+            cli.ValidationError(
+                "manager.n_processes",
+                value,
+                f"problem {index} at {value}",
+                "clamp_low",
+                min_val=value + 1,
+            )
+            for index in range(5)
+        ]
+
+    errors = collect(args, 1)
+    stub = Mock(side_effect=collect)
+    monkeypatch.setattr(cli, "collect_validation_errors", stub)
+
+    block = _build_suggestion_block(errors, 1, args)
+
+    assert stub.call_count == cli._MAX_SUGGESTION_ROUNDS == 64
+    assert _suggestion_argv(block) == ["--n-processes", str(cli._MAX_SUGGESTION_ROUNDS)]
+    assert "These changes do not resolve every problem above." in block
+    assert block.count("  - problem ") == 3
+    assert "2 more problem(s) remain." in block
+    assert args.n_processes == 0
 
 
 @pytest.mark.parametrize(
@@ -1662,7 +2074,7 @@ def test_unrelated_cross_parameter_errors_do_not_trigger_solver(
         suggestions = output.split("Proposed pipeline CLI flags to apply all fixes:\n", 1)[1]
         assert suggestions.splitlines() == [f"  {fix}"]
         assert "No automated fixes proposed for these cross-parameter violations." in output
-    assert "Searching for a coordinated patch" not in output
+    assert "Searched for a coordinated patch" not in output
     assert "Delta" not in output
     solver.assert_not_called()
 
@@ -2010,22 +2422,6 @@ class TestSemanticChecks:
         ]
         errors = collect_validation_errors(_parse(argv), None)
         assert any("divisible by" in e.message and "downsample-factor" in e.message for e in errors)
-
-    def test_colliding_stamp_width_fixes_both_survive_in_suggestions(self, make_inference_csv):
-        # --stamp-width 2047 violates BOTH stamp_width checks (equality with the default
-        # width_bin 4096 and divisibility by the default downsample_factor 8) on the same
-        # field. The suggestion block keys proposals on (field, fix_kind), so both proposed
-        # fixes must appear — 4096 from the equality fix, 2048 from the divisibility fix —
-        # instead of one silently overwriting the other.
-        csv_path = make_inference_csv("subset.csv")
-        argv = ["inference", "--inference-files", csv_path.name, "--stamp-width", "2047"]
-        errors = collect_validation_errors(_parse(argv), None)
-        stamp_errors = [e for e in errors if e.field == "inference.stamp_width"]
-        assert len(stamp_errors) == 2
-
-        block = _build_suggestion_block(errors, None, None)
-        assert "--stamp-width 4096" in block
-        assert "--stamp-width 2048" in block
 
     def test_bandpass_method_enum(self):
         errors = collect_validation_errors(
