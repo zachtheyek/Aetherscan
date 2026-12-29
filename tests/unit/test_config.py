@@ -13,6 +13,7 @@ import pytest
 
 import aetherscan.config as config_module
 from aetherscan.config import Config, InferenceConfig, get_config, init_config
+from aetherscan.run_state import config_fingerprint
 
 # Keys to_dict() emits that are not sub-dataclass sections (derived/grouped scalars).
 _NON_SECTION_KEYS = frozenset({"paths"})
@@ -127,6 +128,15 @@ class TestToDict:
     def test_json_serializable(self):
         # Saved run configs are json.dump'ed — the dict must be JSON-native throughout.
         json.dumps(get_config().to_dict())
+
+    def test_restart_tag_serializes_without_changing_training_fingerprint(self):
+        config = get_config()
+        before = config.to_dict()
+        assert before["checkpoint"]["restart_tag"] is False
+        config.checkpoint.restart_tag = True
+        after = config.to_dict()
+        assert after["checkpoint"]["restart_tag"] is True
+        assert config_fingerprint(before) == config_fingerprint(after)
 
 
 class TestCoupledDefaultsGuard:

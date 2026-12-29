@@ -160,7 +160,8 @@ The order is load-bearing — each step depends on the previous:
    before any singleton or thread is created.
 4. `hold_tag()` acquires the per-tag lock under the effective output path (`--output-path` or
    the configured default). A held lock refuses startup before any manifest or log access,
-   even with `--force-tag`. An in-place training relaunch then checks its manifest, and
+   even with `--force-tag`. An in-place training relaunch then checks its manifest and restores
+   omitted generator, background directory, normalization, and injection spec options before
    `init_logger(log_path=…, append=…)` starts queue-based logging.
 5. `init_manager()` — the ResourceManager registers its `atexit` + `SIGINT`/`SIGTERM` handlers.
 6. `register_logger()` — hands the logger to the manager so it is stopped **last** during
@@ -228,12 +229,12 @@ a DB row, `save_tag` included, changes:
 | `--load-tag round_XX` | *(a fresh save-tag)* | Load a per-round checkpoint (needs `--load-dir checkpoints`; `CheckpointConfig.infer_start_round()` sets the start round to `XX+1`) into a **new** run. |
 
 `round_XX` is the intermediate per-round checkpoint tag and is **load-only** (rejected on
-`--save-tag`). A full-tag training relaunch requires the run's own readable manifest.
-If it records no completed rounds and does not mark the VAE stage done, training restarts at
-round 1 with fresh weights under the same tag. Otherwise the resume plan selects the run's own
-final weights or, with a matching configuration, its last completed round, and refuses the
-relaunch when it has neither. Training relaunches resume in place with `--load-tag {full-tag}`
-and the run-state manifest. Inference uses the `inference_cadences` manifest for in-process
+`--save-tag`). A full-tag training relaunch requires the run's own readable manifest. A
+configuration mismatch refuses the relaunch unless `--restart-tag` requests a fresh run under the
+same tag. With a matching configuration, a manifest with no completed rounds and an unfinished
+VAE stage resumes at round 1 with fresh weights. Otherwise the resume plan selects the run's
+own final weights or its last completed round, and refuses the relaunch when it has neither.
+Inference uses the `inference_cadences` manifest for in-process
 retries. Stale rows from failed attempts are flagged `superseded` in the DB
 ([`DATABASE.md`](DATABASE.md)). Because model filenames carry the
 display tag, `--load-tag` resolves against **this host's** display tag — a run's artifacts copied

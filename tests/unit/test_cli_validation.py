@@ -2279,6 +2279,21 @@ class TestSemanticChecks:
         )
         assert not any(e.field == "checkpoint.load_dir" for e in errors)
 
+    @pytest.mark.parametrize(
+        ("args", "valid"),
+        [
+            ([], False),
+            (["--load-tag", "round_01", "--load-dir", "checkpoints"], False),
+            (["--load-tag", "train_20260101_120000"], True),
+        ],
+    )
+    def test_restart_tag_requires_full_load_tag(self, args, valid):
+        errors = collect_validation_errors(_parse(["train", "--restart-tag", *args]), None)
+        messages = [error.message for error in errors if error.field == "checkpoint.restart_tag"]
+        assert messages == (
+            [] if valid else ["--restart-tag requires --load-tag with a full run tag"]
+        )
+
     def test_num_samples_divisible_by_4(self):
         errors = collect_validation_errors(_parse(["train", "--num-samples-beta-vae", "202"]), None)
         assert any(e.field == "training.num_samples_beta_vae" and e.divisor == 4 for e in errors)
@@ -3096,6 +3111,17 @@ class TestApplyArgsToConfig:
         # Omitting the flag leaves the config value untouched (tri-state BooleanOptionalAction)
         apply_args_to_config(_parse(["inference"]))
         assert config.checkpoint.force_tag is True
+
+    def test_restart_tag_routes_only_from_training_to_checkpoint_section(self):
+        config = get_config()
+        parser = setup_argument_parser()
+        args = parser.parse_args(["train", "--load-tag", "train_20260101_120000", "--restart-tag"])
+        apply_args_to_config(args)
+        assert config.checkpoint.restart_tag is True
+        assert config.checkpoint.force_tag is False
+        with pytest.raises(SystemExit) as error:
+            parser.parse_args(["inference", "--restart-tag"])
+        assert error.value.code == 2
 
     def test_benchmark_report_flag_routes_to_monitor_section(self):
         config = get_config()

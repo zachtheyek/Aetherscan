@@ -7,8 +7,10 @@ preprocessing stubbed out, and the end-of-run benchmark-report Slack hook
 
 from __future__ import annotations
 
+import csv
 import errno
 import fcntl
+import hashlib
 import io
 import json
 import logging
@@ -28,7 +30,8 @@ import numpy as np
 import psutil
 import pytest
 
-from aetherscan import cli, main, owned_tmp, tag_guards
+from aetherscan import cli, data_generation_v2, main, owned_tmp, tag_guards
+from aetherscan.backgrounds import TOOL_VERSION
 from aetherscan.benchmark import stage_timer
 from aetherscan.candidate_figures import (
     candidate_frequency_range_mhz,
@@ -62,13 +65,16 @@ from aetherscan.run_state import (
     STAGE_VAE_PLOTS,
     TRAINING_STAGES,
     TrainingRunState,
+    config_fingerprint,
     inference_config_fingerprint,
     load_run_state,
     run_state_path,
     save_run_state,
+    training_config_snapshot,
 )
 from aetherscan.seeding import legacy_file_content_key
-from aetherscan.train import _execute_training_stages
+from aetherscan.signal_model import InjectionSpec
+from aetherscan.train import ResumeRefusedError, TrainingPipeline, _execute_training_stages
 
 
 @pytest.fixture
@@ -225,7 +231,9 @@ def test_startup_locks_before_manifest_and_logger_then_warns_once_if_unsupported
         flock(fd, flags)
 
     monkeypatch.setattr(fcntl, "flock", lock)
+    manifest = TrainingRunState(tag=tag, run_start_time=1.0)
     monkeypatch.setattr(main, "load_training_resume_manifest", lambda *args: calls.manifest())
+    calls.manifest.return_value = manifest
     monkeypatch.setattr(main, "init_logger", lambda **kwargs: calls.logger())
     monkeypatch.setattr(main.logger, "warning", calls.warning)
 
@@ -240,6 +248,203 @@ def test_startup_locks_before_manifest_and_logger_then_warns_once_if_unsupported
             "this file system cannot hold a tag: a second start of the same tag will not be refused"
         )
     assert calls.mock_calls == expected.mock_calls
+
+
+@pytest.mark.parametrize("run_config", [[], {"training": None}, "oops", None])
+def test_training_relaunch_treats_malformed_run_config_as_absent(
+    monkeypatch, startup_without_pipeline, run_config, caplog
+):
+    config = get_config()
+    tag = "train_20260101_000000"
+    path = run_state_path(config.output_path, display_tag(tag, main.get_machine_name()))
+    Path(path).write_text(json.dumps({"tag": tag, "run_start_time": 1.0, "run_config": run_config}))
+    monkeypatch.setattr(sys, "argv", ["aetherscan", "train", "--load-tag", tag])
+    restore = Mock(wraps=main.restore_run_options)
+    monkeypatch.setattr(main, "restore_run_options", restore)
+    monkeypatch.setattr(main, "init_logger", Mock())
+    started = Mock()
+    monkeypatch.setattr(main, "train_command", started)
+
+    with caplog.at_level(logging.WARNING, logger="aetherscan.run_state"):
+        main._run_command()
+
+    # A null is how an absent record reads; anything else that is not a record is damaged.
+    expected = (
+        []
+        if run_config is None
+        else [f"Run state at {path} has a damaged run_config — using the fingerprint only"]
+    )
+    assert [
+        message for name, _, message in caplog.record_tuples if name == "aetherscan.run_state"
+    ] == expected
+    assert load_run_state(path).run_config is None
+    restore.assert_not_called()
+    started.assert_called_once_with()
+
+
+def test_training_relaunch_refuses_unknown_recorded_normalization(
+    monkeypatch, startup_without_pipeline
+):
+    config = get_config()
+    tag = "train_20260101_000000"
+    recorded = config.to_dict()
+    recorded["data"]["normalization"] = "retired_transform"
+    path = Path(run_state_path(config.output_path, display_tag(tag, main.get_machine_name())))
+    save_run_state(
+        TrainingRunState(
+            tag=tag,
+            run_start_time=1.0,
+            config_fingerprint=config_fingerprint(recorded),
+            run_config=training_config_snapshot(recorded),
+        ),
+        str(path),
+    )
+    before = path.read_bytes()
+    monkeypatch.setattr(sys, "argv", ["aetherscan", "train", "--load-tag", tag])
+    monkeypatch.setattr(main, "init_logger", Mock())
+    pipeline = TrainingPipeline.__new__(TrainingPipeline)
+    pipeline.config, pipeline.db = config, Mock()
+    monkeypatch.setattr(main, "train_command", pipeline._init_run_state)
+
+    with pytest.raises(ResumeRefusedError) as refused:
+        main._run_command()
+
+    assert str(refused.value).splitlines()[1:-1] == [
+        "  data.normalization: recorded 'retired_transform', this launch 'legacy_split'"
+    ]
+    assert config.data.normalization == LEGACY_NORMALIZATION
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("relocated", [False, True], ids=["omitted-options", "moved-background"])
+def test_training_relaunch_restores_manifest_options_before_validation(
+    monkeypatch, tmp_path, caplog, startup_without_pipeline, relocated
+):
+    config = get_config()
+    monkeypatch.setattr(cli.shutil, "disk_usage", lambda *_: types.SimpleNamespace(free=10**12))
+    tag = "train_20260101_000000"
+    compiled = tmp_path / "compiled"
+    compiled.mkdir()
+    shard, index = compiled / "shard.npy", compiled / "shard.csv"
+    np.save(shard, np.ones((3, 6, 16, config.data.width_bin), dtype=np.float32))
+    rows = [
+        {
+            "plate_id": f"plate_{i}",
+            "partition_group": f"session_{i}",
+            "partition_stratum": "L",
+            "source_id": f"source_{i}",
+            "session": f"session_{i}",
+            "category": "random",
+            "band": "L",
+            "foff_hz": 2.79,
+            "tsamp_s": 15.0,
+            "observation_start_mjd": json.dumps([60000 + j * 330 / 86400 for j in range(6)]),
+            "noise_std": json.dumps([1.0] * 6),
+        }
+        for i in range(3)
+    ]
+    with index.open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    checksums = {
+        file.name: hashlib.sha256(file.read_bytes()).hexdigest() for file in (shard, index)
+    }
+    identity = {"catalog_sha256": checksums[index.name], "shards": [checksums]}
+    (compiled / "manifest.json").write_text(
+        json.dumps(
+            {
+                "tool_version": TOOL_VERSION,
+                "complete": True,
+                "catalog_sha256": identity["catalog_sha256"],
+                "shards": [{"npy": shard.name, "csv": index.name, "sha256": checksums}],
+            }
+        )
+    )
+    spec_file = tmp_path / "injection.json"
+    spec_file.write_text('{"fwhm_max_hz": 50}')
+    parser = cli.setup_argument_parser()
+    cli.apply_args_to_config(
+        parser.parse_args(
+            [
+                "train",
+                "--generator",
+                "v2",
+                "--background-dir",
+                str(compiled),
+                "--normalization",
+                "observation_robust_log",
+                "--injection-spec",
+                str(spec_file),
+            ]
+        )
+    )
+    config.checkpoint.save_tag = tag
+    spec = json.loads(json.dumps({**InjectionSpec().to_dict(), "fwhm_max_hz": 50}))
+    spec_file.unlink()
+
+    def initialize_attempt():
+        pipeline = TrainingPipeline.__new__(TrainingPipeline)
+        pipeline.config = get_config()
+        pipeline.db = Mock()
+        pipeline._v2_generation = data_generation_v2.GenerationV2.from_config(pipeline.config)
+        pipeline._init_run_state()
+
+    initialize_attempt()
+    config.training.generator = "legacy"
+    config.training.injection_spec = None
+    config.data.background_dir = None
+    config.data.normalization = LEGACY_NORMALIZATION
+    config.data.normalization_version = 99
+
+    argv = ["aetherscan", "train", "--load-tag", tag]
+    if relocated:
+        moved = compiled.rename(tmp_path / "moved")
+        argv.extend(["--background-dir", str(moved)])
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(main, "init_logger", Mock())
+    monkeypatch.setattr(main, "validate_args", cli.validate_args)
+    monkeypatch.setattr(main, "train_command", initialize_attempt)
+
+    with caplog.at_level(logging.INFO, logger="aetherscan.main"):
+        main._run_command()
+
+    assert config.training.generator == "v2"
+    assert config.training.injection_spec == spec
+    assert config.data.normalization == "observation_robust_log"
+    assert config.data.normalization_version == 1
+    assert config.data.background_dir == str(moved if relocated else compiled)
+    path = run_state_path(config.output_path, display_tag(tag, main.get_machine_name()))
+    state = load_run_state(path)
+    assert state.attempt == 2
+    assert state.run_config["training"]["background_identity"] == identity
+    assert state.run_config["training"]["injection_spec"] == spec
+    assert state.run_config["data"]["background_dir"] == str(compiled)
+    background_note = "" if relocated else f"background-dir {compiled}, "
+    assert [
+        record.message
+        for record in caplog.records
+        if record.message.startswith("Options taken from the run's manifest")
+    ] == [
+        f"Options taken from the run's manifest: generator v2, {background_note}"
+        "normalization observation_robust_log, injection-spec restored"
+    ]
+
+
+@pytest.mark.parametrize("command", ["inference", "train"])
+def test_startup_only_restores_options_for_full_tag_train(
+    monkeypatch, startup_without_pipeline, command
+):
+    monkeypatch.setattr(sys, "argv", ["aetherscan", command])
+    load_manifest, restore = Mock(), Mock()
+    monkeypatch.setattr(main, "load_training_resume_manifest", load_manifest)
+    monkeypatch.setattr(main, "restore_run_options", restore, raising=False)
+    monkeypatch.setattr(main, "init_logger", Mock())
+
+    main._run_command()
+
+    load_manifest.assert_not_called()
+    restore.assert_not_called()
 
 
 @pytest.mark.parametrize(

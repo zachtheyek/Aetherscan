@@ -25,9 +25,10 @@ import hashlib
 import json
 import logging
 import os
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field
 
-from aetherscan.config import LEGACY_NORMALIZATION
+from aetherscan.config import LEGACY_NORMALIZATION, RandomForestConfig
 
 logger = logging.getLogger(__name__)
 
@@ -56,14 +57,17 @@ def run_state_path(output_path: str, tag: str) -> str:
 # Config sections excluded from a run's fingerprint: pure infra/runtime (db, manager, monitor,
 # logger), resume-control (checkpoint), environment paths, the inference config, and the HF
 # upload config — none of which change the training result, so a change to any of them must NOT
-# force a fresh run. In particular, toggling --hf-upload or changing its repo/revision must never
-# be read as training drift (that would discard the manifest and overwrite a completed model).
+# cause a mismatch. In particular, toggling --hf-upload or changing its repo/revision must never
+# be read as training drift.
 _FINGERPRINT_EXCLUDE_SECTIONS = frozenset(
     {"db", "manager", "monitor", "logger", "inference", "paths", "checkpoint", "hf"}
 )
 # Retry knobs live in the training section but only control the retry loop, not the result.
 _FINGERPRINT_EXCLUDE_TRAINING_KEYS = frozenset({"max_retries", "retry_delay"})
 _NORMALIZATION_DATA_KEYS = frozenset({"normalization", "normalization_version"})
+_RF_OUTPUT_KEYS = frozenset(
+    {"latent_variant", "active_dims", "calibration_active", "calibration_method"}
+)
 _V2_TRAINING_KEYS = frozenset(
     {
         "generator",
@@ -83,18 +87,40 @@ def _normalization_fingerprint_fields(data: dict) -> dict:
     return {"normalization": mode, "normalization_version": data.get("normalization_version", 1)}
 
 
-def config_fingerprint(config_dict: dict) -> str:
-    """
-    Stable hash of the training-result-affecting config (from Config.to_dict()), used to detect
-    that a run's config changed under a reused --save-tag. Excludes infra/runtime, resume-control,
-    environment paths, the inference config, and the retry knobs (see the constants above) so a
-    change to any of those does not spuriously force a fresh run.
-    """
-    relevant = {
+def _training_config_sections(config_dict: dict) -> dict:
+    """Select training sections and canonicalize the RF outputs and unseeded RF seed."""
+    sections = {
         section: values
         for section, values in config_dict.items()
         if section not in _FINGERPRINT_EXCLUDE_SECTIONS
     }
+    if isinstance(rf := sections.get("rf"), dict):
+        defaults = RandomForestConfig()
+        sections["rf"] = {
+            key: getattr(defaults, key) if key in _RF_OUTPUT_KEYS else value
+            for key, value in rf.items()
+        }
+    reproducibility = sections.get("reproducibility")
+    if (
+        isinstance(reproducibility, dict)
+        and "derived_rf_seed" in reproducibility
+        and reproducibility.get("seed") is None
+        and (not isinstance(rf, dict) or rf.get("seed") is None)
+    ):
+        sections["reproducibility"] = {**reproducibility, "derived_rf_seed": None}
+    return sections
+
+
+def training_config_snapshot(config_dict: dict) -> dict:
+    """Record full training sections in JSON types for future relaunches."""
+    return json.loads(
+        json.dumps(_training_config_sections(config_dict), sort_keys=True, default=str)
+    )
+
+
+def fingerprint_view(config_dict: dict) -> dict:
+    """Select the settings that contribute to the training fingerprint."""
+    relevant = _training_config_sections(config_dict)
     training = relevant.get("training")
     is_v2 = isinstance(training, dict) and training.get("generator") == "v2"
     if isinstance(training, dict):
@@ -112,18 +138,68 @@ def config_fingerprint(config_dict: dict) -> str:
             },
             **_normalization_fingerprint_fields(data),
         }
-    canonical = json.dumps(relevant, sort_keys=True, default=str)
+    return relevant
+
+
+def config_fingerprint(config_dict: dict) -> str:
+    """Stable hash of the training-result-affecting config from Config.to_dict()."""
+    canonical = json.dumps(fingerprint_view(config_dict), sort_keys=True, default=str)
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 
-def config_changed(state: TrainingRunState | None, current_fingerprint: str) -> bool:
-    """
-    True when a persisted manifest exists but was written under a different config fingerprint —
-    i.e. the resolved training config changed under a reused save tag. The caller downgrades to a
-    fresh run so a stale model is never silently reused/reported as success (a manifest predating
-    fingerprinting carries an empty string, which mismatches any real fingerprint -> fresh run).
-    """
-    return state is not None and state.config_fingerprint != current_fingerprint
+class _MissingConfigValue:
+    def __repr__(self) -> str:
+        return "(not set)"
+
+
+_MISSING_CONFIG_VALUE = _MissingConfigValue()
+
+
+def config_differences(recorded: dict, current: dict) -> list[tuple[str, object, object]]:
+    """Report the differing dotted keys in the same JSON view used for hashing."""
+
+    def flatten(
+        value: object, path: tuple[str | int, ...] = ()
+    ) -> Iterator[tuple[tuple[str | int, ...], object]]:
+        if isinstance(value, dict) and (value or not path):
+            for key, item in value.items():
+                yield from flatten(item, (*path, key))
+        elif isinstance(value, list) and value:
+            for index, item in enumerate(value):
+                yield from flatten(item, (*path, index))
+        else:
+            yield path, value
+
+    def dotted(path: tuple[str | int, ...]) -> str:
+        return "".join(f"[{key}]" if isinstance(key, int) else f".{key}" for key in path)[1:]
+
+    def value_at_path(value: object, path: tuple[str | int, ...]) -> object:
+        for key in path:
+            in_mapping = isinstance(value, dict) and key in value
+            in_list = isinstance(key, int) and isinstance(value, list) and key < len(value)
+            if not (in_mapping or in_list):
+                return _MISSING_CONFIG_VALUE
+            value = value[key]
+        return value
+
+    views = []
+    for config in (recorded, current):
+        canonical = json.dumps(fingerprint_view(config), sort_keys=True, default=str)
+        views.append(dict(flatten(json.loads(canonical))))
+    previous, launch = views
+    previous_full, launch_full = map(training_config_snapshot, (recorded, current))
+    differences = []
+    for path in sorted(previous.keys() | launch.keys(), key=dotted):
+        old = previous[path] if path in previous else value_at_path(previous_full, path)
+        new = launch[path] if path in launch else value_at_path(launch_full, path)
+        # JSON distinguishes values that Python considers equal, such as 1 and 1.0.
+        if (
+            old is _MISSING_CONFIG_VALUE
+            or new is _MISSING_CONFIG_VALUE
+            or json.dumps(old) != json.dumps(new)
+        ):
+            differences.append((dotted(path), old, new))
+    return differences
 
 
 # Inference-result-affecting config for inference_config_fingerprint(). We DENYLIST the inference
@@ -260,6 +336,7 @@ class TrainingRunState:
     completed_rounds: list[int] = field(default_factory=list)
     stages_done: list[str] = field(default_factory=list)
     stages_failed: list[str] = field(default_factory=list)
+    run_config: dict | None = None
 
     def is_stage_done(self, stage: str) -> bool:
         return stage in self.stages_done
@@ -320,8 +397,11 @@ def save_run_state(state: TrainingRunState, path: str) -> None:
         os.makedirs(parent, exist_ok=True)
     tmp_path = path + ".tmp"
     try:
+        payload = asdict(state)
+        if state.run_config is None:
+            del payload["run_config"]
         with open(tmp_path, "w") as f:
-            json.dump(asdict(state), f, indent=2)
+            json.dump(payload, f, indent=2)
         os.replace(tmp_path, path)
     except Exception:
         with contextlib.suppress(OSError):
@@ -337,6 +417,15 @@ def load_run_state(path: str) -> TrainingRunState | None:
     try:
         with open(path) as f:
             payload = json.load(f)
+        run_config = payload.get("run_config")
+        if not isinstance(run_config, dict) or not all(
+            isinstance(section, dict) for section in run_config.values()
+        ):
+            if run_config is not None:
+                logger.warning(
+                    f"Run state at {path} has a damaged run_config — using the fingerprint only"
+                )
+            run_config = None
         return TrainingRunState(
             tag=str(payload["tag"]),
             run_start_time=float(payload["run_start_time"]),
@@ -345,6 +434,7 @@ def load_run_state(path: str) -> TrainingRunState | None:
             completed_rounds=sorted(int(r) for r in payload.get("completed_rounds", [])),
             stages_done=[str(s) for s in payload.get("stages_done", [])],
             stages_failed=[str(s) for s in payload.get("stages_failed", [])],
+            run_config=run_config,
         )
     except KeyError as e:
         logger.warning(

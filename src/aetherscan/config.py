@@ -659,9 +659,10 @@ class CheckpointConfig:
     # {command}_{YYYYMMDD_HHMMSS}. None until then — the pipeline always runs through the CLI,
     # which sets it before any stage reads it.
     save_tag: str | None = None
-    # Override the fail-early save-tag dedup guards (local artifact/DB collisions and the
-    # HF-side tag check) for an explicitly-provided save_tag.
+    # Override local collisions for an explicit save_tag and HF tag collisions when uploading.
     force_tag: bool = False
+    # Start a replacement training run after a configuration mismatch on a full-tag relaunch.
+    restart_tag: bool = False
 
     def infer_start_round(self):
         """Infer start_round from load_tag"""
@@ -1046,6 +1047,7 @@ class Config:
                 "start_round": self.checkpoint.start_round,
                 "save_tag": self.checkpoint.save_tag,
                 "force_tag": self.checkpoint.force_tag,
+                "restart_tag": self.checkpoint.restart_tag,
             },
         }
 

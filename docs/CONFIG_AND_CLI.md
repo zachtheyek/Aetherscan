@@ -300,6 +300,26 @@ Current Pattern B flags:
 > artifacts all share one timestamp). Its neighbor `--force-tag`, by contrast, **is** a
 > genuine Pattern B `apply_args_to_config` block (→ `config.checkpoint.force_tag`).
 
+For training, `--load-tag {full-tag}` adopts an existing run's tag. Before validation, the
+run manifest supplies omitted `--generator`, `--background-dir`, `--normalization`, and
+`--injection-spec`. The launch uses the current version of the normalization transform.
+The manifest stores the resolved injection spec, so there is no need to pass its file again.
+Explicit flags take precedence.
+
+A full-tag relaunch compares the result-affecting configuration, including the v2 compiled
+background identity. You can pass a new `--background-dir` for the same compiled backgrounds.
+With a stored configuration, training allows changes to the seven runtime-only settings
+listed in the [training guide](TRAINING_PIPELINE.md#the-run-state-manifest) (five GPU settings, `--round-data-dir`
+and `--keep-round-data`). Other mismatches, `--overlap-data-generation` among them,
+refuse the relaunch and list the differing settings. A hash-only manifest requires an exact
+hash match, and a matching relaunch adds the configuration record to it. To keep both runs,
+drop the old `--load-tag` and use a new `--save-tag`.
+
+In training, `--restart-tag` requires a full `--load-tag` and starts over under that tag
+when the configuration differs. A matching configuration resumes.
+`--force-tag` overrides local tag collision guards and the Hub tag guard for uploads.
+[The run-state manifest](TRAINING_PIPELINE.md#the-run-state-manifest).
+
 #### Pattern C — shared flag, divergent destination
 
 The flag is registered in _both_ subparsers but the _destination differs_ by mode. The

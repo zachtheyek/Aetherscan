@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import gc
+import glob
 import hashlib
 import json
 import logging
@@ -98,11 +99,12 @@ from aetherscan.run_state import (
     STAGE_VAE_PLOTS,
     STAGE_VAE_ROUNDS,
     TrainingRunState,
-    config_changed,
+    config_differences,
     config_fingerprint,
     load_run_state,
     run_state_path,
     save_run_state,
+    training_config_snapshot,
 )
 from aetherscan.seeding import (
     STREAM_DATASET,
@@ -272,6 +274,32 @@ def _model_pair_exists(base_dir: str, tag: str) -> bool:
 
 class ResumeRefusedError(FileNotFoundError):
     """A full-tag training relaunch cannot safely resume."""
+
+
+_RESUME_RUNTIME_KEYS = frozenset(
+    {
+        "gpu.per_gpu_memory_limit_mb",
+        "gpu.nccl_num_packs",
+        "gpu.use_async_allocator",
+        "gpu.gpu_thread_mode",
+        "gpu.gpu_thread_count",
+        "training.round_data_dir",
+        "training.keep_round_data",
+    }
+)
+# NOTE: training.overlap_data_generation is still compared. The two modes are meant to
+# write the same round data, and tests pin that for the v2 generator and for the legacy
+# RF dataset, but not for the legacy generator's VAE rounds (#600).
+
+
+def _format_config_difference(difference: tuple[str, object, object]) -> str:
+    key, old, new = difference
+    old_repr, new_repr = repr(old), repr(new)
+    if len(old_repr) > 120:
+        old_repr = old_repr[:117] + "..."
+    if len(new_repr) > 120:
+        new_repr = new_repr[:117] + "..."
+    return f"{key}: recorded {old_repr}, this launch {new_repr}"
 
 
 def load_training_resume_manifest(path: str, tag: str) -> TrainingRunState:
@@ -1398,15 +1426,6 @@ class TrainingPipeline:
                 f"(derived training stream seed {applied_tf_seed})"
             )
 
-        # Before anything of this tag is touched (run manifest, superseded rows, archived
-        # checkpoints, round directories): stop a producer that an earlier run of the tag
-        # left behind, and refuse to go on while the tag's recorded producer belongs to a run
-        # that is still alive. prepare_round_data_dir() repeats the check before it deletes.
-        # The save tag is fixed before a pipeline is constructed (main.py), so this is the
-        # directory for the life of the attempt; _setup_directories() uses it as it is.
-        self._round_data_base_dir = self._resolve_round_data_base_dir()
-        reap_stale_producer(self._round_data_base_dir)
-
         # Generator v2's background identity is part of the manifest fingerprint.
         self._v2_generation = background_data if isinstance(background_data, GenerationV2) else None
         plan = self._init_run_state()
@@ -1526,13 +1545,13 @@ class TrainingPipeline:
     #         self.val_writer.close()
 
     def _resume_load_plan(
-        self, manifest: TrainingRunState | None
+        self, state: TrainingRunState | None
     ) -> tuple[str | None, str | None] | None:
-        """Choose which checkpoint to load using the manifest as it existed on disk.
+        """Choose a checkpoint using the selected resume state, or None on a fresh start.
 
-        Raise ResumeRefusedError when a full-tag relaunch lacks final weights and the manifest
-        has only a completed VAE stage or has rounds from a different training configuration.
-        The caller checks for the manifest first.
+        The caller passes no state for a restart, so a full-tag restart loads no old weights.
+        Raise ResumeRefusedError when a full-tag resume has a completed VAE stage but lacks
+        final weights and completed rounds.
         """
         load_tag = self.config.checkpoint.load_tag
         load_dir = self.config.checkpoint.load_dir
@@ -1542,47 +1561,37 @@ class TrainingPipeline:
         # always a full {prefix}_{datetime} tag). If the run's final weights aren't on disk yet,
         # only the run's own completed rounds can supply a fallback checkpoint.
         resume_in_place = load_tag is not None and load_tag == save_tag
-        # A configuration change (#531) can reset the manifest while an earlier attempt's
-        # final weights remain on disk. A run with no rounds and an unfinished VAE starts fresh.
-        if (
-            resume_in_place
-            and manifest is not None
-            and not manifest.completed_rounds
-            and not manifest.is_stage_done(STAGE_VAE_ROUNDS)
-        ):
-            start_round = self.config.checkpoint.start_round
-            if start_round > 1:
-                logger.info(
-                    f"--start-round {start_round} has no effect for run {load_tag!r} "
-                    f"because it has no completed round to start from."
-                )
-            logger.info(f"Resuming run {load_tag!r} in place, starting round 1 with fresh weights")
-            return None
-        if resume_in_place and not _model_pair_exists(self.config.model_path, load_tag):
-            # Reachable with no completed round only when the VAE stage is recorded as done:
-            # the branch above claimed every other empty-manifest state. The message says so.
-            if manifest is not None and not manifest.completed_rounds:
-                raise ResumeRefusedError(
-                    f"Cannot resume run {load_tag!r}: the VAE stage is recorded as done, and the "
-                    f"run has no completed round or final weights of its own. "
-                    f"A full-tag relaunch cannot identify an explicit encoder checkpoint, so "
-                    f"start a new run with the same explicit checkpoint options "
-                    f"(--load-dir checkpoints --load-tag round_XX). "
-                    f"The run's manifest is {self._run_state_path}."
-                )
-            if self._resumed and self._start_round > 1:
+        if resume_in_place:
+            if state is None or (
+                not state.completed_rounds and not state.is_stage_done(STAGE_VAE_ROUNDS)
+            ):
+                start_round = self.config.checkpoint.start_round
+                if start_round > 1:
+                    logger.info(
+                        f"--start-round {start_round} has no effect for run {load_tag!r} "
+                        f"because it has no completed round to start from."
+                    )
+                if state is not None:
+                    logger.info(
+                        f"Resuming run {load_tag!r} in place, starting round 1 with fresh weights"
+                    )
+                return None
+            if not _model_pair_exists(self.config.model_path, load_tag):
+                if not state.completed_rounds:
+                    raise ResumeRefusedError(
+                        f"Cannot resume run {load_tag!r}: the VAE stage is recorded as done, and "
+                        f"the run has no completed round or final weights of its own. "
+                        f"A full-tag relaunch cannot identify an explicit encoder checkpoint, so "
+                        f"start a new run with the same explicit checkpoint options "
+                        f"(--load-dir checkpoints --load-tag round_XX). "
+                        f"The run's manifest is {self._run_state_path}."
+                    )
                 resume_tag = f"round_{self._start_round - 1:02d}"
                 logger.info(
                     f"No final weights for run {load_tag!r} yet; resuming from {resume_tag} "
                     f"(this run's last completed round, per manifest)"
                 )
                 return resume_tag, "checkpoints"
-            raise ResumeRefusedError(
-                f"Cannot resume run {load_tag!r}: no final weights on disk and the completed "
-                f"rounds in its manifest require the original training configuration. "
-                f"Restore those options, start a new run without --load-tag, or give the tag "
-                f"of a run whose manifest exists and matches its training configuration."
-            )
         if load_tag or load_dir:
             logger.info("Resuming from checkpoint")
             return load_tag, load_dir
@@ -1608,15 +1617,15 @@ class TrainingPipeline:
         - Supersede marking: on resume of round k, rows for (tag, round >= k) in
           training_stats / injection_stats / latent_snapshots are stale output of the failed
           attempt and get flagged before the rerun re-writes them — otherwise duplicated
-          epochs corrupt the loss-curve plots (which sort by (round, epoch)).
+          epochs corrupt the loss-curve plots (which sort by (round, epoch)). An explicit
+          restart supersedes every previous row of the tag.
         """
         tag = self.config.checkpoint.save_tag
         # Manifest FILENAME carries the display tag (this host); its stored `tag` field below stays
         # the plain DB tag (identity / DB supersede). Resume derives the same display tag on the
         # same host, so it locates the manifest a prior attempt wrote.
-        self._run_state_path = run_state_path(
-            self.config.output_path, display_tag(tag, get_machine_name())
-        )
+        file_tag = display_tag(tag, get_machine_name())
+        self._run_state_path = run_state_path(self.config.output_path, file_tag)
 
         # A full load tag adopts this run's identity. A round_XX or other explicit checkpoint
         # overrides the manifest and restarts from the configured start round.
@@ -1630,7 +1639,54 @@ class TrainingPipeline:
         if (v2 := getattr(self, "_v2_generation", None)) is not None:
             config_dict["training"]["background_identity"] = v2.background.identity
         current_fingerprint = config_fingerprint(config_dict)
-        state = None if config_changed(manifest, current_fingerprint) else manifest
+        restarting = False
+        differences = []
+        ignored = []
+        if manifest is not None:
+            if manifest.run_config is None:
+                restarting = manifest.config_fingerprint != current_fingerprint
+            else:
+                changes = config_differences(manifest.run_config, config_dict)
+                differences = [
+                    change for change in changes if change[0] not in _RESUME_RUNTIME_KEYS
+                ]
+                ignored = [change for change in changes if change[0] in _RESUME_RUNTIME_KEYS]
+                restarting = bool(differences)
+        if restarting:
+            lines = [
+                f"The manifest of run {tag!r} ({self._run_state_path}) records a different "
+                f"training configuration."
+            ]
+            if manifest.run_config is None:
+                lines.append(
+                    "  This manifest holds no readable record of its configuration "
+                    "(it predates the record, or the record is damaged), so the differing "
+                    "options cannot be named. Compare the command lines."
+                )
+            else:
+                lines.extend(f"  {_format_config_difference(change)}" for change in differences)
+            if not (resume_in_place and self.config.checkpoint.restart_tag):
+                lines.append(
+                    "Repeat the recorded options to resume, start a new run with a new "
+                    "--save-tag, or pass --restart-tag to start over under this tag and overwrite "
+                    "the earlier attempt's outputs."
+                )
+                raise ResumeRefusedError("\n".join(lines))
+            archive = os.path.join(
+                self.config.model_path, "archive", f"{file_tag}_{int(manifest.run_start_time)}"
+            )
+            lines.extend(
+                (
+                    "--restart-tag starts a fresh run under this tag and the earlier attempt's "
+                    "outputs will be overwritten.",
+                    f"Earlier model artifacts will be archived in {archive}.",
+                    "All rows for this tag in training_stats, injection_stats, and "
+                    "latent_snapshots will be superseded.",
+                )
+            )
+            banner = "=" * 60
+            logger.warning("\n".join((banner, *lines, banner)))
+        state = None if restarting else manifest
         self._resumed = state is not None
 
         explicit_checkpoint = (not resume_in_place) and (
@@ -1641,30 +1697,32 @@ class TrainingPipeline:
             self._start_round = self.config.checkpoint.start_round
         elif state is not None and state.completed_rounds:
             self._start_round = state.resume_round
-        elif (
-            resume_in_place
-            and manifest is not None
-            and not manifest.completed_rounds
-            and not manifest.is_stage_done(STAGE_VAE_ROUNDS)
-        ):
+        elif resume_in_place and (state is None or not state.is_stage_done(STAGE_VAE_ROUNDS)):
             self._start_round = 1
         else:
             self._start_round = self.config.checkpoint.start_round
 
-        plan = self._resume_load_plan(manifest)
+        plan = self._resume_load_plan(state)
+
+        # A refusal leaves the producer records alone. Reap before changing the manifest,
+        # touching checkpoints, or clearing round directories.
+        self._round_data_base_dir = self._resolve_round_data_base_dir()
+        reap_stale_producer(self._round_data_base_dir)
+
+        if ignored and not restarting:
+            settings = "; ".join(_format_config_difference(change) for change in ignored)
+            logger.info(f"Resuming with changed runtime settings: {settings}")
+        if resume_in_place and state is not None and self.config.checkpoint.restart_tag:
+            logger.info(
+                f"--restart-tag has no effect for run {tag!r}: the training configuration "
+                f"matches for resume."
+            )
 
         if state is None:
-            if manifest is not None:
-                logger.warning("=" * 60)
-                logger.warning(
-                    f"Run manifest at {self._run_state_path} was written under a DIFFERENT "
-                    f"training config (fingerprint mismatch) — starting a FRESH run and "
-                    f"overwriting the previous attempt's outputs for tag '{tag}'. Use a new "
-                    f"--save-tag to keep both, or restore the original config to resume."
-                )
-                logger.warning("=" * 60)
             state = TrainingRunState(
-                tag=tag, run_start_time=time.time(), config_fingerprint=current_fingerprint
+                tag=tag,
+                run_start_time=time.time(),
+                config_fingerprint=current_fingerprint,
             )
             logger.info(f"Starting a fresh training run manifest at {self._run_state_path}")
         else:
@@ -1686,22 +1744,53 @@ class TrainingPipeline:
                 ]
                 state.stages_done = []
 
+        if state.run_config is None:
+            state.run_config = training_config_snapshot(config_dict)
         self.start_time = state.run_start_time
         self.run_state = state
 
+        if restarting:
+            # Retire every tagged model artifact that resume or upload can pick up.
+            model_dir = self.config.model_path
+            artifacts = [
+                filename
+                for filename in (
+                    f"vae_encoder_{file_tag}.keras",
+                    f"vae_decoder_{file_tag}.keras",
+                    f"random_forest_{file_tag}.joblib",
+                    *(f"random_forest_{file_tag}_{variant}.joblib" for variant in VARIANT_ORDER),
+                    f"rf_eval_artifacts_{file_tag}.joblib",
+                    f"rf_calibrator_{file_tag}.joblib",
+                    # Latent GIFs save UMAP models with the plain tag.
+                    *(
+                        filename
+                        for mode in ("obs", "cadence")
+                        for filename in glob.iglob(
+                            f"umap_{mode}_nn*_md*_{glob.escape(tag)}.joblib", root_dir=model_dir
+                        )
+                    ),
+                )
+                if os.path.isfile(os.path.join(model_dir, filename))
+            ]
+            if artifacts:
+                os.makedirs(archive, exist_ok=True)
+                for filename in artifacts:
+                    os.replace(os.path.join(model_dir, filename), os.path.join(archive, filename))
+                logger.info(f"Archived the earlier attempt's model artifacts at {archive}")
+
         # Flag the failed attempt's partial rows before this attempt re-writes them.
         # Rows from completed rounds (< _start_round) stay live — they're valid history
-        # (including latent-GIF snapshot frames). No-op on a fresh run (nothing to mark)
-        # and when resuming into post-VAE stages (_start_round > num_training_rounds)
-        if self._resumed:
+        # (including latent-GIF snapshot frames). An explicit restart retires the whole tag.
+        if self._resumed or restarting:
+            round_ge = None if restarting else self._start_round
             for table in ("training_stats", "injection_stats", "latent_snapshots"):
-                if not self.db.mark_superseded(table, tag, round_ge=self._start_round):
+                if not self.db.mark_superseded(table, tag, round_ge=round_ge):
                     self.db.raise_if_failed()
-                    # Non-fatal (matches flush() semantics), but must be loud: unmarked
-                    # stale rows would re-corrupt the loss-curve plots on this attempt
+                    if restarting:
+                        raise RuntimeError(f"Could not supersede {table} rows for run {tag!r}")
                     logger.warning(
                         f"Could not mark stale {table} rows superseded "
-                        f"(tag={tag}, round_ge={self._start_round}); "
+                        f"(tag={tag}, round_ge={round_ge}); "
                         f"plots may include rows from the failed attempt"
                     )
 
@@ -3116,12 +3205,9 @@ class TrainingPipeline:
         """Train Random Forest"""
         logger.info("Training Random Forest classifier...")
 
-        # Resume path: a previous attempt of THIS run (same tag AND matching config
-        # fingerprint) already trained and persisted the RF — load it back instead of
-        # regenerating ~num_samples_rf cadences and retraining. self._resumed is False for a
-        # fresh run, and for a reused tag whose config changed (the fingerprint guard in
-        # _init_run_state downgraded it to a fresh run), so stale artifacts are never
-        # silently reused.
+        # A previous attempt of this run may have already trained and persisted the RF.
+        # Load it on resume to avoid regenerating the data and retraining. An explicit restart
+        # archives the earlier run's RF artifacts and starts with self._resumed false.
         if self._resumed and self.try_load_rf_for_resume():
             # Nothing below will read the producer's pre-generated RF dataset — don't
             # leave it (or the producer) alive through final_save and rf_plots
