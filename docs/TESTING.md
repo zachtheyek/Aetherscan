@@ -226,6 +226,20 @@ stdout/stderr, reset all singletons, and `init_config()`.
 would pile up a stale cleanup hook for interpreter exit), resets all singletons again, and
 restores the signal handlers and streams.
 
+**Log levels** — `pyproject.toml` sets pytest's `log_level` to `INFO`: for each test pytest
+lowers the root logger to INFO (it keeps a level that is already lower, as
+`--log-cli-level=DEBUG` gives) and restores the root's level afterwards. A wrapper around
+each test in `tests/conftest.py` (`pytest_runtest_protocol`) does the same for the named
+loggers: it records their levels before the test's fixtures are set up and puts them back
+after the last teardown, also when a fixture fails. The two loggers the pipeline's logger
+configures when it starts (`tensorflow`, `py.warnings`) are created by the wrapper so that
+they are covered from the first test on; any other logger that first appears during a test
+keeps the level it was given. One consequence: a level that a module- or session-scoped
+fixture sets on a logger that already exists is undone after the first test that uses the
+fixture, so a fixture that sets a logger's level must be function-scoped. Before this, the level a test saw was whatever an earlier
+test had left, and what `caplog` captured depended on the test order and on the selection
+(#595).
+
 Consequences worth knowing:
 
 - Constructing a `ResourceManager` in a test installs real signal handlers — the fixture
@@ -396,5 +410,9 @@ survey-data bind.
 5. **Numerical claims get gates.** If you vectorize or port math, pin equivalence against the
    reference implementation with an explicit tolerance, on synthetic *and* (where feasible) a
    small recorded real fixture.
-6. **Style applies.** Ruff lint+format runs on `tests/` too; same conventions as `src/`
+6. **Pin the level when you compare log records exactly.** The suite runs at INFO, so
+   `caplog` holds the code's INFO lines as well as its warnings. A test that asserts on the
+   full list of records (or on its absence) sets the level it means first:
+   `caplog.set_level(logging.WARNING, logger=module.logger.name)`.
+7. **Style applies.** Ruff lint+format runs on `tests/` too; same conventions as `src/`
    ([`CONTRIBUTING.md`](../CONTRIBUTING.md#code-style)).

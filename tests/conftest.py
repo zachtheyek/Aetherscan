@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import contextlib
 import csv
+import logging
 import os
 import signal
 import sys
@@ -105,6 +106,56 @@ def _teardown_singletons():
             logger_instance.stop()
 
     _reset_all_singletons()
+
+
+# The named loggers whose levels the pipeline's logger sets when it starts (Logger._start in
+# src/aetherscan/logger/logger.py). The snapshot creates them, so that they exist at their
+# default level before the first test that starts a real logger: the level the pipeline then
+# sets is test-made state like any other and is put back. Any other logger that first appears
+# during a test (a library imported late) keeps the level it was given, so that a default a
+# library sets at import is not undone. tests/unit/test_isolation.py checks this list against
+# what a real logger start changes.
+_PIPELINE_SET_LOGGERS = ("tensorflow", "py.warnings")
+
+
+def _snapshot_logger_levels() -> dict[str, int]:
+    """The level of every named logger that exists now (the pipeline-set ones are created)."""
+    for name in _PIPELINE_SET_LOGGERS:
+        logging.getLogger(name)
+    # A copy: another thread may register a logger while this one reads the registry.
+    return {
+        name: logger.level
+        for name, logger in logging.Logger.manager.loggerDict.copy().items()
+        if isinstance(logger, logging.Logger)
+    }
+
+
+def _restore_logger_levels(levels: dict[str, int]) -> None:
+    """Set every logger in the snapshot back to its recorded level."""
+    for name, level in levels.items():
+        logger = logging.Logger.manager.loggerDict.get(name)
+        if isinstance(logger, logging.Logger) and logger.level != level:
+            logger.setLevel(level)
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_protocol(item, nextitem):
+    """Put the named loggers' levels back after each test (#595).
+
+    Around the whole protocol, not inside a fixture: it then also covers a fixture that fails
+    during setup, and it runs after every fixture's own teardown (caplog restores levels of
+    its own, in whatever order the fixtures were requested). pytest's `log_level`
+    (pyproject.toml) does the same for the root logger.
+
+    A consequence: a level that a module- or session-scoped fixture sets on a logger that
+    already exists is undone after the first test that uses the fixture. A fixture that sets
+    a logger's level must be function-scoped.
+    """
+    levels = _snapshot_logger_levels()
+    try:
+        yield
+    finally:
+        _restore_logger_levels(levels)
 
 
 @pytest.fixture(autouse=True)
