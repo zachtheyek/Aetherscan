@@ -271,13 +271,16 @@ tell you what it costs in recall.
 SHAP-values caches record the validation indices for each pass, the budget, and per-pass
 requested and held counts, elapsed seconds, and cut status. The SHAP figure titles show the
 held count, whether the budget cut the pass, and whether a failed log-loss decomposition
-left a zero-filled fallback. A cut below the plot minimum produces no new SHAP values cache.
-An uncut pass on a small validation set can still be cached.
+left a zero-filled fallback. Each pass runs its first chunk per worker even after its deadline,
+so a budget can reduce the sample count and the SHAP computation still completes. A cut pass
+holds at least eight summary rows, one interaction row, or eight log-loss rows.
 
-A usable cache was computed for the sample counts now requested, even if a pass was cut.
-Delete `rf_shap_values_{tag}.joblib` from the model directory to recompute pending plots with
-a larger budget. With one worker, SHAP runs in-process. In a pool, worker startup, forest loads,
-and explainer construction count against the budget.
+A usable cache matches the sample counts now requested. If it contains cut passes, a larger
+budget (including 0 for unlimited time) recomputes the cache when an RF is loaded. Otherwise
+the cache is reused and the log identifies any cut passes and their recorded budget. Delete
+`rf_shap_values_{tag}.joblib` to force recomputation of pending plots with the same budget.
+With one worker, SHAP runs in-process. In a pool, worker startup, forest loads, and explainer
+construction count against the budget.
 
 Both SHAP caches and the forest re-dump for SHAP workers are published atomically. An
 unreadable values cache is recomputed when a trained RF is loaded. An unreadable clustering

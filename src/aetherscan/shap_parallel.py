@@ -211,7 +211,11 @@ def _run_chunks(
         now = clock()
         if now >= next_progress:
             elapsed = now - started
-            eta = f"{elapsed * (len(x) - held) / held / 60:.1f} min" if held else "unknown"
+            estimate = (
+                f"about {elapsed * (len(x) - held) / held / 60:.1f} min for the rest at this rate"
+                if held
+                else "rate unknown yet"
+            )
             limit = (
                 "no time limit"
                 if deadline is None
@@ -219,14 +223,17 @@ def _run_chunks(
             )
             logger.info(
                 f"SHAP {kind} progress: {held}/{len(x)} samples in {elapsed / 60:.1f} min, "
-                f"ETA {eta}, {limit}"
+                f"{estimate}, {limit}"
             )
             next_progress = now + _PROGRESS_SECONDS
 
+        # Give every idle worker its first chunk even after the deadline. The first wave
+        # runs in parallel, so the overrun is still one chunk per worker and a cut pass
+        # always holds at least one whole chunk.
         while (
             next_chunk < len(chunks)
             and len(pending) < n_workers
-            and (deadline is None or clock() < deadline)
+            and (deadline is None or next_chunk < n_workers or clock() < deadline)
         ):
             chunk = chunks[next_chunk]
             task = kind, x[chunk], None if y is None else y[chunk]
@@ -235,8 +242,8 @@ def _run_chunks(
         if not pending:
             break
 
-        # At the deadline, stop submitting and keep every submitted chunk. Draining leaves
-        # the pool clean, and keeping chunks regardless of their own cost avoids favoring
+        # After the first wave, the deadline stops submissions. Draining submitted chunks
+        # leaves the pool clean. Keeping chunks regardless of their own cost avoids favoring
         # cheap samples. A cancelled future means the pool was stopped and its error must
         # end the pass.
         now = clock()
@@ -259,10 +266,6 @@ def _run_chunks(
         f"SHAP {kind} held {held}/{len(x)} samples in {elapsed:.1f} s ({rate:.3f} samples/s)"
         f"{', time limit' if cut else ''}"
     )
-    if not results:
-        shape = (0, x.shape[1], x.shape[1]) if kind == "interaction" else (0, x.shape[1])
-        return np.empty(0, dtype=np.intp), np.empty(shape), elapsed
-
     ordered = sorted(results)
     positions = np.concatenate([np.arange(*chunks[i].indices(len(x))) for i in ordered])
     return positions, np.concatenate([results[i] for i in ordered]), elapsed

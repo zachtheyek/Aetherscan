@@ -1268,17 +1268,6 @@ _SHAP_CACHE_KEYS = frozenset(
 )
 
 
-_SHAP_CLUSTER_COUNT = 4
-_SHAP_EMBEDDING_DIMS = 2
-_SHAP_MIN_SAMPLES = {
-    # Explanation clustering: KMeans needs one row per cluster. UMAP truncates
-    # n_neighbors on small inputs; spectral initialization needs n_components + 1 < n_rows.
-    "summary": max(_SHAP_CLUSTER_COUNT, _SHAP_EMBEDDING_DIMS + 2),
-    "interaction": 1,  # The compact summary plot or its mean-interaction heatmap needs one row.
-    "logloss": 1,  # The loss histogram takes the maximum per-sample loss.
-}
-
-
 def _shap_sample_caption(result: dict, kind: str, held: int) -> str:
     stats = result.get("shap_passes", {}).get(kind, {})
     count = f"{held:,} {'sample' if held == 1 else 'samples'}"
@@ -1318,12 +1307,15 @@ def _shap_cache_consistent(
         return False
     budgeted = "shap_passes" in cached
     passes = cached.get("shap_passes")
-    if budgeted and (
-        not isinstance(passes, dict)
-        or "logloss_indices" not in cached
-        or "shap_time_budget_minutes" not in cached
-    ):
-        return False
+    if budgeted:
+        stored_budget = cached.get("shap_time_budget_minutes")
+        if (
+            not isinstance(passes, dict)
+            or "logloss_indices" not in cached
+            or type(stored_budget) not in (int, float)
+            or not 0 <= stored_budget < float("inf")
+        ):
+            return False
 
     for kind, indices, max_rows, feature_shape in (
         ("summary", cached["summary_indices"], n_summary, (n_features,)),
@@ -4067,10 +4059,10 @@ class TrainingPipeline:
                 Which val rows the log-loss subset corresponds to.
             shap_passes ->
                 Per-pass requested and held counts, seconds, and the cut flag.
-                A cut pass keeps every sample whose chunk was submitted before its time
-                limit: a prefix of a seeded random order, in which a sample's chance of
-                being kept does not depend on its own cost. Log-loss zeros from a failed
-                decomposition carry fallback.
+                A cut pass keeps the first chunk per worker and every other chunk
+                submitted before its time limit: a prefix of a seeded random order, in
+                which a sample's chance of being kept does not depend on its own cost.
+                Log-loss zeros from a failed decomposition carry fallback.
             shap_time_budget_minutes ->
                 The shared budget in force when these results were computed.
             expected_value
@@ -4087,6 +4079,7 @@ class TrainingPipeline:
 
         n_summary = min(self.config.training.shap_max_samples_summary, n_val)
         n_interact = min(self.config.training.shap_max_samples_interaction, n_val)
+        minutes = self.config.training.shap_time_budget_minutes
 
         shap_path = os.path.join(
             self.config.model_path, f"rf_shap_values_{display_tag(tag, get_machine_name())}.joblib"
@@ -4176,16 +4169,49 @@ class TrainingPipeline:
                         if recorded == _shap_input_fingerprint(
                             train_features, val_features, val_binary_labels, rf_digest
                         ):
-                            logger.info(f"Loading cached SHAP values from {shap_path}")
-                            self._rf_shap_cache[tag] = cached
-                            return cached
-                        logger.warning(
-                            f"Cached SHAP values at {shap_path} were computed from DIFFERENT "
-                            f"inputs than the current eval artifacts/model (#414 "
-                            f"input-fingerprint mismatch: stale cache under a reused tag, or "
-                            f"the RF artifact was re-pickled — e.g. reloaded under a different "
-                            f"rf.n_jobs or a newer sklearn/joblib) — recomputing"
-                        )
+                            cut_passes = []
+                            pass_stats = cached.get("shap_passes", {})
+                            for kind in ("summary", "interaction", "logloss"):
+                                stats = pass_stats.get(kind, {})
+                                if stats.get("cut"):
+                                    cut_passes.append(
+                                        f"{kind} {stats['held']}/{stats['requested']}"
+                                    )
+                            details = ""
+                            more_time = False
+                            if cut_passes:
+                                recorded_minutes = cached["shap_time_budget_minutes"]
+                                details = (
+                                    f" (cut passes: {', '.join(cut_passes)}; "
+                                    f"recorded budget {recorded_minutes:g} min)"
+                                )
+                                more_time = recorded_minutes > 0 and (
+                                    minutes == 0 or minutes > recorded_minutes
+                                )
+                            if more_time:
+                                launch_budget = f"{minutes:g} min" if minutes else "no limit (0)"
+                                action = (
+                                    "recomputing"
+                                    if model_loaded
+                                    else "cannot recompute without a loaded RF; reusing the cache"
+                                )
+                                logger.warning(
+                                    f"Cached SHAP values at {shap_path}{details}; "
+                                    f"launch budget {launch_budget} — {action}"
+                                )
+                            else:
+                                logger.info(f"Loading cached SHAP values from {shap_path}{details}")
+                            if not (more_time and model_loaded):
+                                self._rf_shap_cache[tag] = cached
+                                return cached
+                        else:
+                            logger.warning(
+                                f"Cached SHAP values at {shap_path} were computed from DIFFERENT "
+                                f"inputs than the current eval artifacts/model (#414 "
+                                f"input-fingerprint mismatch: stale cache under a reused tag, or "
+                                f"the RF artifact was re-pickled — e.g. reloaded under a different "
+                                f"rf.n_jobs or a newer sklearn/joblib) — recomputing"
+                            )
 
         # The compute path below dumps + explains the in-process RF, so it needs one loaded
         # regardless of WHY it's being entered (stale cache or no cache at all) — fail with a
@@ -4238,16 +4264,20 @@ class TrainingPipeline:
         background = train_features[bg_indices]
 
         # Samples are submitted in a seeded random order, drawn after the three draws above
-        # (their order and values are unchanged). A pass that its time limit cuts keeps the
-        # samples whose chunks were SUBMITTED in time: whether that happens depends on the
-        # samples ahead of a sample and not on its own cost, so every drawn sample has the
-        # same chance of being kept however much costs differ (they do, and with the class).
-        # One run's kept set still leans slightly toward slow samples when it holds only a
-        # few chunks per worker: docs/TRAINING_PIPELINE.md has the numbers. A count fixed
-        # from a probe would not bound the time when the node's load changes.
+        # (their order and values are unchanged). A cut pass keeps the first wave and the
+        # samples whose chunks were SUBMITTED in time: that depends on the samples ahead of a
+        # sample and not on its own cost, so every drawn sample has the same chance of being
+        # kept however much costs differ (they do, and with the class). One run's kept set
+        # still leans slightly toward slow samples when it holds only a few chunks per worker:
+        # docs/TRAINING_PIPELINE.md has the numbers. A count fixed from a probe would not bound
+        # the time when the node's load changes.
         summary_order = rng.permutation(summary_indices)
         interaction_order = rng.permutation(interaction_indices)
-        minutes = self.config.training.shap_time_budget_minutes
+        passes = (
+            ("summary", summary_order),
+            ("interaction", interaction_order),
+            ("logloss", summary_order),
+        )
         # NOTE: come back to this later (what does any of this mean?)
         result = {
             "shap_passes": {},
@@ -4262,15 +4292,8 @@ class TrainingPipeline:
         # explainers once per session instead of once per pass (see shap_parallel.shap_pool).
         with shap_pool(rf_path, n_workers, background=background) as run_pass:
             start = _shap_monotonic()
-            for step, (kind, indices) in enumerate(
-                (
-                    ("summary", summary_order),
-                    ("interaction", interaction_order),
-                    ("logloss", summary_order),
-                ),
-                start=1,
-            ):
-                deadline = start + minutes * (60 * step / 3) if minutes else None
+            for step, (kind, indices) in enumerate(passes, start=1):
+                deadline = start + minutes * 60 * step / len(passes) if minutes else None
                 pass_start = _shap_monotonic()
                 fallback = False
                 y = val_binary_labels[indices] if kind == "logloss" else None
@@ -4299,17 +4322,6 @@ class TrainingPipeline:
                     rows = indices[positions]
 
                 held = len(rows)
-                needed = _SHAP_MIN_SAMPLES[kind]
-                if held < len(indices) and held < needed:
-                    # Only a pass with a time limit can be cut, so `minutes` is not zero here.
-                    minutes_available = max(0.0, minutes * step / 3 - (pass_start - start) / 60)
-                    raise RuntimeError(
-                        f"The time limit cut the SHAP {kind} pass to {held} of "
-                        f"{len(indices)} requested samples. Its plots need at least {needed}. "
-                        f"The pass had {minutes_available:.2f} minutes. Raise "
-                        f"--shap-time-budget-minutes (0 = no limit)."
-                    )
-
                 order = np.argsort(rows)
                 result[f"{kind}_indices"] = rows[order]
                 result[f"shap_values_{kind}"] = values[order].astype(np.float32)
@@ -7555,7 +7567,7 @@ class TrainingPipeline:
             logger.info("Fitting SHAP-space UMAP + KMeans on summary SHAP values")
             # NOTE: come back to this later (are these values of n_neighbors & min_dist appropriate always?)
             umap_model = umap.UMAP(
-                n_components=_SHAP_EMBEDDING_DIMS,
+                n_components=2,
                 random_state=derive_seed(self.config.reproducibility.seed, STREAM_UMAP, 2),
                 n_neighbors=15,
                 min_dist=0.1,
@@ -7563,7 +7575,7 @@ class TrainingPipeline:
             embedding = umap_model.transform(shap_values)
             # NOTE: come back to this later (are these values of n_clusters & n_init appropriate always?)
             kmeans = KMeans(
-                n_clusters=_SHAP_CLUSTER_COUNT,
+                n_clusters=4,
                 random_state=derive_seed(self.config.reproducibility.seed, STREAM_KMEANS),
                 n_init=10,
             )
@@ -7636,7 +7648,7 @@ class TrainingPipeline:
 
         # Overlay k-means cluster centroids (in SHAP space, then projected via
         # nearest-sample lookup to avoid a separate UMAP inverse)
-        for cluster_id in range(_SHAP_CLUSTER_COUNT):
+        for cluster_id in range(4):
             cluster_mask = cluster_labels == cluster_id
             if cluster_mask.any():
                 cx = np.mean(embedding[cluster_mask, 0])

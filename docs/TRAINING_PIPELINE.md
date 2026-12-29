@@ -1123,23 +1123,27 @@ is part of the budget. Pool workers start with the first submissions, so loading
 those workers and building their explainers count against the budget. In-process mode loads the
 forest when the shared session opens, then builds its explainers during the passes. Summary,
 interaction, and log-loss may submit work until one third, two thirds, and all of the budget has
-elapsed, respectively. Time saved by one pass is available to the next. At each deadline the
-scheduler submits nothing more, waits for the chunks already submitted (at most one per worker),
-and keeps their results. This can extend the pass past its deadline by up to one chunk per
-worker (and by the workers' start-up, if the deadline falls during it). The log reports the
-starting sample and chunk counts, progress at five-minute intervals, and the held count, elapsed
-time, and rate at the end. An incomplete pass ends with a warning.
+elapsed, respectively. Time saved by one pass is available to the next. Every pass submits its
+first chunk per worker even if its deadline has already passed. After the first wave, the
+scheduler stops submitting at the deadline and keeps the results of every submitted chunk. The
+first wave runs in parallel, so each pass can extend past its deadline by up to one chunk per
+worker (plus any worker startup in progress), and a pass that starts after its deadline still
+runs its first wave: the stage can end later than the budget by up to one chunk time per pass. A
+budget reduces the sample count while allowing the SHAP stage to complete. A cut pass holds at
+least eight summary rows, one interaction row, or eight log-loss rows, respectively. The log
+reports the starting sample and chunk counts, progress at five-minute intervals, and the held
+count, elapsed time, and rate at the end. An incomplete pass ends with a warning.
 
 The three original draws for summary rows, interaction rows, and background rows are preserved.
 Each validation draw is submitted in a seeded random order, then kept values are sorted by
-validation row. A cut pass holds every sample whose chunk was submitted before its deadline: a
-prefix of that random order. Whether a chunk is submitted in time depends on the chunks ahead of
-it and not on its own cost, so every drawn sample has the same chance of being held, whatever
-the spread of costs. This is why the scheduler keeps the chunks in flight: keeping only the
-chunks that had finished would favour cheap samples. One run's held set is still not an exactly
-uniform draw, because the number held depends on the costs: a run that holds only a few chunks
-per worker leans toward slow samples. A count chosen from a probe would not bound the time when
-the node's load changes.
+validation row. A cut pass holds every sample whose chunk was submitted in the first wave or
+before its deadline: a prefix of that random order. Whether a chunk is submitted in time depends
+on the chunks ahead of it and not on its own cost, so every drawn sample has the same chance of
+being held, whatever the spread of costs. This is why the scheduler keeps the chunks in flight:
+keeping only the chunks that had finished would favour cheap samples. One run's held set is
+still not an exactly uniform draw, because the number held depends on the costs: a run that
+holds only a few chunks per worker leans toward slow samples. A count chosen from a probe would
+not bound the time when the node's load changes.
 
 Costs do differ, and with the class. On a 1,000-tree forest with 1.5 million nodes and 48
 features, one process took 0.47 s per summary sample, 38 s per interaction sample and 1.2 s per
@@ -1158,17 +1162,14 @@ The cache records the budget and each pass's requested count, held count, elapse
 whether it was cut. Log-loss has its own validation indices and records when a decomposition
 failure left a zero-filled fallback. The figures show the number of samples held and, for a cut
 pass, the requested count and the time limit. The log-loss figure labels a zero-filled fallback.
-Summary needs four samples for the explanation clustering plot's two-dimensional spectral
-initialization and four KMeans clusters. Interaction and log-loss need one each. When the time
-limit cuts a pass below its plot minimum, the pipeline reports the shortfall before rendering
-SHAP figures and writes no new SHAP values cache. A complete pass on a small validation set is
-cached and each plot handles its own requirements.
 
-A full-tag relaunch repeats pending RF plots. It reuses the full SHAP cache when its inputs and
-shapes match and the cache was computed for the sample counts now requested, including when a pass
-was cut. To recompute pending plots with a larger budget, delete
-`rf_shap_values_{tag}.joblib` from the model directory before relaunching. Without a usable cache,
-the pipeline runs the SHAP passes together again. A completed RF plot stage is skipped.
+A full-tag relaunch repeats pending RF plots. When a cache matches the inputs, shapes, and
+requested counts, a cut result is recomputed if the new budget allows more time and an RF is
+loaded. A budget of 0 allows unlimited time. Otherwise the cache is reused, and the log names
+the cut passes, their held and requested counts, and their recorded budget. A plots-only rerun
+warns if a larger budget would call for recomputation. Delete `rf_shap_values_{tag}.joblib`
+from the model directory to force recomputation with the same budget. A completed RF plot
+stage is skipped.
 
 The whole computation also **overlaps the non-SHAP diagnostics**: `plot_rf_diagnostics` runs
 `_compute_or_load_shap_values` on a background thread (which mostly blocks on the worker pool, so

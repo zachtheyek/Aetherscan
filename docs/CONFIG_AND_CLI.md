@@ -628,12 +628,14 @@ helper-registered ones the shared surface is 18 — 14 Pattern B + 3 Pattern C +
 | `--shap-max-samples-interaction` | `shap_max_samples_interaction` | 1500 validation rows requested for interactions, capped by the validation set size. The value must be a positive integer. |
 
 With one worker, the passes run in-process. With a worker pool, starting the workers, loading
-their forests, and building their explainers count against the budget. A pass fails the SHAP
-computation for too few rows when the time limit cuts it below its plot minimum.
+their forests, and building their explainers count against the budget. Each pass runs its first
+chunk per worker even after its deadline, so the budget allows SHAP computation to complete
+with at least eight summary rows, one interaction row, or eight log-loss rows when cut.
 
-Pending RF plots reuse a valid cache computed for the sample counts now requested, including
-time-limited results. To recompute with a larger budget, delete `rf_shap_values_{tag}.joblib`
-from the model directory before relaunching. The
+Pending RF plots recompute a valid cut cache when the new budget allows more time and an RF is
+loaded. A budget of 0 allows unlimited time. Otherwise the log identifies any reused cut passes
+and their recorded budget. For the same budget, delete `rf_shap_values_{tag}.joblib` from the
+model directory to force recomputation. The
 [training guide](TRAINING_PIPELINE.md#shap-explainability-performance-cpu-multiprocessing-gpu-is-a-documented-alternative)
 describes how the passes share time.
 

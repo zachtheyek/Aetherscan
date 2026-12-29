@@ -127,9 +127,9 @@ def test_shared_pool_all_passes_match_single_process(small_rf):
         ) as worker_pool,
         shap_pool(rf_path, 4, background=background) as run_pass,
     ):
-        positions, empty, _ = run_pass("summary", val_x, deadline=monotonic() - 10)
-        assert positions.size == 0
-        assert empty.shape == (0, val_x.shape[1])
+        positions, first_wave, _ = run_pass("interaction", val_x, deadline=monotonic() - 10)
+        np.testing.assert_array_equal(positions, np.arange(4))
+        assert first_wave.tobytes() == serial["interaction"][:4].tobytes()
         pooled = {}
         # Reverse the rows to also check that a changed submission order preserves each value.
         for kind in serial:
@@ -137,8 +137,8 @@ def test_shared_pool_all_passes_match_single_process(small_rf):
             positions, values, _ = run_pass(kind, val_x[::-1], y=y)
             np.testing.assert_array_equal(positions, np.arange(len(val_x)))
             pooled[kind] = values[::-1]
-        # Stop after the first two real submissions so a warmed pool is exercised during
-        # the cut. The number of chunks submitted is independent of worker speed.
+        # Stop after the warmed pool submits one chunk beyond the first wave.
+        # The number of chunks submitted is independent of worker speed.
         now = 0.0
         real_run_chunks = shap_parallel._run_chunks
 
@@ -149,7 +149,7 @@ def test_shared_pool_all_passes_match_single_process(small_rf):
                 nonlocal now, submitted
                 future = real_submit(task)
                 submitted += 1
-                if submitted == 2:
+                if submitted == 5:
                     # Ensure at least one real task ran before closing submissions.
                     future.result()
                     now = 2.0
@@ -158,9 +158,9 @@ def test_shared_pool_all_passes_match_single_process(small_rf):
             return real_run_chunks(submit, *args, **kwargs, clock=lambda: now)
 
         with patch.object(shap_parallel, "_run_chunks", submit_then_advance):
-            cut_positions, cut_values, _ = run_pass("summary", val_x, deadline=1.0)
-        np.testing.assert_array_equal(cut_positions, np.arange(16))
-        assert cut_values.tobytes() == serial["summary"][:16].tobytes()
+            cut_positions, cut_values, _ = run_pass("interaction", val_x, deadline=1.0)
+        np.testing.assert_array_equal(cut_positions, np.arange(5))
+        assert cut_values.tobytes() == serial["interaction"][:5].tobytes()
         # The raw explainer cache must survive the log-loss explainer being built alongside it.
         _, summary_again, _ = run_pass("summary", val_x[:13])
     worker_pool.assert_called_once()
@@ -248,12 +248,24 @@ def test_scheduler_preserves_serial_bytes(monkeypatch, caplog, chunk_size):
     assert [r.levelname for r in caplog.records if "held" in r.message] == ["INFO"]
 
 
-def test_scheduler_past_deadline_then_reuses_executor(monkeypatch):
+@pytest.mark.parametrize(
+    ("n_chunks", "held", "level", "suffix"),
+    [(4, 16, logging.WARNING, ", time limit"), (1, 8, logging.INFO, "")],
+)
+def test_scheduler_past_deadline_keeps_first_wave(
+    monkeypatch, caplog, n_chunks, held, level, suffix
+):
+    caplog.set_level(logging.INFO, logger="aetherscan.shap_parallel")
     pool = _FakeShapExecutor()
-    x = np.arange(4).reshape(-1, 1)
-    chunks = [slice(0, 4)]
+    x = np.arange(n_chunks * 8).reshape(-1, 1)
+    chunks = [slice(i, i + 8) for i in range(0, len(x), 8)]
     monkeypatch.setattr(shap_parallel, "_worker", lambda task: task[1])
 
+    def finish_wave(pending, *, timeout, return_when):
+        assert len(pool.submitted) == len(pending) == min(n_chunks, 2)
+        return {pool.finish(i) for i in range(len(pool.submitted))}, set()
+
+    monkeypatch.setattr(shap_parallel, "wait", finish_wave)
     positions, values, _ = shap_parallel._run_chunks(
         partial(pool.submit, shap_parallel._worker),
         "summary",
@@ -264,22 +276,44 @@ def test_scheduler_past_deadline_then_reuses_executor(monkeypatch):
         deadline=1.0,
         clock=lambda: 2.0,
     )
-    assert positions.size == 0
-    assert values.shape == (0, 1)
-    assert pool.submitted == []
+    assert len(pool.submitted) == min(n_chunks, 2)
+    np.testing.assert_array_equal(positions, np.arange(held))
+    np.testing.assert_array_equal(values, x[:held])
+    last = caplog.records[-1]
+    assert last.levelno == level
+    assert (
+        last.message
+        == f"SHAP summary held {held}/{len(x)} samples in 0.0 s (0.000 samples/s){suffix}"
+    )
 
-    monkeypatch.setattr(shap_parallel, "wait", lambda *args, **kwargs: ({pool.finish(0)}, set()))
-    positions, values, _ = shap_parallel._run_chunks(
+
+def test_scheduler_progress_when_no_samples_finished(monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="aetherscan.shap_parallel")
+    pool = _FakeShapExecutor()
+    now = 0.0
+
+    def advance(pending, *, timeout, return_when):
+        nonlocal now
+        if now == 0.0:
+            now = 300.0
+            return set(), set(pending)
+        return {pool.finish(0)}, set()
+
+    monkeypatch.setattr(shap_parallel, "_worker", lambda task: task[1])
+    monkeypatch.setattr(shap_parallel, "wait", advance)
+    shap_parallel._run_chunks(
         partial(pool.submit, shap_parallel._worker),
         "summary",
-        x,
+        np.ones((1, 1)),
         None,
-        chunks,
-        n_workers=2,
-        clock=lambda: 2.0,
+        [slice(0, 1)],
+        n_workers=1,
+        clock=lambda: now,
     )
-    np.testing.assert_array_equal(positions, np.arange(len(x)))
-    np.testing.assert_array_equal(values, x)
+    assert (
+        "SHAP summary progress: 0/1 samples in 5.0 min, rate unknown yet, no time limit"
+        in caplog.messages
+    )
 
 
 def test_scheduler_drains_every_submitted_chunk_at_deadline(monkeypatch, caplog):
@@ -330,7 +364,11 @@ def test_scheduler_drains_every_submitted_chunk_at_deadline(monkeypatch, caplog)
     assert seconds == 361.0
     assert [(r.levelname, r.message) for r in caplog.records] == [
         ("INFO", "SHAP summary starting: 32 samples, 4 chunks, 2 workers, limit in 6.0 min"),
-        ("INFO", "SHAP summary progress: 8/32 samples in 5.0 min, ETA 15.0 min, limit in 1.0 min"),
+        (
+            "INFO",
+            "SHAP summary progress: 8/32 samples in 5.0 min, "
+            "about 15.0 min for the rest at this rate, limit in 1.0 min",
+        ),
         ("WARNING", "SHAP summary held 24/32 samples in 361.0 s (0.066 samples/s), time limit"),
     ]
 
@@ -412,7 +450,7 @@ def test_in_process_shap_pool_chunk_sizes(monkeypatch, kind, rows, sizes):
     assert seen == sizes
 
 
-@pytest.mark.parametrize(("deadline", "held"), [(None, 24), (-1.0, 0), (2.0, 16)])
+@pytest.mark.parametrize(("deadline", "held"), [(None, 24), (-1.0, 8), (2.0, 16)])
 def test_in_process_shap_pool_respects_deadlines(monkeypatch, deadline, held):
     x = np.arange(24, dtype=np.float64).reshape(-1, 1)
     calls = []
