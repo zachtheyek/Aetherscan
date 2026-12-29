@@ -9,24 +9,32 @@ from __future__ import annotations
 
 import builtins
 import contextlib
+import gc
 import io
 import logging
 import os
+import stat
 import sys
 import threading
 import time
 import traceback
 import warnings
-from unittest.mock import patch
+from logging.handlers import QueueListener
+from multiprocessing import Lock
+from queue import Full, Queue
+from unittest.mock import Mock, patch
 
 import pytest
 
+from aetherscan.logger import logger as logger_module
 from aetherscan.logger.logger import (
     Logger,
     ShutdownSafeQueueHandler,
     StreamToLogger,
+    init_logger,
     log_path_for_tag,
     shutdown_logger,
+    stop_listener_within,
 )
 
 
@@ -743,6 +751,528 @@ class TestLoggerLogPathAndAppend:
         finally:
             shutdown_logger()
         assert "Logger initialized at: run.log" in (tmp_path / "run.log").read_text()
+
+
+@pytest.fixture
+def startup_logging(monkeypatch):
+    import tensorflow as tf  # noqa: PLC0415
+
+    root = logging.getLogger()
+    tf_logger = tf.get_logger()
+    warnings_logger = logging.getLogger("py.warnings")
+    console = io.StringIO()
+    original_levels = {}
+    for log in (root, tf_logger, warnings_logger):
+        handlers = [] if log is warnings_logger else [logging.NullHandler(), logging.NullHandler()]
+        monkeypatch.setattr(log, "handlers", handlers)
+        original_levels[log] = log.level
+        log.setLevel(logging.ERROR)
+    monkeypatch.setattr(tf_logger, "propagate", False)
+    monkeypatch.setattr(logging, "_warnings_showwarning", logging._warnings_showwarning)
+    monkeypatch.setattr(warnings, "showwarning", warnings.showwarning)
+
+    files, queues, threads, slack_handlers = [], [], [], []
+    open_file, queue_factory, start = logging.FileHandler, logger_module.Queue, QueueListener.start
+
+    def file_handler(*args, **kwargs):
+        handler = open_file(*args, **kwargs)
+        files.append(handler)
+        return handler
+
+    def queue(*args):
+        result = queue_factory(*args)
+        queues.append(result)
+        return result
+
+    def start_listener(listener):
+        start(listener)
+        threads.append((listener, listener._thread))
+
+    def slack_handler(**kwargs):
+        handler = logging.NullHandler()
+        handler.start_run = Mock()
+        slack_handlers.append(handler)
+        return handler
+
+    monkeypatch.setattr(logging, "FileHandler", file_handler)
+    monkeypatch.setattr(logger_module, "Queue", queue)
+    monkeypatch.setattr(QueueListener, "start", start_listener)
+    monkeypatch.setattr(logger_module, "SlackHandler", slack_handler)
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "fake-token")
+    monkeypatch.setenv("SLACK_CHANNEL", "fake-channel")
+    monkeypatch.setenv("TF_CPP_MIN_LOG_LEVEL", "2")
+
+    def state():
+        return (
+            tuple(root.handlers),
+            root.level,
+            sys.stdout,
+            sys.stderr,
+            # The list object (start-up must put the same one back) and its contents (it
+            # must not have been mutated in place).
+            tf_logger.handlers,
+            tuple(tf_logger.handlers),
+            tf_logger.level,
+            tf_logger.propagate,
+            tuple(warnings_logger.handlers),
+            warnings_logger.level,
+            logging._warnings_showwarning,
+            warnings.showwarning,
+            os.environ.get("TF_CPP_MIN_LOG_LEVEL"),
+        )
+
+    try:
+        yield state, files, queues, threads, slack_handlers, console
+    finally:
+        # Clean up a regression as well, including resources the old singleton cannot stop.
+        root.handlers.clear()
+        for listener, thread in threads:
+            if thread.is_alive():
+                assert stop_listener_within(listener, 5)
+        for result in queues:
+            result.cancel_join_thread()
+            result.close()
+        for handler in [*files, *slack_handlers]:
+            handler.close()
+        Logger._reset()
+        for log, level in original_levels.items():
+            log.setLevel(level)
+
+
+def _assert_logger_retry(path, console):
+    with patch.object(sys, "stdout", console):
+        instance = init_logger(log_path=str(path))
+        try:
+            assert instance is Logger._instance
+            logging.getLogger("startup_retry").error("retry record one")
+            sys.stdout.write("retry record two\n")
+        finally:
+            shutdown_logger()
+    lines = path.read_text().splitlines()
+    console_lines = console.getvalue().splitlines()
+    for message in ("retry record one", "retry record two"):
+        for output in (lines, console_lines):
+            assert sum(line.endswith(f" | {message}") for line in output) == 1
+
+
+@pytest.fixture
+def gc_disabled():
+    # Let earlier tests' shutdown finish before measuring a new queue.
+    for thread in threading.enumerate():
+        if thread.name == "QueueFeederThread":
+            thread.join(timeout=2)
+            assert not thread.is_alive()
+    # Warm the multiprocessing resource tracker before taking the descriptor baseline.
+    Lock()
+    gc.collect()
+    gc.disable()
+    try:
+        yield
+    finally:
+        gc.enable()
+
+
+def _count_fifo_descriptors():
+    count = 0
+    for entry in os.listdir("/dev/fd"):
+        try:
+            mode = os.fstat(int(entry)).st_mode
+        except (OSError, ValueError):
+            continue
+        count += stat.S_ISFIFO(mode)
+    return count
+
+
+def _wait_for_queue_cleanup(fifos_before, listeners):
+    deadline = time.monotonic() + 2
+    poll = threading.Event()
+    while True:
+        counts = (
+            _count_fifo_descriptors(),
+            sum(thread.name == "QueueFeederThread" for thread in threading.enumerate()),
+            sum(thread.is_alive() for thread in listeners),
+        )
+        remaining = deadline - time.monotonic()
+        if counts == (fifos_before, 0, 0) or remaining <= 0:
+            return counts
+        poll.wait(min(0.01, remaining))
+
+
+@pytest.mark.parametrize(
+    "stage", ["directory", "file", "tensorflow", "listener", "final", "append"]
+)
+def test_failed_logger_start_rolls_back(stage, tmp_path, monkeypatch, startup_logging, gc_disabled):
+    state, files, queues, threads, slack_handlers, console = startup_logging
+    logging.captureWarnings(False)
+    if stage == "append":
+        logging.captureWarnings(True)
+        monkeypatch.delenv("TF_CPP_MIN_LOG_LEVEL", raising=False)
+    else:
+        monkeypatch.setenv("TF_CPP_MIN_LOG_LEVEL", "2")
+    before = state()
+    fifos_before = _count_fifo_descriptors()
+    path = tmp_path / "run.log"
+    previous = b"earlier attempt without a newline"
+    error = OSError("injected logger startup failure")
+    expected = pytest.raises(OSError, match="injected logger startup failure")
+
+    def fail(*args, **kwargs):
+        raise error
+
+    with monkeypatch.context() as inject:
+        if stage == "directory":
+            parent = tmp_path / "not-a-directory"
+            parent.touch()
+            path = parent / "run.log"
+            expected = pytest.raises(FileExistsError)
+        elif stage == "file":
+            inject.setattr(logging, "FileHandler", fail)
+        elif stage == "tensorflow":
+            inject.setitem(sys.modules, "tensorflow", None)
+            expected = pytest.raises(ModuleNotFoundError, match="tensorflow")
+        elif stage == "listener":
+            start = QueueListener.start
+
+            def start_then_fail(listener):
+                start(listener)
+                raise error
+
+            inject.setattr(QueueListener, "start", start_then_fail)
+        else:
+            path.write_bytes(previous)
+            info = logger_module.logger.info
+
+            def log_then_fail(message):
+                assert isinstance(sys.stdout, StreamToLogger)
+                assert isinstance(sys.stderr, StreamToLogger)
+                warnings.showwarning("startup warning", UserWarning, __file__, 1)
+                info(message)
+                raise error
+
+            inject.setattr(logger_module.logger, "info", log_then_fail)
+
+        with expected:
+            init_logger(log_path=str(path), append=stage == "append")
+
+    if stage == "directory":
+        assert Logger._instance is None
+    elif stage == "file":
+        assert state()[:2] == before[:2]
+    elif stage == "tensorflow":
+        assert files and all(handler.stream is None for handler in files)
+    elif stage == "listener":
+        assert threads and all(not thread.is_alive() for _, thread in threads)
+    elif stage == "final":
+        assert state()[2:4] == before[2:4]
+    if stage in {"final", "append"}:
+        assert path.read_bytes() == previous
+        assert files and queues and threads and slack_handlers
+
+    assert Logger._instance is None
+    assert state() == before
+    assert all(not thread.is_alive() for _, thread in threads)
+    assert all(result._closed and result._joincancelled for result in queues)
+    listener_threads = [thread for _, thread in threads]
+    assert _wait_for_queue_cleanup(fifos_before, listener_threads) == (fifos_before, 0, 0)
+    assert all(handler.stream is None and handler._closed for handler in files)
+    for handler in slack_handlers:
+        assert handler._closed
+        handler.start_run.assert_not_called()
+    _assert_logger_retry(tmp_path / "retry.log", console)
+
+
+@pytest.mark.parametrize(
+    ("result", "detail"),
+    [
+        (False, ""),
+        (RuntimeError("injected Slack failure"), " (RuntimeError: injected Slack failure)"),
+        (True, ""),
+    ],
+    ids=["false", "raises", "true"],
+)
+def test_slack_start_warns_only_on_failure(result, detail, tmp_path, monkeypatch, startup_logging):
+    make_handler = logger_module.SlackHandler
+
+    def slack_handler(**kwargs):
+        handler = make_handler(**kwargs)
+        if isinstance(result, Exception):
+            handler.start_run.side_effect = result
+        else:
+            handler.start_run.return_value = result
+        return handler
+
+    monkeypatch.setattr(logger_module, "SlackHandler", slack_handler)
+    path = tmp_path / "run.log"
+    instance = init_logger(log_path=str(path))
+    try:
+        instance.slack_handler.start_run.assert_called_once_with()
+        assert instance is Logger._instance
+        assert instance.log_listener._thread.is_alive()
+        logger_module.logger.info("logging after Slack startup")
+    finally:
+        shutdown_logger()
+
+    lines = path.read_text().splitlines()
+    summary_warnings = [line for line in lines if "The Slack run summary was not posted" in line]
+    if result is True:
+        assert summary_warnings == []
+    else:
+        assert len(summary_warnings) == 1
+        assert summary_warnings[0].endswith(
+            f" | WARNING | The Slack run summary was not posted{detail}; "
+            "this run's Slack messages, if Slack can be reached, go to the channel "
+            "without a thread."
+        )
+    assert any(line.endswith(" | logging after Slack startup") for line in lines)
+
+
+@pytest.mark.parametrize("backlog", [True, False], ids=["backlog", "before-first-record"])
+def test_failed_start_closes_queue_pipe_without_gc(
+    backlog, tmp_path, monkeypatch, gc_disabled, record_property
+):
+    monkeypatch.setattr(logger_module.get_config().logger, "slack_enabled", False)
+    listeners = []
+    start = QueueListener.start
+
+    def track_listener(listener):
+        start(listener)
+        listeners.append(listener._thread)
+
+    path = tmp_path / "run.log"
+    fds_before = len(os.listdir("/dev/fd"))
+    fifos_before = _count_fifo_descriptors()
+
+    def produce():
+        log = logging.getLogger("startup_backlog")
+        payload = "x" * 200
+        for index in range(2_000):
+            log.warning(f"{payload} {index}")
+
+    def fail(*args):
+        if backlog:
+            producer = threading.Thread(target=produce, daemon=True)
+            producer.start()
+            producer.join(timeout=2)
+            assert not producer.is_alive()
+        raise OSError("injected startup failure")
+
+    if backlog:
+        monkeypatch.setattr(QueueListener, "start", track_listener)
+        monkeypatch.setattr(logger_module.logger, "info", fail)
+    else:
+        monkeypatch.setattr(QueueListener, "start", fail)
+    with pytest.raises(OSError, match="injected startup failure"):
+        init_logger(log_path=str(path))
+
+    counts = _wait_for_queue_cleanup(fifos_before, listeners)
+    record_property("before_fifos_feeders_listeners", (fifos_before, 0, 0))
+    record_property("after_fifos_feeders_listeners", counts)
+    assert counts == (fifos_before, 0, 0), "FIFO descriptor, queue feeder, and listener counts"
+
+    # The retained exception can keep the queue and its macOS semaphore descriptors
+    # alive until collection, after the feeder has closed the pipe.
+    gc.collect()
+    fds_after = len(os.listdir("/dev/fd"))
+    record_property("before_total_descriptors", fds_before)
+    record_property("after_gc_total_descriptors", fds_after)
+    assert fds_after == fds_before
+    assert path.read_bytes() == b""
+
+
+def test_startup_queue_listener_holds_records_until_ready_and_drops_them_on_abort():
+    delivered = threading.Event()
+
+    class SignalHandler(logging.Handler):
+        def emit(self, record):
+            delivered.set()
+
+    handler = SignalHandler()
+    record = logging.LogRecord("startup_probe", logging.INFO, __file__, 1, "queued", (), None)
+    for abort in (False, True):
+        delivered.clear()
+        queue = Queue()
+        listener = logger_module._StartupQueueListener(queue, handler)
+        listener.start()
+        thread = listener._thread
+        try:
+            assert thread is not None, "QueueListener.start() did not expose its listener thread"
+            queue.put_nowait(record)
+            assert not delivered.wait(0.05), "QueueListener.start() bypassed the startup gate"
+            if abort:
+                # Shorten the production timeout so a changed stdlib contract fails here.
+                with patch.object(logger_module, "_LISTENER_STOP_TIMEOUT_S", 1):
+                    listener.abort_start()
+                assert not thread.is_alive(), "The listener thread survived startup abort"
+                assert not delivered.is_set(), "The aborted listener delivered a record"
+            else:
+                listener.ready.set()
+                assert delivered.wait(1), "The ready listener did not deliver its queued record"
+        finally:
+            listener.ready.set()
+            listener.enqueue_sentinel()
+            if thread is not None:
+                thread.join(timeout=1)
+                assert not thread.is_alive(), "The listener thread survived test cleanup"
+
+
+def test_abort_start_drains_full_queue(monkeypatch, gc_disabled):
+    fifos_before = _count_fifo_descriptors()
+    queue = logger_module.Queue(1)
+    listener = logger_module._StartupQueueListener(queue)
+    put = queue.put
+    rejected = False
+
+    def put_with_full_sentinel(item, block=True, timeout=None):
+        nonlocal rejected
+        if item is listener._sentinel and not block and not rejected:
+            rejected = True
+            raise Full
+        put(item, block, timeout)
+
+    monkeypatch.setattr(queue, "put", put_with_full_sentinel)
+    monkeypatch.setattr(logger_module, "_LISTENER_STOP_TIMEOUT_S", 1)
+    put("pending record")
+    listener.start()
+    thread = listener._thread
+    try:
+        start = time.monotonic()
+        listener.abort_start()
+        elapsed = time.monotonic() - start
+        alive_after_abort = thread.is_alive()
+    finally:
+        if thread.is_alive():
+            put(listener._sentinel, timeout=1)
+        thread.join(timeout=1)
+        queue.cancel_join_thread()
+        queue.close()
+
+    assert not alive_after_abort, f"Listener still alive after {elapsed:.3f}s abort"
+    assert elapsed < 1.5
+    assert _wait_for_queue_cleanup(fifos_before, [thread]) == (fifos_before, 0, 0)
+
+
+def test_aborted_listener_exits_quietly_when_queue_closes(monkeypatch, recwarn):
+    queue = logger_module.Queue(-1)
+    listener = logger_module._StartupQueueListener(queue)
+    waiting = threading.Event()
+    dequeue = listener.dequeue
+
+    def observe_dequeue(block):
+        waiting.set()
+        return dequeue(block)
+
+    def warn_on_thread_exception(args):
+        # Report to recwarn now. Pytest's own hook reports after the test returns.
+        warnings.warn(
+            pytest.PytestUnhandledThreadExceptionWarning(
+                "".join(
+                    traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback)
+                )
+            ),
+            stacklevel=2,
+        )
+
+    monkeypatch.setattr(listener, "dequeue", observe_dequeue)
+    monkeypatch.setattr(threading, "excepthook", warn_on_thread_exception)
+    queue.put("pending record")
+    listener.start()
+    thread = listener._thread
+    try:
+        # Enter the abort drain without a sentinel so it has to exit on queue close.
+        listener._aborted = True
+        listener.ready.set()
+        assert waiting.wait(1)
+    finally:
+        queue.cancel_join_thread()
+        queue.close()
+        thread.join(timeout=1)
+
+    assert not thread.is_alive()
+    assert not [
+        warning.message
+        for warning in recwarn
+        if issubclass(warning.category, pytest.PytestUnhandledThreadExceptionWarning)
+    ]
+
+
+def test_shutdown_after_failed_logger_start(tmp_path, startup_logging):
+    *_, console = startup_logging
+    parent = tmp_path / "not-a-directory"
+    parent.touch()
+    with pytest.raises(FileExistsError):
+        init_logger(log_path=str(parent / "run.log"))
+    shutdown_logger()
+    assert Logger._instance is None
+    _assert_logger_retry(tmp_path / "retry.log", console)
+
+
+@pytest.mark.parametrize("fail", [False, True], ids=["success", "failure"])
+def test_logger_serializes_construction(fail, tmp_path, monkeypatch, startup_logging):
+    state, *_, console = startup_logging
+    before = state()
+    blocked, second_allocated, release, second_done = (threading.Event() for _ in range(4))
+    original_get_config, allocate = logger_module.get_config, Logger.__new__
+    results, errors = {}, {}
+    error = OSError("first constructor failed")
+    path = tmp_path / "run.log"
+
+    def get_config():
+        blocked.set()
+        assert release.wait(5)
+        if fail:
+            raise error
+        return original_get_config()
+
+    def observe_allocation(cls, *args, **kwargs):
+        instance = allocate(cls, *args, **kwargs)
+        if threading.current_thread() is second:
+            second_allocated.set()
+        return instance
+
+    def construct(name):
+        try:
+            results[name] = Logger(log_path=str(path))
+        except Exception as exc:
+            errors[name] = exc
+        finally:
+            if name == "second":
+                second_done.set()
+
+    first = threading.Thread(target=construct, args=("first",), daemon=True)
+    second = threading.Thread(target=construct, args=("second",), daemon=True)
+    with monkeypatch.context() as inject:
+        inject.setattr(logger_module, "get_config", get_config)
+        inject.setattr(Logger, "__new__", staticmethod(observe_allocation))
+        first.start()
+        try:
+            assert blocked.wait(5)
+            lock_held = Logger._lock.locked()
+            second.start()
+            assert second_allocated.wait(5)
+            returned_early = second_done.wait(0.1)
+        finally:
+            release.set()
+            first.join(timeout=5)
+            if second.ident is not None:
+                second.join(timeout=5)
+    assert not first.is_alive() and not second.is_alive()
+
+    if fail:
+        assert errors.get("first") is error
+        assert errors.get("second") is not None
+        assert errors["second"].__cause__ is error
+        assert results == {}
+        assert Logger._instance is None
+        assert state() == before
+        _assert_logger_retry(path, console)
+    else:
+        assert not returned_early
+        assert errors == {}
+        assert results["first"] is results["second"] is Logger._instance
+        assert results["first"].log_listener._thread.is_alive()
+        shutdown_logger()
+        assert path.read_text().count("Logger initialized") == 1
+    assert lock_held
 
 
 class TestLoggerStop:

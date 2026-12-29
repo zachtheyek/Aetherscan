@@ -35,15 +35,29 @@ thread that drains it into the real handlers, each with its own configured level
 - Each run writes `logs/aetherscan_{display_tag}.log` under `--output-path` when supplied,
   otherwise under the configured output path. A fresh tag starts from an empty file. A training
   relaunch that adopts a full `--load-tag` continues the same log. When that log has content, the
-  new process writes a continuation line with its timestamp and PID before starting the queue
-  listener; that line is written whatever the configured file level. Every writer appends (a fresh
-  tag's file is opened in append mode and emptied), so if a relaunch adopts the tag of a run that
-  is still alive, neither process writes over the other's lines. That holds between processes of a
-  version with this behaviour: a run started by an earlier version opened its log without append
-  mode and can still write over what a relaunch appends. A run that an earlier version started
-  with `--output-path` left its log under the configured default; its first relaunch on this
-  version starts a new log under the override, and the earlier file stays where it was.
-- If logger initialization fails, startup writes one line to stderr with the attempted log
+  new process writes a continuation line with its timestamp and PID before the queue listener
+  emits any records; that line is written whatever the configured file level. Every writer
+  appends (a fresh tag's file is opened in append mode and emptied), so if a relaunch adopts the
+  tag of a run that is still alive, neither process writes over the other's lines. That holds
+  between processes of a version with this behaviour: a run started by an earlier version opened
+  its log without append mode and can still write over what a relaunch appends. The append
+  design also has one window: a fresh tag's file is emptied near the end of startup (just
+  before the Slack summary is attempted), not when it is opened, so what another process
+  appends to that file between the two (seconds, with a cold TensorFlow import) is emptied
+  away with the rest. A run that an
+  earlier version started with `--output-path` left its log under the configured default; its
+  first relaunch on this version starts a new log under the override, and the earlier file stays
+  where it was.
+- Logger startup rolls back its resources and process-wide logging changes on failure, so a
+  later call can retry. Construction is serialised, so concurrent callers receive the started
+  singleton or an exception chained to the original startup error. An interrupt during Slack's
+  final `start_run()` rolls back startup after the fresh log has been emptied or the
+  continuation marker written, and the summary may already be posted because file I/O
+  deliberately comes first. Records queued by other threads are held until the listener is
+  released and dropped if startup fails before release. On rollback, the listener and feeder
+  threads exit and the queue pipe closes promptly unless a producer keeps writing to the
+  queue after the abort. The queue object may survive until the cyclic garbage collector runs.
+- If logger initialization fails, CLI startup writes one line to stderr with the attempted log
   path when known, the exception's type and its message, then exits with status 1.
 - **Fork-started workers** inherit the queue: `init_worker_logging()` (called from every pool
   initializer) resets the worker's root logger to a single `QueueHandler` — and resets
