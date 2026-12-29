@@ -268,6 +268,20 @@ tell you what it costs in recall.
 | `rf_shap_clustering_{tag}.joblib` | `plot_rf_shap_explanation_clustering` | Cached `{embedding, cluster_labels, shap_fingerprint}` for the SHAP-space clustering figure: a seeded 2D UMAP embedding of the summary SHAP matrix (`n_summary × F`, the winning variant's feature width — 48 for the default variants, up to 96) plus a KMeans (`k=4`) label per row computed over that SHAP space (not the 2D embedding), plus a content hash of the exact SHAP matrix the fit consumed. Kept separate from the raw-latent `umap_*` reducers below (fit on latents, not SHAP), so re-rendering this plot reproduces the identical layout without a re-fit. Since #359 both this cache and `rf_shap_values_{tag}.joblib` self-validate on load (shape/config checks + the #414 input fingerprint on the SHAP cache; the content fingerprint here) and recompute/refit automatically when stale — no manual deletion needed after changing `shap_max_samples_summary`; pre-#359/pre-#414 caches without their fingerprint recompute/refit once, and the pair can no longer be coherently stale against a newer model (#414). |
 | `umap_{obs,cadence}_nn{n}_md{m}_{tag}.joblib` | `plot_latent_space_gif` | Fitted UMAP reducers per (n_neighbors, min_dist): obs-level (8-dim inputs) and cadence-level (48-dim). Reused by the RF decision-boundary plot and by inference's latent-projection figure — which is why deleting them breaks those two figures but nothing else. |
 
+SHAP-values caches record the validation indices for each pass, the budget, and per-pass
+requested and held counts, elapsed seconds, and cut status. The SHAP figure titles show the
+held count, whether the budget cut the pass, and whether a failed log-loss decomposition
+left a zero-filled fallback. Each pass runs its first chunk per worker even after its deadline,
+so a budget can reduce the sample count and the SHAP computation still completes. A cut pass
+holds at least eight summary rows, one interaction row, or eight log-loss rows.
+
+A usable cache matches the sample counts now requested. If it contains cut passes, a larger
+budget (including 0 for unlimited time) recomputes the cache when an RF is loaded. Otherwise
+the cache is reused and the log identifies any cut passes and their recorded budget. Delete
+`rf_shap_values_{tag}.joblib` to force recomputation of pending plots with the same budget.
+With one worker, SHAP runs in-process. In a pool, worker startup, forest loads, and explainer
+construction count against the budget.
+
 Both SHAP caches and the forest re-dump for SHAP workers are published atomically. An
 unreadable values cache is recomputed when a trained RF is loaded. An unreadable clustering
 cache is refit from the SHAP values.

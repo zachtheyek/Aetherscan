@@ -807,10 +807,11 @@ Training compares the same settings used for the fingerprint, including the v2 c
 background identity. The comparison omits the background directory path, retry knobs,
 runtime-only sections, inactive v2 settings, and legacy normalization settings. The fingerprint
 uses the startup defaults for the four RF sweep outputs, so recording those outputs during
-training does not interrupt an in-process retry. With a stored configuration, changes to
-seven runtime-only settings are logged and allowed: the GPU memory limit, the NCCL pack
-count, the async allocator, the GPU thread mode and count, the round-data directory and
-round-data retention. The replica count still has to match, and so does the generation mode
+training does not interrupt an in-process retry. The SHAP budget is excluded from the fingerprint.
+With a stored configuration, a relaunch logs and allows differences in the GPU memory limit, NCCL
+pack count, async allocator, GPU thread mode and count, round-data directory and retention, SHAP
+summary and interaction sample caps, and SHAP dependence panel count. The replica count still has
+to match, and so does the generation mode
 (`overlap_data_generation`): the two modes are meant to write the same round data, but that
 is pinned by tests only for the v2 generator and the legacy RF dataset, not for the legacy
 generator's VAE rounds. Other mismatches refuse the relaunch and list the differing settings
@@ -1109,9 +1110,66 @@ serial computation (measured ~40-45x on a 96-core node). This is the shipped pat
 passes (summary, interaction, log-loss), and they share **one forkserver pool** (`shap_pool`): the
 workers start, load the RF, and parse it into their explainers once per session instead of once per
 pass (one cached explainer per pass family — plain for summary/interaction, interventional for
-log-loss). Each pass is split into ~4 chunks per worker to smooth stragglers; the chunk count can't
-change the numbers, because TreeSHAP is per-sample exact and the ordered-chunk concatenation is
-bitwise-identical for any chunking.
+log-loss). With one worker, the same passes run in-process and check the deadline between chunks.
+The scheduler keeps at most as many submitted chunks as workers, with up to eight samples per
+chunk for summary and log-loss or one sample for interaction. TreeSHAP is exact and independent per
+sample, so a complete pass produces the same values in validation-row order for any chunking.
+
+`--shap-time-budget-minutes` defaults to 60 minutes for all three passes. Use 0 to disable the
+limit. The clock starts when the summary pass begins, before the first chunk is submitted. The
+forest's re-dump for the workers, the input fingerprint and the expected-value explainer run
+before it, and the pool's shutdown and the cache write come after the last pass: none of these
+is part of the budget. Pool workers start with the first submissions, so loading the forest in
+those workers and building their explainers count against the budget. In-process mode loads the
+forest when the shared session opens, then builds its explainers during the passes. Summary,
+interaction, and log-loss may submit work until one third, two thirds, and all of the budget has
+elapsed, respectively. Time saved by one pass is available to the next. Every pass submits its
+first chunk per worker even if its deadline has already passed. After the first wave, the
+scheduler stops submitting at the deadline and keeps the results of every submitted chunk. The
+first wave runs in parallel, so each pass can extend past its deadline by up to one chunk per
+worker (plus any worker startup in progress), and a pass that starts after its deadline still
+runs its first wave: the stage can end later than the budget by up to one chunk time per pass. A
+budget reduces the sample count while allowing the SHAP stage to complete. A cut pass holds at
+least eight summary rows, one interaction row, or eight log-loss rows, respectively. The log
+reports the starting sample and chunk counts, progress at five-minute intervals, and the held
+count, elapsed time, and rate at the end. An incomplete pass ends with a warning.
+
+The three original draws for summary rows, interaction rows, and background rows are preserved.
+Each validation draw is submitted in a seeded random order, then kept values are sorted by
+validation row. A cut pass holds every sample whose chunk was submitted in the first wave or
+before its deadline: a prefix of that random order. Whether a chunk is submitted in time depends
+on the chunks ahead of it and not on its own cost, so every drawn sample has the same chance of
+being held, whatever the spread of costs. This is why the scheduler keeps the chunks in flight:
+keeping only the chunks that had finished would favour cheap samples. One run's held set is
+still not an exactly uniform draw, because the number held depends on the costs: a run that
+holds only a few chunks per worker leans toward slow samples. A count chosen from a probe would
+not bound the time when the node's load changes.
+
+Costs do differ, and with the class. On a 1,000-tree forest with 1.5 million nodes and 48
+features, one process took 0.47 s per summary sample, 38 s per interaction sample and 1.2 s per
+log-loss sample, with coefficients of variation of 0.09, 0.13 and 0.29, and false samples cost
+up to 30% more than true ones. A forest six times larger (8.9 million nodes) took 4.2 s, 354 s
+and 5.4 s: its 1,500 interaction samples alone are about 150 CPU-hours. Simulated with the
+spreads measured on the first forest and 32 or 96 workers, the mean cost of one run's held
+samples stays within 0.05% of the population's and the class share within 0.13 points, both at
+the noise level of the simulation. The lean shows only far from there: with one worker holding
+two to three chunks and a coefficient of variation of 1, the mean cost of the held samples is
+4.6% high; with four workers and about one and a half chunks each, 1.5%. Keeping only the
+finished chunks instead lowers it at 32 workers and that spread: by about 5% when 60% of the
+samples are held, and by more for a deeper cut.
+
+The cache records the budget and each pass's requested count, held count, elapsed seconds, and
+whether it was cut. Log-loss has its own validation indices and records when a decomposition
+failure left a zero-filled fallback. The figures show the number of samples held and, for a cut
+pass, the requested count and the time limit. The log-loss figure labels a zero-filled fallback.
+
+A full-tag relaunch repeats pending RF plots. When a cache matches the inputs, shapes, and
+requested counts, a cut result is recomputed if the new budget allows more time and an RF is
+loaded. A budget of 0 allows unlimited time. Otherwise the cache is reused, and the log names
+the cut passes, their held and requested counts, and their recorded budget. A plots-only rerun
+warns if a larger budget would call for recomputation. Delete `rf_shap_values_{tag}.joblib`
+from the model directory to force recomputation with the same budget. A completed RF plot
+stage is skipped.
 
 The whole computation also **overlaps the non-SHAP diagnostics**: `plot_rf_diagnostics` runs
 `_compute_or_load_shap_values` on a background thread (which mostly blocks on the worker pool, so
