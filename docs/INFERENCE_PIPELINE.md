@@ -295,12 +295,20 @@ markers (`find_inference_tag_collisions`) are:
   non-superseded `inference_results` rows for the tag.
 
 Manifest rows are deliberately **not** a collision: they mark an in-progress streaming run that
-the resume flow below consumes, so same-tag DB state there is expected. Every resolved tag
-carries a fresh second-resolution `{command}_{datetime}` stamp, so a fresh inference run can't
-collide; `--force-tag` overrides the guard if it ever fires. (The same module also guards
+the resume flow below consumes, so same-tag DB state there is expected. `--force-tag` overrides
+this previous-run guard. (The same module also guards
 training tags and, under `--hf-upload`, checks the Hub for the tag at startup rather than after
 ~30 h of training — measured on the 20-round pre-#372 default; a 50-round run is
 proportionally longer.)
+
+Starts with the same prefix in the same second can resolve to the same tag. Startup takes the
+tag's advisory lock before opening the log, and a second writer is refused even with
+`--force-tag`. The lock covers in-process retries. On a local file system, forked children can
+keep it after the main process exits: the workers of pools created in the main process (the
+energy-detection pool and, on the legacy `--test-files` path, `load_inference_data`'s chunk pool),
+where the multiprocessing start method is `fork`, the Linux default. Spawned children and those
+started by exec do not inherit it. On a file system without `flock` support, startup warns and a
+second start can use the same tag.
 
 ## The streaming loop
 

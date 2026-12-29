@@ -4,12 +4,17 @@ train/inference collisions, resumable-run exemptions, --force-tag override, HF-s
 from __future__ import annotations
 
 import argparse
+import errno
+import fcntl
 import json
 import os
+from datetime import datetime
+from unittest.mock import Mock
 
+import psutil
 import pytest
 
-from aetherscan import hf_hub, tag_guards
+from aetherscan import hf_hub, owned_tmp, tag_guards
 from aetherscan.config import get_config
 from aetherscan.run_state import STAGE_FINAL_SAVE, STAGE_VAE_PLOTS, run_state_path
 from aetherscan.tag_guards import (
@@ -61,6 +66,238 @@ def _set_tag(tag=TAG, force=False):
     config.checkpoint.save_tag = tag
     config.checkpoint.force_tag = force
     return config
+
+
+class TestHoldTag:
+    def test_second_open_refuses_with_live_holder_and_preserves_record(self, tmp_path):
+        tag_guards.hold_tag(str(tmp_path), TAG, command="train", tag=TAG)
+        path = tmp_path / "logs" / f"aetherscan_{TAG}.lock"
+        record = path.read_bytes()
+        [line] = record.splitlines()
+        holder = json.loads(line)
+        pid = os.getpid()
+        scope, start = owned_tmp.process_identity(pid)
+        assert holder == {
+            "pid": pid,
+            "start": start,
+            "scope": scope,
+            "command": "train",
+            "tag": TAG,
+            "started_at": holder["started_at"],
+        }
+        assert datetime.fromisoformat(holder["started_at"]).utcoffset() is not None
+
+        with pytest.raises(tag_guards.TagHeldError) as exc:
+            tag_guards.hold_tag(str(tmp_path), TAG, command="train", tag=TAG)
+
+        assert str(exc.value).splitlines() == [
+            f"Tag {TAG!r} ({str(path)!r}) is held by PID {pid} "
+            f"(train, started {holder['started_at']})"
+        ]
+        assert path.read_bytes() == record
+
+    @pytest.mark.parametrize(
+        ("changes", "details"),
+        [
+            pytest.param({"started_at": "yesterday"}, " (train)", id="bad-timestamp"),
+            pytest.param({"command": "two words"}, None, id="bad-command"),
+            pytest.param({"command": "delete"}, None, id="unknown-command"),
+            pytest.param({"command": 7, "started_at": None}, "", id="neither"),
+        ],
+    )
+    def test_live_holder_is_named_whatever_the_rest_of_its_record(
+        self, tmp_path, monkeypatch, changes, details
+    ):
+        # The PID is what a reader needs: a malformed command or timestamp is left out of
+        # the message, it does not turn a live holder into "another process".
+        path = tmp_path / "logs" / f"aetherscan_{TAG}.lock"
+        path.parent.mkdir()
+        monkeypatch.setattr(owned_tmp, "process_is_live", lambda pid, start: True)
+        record = {
+            "pid": 12345,
+            "start": 42,
+            "scope": owned_tmp.owner_scope(),
+            "started_at": "2026-01-01T00:00:00+00:00",
+            "command": "train",
+            "tag": TAG,
+        } | changes
+        with path.open("w") as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            holder.write(f"{json.dumps(record)}\n")
+            holder.flush()
+            with pytest.raises(tag_guards.TagHeldError) as exc:
+                tag_guards.hold_tag(str(tmp_path), TAG, command="train", tag=TAG)
+
+        if details is None:
+            details = " (started 2026-01-01T00:00:00+00:00)"
+        assert str(exc.value) == f"Tag {TAG!r} ({str(path)!r}) is held by PID 12345{details}"
+
+    @pytest.mark.parametrize("pid", [True, 0, -3, "12345", 1.5])
+    def test_record_without_a_usable_pid_is_another_process(self, tmp_path, monkeypatch, pid):
+        path = tmp_path / "logs" / f"aetherscan_{TAG}.lock"
+        path.parent.mkdir()
+        check_live = Mock(return_value=True)
+        monkeypatch.setattr(owned_tmp, "process_is_live", check_live)
+        record = {"pid": pid, "start": 42, "scope": owned_tmp.owner_scope()}
+        with path.open("w") as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            holder.write(f"{json.dumps(record)}\n")
+            holder.flush()
+            with pytest.raises(tag_guards.TagHeldError) as exc:
+                tag_guards.hold_tag(str(tmp_path), TAG, command="train", tag=TAG)
+
+        check_live.assert_not_called()
+        assert str(exc.value) == f"Tag {TAG!r} ({str(path)!r}) is held by another process"
+
+    @pytest.mark.parametrize("shape", ["cut-inside", "valid-prefix"])
+    def test_a_file_longer_than_a_record_is_not_a_record(self, tmp_path, monkeypatch, shape):
+        # Whether the limit falls inside the JSON or after a complete, valid record followed
+        # by more: a file longer than the limit names nobody.
+        path = tmp_path / "logs" / f"aetherscan_{TAG}.lock"
+        path.parent.mkdir()
+        monkeypatch.setattr(owned_tmp, "process_is_live", lambda pid, start: True)
+        record = {"pid": 12345, "start": 42, "scope": owned_tmp.owner_scope()}
+        if shape == "cut-inside":
+            text = json.dumps(record | {"pad": "x" * 5000})
+        else:
+            valid = json.dumps(record)
+            text = valid + " " * (tag_guards._LOCK_RECORD_LIMIT - len(valid)) + "x"
+            assert json.loads(text[: tag_guards._LOCK_RECORD_LIMIT]) == record
+        with path.open("w") as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            holder.write(text)
+            holder.flush()
+            with pytest.raises(tag_guards.TagHeldError) as exc:
+                tag_guards.hold_tag(str(tmp_path), TAG, command="train", tag=TAG)
+
+        assert str(exc.value).endswith("is held by another process")
+
+    @pytest.mark.parametrize("code", ["EWOULDBLOCK", "EAGAIN"])
+    def test_a_plain_oserror_with_a_contention_code_is_a_held_tag(
+        self, tmp_path, monkeypatch, code
+    ):
+        # Not every platform raises BlockingIOError for a lock that is taken. (OSError(errno,
+        # ...) would itself become a BlockingIOError, so the code is set on a plain one.)
+        error = OSError("lock busy")
+        error.errno = getattr(errno, code)
+        assert type(error) is OSError
+        monkeypatch.setattr(fcntl, "flock", Mock(side_effect=error))
+
+        with pytest.raises(tag_guards.TagHeldError) as exc:
+            tag_guards.hold_tag(str(tmp_path), TAG, command="train", tag=TAG)
+
+        assert str(exc.value).endswith("is held by another process")
+        assert tag_guards._tag_locks == []
+
+    def test_different_tags_can_be_held_and_closed_tag_records_new_holder(self, tmp_path):
+        output = str(tmp_path)
+        other = f"{TAG}_other"
+        tag_guards.hold_tag(output, TAG, command="inference", tag=TAG)
+        tag_guards.hold_tag(output, other, command="train", tag=other)
+        path = tmp_path / "logs" / f"aetherscan_{TAG}.lock"
+        first = json.loads(path.read_text())
+        inode = path.stat().st_ino
+        assert first["command"] == "inference"
+        assert json.loads((path.parent / f"aetherscan_{other}.lock").read_text())["tag"] == other
+        with pytest.raises(tag_guards.TagHeldError):
+            tag_guards.hold_tag(output, TAG, command="train", tag=TAG)
+
+        tag_guards._reset()
+        assert path.stat().st_ino == inode
+        tag_guards.hold_tag(output, TAG, command="train", tag=TAG)
+
+        assert path.stat().st_ino == inode
+        assert json.loads(path.read_text())["command"] == "train"
+
+    @pytest.mark.parametrize("identity_failure", ["foreign-process-table", "access-denied"])
+    def test_unreadable_identity_still_holds_tag(self, tmp_path, monkeypatch, identity_failure):
+        if identity_failure == "foreign-process-table":
+            monkeypatch.setattr(owned_tmp, "process_table_is_ours", lambda: False)
+        else:
+            monkeypatch.setattr(
+                owned_tmp, "process_identity", Mock(side_effect=psutil.AccessDenied)
+            )
+
+        output = str(tmp_path)
+        assert tag_guards.hold_tag(output, TAG, command="train", tag=TAG) is None
+        path = tmp_path / "logs" / f"aetherscan_{TAG}.lock"
+        assert json.loads(path.read_text())["start"] is None
+
+        with pytest.raises(tag_guards.TagHeldError) as exc:
+            tag_guards.hold_tag(output, TAG, command="train", tag=TAG)
+
+        assert str(exc.value).splitlines() == [
+            f"Tag {TAG!r} ({str(path)!r}) is held by another process"
+        ]
+
+    @pytest.mark.parametrize(
+        "corruption",
+        [
+            pytest.param(None, id="exited-holder"),
+            pytest.param("not JSON\n", id="unparsable"),
+            pytest.param("[" * 200_000, id="deeply-nested"),
+        ],
+    )
+    def test_contended_lock_reports_orphan_or_generic(self, tmp_path, monkeypatch, corruption):
+        path = tmp_path / "logs" / f"aetherscan_{TAG}.lock"
+        path.parent.mkdir()
+        pid, start = 12345, 42
+        check_live = Mock(return_value=False)
+        monkeypatch.setattr(owned_tmp, "process_is_live", check_live)
+        record = {
+            "pid": pid,
+            "start": start,
+            "scope": owned_tmp.owner_scope(),
+            "started_at": "2026-01-01T00:00:00+00:00",
+            "command": "train",
+            "tag": TAG,
+        }
+        with path.open("w") as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            holder.write(f"{json.dumps(record)}\n" if corruption is None else corruption)
+            holder.flush()
+            with pytest.raises(tag_guards.TagHeldError) as exc:
+                tag_guards.hold_tag(str(tmp_path), TAG, command="train", tag=TAG)
+
+        if corruption is not None:
+            check_live.assert_not_called()
+            suffix = "is held by another process"
+        else:
+            check_live.assert_called_once_with(pid, start)
+            suffix = (
+                f"was last recorded for PID {pid}, which is no longer running; a process of "
+                "that run that has not exited yet, or a start that has only just taken the tag, "
+                "still holds it. Try again in a moment; if it stays held, stop the run's remaining "
+                "processes with utils/kill_pipeline.sh"
+            )
+        assert str(exc.value).splitlines() == [f"Tag {TAG!r} ({str(path)!r}) {suffix}"]
+
+    @pytest.mark.parametrize("code", ["ENOLCK", "ENOSYS", "EOPNOTSUPP", "ENOTSUP"])
+    def test_unsupported_lock_returns_warning_without_overwriting(
+        self, tmp_path, monkeypatch, code
+    ):
+        path = tmp_path / "logs" / f"aetherscan_{TAG}.lock"
+        path.parent.mkdir()
+        path.write_text("previous holder\n")
+        monkeypatch.setattr(fcntl, "flock", Mock(side_effect=OSError(getattr(errno, code), code)))
+        descriptors = set(os.listdir("/dev/fd"))
+
+        assert tag_guards.hold_tag(str(tmp_path), TAG, command="train", tag=TAG) == (
+            "this file system cannot hold a tag: a second start of the same tag will not be refused"
+        )
+        assert path.read_text() == "previous holder\n"
+        # Nothing is held, so nothing stays open.
+        assert set(os.listdir("/dev/fd")) == descriptors
+        assert tag_guards._tag_locks == []
+
+    def test_permission_error_propagates(self, tmp_path, monkeypatch):
+        error = PermissionError(errno.EACCES, "denied")
+        monkeypatch.setattr(fcntl, "flock", Mock(side_effect=error))
+
+        with pytest.raises(PermissionError) as exc:
+            tag_guards.hold_tag(str(tmp_path), TAG, command="train", tag=TAG)
+
+        assert exc.value is error
 
 
 class TestFindTrainTagCollisions:
@@ -116,7 +353,7 @@ class TestFindInferenceTagCollisions:
 
 class TestEnforceTagGuardsTrain:
     def test_default_datetime_tag_skips_guard(self, fake_db):
-        # args.save_tag is None -> tag was not explicitly provided -> immune by construction
+        # args.save_tag is None -> skip the completed-run guard.
         config = _set_tag()
         _touch(os.path.join(config.model_path, f"vae_encoder_{TAG}.keras"))
         enforce_tag_guards(_args("train", save_tag=None))  # must not exit

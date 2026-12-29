@@ -446,11 +446,8 @@ prefetch/callback threads used to make round-2+ generation far slower than round
   attempt.
 
   Limits ([#528](https://github.com/zachtheyek/Aetherscan/issues/528)): the
-  kill script still goes by the pidfile and a time window; nothing holds a tag
-  while its run is alive, so a second run of the same tag is not refused in
-  the stages without a producer, and two starts racing each other can still
-  interleave (the second check is there for a record that appears between the
-  two); workers are only found through a producer that is still there, which
+  kill script still goes by the pidfile and a time window. Workers are only
+  found through a producer that is still there, which
   leaves none behind since #524: each worker ends itself when its producer
   dies (a stopped worker when it is continued); a PID that changes hands within one of
   `psutil`'s own scans of the process table, or between its identity check
@@ -792,9 +789,14 @@ clear `stages_done` so downstream stages re-run against the re-trained rounds. A
 even when final weights are on disk. The manifest may be unavailable because the run stopped
 before the pipeline constructor wrote it, because the file is unreadable, or because it was
 written on another host whose name is part of the filename. In those cases, start a new run
-without `--load-tag` or supply a tag with a readable manifest on this host. The CLI checks for
-the manifest before opening the run's log. If the log already has content, the relaunch
-appends a continuation line with the time and the new process's PID before startup messages.
+without `--load-tag` or supply a tag with a readable manifest on this host. The CLI takes the
+tag's advisory lock before checking the manifest or opening the log. A live run holds the tag
+in every stage and across retries, and startup refuses a second start even with `--force-tag`.
+On a local file system, forked children can keep the lock after the main process exits. Spawned
+children and those started by exec do not inherit it. A file system without `flock` support
+allows startup with a warning, so a second start can use the same tag. If the log already has
+content, the relaunch appends a continuation line with the time and the new process's PID before
+startup messages.
 The constructor checks for a stale round-data producer before updating the run's state.
 
 While the VAE stage is still unfinished, a manifest with no completed rounds restarts training
