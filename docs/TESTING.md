@@ -413,7 +413,10 @@ survey-data bind.
    reference implementation with an explicit tolerance, on synthetic *and* (where feasible) a
    small recorded real fixture.
 6. **Pin the level when you compare log records exactly.** The suite runs at INFO, so
-   `caplog` holds the code's INFO lines as well as its warnings. A test that asserts on the
+   `caplog` holds the code's INFO lines as well as its warnings — and drops its DEBUG ones,
+   since `log_level` sets the capture handler's level too. A DEBUG record needs
+   `caplog.set_level(logging.DEBUG, ...)` or `caplog.at_level` (as `test_benchmark.py`
+   does), not just a logger at DEBUG. A test that asserts on the
    full list of records (or on its absence) sets the level it means first:
    `caplog.set_level(logging.WARNING, logger=module.logger.name)`.
 7. **Style applies.** Ruff lint+format runs on `tests/` too; same conventions as `src/`

@@ -132,10 +132,10 @@ def _loggers_given_a_level(source: str) -> tuple[set[str], list[str]]:
     counted) or from `tf.get_logger()` (the `tensorflow` logger). A variable bound to two
     different loggers in one scope, a computed name, a `get_logger()` that is not
     TensorFlow's, a `setLevel` inside a lambda, and a receiver that is neither a known logger
-    nor named like a handler are reported. Not seen, by design: a level set by assigning to `.level`, through a
-    bound `setLevel` passed elsewhere, through a helper that takes the logger as an
-    argument or through `logging.config`; revisit this reader if the package starts doing
-    any of that.
+    nor named like a handler are reported. Not seen, by design: a level set by assigning to
+    `.level`, through a bound `setLevel` passed elsewhere, through a helper that takes the
+    logger as an argument or through `logging.config`; revisit this reader if the package
+    starts doing any of that.
     """
     tree = ast.parse(source)
     # A lambda is a scope too. It cannot bind a name, so a `setLevel` in one is reported.
