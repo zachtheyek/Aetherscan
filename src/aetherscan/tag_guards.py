@@ -7,9 +7,10 @@ manually incrementing test_vNN tags. These guards hard-stop a run at startup (be
 expensive work or writes) when its resolved save-tag collides with a completed run's state,
 while staying out of the way of the two legitimate same-tag flows:
 
-- Training retries/relaunches: a run-state manifest (run_state_{tag}.json) marks the tag as
-  an in-progress resumable run, so the guard is skipped entirely (PR-04's supersede
-  semantics are what make same-tag retries safe).
+- Training retries/relaunches: a run-state manifest (run_state_{tag}.json) exempts the local
+  guard while a required stage is incomplete or a failure is pending. The stage order is
+  vae_rounds, vae_plots, rf_train, final_save, rf_plots, then optional hf_upload. Saving before
+  RF plots makes the models and config available even if plotting is interrupted.
 - Inference resume: manifest rows in the inference_cadences DB table mark an in-progress
   streaming run. Only a completed run — evidenced by its saved config_{tag}.json, written at
   the very end of a successful pass — or stale legacy-path DB rows count as collisions.
@@ -48,7 +49,7 @@ from aetherscan.config import get_config
 from aetherscan.db import get_db, get_machine_name
 from aetherscan.display_tag import display_tag
 from aetherscan.logger import log_path_for_tag
-from aetherscan.run_state import STAGE_FINAL_SAVE, load_run_state, run_state_path
+from aetherscan.run_state import load_run_state, run_state_path
 
 logger = logging.getLogger(__name__)
 _tag_locks: list[TextIO] = []
@@ -288,16 +289,9 @@ def enforce_tag_guards(args: argparse.Namespace) -> None:
     if command == "train":
         if explicit:
             manifest_path = run_state_path(config.output_path, display_tag(tag, get_machine_name()))
-            # Only an UNFINISHED run's manifest exempts the collision guard. The manifest
-            # persists on success, so a completed run's manifest must NOT keep disabling dedup
-            # for that tag — otherwise a reused --save-tag would silently overwrite a finished
-            # model with no warning (TG-1). "Unfinished" = final_save not yet done, or a
-            # recorded non-critical stage failure still pending retry.
+            # The manifest persists on success, so only an unfinished run exempts the guard.
             state = load_run_state(manifest_path)
-            resumable = state is not None and (
-                not state.is_stage_done(STAGE_FINAL_SAVE) or bool(state.stages_failed)
-            )
-            if resumable:
+            if state is not None and state.is_unfinished():
                 logger.info(
                     f"Run-state manifest at {manifest_path} marks an unfinished run — tag "
                     f"'{tag}' is resumable, skipping the collision guard"

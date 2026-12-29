@@ -103,8 +103,8 @@ are shown at full depth; the leaf component is what the report tool and resource
 | `train.round_{k:02d}.plots` | `train.py` | Per-round plots |
 | `train.vae_plots` | `train.py` | End-of-VAE plot stage |
 | `train.rf` (`.data_generation`, `.encode`, `.fit`) | `train.py` | RF training and its sub-stages |
-| `train.rf_plots` | `train.py` | RF plot stage |
-| `train.final_save` | `train.py` | Final model + config save (+ HF upload) |
+| `train.final_save` | `train.py` | Final model and config save, before RF diagnostics |
+| `train.rf_plots` | `train.py` | RF plot stage after final save and before optional HF upload |
 | `inference.infer_file_{i:03d}` | `main.py` | Legacy `--test-files` scoring span, one per input file (#461) |
 | `inference.infer_file_{i:03d}.load_lognorm` | `main.py` | Legacy `--test-files` load span, one per input file (recorded before the scoring span opens; distinct from the per-cadence `.load_lognorm` child below) |
 | `inference.preprocess_cadence_{i:03d}` (`.read_ed`, `.dedup`, `.extract`) | `preprocessing.py` | Per-cadence energy detection |
@@ -135,7 +135,7 @@ This is documented alongside the plot in
 - Only **depth ≤ 2** dot-names are drawn (`train.round_03`, not
   `train.round_03.epochs`) — deep spans stay report-tool-only so the panels don't drown in
   divider lines (`select_annotation_spans` / `_ANNOTATION_MAX_DEPTH`).
-- The monitor flushes the DB first so spans recorded moments before shutdown (`final_save`,
+- The monitor flushes the DB first so spans recorded moments before shutdown (`rf_plots`,
   `inference.viz`) make it onto the plot.
 
 ## The report tool (`utils/benchmark_report.py`)

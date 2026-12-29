@@ -20,15 +20,18 @@ train_command() (main.py)
         2. vae_plots    — final loss/stability/collapse/injection plots, latent GIF, latent traversal
         3. rf_train     — generate RF data → encode latents → 8-variant RF sweep → calibrate →
                           persist winner+artifacts
-        4. rf_plots     — the ten RF diagnostics
-        5. final_save   — final models + config_{tag}.json
+        4. final_save   — final models + config_{tag}.json
+        5. rf_plots     — the ten RF diagnostics
         6. hf_upload    — publish artifacts + model card to the HuggingFace Hub (opt-in)
 ```
 
-Stages 1/3/5 are critical (failures raise → retry); 2/4/6 are non-critical (failures are
+`final_save` runs before `rf_plots` so the models and config are available while SHAP and
+other RF diagnostics run.
+
+Stages 1/3/4 are critical (failures raise → retry); 2/5/6 are non-critical (failures are
 recorded in the manifest and retried on the next run, but never cost a data regeneration).
 Stage 6 (`hf_upload`) runs only when `config.hf.upload_after_training` is set — a failed
-upload is recorded but never fails the run, since the weights are already safe locally.
+upload leaves the local weights available and causes a nonzero exit if the failure is unresolved.
 Every stage is skipped if the persisted manifest (`run_state_{tag}.json`) already records it
 as done, so the in-process retry loop resumes exactly where the last attempt died. Resuming
 across a full process relaunch is explicit: pass `--load-tag {full-tag}` (a bare re-run mints a
@@ -748,8 +751,8 @@ the [CLI Reference](../README.md#cli-reference) for commands that print the flag
 | --- | --- | --- |
 | `vae_{encoder,decoder}_round_XX.keras` | End of every round | `{model_path}/checkpoints/` |
 | `random_forest_{tag}.joblib` (the winning variant) + `random_forest_{tag}_{variant}.joblib` (all 8 variants) + `rf_calibrator_{tag}.joblib` (only when calibration is kept) + `rf_eval_artifacts_{tag}.joblib` | End of `rf_train` | `{model_path}/` |
-| `vae_{encoder,decoder}_{tag}.keras`, `random_forest_{tag}.joblib` | `final_save` stage | `{model_path}/` |
-| `config_{tag}.json` (resolved config snapshot) | `final_save` stage | `{output_path}/` |
+| `vae_{encoder,decoder}_{tag}.keras`, `random_forest_{tag}.joblib` | `final_save`, after `rf_train` and before `rf_plots` | `{model_path}/` |
+| `config_{tag}.json` (resolved config snapshot) | `final_save`, before `rf_plots` | `{output_path}/` |
 | `run_state_{tag}.json` | Updated after every stage/round transition | `{output_path}/` |
 
 The RF forests are **self-describing** (#318): each is stamped at the fit site with
@@ -798,6 +801,27 @@ allows startup with a warning, so a second start can use the same tag. If the lo
 content, the relaunch appends a continuation line with the time and the new process's PID before
 startup messages.
 The constructor checks for a stale round-data producer before updating the run's state.
+
+The local tag guard treats a run as unfinished when any of `vae_rounds`, `vae_plots`,
+`rf_train`, `final_save`, or `rf_plots` is incomplete, or any stage has a pending failure.
+An interrupted `rf_plots` stage can therefore resume with the models and config already
+saved. The relaunch runs the remaining diagnostics, then optional upload. A manifest from
+the old order with `rf_plots` done and `final_save` pending skips the plots and saves the
+final artifacts. A run can be complete without an upload. If a previous upload failed,
+relaunching with upload disabled clears that pending failure.
+
+A relaunch trains a new forest when the saved forest is missing, when it cannot be read (on an
+in-process retry; a relaunch by full tag loads the forest while the pipeline is built, so an
+unreadable forest file stops that launch instead,
+[#589](https://github.com/zachtheyek/Aetherscan/issues/589)), or when its eval artifacts are
+missing and no forest is in memory. Once the new forest has been saved, the manifest clears
+completion for `final_save`, `rf_plots`, and `hf_upload`. An existing `rf_train` completion
+mark stays in place because the new forest and its eval artifacts can be reloaded. A launch
+that stops before the forest is saved keeps the existing saved models and config. The new forest gets
+its own model and config save, RF plots, and an upload if enabled. When the forest is already
+in memory but its eval artifacts are missing or unreadable, the pipeline reuses the forest and
+keeps the existing completion marks and saved models and config. Any pending RF plots fail for
+lack of the eval artifacts.
 
 While the VAE stage is still unfinished, a manifest with no completed rounds restarts training
 at round 1 with fresh weights under the same tag. In this case, `--start-round` has no effect

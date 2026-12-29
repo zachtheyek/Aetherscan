@@ -216,13 +216,11 @@ def setup_gpu_strategy():
 
 def _report_final_training_status(pipeline) -> None:
     """
-    Emit the terminal training status and exit nonzero on any permanently-failed stage.
+    Emit the terminal training status and exit nonzero if training is unfinished.
 
-    Extracted from train_command so the exit contract is unit-testable: a fully-successful run
-    exits 0, a run with any recorded non-critical stage failure (vae_plots/rf_plots/hf_upload that
-    never recovered across attempts) exits 1, and a missing pipeline exits 1 rather than reporting
-    a false success. A run that skipped RF training because a pre-loaded RF was already trained
-    exits 0 but with a warning annotation instead of the unqualified success line (issue #142).
+    A run with all required stages done and no pending failures exits 0. An incomplete
+    required stage, a pending failure, or a missing pipeline exits 1. A completed run that
+    used an already-trained RF exits 0 with a warning annotation (issue #142).
     """
     if pipeline is None:
         # Defensive: the retry loop always sets pipeline or sys.exit(1)s first, and
@@ -234,15 +232,22 @@ def _report_final_training_status(pipeline) -> None:
     # Plot stages are non-critical (a broken plot mustn't cost a retry cycle including data
     # regeneration), but their failures are recorded in the run manifest — surface them
     # loudly and exit nonzero so lost artifacts can't go unnoticed.
-    failed_stages = pipeline.run_state.stages_failed
-    if failed_stages:
+    state = pipeline.run_state
+    if state.is_unfinished():
+        failed_stages = state.stages_failed
         logger.error("=" * 60)
+        if failed_stages:
+            logger.error(
+                f"Training finished, but non-critical stage(s) permanently failed: "
+                f"{', '.join(failed_stages)}"
+            )
+        else:
+            # Defensive: a normal stage-machine return cannot reach this state. Critical
+            # stages raise and non-critical failures are recorded. Keep the exit status
+            # and the tag guard based on the same predicate.
+            logger.error("Training stopped while required stages are incomplete")
         logger.error(
-            f"Training finished, but non-critical stage(s) permanently failed: "
-            f"{', '.join(failed_stages)}"
-        )
-        logger.error(
-            "Re-run the identical command to retry them — completed stages are skipped "
+            "Re-run the identical command to resume — completed stages are skipped "
             "via the run manifest"
         )
         logger.error("=" * 60)
@@ -251,7 +256,7 @@ def _report_final_training_status(pipeline) -> None:
     # Qualified success (issue #142): a run whose RF stage was skipped because an
     # already-trained Random Forest was pre-loaded (e.g. resumed from the wrong tag) must not
     # report unqualified success — the saved RF was never trained on this run's encoder.
-    # Ordering is intentional: the failed_stages branch above exits(1) first, so a run that
+    # Ordering is intentional: the unfinished branch above exits(1) first, so a run that
     # both had a permanent stage failure AND skipped RF reports the failure (the stronger
     # signal), never this qualified-success annotation.
     skipped_rf_tag = getattr(pipeline, "rf_training_skipped_from_tag", None)

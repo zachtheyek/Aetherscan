@@ -8,9 +8,10 @@ where the previous attempt died:
 - run_start_time: wall clock of attempt 1. TrainingPipeline.__init__ seeds self.start_time
   from it, so every DB query/plot spans the whole run rather than just the current attempt.
 - completed_rounds: beta-VAE rounds whose checkpoint was saved; resume starts at max + 1.
-- stages_done / stages_failed: drive run_training_pipeline's stage machine — done stages are
-  skipped, failed non-critical stages (plots, hf_upload) are retried on the next run and force a nonzero
-  exit if they never succeed.
+- stages_done / stages_failed: drive the stage machine in order: vae_rounds, vae_plots,
+  rf_train, final_save, rf_plots, then optional hf_upload. Saving before RF plots keeps
+  expensive diagnostics from delaying the models and config. Done stages are skipped, and
+  failed non-critical stages are retried on the next run and force a nonzero exit if unresolved.
 
 Writes are atomic (tmp -> os.replace, mirroring round_data's .done manifest protocol) so a
 crash mid-write can never leave a truncated manifest — the file is either the previous state
@@ -34,15 +35,15 @@ logger = logging.getLogger(__name__)
 STAGE_VAE_ROUNDS = "vae_rounds"
 STAGE_VAE_PLOTS = "vae_plots"
 STAGE_RF_TRAIN = "rf_train"
-STAGE_RF_PLOTS = "rf_plots"
 STAGE_FINAL_SAVE = "final_save"
+STAGE_RF_PLOTS = "rf_plots"
 STAGE_HF_UPLOAD = "hf_upload"  # Opt-in (config.hf.upload_after_training); non-critical
 TRAINING_STAGES = (
     STAGE_VAE_ROUNDS,
     STAGE_VAE_PLOTS,
     STAGE_RF_TRAIN,
-    STAGE_RF_PLOTS,
     STAGE_FINAL_SAVE,
+    STAGE_RF_PLOTS,
     STAGE_HF_UPLOAD,
 )
 
@@ -263,12 +264,30 @@ class TrainingRunState:
     def is_stage_done(self, stage: str) -> bool:
         return stage in self.stages_done
 
+    def is_unfinished(self) -> bool:
+        """A required stage is incomplete or a stage failure is still pending."""
+        # NOTE: hf_upload is optional. If a shutdown stops the upload before it is done and
+        # no failure is recorded, the run counts as finished, as before. A relaunch that also
+        # passes --save-tag is then stopped by the collision guard unless --force-tag is set;
+        # a relaunch by --load-tag alone skips that guard and resumes into the upload (#591).
+        return bool(self.stages_failed) or any(
+            not self.is_stage_done(stage) for stage in TRAINING_STAGES if stage != STAGE_HF_UPLOAD
+        )
+
     def mark_stage_done(self, stage: str) -> None:
         """Record a stage success; a previously recorded failure of the same stage is cleared."""
         if stage not in self.stages_done:
             self.stages_done.append(stage)
         if stage in self.stages_failed:
             self.stages_failed.remove(stage)
+
+    def invalidate_from(self, stage: str) -> list[str]:
+        """Clear and return successes from this stage onward, preserving failures."""
+        affected_stages = TRAINING_STAGES[TRAINING_STAGES.index(stage) :]
+        invalidated = [affected for affected in affected_stages if self.is_stage_done(affected)]
+        if invalidated:
+            self.stages_done[:] = [done for done in self.stages_done if done not in invalidated]
+        return invalidated
 
     def record_stage_failure(self, stage: str) -> None:
         """Record a non-critical stage failure; not in stages_done, so relaunches retry it."""

@@ -147,8 +147,8 @@ class TestBookkeeping:
             STAGE_VAE_ROUNDS,
             STAGE_VAE_PLOTS,
             STAGE_RF_TRAIN,
-            STAGE_RF_PLOTS,
             STAGE_FINAL_SAVE,
+            STAGE_RF_PLOTS,
             STAGE_HF_UPLOAD,
         )
 
@@ -159,6 +159,28 @@ class TestBookkeeping:
         assert state.stages_done == [STAGE_VAE_ROUNDS]
         assert state.is_stage_done(STAGE_VAE_ROUNDS)
         assert not state.is_stage_done(STAGE_VAE_PLOTS)
+
+    def test_invalidate_from_clears_successes_in_pipeline_order_and_keeps_failures(self):
+        state = TrainingRunState(
+            tag="test_v1",
+            run_start_time=1.0,
+            stages_done=[
+                STAGE_HF_UPLOAD,
+                STAGE_VAE_PLOTS,
+                STAGE_RF_TRAIN,
+                STAGE_VAE_ROUNDS,
+                STAGE_FINAL_SAVE,
+            ],
+            stages_failed=[STAGE_RF_PLOTS],
+        )
+        assert state.invalidate_from(STAGE_RF_TRAIN) == [
+            STAGE_RF_TRAIN,
+            STAGE_FINAL_SAVE,
+            STAGE_HF_UPLOAD,
+        ]
+        assert state.invalidate_from(STAGE_RF_TRAIN) == []
+        assert state.stages_done == [STAGE_VAE_PLOTS, STAGE_VAE_ROUNDS]
+        assert state.stages_failed == [STAGE_RF_PLOTS]
 
     def test_stage_success_clears_recorded_failure(self):
         state = TrainingRunState(tag="test_v1", run_start_time=1.0)

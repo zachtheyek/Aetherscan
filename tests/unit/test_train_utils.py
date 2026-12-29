@@ -18,7 +18,7 @@ import threading
 import types
 from contextlib import nullcontext
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import joblib
 import numpy as np
@@ -2242,27 +2242,60 @@ class TestExecuteTrainingStages:
             "plot_vae_diagnostics",
             "_clear_latent_viz_data",
             "train_random_forest",
+            "final_save",
             "plot_rf_diagnostics",
             "_clear_rf_caches",
-            "final_save",
         ]
         # hf_upload is opt-in and disabled by default: skipped, not marked done
         assert stub.run_state.stages_done == [s for s in TRAINING_STAGES if s != STAGE_HF_UPLOAD]
         assert stub.run_state.stages_failed == []
 
-    def test_done_stages_are_skipped(self):
-        state = self._state(
-            completed_rounds=[1, 2],
-            stages_done=[STAGE_VAE_ROUNDS, STAGE_VAE_PLOTS, STAGE_RF_TRAIN],
+    def test_fresh_rf_invalidation_does_not_persist(self):
+        pipeline = types.SimpleNamespace(
+            run_state=self._state(), _persist_run_state=Mock(), db=Mock()
         )
+
+        assert TrainingPipeline._invalidate_stages_from(pipeline, STAGE_RF_TRAIN) == []
+        pipeline._persist_run_state.assert_not_called()
+        pipeline.db.raise_if_failed.assert_not_called()
+
+    def test_rf_invalidation_persists_before_checking_writer(self, tmp_path):
+        path = str(tmp_path / "run_state.json")
+        state = self._state(stages_done=list(TRAINING_STAGES))
+
+        def failed_db():
+            persisted = load_run_state(path)
+            assert persisted is not None
+            assert persisted.stages_done == [STAGE_VAE_ROUNDS, STAGE_VAE_PLOTS]
+            raise DatabaseWriteError("writer has failed")
+
+        pipeline = types.SimpleNamespace(
+            run_state=state,
+            _persist_run_state=lambda: save_run_state(state, path),
+            db=types.SimpleNamespace(raise_if_failed=failed_db),
+        )
+
+        with pytest.raises(DatabaseWriteError, match="writer has failed"):
+            TrainingPipeline._invalidate_stages_from(pipeline, STAGE_RF_TRAIN)
+
+    def test_done_stages_are_skipped(self):
+        trained = [STAGE_VAE_ROUNDS, STAGE_VAE_PLOTS, STAGE_RF_TRAIN]
+        # An old-order manifest could finish RF plots before saving the models.
+        legacy_state = self._state(stages_done=[*trained, STAGE_RF_PLOTS])
+        legacy = _StageMachineStub(legacy_state)
+        _execute_training_stages(legacy)
+        assert legacy.calls == ["try_load_rf_for_resume", "final_save"]
+        assert legacy_state.stages_done == [*trained, STAGE_RF_PLOTS, STAGE_FINAL_SAVE]
+
+        state = self._state(completed_rounds=[1, 2], stages_done=trained)
         stub = _StageMachineStub(state)
         _execute_training_stages(stub)
-        # rf_train skip must reload the persisted RF (rf_plots/final_save need a live model)
+        # rf_train skip must reload the persisted RF (final_save and rf_plots need it)
         assert stub.calls == [
             "try_load_rf_for_resume",
+            "final_save",
             "plot_rf_diagnostics",
             "_clear_rf_caches",
-            "final_save",
         ]
         assert state.stages_done == [s for s in TRAINING_STAGES if s != STAGE_HF_UPLOAD]
 
@@ -2279,9 +2312,38 @@ class TestExecuteTrainingStages:
     def test_rf_plot_failure_is_recorded_and_caches_cleared(self):
         stub = _StageMachineStub(self._state(), fail={"plot_rf_diagnostics"})
         _execute_training_stages(stub)
-        assert "_clear_rf_caches" in stub.calls
-        assert "final_save" in stub.calls
+        assert stub.calls[-3:] == ["final_save", "plot_rf_diagnostics", "_clear_rf_caches"]
+        assert stub.run_state.is_stage_done(STAGE_FINAL_SAVE)
+        assert not stub.run_state.is_stage_done(STAGE_RF_PLOTS)
         assert stub.run_state.stages_failed == [STAGE_RF_PLOTS]
+
+    @pytest.mark.parametrize("hf_upload", [False, True])
+    def test_relaunch_after_rf_plot_interruption_runs_only_remaining_stages(
+        self, monkeypatch, hf_upload
+    ):
+        state = self._state()
+        first = _StageMachineStub(state, hf_upload=hf_upload)
+
+        def interrupt():
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(first, "plot_rf_diagnostics", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            _execute_training_stages(first)
+        assert state.is_stage_done(STAGE_FINAL_SAVE)
+        assert not state.is_stage_done(STAGE_RF_PLOTS)
+        assert state.stages_failed == []
+
+        resumed = _StageMachineStub(state, hf_upload=hf_upload)
+        _execute_training_stages(resumed)
+        assert resumed.calls == [
+            "try_load_rf_for_resume",
+            "plot_rf_diagnostics",
+            "_clear_rf_caches",
+            *(["upload_to_hf"] if hf_upload else []),
+        ]
+        assert state.is_stage_done(STAGE_RF_PLOTS)
+        assert state.is_stage_done(STAGE_HF_UPLOAD) == hf_upload
 
     def test_rf_train_failure_saves_vae_and_propagates(self):
         stub = _StageMachineStub(self._state(), fail={"train_random_forest"})
@@ -2292,14 +2354,25 @@ class TestExecuteTrainingStages:
         assert not stub.run_state.is_stage_done(STAGE_RF_TRAIN)
         assert "final_save" not in stub.calls
 
-    def test_rf_train_skip_falls_back_to_retrain_when_reload_fails(self):
-        state = self._state(
-            stages_done=[STAGE_VAE_ROUNDS, STAGE_VAE_PLOTS, STAGE_RF_TRAIN],
-        )
-        stub = _StageMachineStub(state, rf_load_ok=False)
+    def test_rf_training_invalidation_repeats_downstream_stages(self, monkeypatch):
+        state = self._state(stages_done=list(TRAINING_STAGES))
+        stub = _StageMachineStub(state, rf_load_ok=False, hf_upload=True)
+
+        def train_new_forest():
+            stub.run_state.invalidate_from(STAGE_FINAL_SAVE)
+            stub._invoke("train_random_forest")
+
+        monkeypatch.setattr(stub, "train_random_forest", train_new_forest)
         _execute_training_stages(stub)
-        assert "train_random_forest" in stub.calls
-        assert state.is_stage_done(STAGE_RF_TRAIN)
+        assert stub.calls == [
+            "try_load_rf_for_resume",
+            "train_random_forest",
+            "final_save",
+            "plot_rf_diagnostics",
+            "_clear_rf_caches",
+            "upload_to_hf",
+        ]
+        assert state.stages_done == list(TRAINING_STAGES)
 
     def test_relaunch_after_plot_failure_retries_only_failed_stage(self):
         # First run: vae_plots fails, everything else succeeds
@@ -2320,10 +2393,15 @@ class TestExecuteTrainingStages:
         assert state.stages_failed == []
         assert state.stages_done[-1] == STAGE_VAE_PLOTS  # re-marked after the retry
 
-    def test_hf_upload_enabled_runs_after_final_save(self):
+    def test_hf_upload_enabled_runs_last(self):
         stub = _StageMachineStub(self._state(), hf_upload=True)
         _execute_training_stages(stub)
-        assert stub.calls[-2:] == ["final_save", "upload_to_hf"]
+        assert stub.calls[-4:] == [
+            "final_save",
+            "plot_rf_diagnostics",
+            "_clear_rf_caches",
+            "upload_to_hf",
+        ]
         assert stub.run_state.stages_done == list(TRAINING_STAGES)
         assert stub.run_state.stages_failed == []
 
@@ -2334,11 +2412,12 @@ class TestExecuteTrainingStages:
         assert not stub.run_state.is_stage_done(STAGE_HF_UPLOAD)
         assert stub.run_state.is_stage_done(STAGE_FINAL_SAVE)
 
-    def test_hf_upload_done_is_skipped_on_relaunch(self):
+    def test_rf_reload_success_keeps_downstream_stages_done(self):
         state = self._state(stages_done=list(TRAINING_STAGES))
         stub = _StageMachineStub(state, hf_upload=True)
         _execute_training_stages(stub)
-        assert "upload_to_hf" not in stub.calls
+        assert stub.calls == ["try_load_rf_for_resume"]
+        assert state.stages_done == list(TRAINING_STAGES)
 
     def test_disabling_hf_upload_clears_stale_failure(self):
         # A previous --hf-upload attempt failed; the user re-runs without it. The stale
@@ -2353,6 +2432,246 @@ class TestExecuteTrainingStages:
         assert "_clear_stage_failure" in stub.calls
         assert state.stages_failed == []
         assert not state.is_stage_done(STAGE_HF_UPLOAD)
+
+    def test_pipeline_logs_completion_after_noncritical_failure(self, monkeypatch, caplog):
+        pipeline = Mock(run_state=self._state(stages_failed=[STAGE_RF_PLOTS]))
+        monkeypatch.setattr(train, "TrainingPipeline", Mock(return_value=pipeline))
+        monkeypatch.setattr(train, "_execute_training_stages", Mock())
+
+        with caplog.at_level(logging.INFO, logger=train.logger.name):
+            assert train.run_training_pipeline(np.empty(0)) is pipeline
+
+        assert caplog.record_tuples == [
+            (
+                train.logger.name,
+                logging.WARNING,
+                "Training pipeline finished, but non-critical stage(s) failed: rf_plots",
+            ),
+            (train.logger.name, logging.INFO, "Training complete!"),
+        ]
+
+
+class TestRFTrainingInvalidation:
+    @pytest.fixture
+    def make_pipeline(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(train, "seed_tensorflow", Mock())
+        config = get_config()
+        config.checkpoint.save_tag = "test_v1"
+        config.hf.upload_after_training = False
+        path = str(tmp_path / "run_state.json")
+
+        def make():
+            pipeline = TrainingPipeline.__new__(TrainingPipeline)
+            pipeline.config = config
+            pipeline.db = None
+            pipeline._resumed = True
+            pipeline.rf_model = None
+            pipeline._rf_loaded_from_tag = "test_v1"
+            pipeline._shutdown_round_producer = Mock()
+            pipeline._run_state_path = path
+            pipeline.run_state = load_run_state(path) or TrainingRunState(
+                tag="test_v1", run_start_time=1.0
+            )
+            pipeline._persist_run_state = Mock(wraps=pipeline._persist_run_state)
+            pipeline.vae = types.SimpleNamespace(encoder=object())
+            return pipeline
+
+        return make
+
+    @pytest.fixture
+    def pipeline(self, make_pipeline):
+        return make_pipeline()
+
+    def test_resume_with_preloaded_forest_and_missing_eval_keeps_final_save(self, pipeline, caplog):
+        completed = list(TRAINING_STAGES[:4])
+        pipeline.run_state.stages_done = completed.copy()
+        save_run_state(pipeline.run_state, pipeline._run_state_path)
+        tag = display_tag(pipeline.run_state.tag, get_machine_name())
+        forest_path = str(Path(pipeline.config.model_path) / f"random_forest_{tag}.joblib")
+        joblib.dump(types.SimpleNamespace(n_jobs=1), forest_path)
+        pipeline.rf_model = train.RandomForestModel()
+        pipeline.rf_model.load(forest_path)
+        pipeline.final_save = Mock()
+        pipeline._rf_artifacts_cache = {}
+        pipeline.plot_rf_diagnostics = pipeline._load_rf_eval_artifacts
+        pipeline._clear_rf_caches = Mock()
+
+        _execute_training_stages(pipeline)
+
+        assert "RF training SKIPPED" in caplog.text
+        pipeline.final_save.assert_not_called()
+        assert "A new Random Forest has been trained and saved" not in caplog.text
+        assert "no longer count as done" not in caplog.text
+        # The existing RF success mark and the failed plot stage are the only writes.
+        assert pipeline._persist_run_state.call_count == 2
+        persisted = load_run_state(pipeline._run_state_path)
+        assert persisted is not None
+        assert persisted.stages_done == completed
+        assert persisted.stages_failed == [STAGE_RF_PLOTS]
+
+    def test_reload_exit_keeps_stage_completions(self, pipeline, monkeypatch, caplog):
+        completed = [STAGE_RF_TRAIN, STAGE_FINAL_SAVE]
+        pipeline.run_state.stages_done = completed.copy()
+        monkeypatch.setattr(pipeline, "try_load_rf_for_resume", Mock(return_value=True))
+
+        pipeline.train_random_forest()
+
+        pipeline.try_load_rf_for_resume.assert_called_once_with()
+        pipeline._shutdown_round_producer.assert_called_once_with()
+        assert pipeline.run_state.stages_done == completed
+        pipeline._persist_run_state.assert_not_called()
+        assert "A new Random Forest has been trained and saved" not in caplog.text
+
+    @pytest.mark.parametrize("point", ["p3", "p4", "p6"])
+    def test_relaunch_after_rf_training_interruption(self, make_pipeline, monkeypatch, point):
+        class StopTraining(BaseException):
+            pass
+
+        encoder_checks = []
+
+        def stop_at_encoder_check(encoder, threshold):
+            encoder_checks.append(encoder)
+            raise StopTraining
+
+        monkeypatch.setattr(train, "check_encoder_trained", stop_at_encoder_check)
+        first = make_pipeline()
+        first.run_state.stages_done = list(TRAINING_STAGES[:4])
+        save_run_state(first.run_state, first._run_state_path)
+        tag = display_tag(first.run_state.tag, get_machine_name())
+        model_path = Path(first.config.model_path)
+        forest_path = model_path / f"random_forest_{tag}.joblib"
+        artifacts_path = model_path / f"rf_eval_artifacts_{tag}.joblib"
+        if point != "p6":
+            joblib.dump(
+                types.SimpleNamespace(n_jobs=1, aetherscan_latent_variant_="z"), forest_path
+            )
+
+        with pytest.raises(StopTraining):
+            _execute_training_stages(first)
+
+        # Recreate the disk state at the interruption, without fitting a real forest.
+        variant = "z_mean_logvar_active"
+        if point == "p3":
+            artifacts_path.write_bytes(b"torn joblib")
+        else:
+            joblib.dump(
+                {
+                    "latent_variant": variant,
+                    "active_dims": [0, 2],
+                    "calibration": {"active": True, "method": "isotonic"},
+                },
+                artifacts_path,
+            )
+        if point == "p6":
+            first.rf_model.model = types.SimpleNamespace(
+                n_jobs=1, aetherscan_latent_variant_=variant
+            )
+            first.rf_model.is_trained = True
+            first._save_trained_forest(str(forest_path))
+            persisted = load_run_state(first._run_state_path)
+            assert persisted is not None
+            assert persisted.stages_done == [STAGE_VAE_ROUNDS, STAGE_VAE_PLOTS, STAGE_RF_TRAIN]
+
+        second = make_pipeline()
+        saved_rf_config = []
+
+        def record_final_save():
+            rf = second.config.rf
+            saved_rf_config.append(
+                (rf.latent_variant, rf.active_dims, rf.calibration_active, rf.calibration_method)
+            )
+
+        stage_calls = Mock()
+        stage_calls.try_load_rf_for_resume.side_effect = second.try_load_rf_for_resume
+        stage_calls.train_random_forest.side_effect = second.train_random_forest
+        stage_calls.final_save.side_effect = record_final_save
+        second.try_load_rf_for_resume = stage_calls.try_load_rf_for_resume
+        second.train_random_forest = stage_calls.train_random_forest
+        second.final_save = stage_calls.final_save
+        second.plot_rf_diagnostics = stage_calls.plot_rf_diagnostics
+        second._clear_rf_caches = Mock()
+        _execute_training_stages(second)
+
+        assert encoder_checks == [first.vae.encoder]
+        if point == "p6":
+            assert stage_calls.mock_calls == [
+                call.try_load_rf_for_resume(),
+                call.final_save(),
+                call.plot_rf_diagnostics(),
+            ]
+            assert saved_rf_config == [(variant, [0, 2], True, "isotonic")]
+            assert second.rf_model.model.aetherscan_latent_variant_ == variant
+        else:
+            second.final_save.assert_not_called()
+            assert second.rf_model.model.aetherscan_latent_variant_ == "z"
+        persisted = load_run_state(second._run_state_path)
+        assert persisted is not None
+        assert persisted.stages_done == list(TRAINING_STAGES[:-1])
+
+    def test_fresh_training_prelude_does_not_persist(self, pipeline, monkeypatch, caplog):
+        class StopBeforeTraining(BaseException):
+            pass  # check_encoder_trained errors derived from Exception are recoverable
+
+        pipeline._resumed = False
+        caplog.set_level(logging.WARNING, logger=train.logger.name)
+        monkeypatch.setattr(train, "check_encoder_trained", Mock(side_effect=StopBeforeTraining))
+        with pytest.raises(StopBeforeTraining):
+            pipeline.train_random_forest()
+
+        pipeline._persist_run_state.assert_not_called()
+        assert caplog.record_tuples == []
+
+    @pytest.mark.parametrize("resumed", [True, False], ids=["retrain", "fresh"])
+    def test_save_trained_forest_persists_only_after_save(
+        self, pipeline, tmp_path, caplog, resumed
+    ):
+        caplog.set_level(logging.WARNING, logger=train.logger.name)
+        path = str(tmp_path / "forest.joblib")
+        pipeline.rf_model = types.SimpleNamespace(save=Mock(side_effect=lambda p: Path(p).touch()))
+        pipeline.run_state.stages_done = list(TRAINING_STAGES) if resumed else []
+        pipeline.config.hf.repo_id = "example/test-forest"
+        file_present_at_persist = []
+
+        def persist():
+            file_present_at_persist.append(os.path.exists(path))
+            save_run_state(pipeline.run_state, pipeline._run_state_path)
+
+        pipeline._persist_run_state = Mock(side_effect=persist)
+        pipeline._save_trained_forest(path)
+
+        pipeline.rf_model.save.assert_called_once_with(path)
+        assert Path(path).is_file()
+        if resumed:
+            pipeline._persist_run_state.assert_called_once_with()
+            assert file_present_at_persist == [True]
+            persisted = load_run_state(pipeline._run_state_path)
+            assert persisted is not None
+            assert persisted.stages_done == [STAGE_VAE_ROUNDS, STAGE_VAE_PLOTS, STAGE_RF_TRAIN]
+            assert caplog.record_tuples == [
+                (
+                    train.logger.name,
+                    logging.WARNING,
+                    "A new Random Forest has been trained and saved for a run whose manifest "
+                    "recorded final_save, rf_plots, hf_upload as done: they described "
+                    "the previous forest and no longer count as done. The copy uploaded to the "
+                    "Hub in 'example/test-forest' under this tag is the previous forest; "
+                    "replacing it takes a launch with the upload enabled and --force-tag.",
+                )
+            ]
+        else:
+            pipeline._persist_run_state.assert_not_called()
+            assert file_present_at_persist == []
+            assert caplog.record_tuples == []
+
+    def test_save_trained_forest_failure_preserves_stage_completions(self, pipeline, tmp_path):
+        pipeline.run_state.stages_done = list(TRAINING_STAGES)
+        pipeline.rf_model = types.SimpleNamespace(save=Mock(side_effect=OSError("disk full")))
+
+        with pytest.raises(OSError, match="disk full"):
+            pipeline._save_trained_forest(str(tmp_path / "forest.joblib"))
+
+        pipeline._persist_run_state.assert_not_called()
+        assert pipeline.run_state.stages_done == list(TRAINING_STAGES)
 
 
 class TestBuildEpochHistory:
