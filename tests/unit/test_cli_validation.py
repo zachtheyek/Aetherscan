@@ -3488,3 +3488,42 @@ def test_deterministic_screen_above_threshold_warns_and_preserves_candidates(cap
     assert not any(error.field == "inference.screening_threshold" for error in errors)
     assert "are kept" in caplog.text
     assert "no Monte-Carlo spread" in caplog.text
+
+
+def test_shap_cli_settings_are_applied():
+    args = _parse(
+        [
+            "train",
+            "--shap-time-budget-minutes",
+            "0",
+            "--shap-max-samples-summary",
+            "31",
+            "--shap-max-samples-interaction",
+            "7",
+        ]
+    )
+    assert not [
+        error
+        for error in collect_validation_errors(args, None)
+        if error.field.startswith("training.shap_")
+    ]
+    apply_args_to_config(args)
+    config = get_config().training
+    assert config.shap_time_budget_minutes == 0.0
+    assert config.shap_max_samples_summary == 31
+    assert config.shap_max_samples_interaction == 7
+
+
+@pytest.mark.parametrize(
+    ("flag", "value"),
+    [
+        ("shap-time-budget-minutes", "-1"),
+        ("shap-time-budget-minutes", "nan"),
+        ("shap-time-budget-minutes", "inf"),
+        ("shap-max-samples-summary", "0"),
+        ("shap-max-samples-interaction", "-2"),
+    ],
+)
+def test_shap_cli_validation(flag, value):
+    args = _parse(["train", f"--{flag}={value}"])
+    assert any(error.cli_flag == f"--{flag}" for error in collect_validation_errors(args, None))

@@ -62,8 +62,10 @@ def run_state_path(output_path: str, tag: str) -> str:
 _FINGERPRINT_EXCLUDE_SECTIONS = frozenset(
     {"db", "manager", "monitor", "logger", "inference", "paths", "checkpoint", "hf"}
 )
-# Retry knobs live in the training section but only control the retry loop, not the result.
-_FINGERPRINT_EXCLUDE_TRAINING_KEYS = frozenset({"max_retries", "retry_delay"})
+# Retry and SHAP time limits only control the retry loop and the plot stage.
+_FINGERPRINT_EXCLUDE_TRAINING_KEYS = frozenset(
+    {"max_retries", "retry_delay", "shap_time_budget_minutes"}
+)
 _NORMALIZATION_DATA_KEYS = frozenset({"normalization", "normalization_version"})
 _RF_OUTPUT_KEYS = frozenset(
     {"latent_variant", "active_dims", "calibration_active", "calibration_method"}

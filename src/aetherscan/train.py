@@ -22,6 +22,7 @@ import threading
 import time
 from collections.abc import Callable
 from datetime import datetime
+from time import monotonic as _shap_monotonic
 
 import joblib
 import matplotlib.lines as mlines
@@ -285,6 +286,9 @@ _RESUME_RUNTIME_KEYS = frozenset(
         "gpu.gpu_thread_count",
         "training.round_data_dir",
         "training.keep_round_data",
+        "training.shap_max_samples_summary",
+        "training.shap_max_samples_interaction",
+        "training.shap_top_k_features_dependence",
     }
 )
 # NOTE: training.overlap_data_generation is still compared. The two modes are meant to
@@ -1264,6 +1268,27 @@ _SHAP_CACHE_KEYS = frozenset(
 )
 
 
+_SHAP_CLUSTER_COUNT = 4
+_SHAP_EMBEDDING_DIMS = 2
+_SHAP_MIN_SAMPLES = {
+    # Explanation clustering: KMeans needs one row per cluster. UMAP truncates
+    # n_neighbors on small inputs; spectral initialization needs n_components + 1 < n_rows.
+    "summary": max(_SHAP_CLUSTER_COUNT, _SHAP_EMBEDDING_DIMS + 2),
+    "interaction": 1,  # The compact summary plot or its mean-interaction heatmap needs one row.
+    "logloss": 1,  # The loss histogram takes the maximum per-sample loss.
+}
+
+
+def _shap_sample_caption(result: dict, kind: str, held: int) -> str:
+    stats = result.get("shap_passes", {}).get(kind, {})
+    count = f"{held:,} {'sample' if held == 1 else 'samples'}"
+    if stats.get("fallback"):
+        return f"{count}, all zeros (the decomposition failed)"
+    if stats.get("cut"):
+        return f"{count} of {stats['requested']:,} requested (time limit)"
+    return count
+
+
 def _shap_cache_consistent(
     cached: object, *, n_val: int, n_features: int, n_summary: int, n_interact: int
 ) -> bool:
@@ -1278,7 +1303,9 @@ def _shap_cache_consistent(
     (or a silently wrong plot). Total over arbitrary on-disk junk: a non-dict blob or a payload
     missing keys (an older cache schema) is simply inconsistent, never an exception.
 
-    Checks are shape-only: sample counts, index ranges, and the winning variant's feature width.
+    Check sample counts, index ranges, and the winning variant's feature width. Budgeted results
+    must have been requested with the current counts and may hold fewer rows. Legacy results still
+    require the configured counts.
     Content identity is deliberately out of scope here and handled one level up (#414): the
     caller verifies the payload's `input_fingerprint` (train + eval matrices + labels +
     persisted RF — see _shap_input_fingerprint) after this shape gate passes, so a retrain under a reused
@@ -1289,42 +1316,61 @@ def _shap_cache_consistent(
     """
     if not isinstance(cached, dict) or not set(cached) >= _SHAP_CACHE_KEYS:
         return False
-    summary_indices = cached["summary_indices"]
-    interaction_indices = cached["interaction_indices"]
-    shap_values_summary = cached["shap_values_summary"]
-    shap_values_interaction = cached["shap_values_interaction"]
-    shap_values_logloss = cached["shap_values_logloss"]
-    arrays = (
-        summary_indices,
-        interaction_indices,
-        shap_values_summary,
-        shap_values_interaction,
-        shap_values_logloss,
-    )
-    if not all(isinstance(a, np.ndarray) for a in arrays):
-        return False
-    # The index arrays feed len()/np.max() below — a 0-d or non-integer ndarray would raise
-    # (or lie) out of the guard whose docstring promises totality, so gate shape and dtype.
-    if not all(
-        a.ndim == 1 and np.issubdtype(a.dtype, np.integer)
-        for a in (summary_indices, interaction_indices)
+    budgeted = "shap_passes" in cached
+    passes = cached.get("shap_passes")
+    if budgeted and (
+        not isinstance(passes, dict)
+        or "logloss_indices" not in cached
+        or "shap_time_budget_minutes" not in cached
     ):
         return False
-    return (
-        len(summary_indices) == n_summary
-        and len(interaction_indices) == n_interact
-        and shap_values_summary.shape == (n_summary, n_features)
-        and shap_values_logloss.shape == (n_summary, n_features)
-        and shap_values_interaction.shape == (n_interact, n_features, n_features)
-        and (
-            n_summary == 0
-            or 0 <= int(np.min(summary_indices)) <= int(np.max(summary_indices)) < n_val
-        )
-        and (
-            n_interact == 0
-            or 0 <= int(np.min(interaction_indices)) <= int(np.max(interaction_indices)) < n_val
-        )
-    )
+
+    for kind, indices, max_rows, feature_shape in (
+        ("summary", cached["summary_indices"], n_summary, (n_features,)),
+        (
+            "interaction",
+            cached["interaction_indices"],
+            n_interact,
+            (n_features, n_features),
+        ),
+        (
+            "logloss",
+            cached.get("logloss_indices", cached["summary_indices"]),
+            n_summary,
+            (n_features,),
+        ),
+    ):
+        values = cached[f"shap_values_{kind}"]
+        if (
+            not isinstance(indices, np.ndarray)
+            or indices.ndim != 1
+            or not np.issubdtype(indices.dtype, np.integer)
+            or not isinstance(values, np.ndarray)
+            or values.shape != (len(indices), *feature_shape)
+        ):
+            return False
+        held = len(indices)
+        if held and not 0 <= indices.min() <= indices.max() < n_val:
+            return False
+        if not budgeted:
+            if held != max_rows:
+                return False
+            continue
+        stats = passes.get(kind)
+        if (
+            held > max_rows
+            or not isinstance(stats, dict)
+            or type(stats.get("held")) is not int
+            or stats["held"] != held
+            or type(stats.get("requested")) is not int
+            or stats["requested"] != max_rows
+            or type(stats.get("cut")) is not bool
+            or type(stats.get("fallback", False)) is not bool
+            or (kind != "logloss" and stats.get("fallback", False))
+            or stats["cut"] != (held < stats["requested"] and not stats.get("fallback", False))
+        ):
+            return False
+    return True
 
 
 def _shap_content_fingerprint(shap_values: np.ndarray) -> str:
@@ -4004,7 +4050,7 @@ class TrainingPipeline:
         Returns a dict with keys:
             shap_values_summary ->
                 SHAP values for the positive class (true signal) on a sampled subset of val.
-                Drives summary, dependence, and log-loss plots.
+                Drives summary, dependence, and explanation clustering plots.
             summary_indices ->
                 Which val rows the summary subset corresponds to.
                 Needed to look up matching features/labels.
@@ -4017,6 +4063,16 @@ class TrainingPipeline:
                 SHAP values that decompose log loss instead of P(true).
                 Computed with model_output="log_loss" plus a background dataset and per-sample y.
                 Negative entries = feature reduced loss, positive = feature increased loss.
+            logloss_indices ->
+                Which val rows the log-loss subset corresponds to.
+            shap_passes ->
+                Per-pass requested and held counts, seconds, and the cut flag.
+                A cut pass keeps every sample whose chunk was submitted before its time
+                limit: a prefix of a seeded random order, in which a sample's chance of
+                being kept does not depend on its own cost. Log-loss zeros from a failed
+                decomposition carry fallback.
+            shap_time_budget_minutes ->
+                The shared budget in force when these results were computed.
             expected_value
         """
         tag = artifacts["tag"]
@@ -4181,44 +4237,94 @@ class TrainingPipeline:
         bg_indices = rng.choice(train_features.shape[0], size=n_bg, replace=False)
         background = train_features[bg_indices]
 
-        # One pool serves all three passes: workers start, load the RF, and parse it into their
-        # explainers once per session instead of once per pass (see shap_parallel.shap_pool).
-        with shap_pool(rf_path, n_workers, background=background) as run_pass:
-            shap_values_summary = run_pass("summary", val_features[summary_indices])
-            shap_values_interaction = run_pass("interaction", val_features[interaction_indices])
-            try:
-                shap_values_logloss = run_pass(
-                    "logloss",
-                    val_features[summary_indices],
-                    y=val_binary_labels[summary_indices],
-                )
-            except Exception as e:
-                # When the run is told to stop, the manager's cleanup ends this pool under
-                # the thread that owns it. That is not a failed decomposition: zeros saved
-                # below would carry a valid fingerprint and be served to the resumed run as
-                # a cache hit (#494). Let it end the stage instead.
-                if shutdown_requested():
-                    raise
-                logger.warning(
-                    f"SHAP log-loss decomposition failed ({e}); falling back to zeros — "
-                    f"loss-monitoring plot will be empty"
-                )
-                shap_values_logloss = np.zeros_like(shap_values_summary)
-
-        del background, bg_indices
-
+        # Samples are submitted in a seeded random order, drawn after the three draws above
+        # (their order and values are unchanged). A pass that its time limit cuts keeps the
+        # samples whose chunks were SUBMITTED in time: whether that happens depends on the
+        # samples ahead of a sample and not on its own cost, so every drawn sample has the
+        # same chance of being kept however much costs differ (they do, and with the class).
+        # One run's kept set still leans slightly toward slow samples when it holds only a
+        # few chunks per worker: docs/TRAINING_PIPELINE.md has the numbers. A count fixed
+        # from a probe would not bound the time when the node's load changes.
+        summary_order = rng.permutation(summary_indices)
+        interaction_order = rng.permutation(interaction_indices)
+        minutes = self.config.training.shap_time_budget_minutes
         # NOTE: come back to this later (what does any of this mean?)
         result = {
-            "shap_values_summary": shap_values_summary.astype(np.float32),
-            "summary_indices": summary_indices,
-            "shap_values_interaction": shap_values_interaction.astype(np.float32),
-            "interaction_indices": interaction_indices,
-            "shap_values_logloss": shap_values_logloss.astype(np.float32),
+            "shap_passes": {},
+            "shap_time_budget_minutes": minutes,
             "expected_value": expected_value,
             # #414: identity of (eval matrix, labels, persisted RF) — checked on reuse so a
             # stale cache pair can't slip through as a matched set
             "input_fingerprint": input_fingerprint,
         }
+
+        # One pool serves all three passes: workers start, load the RF, and parse it into their
+        # explainers once per session instead of once per pass (see shap_parallel.shap_pool).
+        with shap_pool(rf_path, n_workers, background=background) as run_pass:
+            start = _shap_monotonic()
+            for step, (kind, indices) in enumerate(
+                (
+                    ("summary", summary_order),
+                    ("interaction", interaction_order),
+                    ("logloss", summary_order),
+                ),
+                start=1,
+            ):
+                deadline = start + minutes * (60 * step / 3) if minutes else None
+                pass_start = _shap_monotonic()
+                fallback = False
+                y = val_binary_labels[indices] if kind == "logloss" else None
+                try:
+                    positions, values, seconds = run_pass(
+                        kind, val_features[indices], y=y, deadline=deadline
+                    )
+                except Exception as e:
+                    # When the run is told to stop, the manager's cleanup ends this pool under
+                    # the thread that owns it. That is not a failed decomposition: zeros saved
+                    # below would carry a valid fingerprint and be served to the resumed run as
+                    # a cache hit (#494). Let it end the stage instead.
+                    if kind != "logloss" or shutdown_requested():
+                        raise
+                    fallback = True
+                    rows = result["summary_indices"]
+                    values = np.zeros_like(result["shap_values_summary"])
+                    seconds = _shap_monotonic() - pass_start
+                    rate = len(rows) / seconds if seconds else 0.0
+                    logger.warning(
+                        f"SHAP log-loss decomposition failed ({e}); falling back to zeros — "
+                        f"loss-monitoring plot will be empty. Held {len(rows)}/{len(indices)} "
+                        f"samples in {seconds:.1f} s ({rate:.3f} samples/s)"
+                    )
+                else:
+                    rows = indices[positions]
+
+                held = len(rows)
+                needed = _SHAP_MIN_SAMPLES[kind]
+                if held < len(indices) and held < needed:
+                    # Only a pass with a time limit can be cut, so `minutes` is not zero here.
+                    minutes_available = max(0.0, minutes * step / 3 - (pass_start - start) / 60)
+                    raise RuntimeError(
+                        f"The time limit cut the SHAP {kind} pass to {held} of "
+                        f"{len(indices)} requested samples. Its plots need at least {needed}. "
+                        f"The pass had {minutes_available:.2f} minutes. Raise "
+                        f"--shap-time-budget-minutes (0 = no limit)."
+                    )
+
+                order = np.argsort(rows)
+                result[f"{kind}_indices"] = rows[order]
+                result[f"shap_values_{kind}"] = values[order].astype(np.float32)
+                stats = {
+                    "requested": len(indices),
+                    "held": held,
+                    "cut": held < len(indices) and not fallback,
+                    "seconds": seconds,
+                }
+                if fallback:
+                    stats["fallback"] = True
+                result["shap_passes"][kind] = stats
+
+        del background, bg_indices
+
         os.makedirs(os.path.dirname(shap_path), exist_ok=True)
         _atomic_joblib_dump(result, shap_path)
         logger.info(f"Saved SHAP values to {shap_path}")
@@ -7070,7 +7176,8 @@ class TrainingPipeline:
         )
         fig = plt.gcf()
         fig.suptitle(
-            f"Random Forest SHAP Summary ({display_tag(tag, machine_name)})",
+            f"Random Forest SHAP Summary ({display_tag(tag, machine_name)})\n"
+            f"{_shap_sample_caption(shap_data, 'summary', len(summary_indices))}",
             fontsize=14,
             fontweight="bold",
             y=1.02,
@@ -7124,7 +7231,8 @@ class TrainingPipeline:
         axes_flat = axes.flatten() if n_rows * n_cols > 1 else [axes]
 
         fig.suptitle(
-            f"Random Forest SHAP Dependence ({display_tag(tag, machine_name)})",
+            f"Random Forest SHAP Dependence ({display_tag(tag, machine_name)})\n"
+            f"{_shap_sample_caption(shap_data, 'summary', len(summary_indices))}",
             fontsize=15,
             fontweight="bold",
         )
@@ -7228,7 +7336,8 @@ class TrainingPipeline:
 
         fig = plt.gcf()
         fig.suptitle(
-            f"Random Forest SHAP Interactions ({display_tag(tag, machine_name)})",
+            f"Random Forest SHAP Interactions ({display_tag(tag, machine_name)})\n"
+            f"{_shap_sample_caption(shap_data, 'interaction', len(interaction_indices))}",
             fontsize=14,
             fontweight="bold",
             y=1.02,
@@ -7271,9 +7380,9 @@ class TrainingPipeline:
         shap_data = self._compute_or_load_shap_values(artifacts)
 
         shap_logloss = shap_data["shap_values_logloss"]
-        summary_indices = shap_data["summary_indices"]
-        val_binary = artifacts["val_binary_labels"][summary_indices]
-        val_probas = artifacts["val_probas"][summary_indices]
+        logloss_indices = shap_data.get("logloss_indices", shap_data["summary_indices"])
+        val_binary = artifacts["val_binary_labels"][logloss_indices]
+        val_probas = artifacts["val_probas"][logloss_indices]
         feature_names = self._rf_feature_names()
 
         eps = 1e-12
@@ -7285,7 +7394,8 @@ class TrainingPipeline:
 
         fig, axes = plt.subplots(1, 2, figsize=(16, 6))
         fig.suptitle(
-            f"Random Forest SHAP Loss Monitoring ({display_tag(tag, machine_name)})",
+            f"Random Forest SHAP Loss Monitoring ({display_tag(tag, machine_name)})\n"
+            f"{_shap_sample_caption(shap_data, 'logloss', len(logloss_indices))}",
             fontsize=15,
             fontweight="bold",
         )
@@ -7445,7 +7555,7 @@ class TrainingPipeline:
             logger.info("Fitting SHAP-space UMAP + KMeans on summary SHAP values")
             # NOTE: come back to this later (are these values of n_neighbors & min_dist appropriate always?)
             umap_model = umap.UMAP(
-                n_components=2,
+                n_components=_SHAP_EMBEDDING_DIMS,
                 random_state=derive_seed(self.config.reproducibility.seed, STREAM_UMAP, 2),
                 n_neighbors=15,
                 min_dist=0.1,
@@ -7453,7 +7563,7 @@ class TrainingPipeline:
             embedding = umap_model.transform(shap_values)
             # NOTE: come back to this later (are these values of n_clusters & n_init appropriate always?)
             kmeans = KMeans(
-                n_clusters=4,
+                n_clusters=_SHAP_CLUSTER_COUNT,
                 random_state=derive_seed(self.config.reproducibility.seed, STREAM_KMEANS),
                 n_init=10,
             )
@@ -7489,7 +7599,9 @@ class TrainingPipeline:
 
         fig, ax = plt.subplots(1, 1, figsize=(11, 9))
         fig.suptitle(
-            f"Random Forest SHAP Explanation Clustering (t={classification_threshold:.2f}, {display_tag(tag, machine_name)})",
+            f"Random Forest SHAP Explanation Clustering "
+            f"(t={classification_threshold:.2f}, {display_tag(tag, machine_name)})\n"
+            f"{_shap_sample_caption(shap_data, 'summary', len(summary_indices))}",
             fontsize=14,
             fontweight="bold",
         )
@@ -7524,7 +7636,7 @@ class TrainingPipeline:
 
         # Overlay k-means cluster centroids (in SHAP space, then projected via
         # nearest-sample lookup to avoid a separate UMAP inverse)
-        for cluster_id in range(4):
+        for cluster_id in range(_SHAP_CLUSTER_COUNT):
             cluster_mask = cluster_labels == cluster_id
             if cluster_mask.any():
                 cx = np.mean(embedding[cluster_mask, 0])

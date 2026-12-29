@@ -434,6 +434,7 @@ class TrainingConfig:
     )
 
     # RF visualization params
+    shap_time_budget_minutes: float = 60.0  # Shared across SHAP passes, 0 disables the limit
     shap_max_samples_summary: int = 5000  # Samples for SHAP summary/dependence computation
     shap_max_samples_interaction: int = (
         1500  # Samples for SHAP interaction values (O(F^2) per sample)
@@ -971,6 +972,7 @@ class Config:
                 "latent_traversal_every_round": self.training.latent_traversal_every_round,
                 "latent_traversal_num_steps": self.training.latent_traversal_num_steps,
                 "latent_traversal_max_sigma": self.training.latent_traversal_max_sigma,
+                "shap_time_budget_minutes": self.training.shap_time_budget_minutes,
                 "shap_max_samples_summary": self.training.shap_max_samples_summary,
                 "shap_max_samples_interaction": self.training.shap_max_samples_interaction,
                 "shap_top_k_features_dependence": self.training.shap_top_k_features_dependence,

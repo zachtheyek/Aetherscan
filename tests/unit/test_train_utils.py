@@ -17,7 +17,8 @@ import sqlite3
 import sys
 import threading
 import types
-from contextlib import closing, nullcontext
+from concurrent.futures.process import BrokenProcessPool
+from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 from unittest.mock import Mock, call
 
@@ -477,6 +478,31 @@ class TestResumeLoadPlan:
         assert pipeline.run_state.attempt == 2
         assert pipeline.run_state.config_fingerprint == recorded.config_fingerprint
         assert pipeline.run_state.run_config == recorded.run_config
+
+    @pytest.mark.parametrize(
+        "key",
+        [
+            "shap_max_samples_summary",
+            "shap_max_samples_interaction",
+            "shap_top_k_features_dependence",
+        ],
+    )
+    def test_relaunch_ignores_shap_plot_setting(self, tmp_path, caplog, key):
+        caplog.set_level(logging.INFO, logger="aetherscan.train")
+        pipeline = self._pipeline(tmp_path, load_tag=None)
+        pipeline._init_run_state()
+        recorded = pipeline.run_state
+        pipeline.config.checkpoint.load_tag = recorded.tag
+        old = getattr(pipeline.config.training, key)
+        setattr(pipeline.config.training, key, old + 1)
+
+        assert pipeline._init_run_state() is None
+        assert pipeline.run_state.attempt == 2
+        assert pipeline.run_state.config_fingerprint == recorded.config_fingerprint
+        assert [line for line in caplog.messages if "runtime settings" in line] == [
+            f"Resuming with changed runtime settings: training.{key}: "
+            f"recorded {old}, this launch {old + 1}"
+        ]
 
     def test_relaunch_still_compares_the_generation_mode(self, tmp_path):
         # Overlapped and sequential generation are meant to give the same round data, but
@@ -1808,6 +1834,35 @@ class TestShapCacheConsistent:
             _shap_payload(), n_val=32, n_features=6, n_summary=8, n_interact=4
         )
 
+    @pytest.mark.parametrize(
+        ("held", "cut"),
+        [(10, False), (4, False), (8, True)],
+        ids=["over-requested", "short-uncut", "full-cut"],
+    )
+    def test_budgeted_payload_rejects_inconsistent_held_or_cut(self, held, cut):
+        payload = _shap_payload()
+        payload["logloss_indices"] = payload["summary_indices"].copy()
+        payload["shap_time_budget_minutes"] = 60.0
+        payload["shap_passes"] = {
+            kind: {"requested": count, "held": count, "cut": False, "seconds": 0.0}
+            for kind, count in (("summary", 8), ("interaction", 4), ("logloss", 8))
+        }
+        matching_held = min(held, 8)
+        payload["summary_indices"] = np.arange(matching_held)
+        payload["shap_values_summary"] = np.zeros((matching_held, 6), dtype=np.float32)
+        stats = payload["shap_passes"]["summary"]
+        stats.update(held=matching_held, cut=matching_held < 8)
+        kwargs = {"n_val": 32, "n_features": 6, "n_summary": 8, "n_interact": 4}
+        assert _shap_cache_consistent(payload, **kwargs)
+
+        if held > matching_held:
+            payload["summary_indices"] = np.arange(held)
+            payload["shap_values_summary"] = np.zeros((held, 6), dtype=np.float32)
+            stats["held"] = held
+        else:
+            stats["cut"] = cut
+        assert not _shap_cache_consistent(payload, **kwargs)
+
     def test_summary_count_mismatch_rejected(self):
         # shap_max_samples_summary changed between the cache write and this run
         assert not _shap_cache_consistent(
@@ -1921,14 +1976,12 @@ class TestComputeOrLoadShapValuesCacheGuard:
 
         @_contextlib.contextmanager
         def _fake_pool(rf_path, n_workers, background=None):
-            def _run_pass(name, features, y=None):
+            def _run_pass(name, features, y=None, *, deadline=None):
                 calls.append(name)
+                shape = features.shape
                 if name == "interaction":
-                    return np.zeros(
-                        (len(features), features.shape[1], features.shape[1]),
-                        dtype=np.float32,
-                    )
-                return np.zeros((len(features), features.shape[1]), dtype=np.float32)
+                    shape += shape[1:]
+                return np.arange(len(features)), np.zeros(shape, dtype=np.float32), 0.0
 
             yield _run_pass
 
@@ -1941,40 +1994,333 @@ class TestComputeOrLoadShapValuesCacheGuard:
             ),
         )
 
-    @pytest.mark.parametrize("stopping", [True, False], ids=["shutdown", "real-failure"])
-    def test_logloss_failure_is_not_cached_when_the_run_is_stopping(
-        self, monkeypatch, caplog, stopping
+    def _budget_pool(self, monkeypatch, artifacts, held, *, summary_seconds=5, logloss_error=None):
+        now = 100.0
+        deadlines = []
+        submitted = {}
+        background_rows = []
+        self._stub_compute(monkeypatch, [])
+
+        @contextmanager
+        def pool(rf_path, n_workers, background):
+            background_rows.extend(
+                int(np.flatnonzero((row == artifacts["train_features"]).all(axis=1))[0])
+                for row in background
+            )
+
+            def run(kind, x, y=None, *, deadline=None):
+                nonlocal now
+                deadlines.append(deadline)
+                submitted[kind] = x[:, 0].astype(int).tolist()
+                if kind == "logloss":
+                    np.testing.assert_array_equal(y, x[:, 0].astype(int) % 2)
+                positions = np.arange(min(len(x), held.get(kind, len(x))))
+                seconds = summary_seconds if kind == "summary" else 1
+                now += seconds
+                if kind == "logloss" and logloss_error is not None:
+                    raise logloss_error
+                values = x[positions]
+                if kind == "interaction":
+                    values = values[:, :, None] + values[:, None, :]
+                return positions, values, seconds
+
+            yield run
+
+        monkeypatch.setattr(train, "shap_pool", pool)
+        monkeypatch.setattr(train, "_shap_monotonic", lambda: now, raising=False)
+        return deadlines, submitted, background_rows
+
+    def _budget_inputs(self):
+        pipeline = self._pipeline()
+        pipeline.config.reproducibility.seed = 599
+        artifacts = self._artifacts()
+        artifacts["val_features"][:, 0] = np.arange(self.N_VAL)
+        return pipeline, artifacts
+
+    def _plot_budget_result(self, monkeypatch, pipeline, artifacts, methods):
+        artifacts["val_subtype_labels"] = np.where(
+            artifacts["val_binary_labels"], "true_only_eti", "false_no_signal"
+        )
+        artifacts["val_probas"] = np.linspace(0.1, 0.9, self.N_VAL)
+        artifacts["val_preds"] = artifacts["val_probas"] >= 0.5
+        artifacts["classification_threshold"] = 0.5
+        pipeline.config.checkpoint.save_tag = artifacts["tag"]
+        pipeline._load_rf_eval_artifacts = lambda tag: artifacts
+        pipeline._rf_feature_names = lambda: [f"z{i}" for i in range(self.N_FEATURES)]
+        pipeline.config.training.shap_top_k_features_dependence = 2
+        titles = []
+        monkeypatch.setattr(
+            train.plt,
+            "savefig",
+            lambda *args, **kwargs: titles.append(train.plt.gcf()._suptitle.get_text()),
+        )
+        for method in methods:
+            getattr(pipeline, f"plot_rf_shap_{method}")(tag=artifacts["tag"])
+        return titles
+
+    def test_shap_budget_uncut_pins_base_draws(self, monkeypatch):
+        pipeline, artifacts = self._budget_inputs()
+        _, submitted, background_rows = self._budget_pool(monkeypatch, artifacts, {})
+        result = pipeline._compute_or_load_shap_values(artifacts)
+        # Captured from seed 599 on 578dba7 before introducing the permutations.
+        summary = [0, 2, 4, 12, 18, 22, 26, 29]
+        interaction = [16, 22, 25, 31]
+        # fmt: off
+        assert background_rows == [
+            63, 58, 19, 41, 3, 11, 51, 16, 25, 39, 6, 22, 20, 27, 17, 24,
+            49, 46, 8, 18, 32, 36, 4, 10, 14, 56, 60, 31, 15, 55, 44, 48,
+            28, 23, 53, 12, 62, 34, 29, 50, 35, 47, 7, 30, 26, 38, 40, 42,
+            37, 0, 9, 2, 54, 5, 13, 52, 1, 33, 61, 59, 57, 43, 45, 21,
+        ]
+        # fmt: on
+        np.testing.assert_array_equal(result["summary_indices"], summary)
+        np.testing.assert_array_equal(result["interaction_indices"], interaction)
+        x = artifacts["val_features"]
+        assert result["shap_values_summary"].tobytes() == x[summary].tobytes()
+        assert result["shap_values_logloss"].tobytes() == x[summary].tobytes()
+        expected = x[interaction, :, None] + x[interaction, None, :]
+        assert result["shap_values_interaction"].tobytes() == expected.tobytes()
+        np.testing.assert_array_equal(result["logloss_indices"], summary)
+        assert submitted["summary"] == submitted["logloss"] == [4, 29, 0, 2, 18, 26, 12, 22]
+        assert result["shap_time_budget_minutes"] == 60.0
+        assert result["shap_passes"]["summary"] == {
+            "requested": 8,
+            "held": 8,
+            "cut": False,
+            "seconds": 5,
+        }
+
+    @pytest.mark.parametrize("summary_seconds", [5, 35])
+    def test_shap_budget_cumulative_deadlines(self, monkeypatch, summary_seconds):
+        pipeline, artifacts = self._budget_inputs()
+        pipeline.config.training.shap_time_budget_minutes = 3
+        deadlines, _, _ = self._budget_pool(
+            monkeypatch, artifacts, {}, summary_seconds=summary_seconds
+        )
+        pipeline._compute_or_load_shap_values(artifacts)
+        assert deadlines == [160.0, 220.0, 280.0]
+
+    def test_shap_budget_cut_indices_and_cache_reload(self, monkeypatch, caplog):
+        caplog.set_level(logging.WARNING, logger="aetherscan.train")
+        pipeline, artifacts = self._budget_inputs()
+        self._budget_pool(monkeypatch, artifacts, {"summary": 4, "interaction": 2, "logloss": 2})
+        result = pipeline._compute_or_load_shap_values(artifacts)
+        np.testing.assert_array_equal(result["summary_indices"], [0, 2, 4, 29])
+        np.testing.assert_array_equal(result["interaction_indices"], [16, 25])
+        np.testing.assert_array_equal(result["logloss_indices"], [4, 29])
+        for kind, requested, held, seconds in (
+            ("summary", 8, 4, 5),
+            ("interaction", 4, 2, 1),
+            ("logloss", 8, 2, 1),
+        ):
+            assert result["shap_passes"][kind] == {
+                "requested": requested,
+                "held": held,
+                "cut": True,
+                "seconds": seconds,
+            }
+        pipeline._rf_shap_cache.clear()
+        calls = []
+        self._stub_compute(monkeypatch, calls)
+        assert (
+            pipeline._compute_or_load_shap_values(artifacts)["shap_passes"] == result["shap_passes"]
+        )
+        assert calls == []
+
+        pipeline._rf_shap_cache.clear()
+        result["logloss_indices"] = result["logloss_indices"][:1]
+        joblib.dump(result, self._shap_path(pipeline.config))
+        pipeline._compute_or_load_shap_values(artifacts)
+        assert calls == ["summary", "interaction", "logloss"]
+        assert "are inconsistent with the current" in caplog.text
+
+    def test_shap_budget_failed_logloss_uses_cut_summary_and_reloads(self, monkeypatch):
+        pipeline, artifacts = self._budget_inputs()
+        self._budget_pool(
+            monkeypatch, artifacts, {"summary": 4}, logloss_error=ValueError("decomposition failed")
+        )
+        result = pipeline._compute_or_load_shap_values(artifacts)
+        summary = result["shap_passes"]["summary"]
+        assert summary["cut"] and summary["held"] == 4
+        assert result["shap_passes"]["logloss"] == {
+            "requested": 8,
+            "held": summary["held"],
+            "cut": False,
+            "fallback": True,
+            "seconds": 1,
+        }
+        np.testing.assert_array_equal(result["logloss_indices"], result["summary_indices"])
+        np.testing.assert_array_equal(
+            result["shap_values_logloss"], np.zeros_like(result["shap_values_summary"])
+        )
+        assert Path(self._shap_path(pipeline.config)).is_file()
+
+        pipeline._rf_shap_cache.clear()
+        calls = []
+        self._stub_compute(monkeypatch, calls)
+        reloaded = pipeline._compute_or_load_shap_values(artifacts)
+        assert calls == []
+        assert reloaded["shap_passes"] == result["shap_passes"]
+        for key in ("logloss_indices", "shap_values_logloss"):
+            np.testing.assert_array_equal(reloaded[key], result[key])
+
+    def test_shap_budget_uncut_small_validation_set_is_cached(self, monkeypatch):
+        pipeline = self._pipeline()
+        pipeline.config.training.shap_time_budget_minutes = 0
+        artifacts = self._artifacts()
+        artifacts["val_features"] = artifacts["val_features"][:3]
+        artifacts["val_binary_labels"] = artifacts["val_binary_labels"][:3]
+        calls = []
+        self._stub_compute(monkeypatch, calls)
+
+        result = pipeline._compute_or_load_shap_values(artifacts)
+        assert result["shap_passes"]["summary"] == {
+            "requested": 3,
+            "held": 3,
+            "seconds": 0.0,
+            "cut": False,
+        }
+        pipeline._rf_shap_cache.clear()
+        calls.clear()
+        cached = pipeline._compute_or_load_shap_values(artifacts)
+        np.testing.assert_array_equal(cached["summary_indices"], [0, 1, 2])
+        assert calls == []
+
+    @pytest.mark.parametrize("new_cap", [12, 6])
+    def test_shap_budget_uncut_cache_recomputes_for_changed_cap(self, monkeypatch, new_cap):
+        pipeline = self._pipeline()
+        artifacts = self._artifacts()
+        calls = []
+        self._stub_compute(monkeypatch, calls)
+        result = pipeline._compute_or_load_shap_values(artifacts)
+        assert result["shap_passes"]["summary"]["held"] == 8
+
+        pipeline._rf_shap_cache.clear()
+        calls.clear()
+        pipeline.config.training.shap_max_samples_summary = new_cap
+        result = pipeline._compute_or_load_shap_values(artifacts)
+        assert calls == ["summary", "interaction", "logloss"]
+        assert result["shap_passes"]["summary"]["requested"] == new_cap
+        assert result["shap_passes"]["summary"]["held"] == new_cap
+
+    def test_shap_budget_fallback_caption_names_failed_decomposition(self):
+        result = {"shap_passes": {"logloss": {"fallback": True, "cut": False}}}
+        assert train._shap_sample_caption(result, "logloss", 8) == (
+            "8 samples, all zeros (the decomposition failed)"
+        )
+
+    @pytest.mark.parametrize(
+        ("kind", "minimum", "requested", "minutes"),
+        [("summary", 4, 8, "20.00"), ("interaction", 1, 4, "39.92"), ("logloss", 1, 8, "59.90")],
+    )
+    def test_shap_budget_plot_minimum(self, monkeypatch, kind, minimum, requested, minutes):
+        pipeline, artifacts = self._budget_inputs()
+        self._budget_pool(monkeypatch, artifacts, {kind: minimum - 1})
+        with pytest.raises(RuntimeError) as excinfo:
+            pipeline._compute_or_load_shap_values(artifacts)
+        assert str(excinfo.value) == (
+            f"The time limit cut the SHAP {kind} pass to {minimum - 1} of "
+            f"{requested} requested samples. Its plots need at least {minimum}. "
+            f"The pass had {minutes} minutes. Raise --shap-time-budget-minutes (0 = no limit)."
+        )
+        assert pipeline._rf_shap_cache == {}
+        assert not os.path.exists(self._shap_path(pipeline.config))
+
+        self._budget_pool(monkeypatch, artifacts, {kind: minimum})
+        result = pipeline._compute_or_load_shap_values(artifacts)
+        assert result["shap_passes"][kind]["held"] == minimum
+        # Exercise the actual plots and titles with locally unavailable drawing/embedding
+        # dependencies stubbed. KMeans and matplotlib run at the real boundary.
+        monkeypatch.setattr(train.shap, "summary_plot", Mock(), raising=False)
+        monkeypatch.setattr(train.shap, "dependence_plot", Mock(), raising=False)
+        embedding = Mock()
+        embedding.fit.return_value = embedding
+        embedding.transform.side_effect = lambda x: x[:, :2]
+        monkeypatch.setattr(train.umap, "UMAP", lambda **kwargs: embedding)
+        methods = {
+            "summary": ("summary", "dependence", "explanation_clustering"),
+            "interaction": ("interactions",),
+            "logloss": ("loss_monitoring",),
+        }[kind]
+        histogram = Mock()
+        if kind == "logloss":
+            monkeypatch.setattr(train.plt.Axes, "hist", histogram)
+        titles = self._plot_budget_result(monkeypatch, pipeline, artifacts, methods)
+        noun = "sample" if minimum == 1 else "samples"
+        expected = f"{minimum} {noun} of {requested} requested (time limit)"
+        assert all(title.endswith(expected) for title in titles)
+        assert len(titles) == len(methods)
+        if kind == "logloss":
+            # The permuted log-loss pass held row 4, independently of the summary pass.
+            true_losses, false_losses = (call.args[0] for call in histogram.call_args_list)
+            assert false_losses == pytest.approx([-np.log(1 - artifacts["val_probas"][4])])
+            assert len(true_losses) == 0
+
+    def test_shap_budget_real_plots_at_minimum(self, monkeypatch):
+        # Real SHAP plot functions and UMAP are supplied by the cluster container.
+        pipeline, artifacts = self._budget_inputs()
+        with monkeypatch.context() as patch:
+            self._budget_pool(patch, artifacts, {"summary": 4, "interaction": 1, "logloss": 1})
+            pipeline._compute_or_load_shap_values(artifacts)
+        methods = (
+            "explanation_clustering",
+            "summary",
+            "dependence",
+            "interactions",
+            "loss_monitoring",
+        )
+        titles = self._plot_budget_result(monkeypatch, pipeline, artifacts, methods)
+        assert len(titles) == 5
+        assert all(title.endswith("(time limit)") for title in titles)
+
+    @pytest.mark.parametrize(
+        ("failed_kind", "stopping"),
+        [
+            ("summary", True),
+            ("interaction", True),
+            ("logloss", True),
+            ("logloss", False),
+        ],
+        ids=["summary-shutdown", "interaction-shutdown", "logloss-shutdown", "real-failure"],
+    )
+    def test_shap_pass_failure_during_shutdown_propagates_without_caching(
+        self, monkeypatch, caplog, failed_kind, stopping
     ):
         # #494: the manager's cleanup ends the SHAP pool under its thread when the run is told
-        # to stop, and the log-loss pass then raises. Falling back to zeros there would write a
-        # cache with a valid fingerprint that the resumed run takes as a hit.
-        import contextlib as _contextlib  # noqa: PLC0415
-        from concurrent.futures.process import BrokenProcessPool  # noqa: PLC0415
-
-        import aetherscan.train as train_module  # noqa: PLC0415
-
+        # to stop. The worker thread must preserve the exception for the main thread.
+        # Falling back to zeros during shutdown could poison the next run's cache.
         pipeline = self._pipeline(n_summary=8, n_interact=4)
         artifacts = self._artifacts()
         self._dump_rf_and_fingerprint(pipeline.config, artifacts)
         self._stub_compute(monkeypatch, [])
 
-        @_contextlib.contextmanager
+        error = BrokenProcessPool("the pool was stopped")
+
+        @contextmanager
         def _stopped_pool(rf_path, n_workers, background=None):
-            def _run_pass(name, features, y=None):
-                if name == "logloss":
-                    raise BrokenProcessPool("the pool was stopped")
-                shape = (len(features), features.shape[1])
-                return np.zeros(shape + shape[1:] if name == "interaction" else shape, np.float32)
+            def _run_pass(name, features, y=None, *, deadline=None):
+                if name == failed_kind:
+                    if stopping:
+                        patch.setattr(
+                            ResourceManager,
+                            "_instance",
+                            types.SimpleNamespace(_signal_exit_status=143),
+                        )
+                    raise error
+                shape = features.shape
+                if name == "interaction":
+                    shape += shape[1:]
+                return np.arange(len(features)), np.zeros(shape, np.float32), 0.0
 
             yield _run_pass
 
-        monkeypatch.setattr(train_module, "shap_pool", _stopped_pool)
-        monkeypatch.setattr(train_module, "shutdown_requested", lambda: stopping)
+        monkeypatch.setattr(train, "shap_pool", _stopped_pool)
         shap_path = self._shap_path(pipeline.config)
 
         if stopping:
-            with pytest.raises(BrokenProcessPool):
-                TrainingPipeline._compute_or_load_shap_values(pipeline, artifacts)
+            with monkeypatch.context() as patch, pytest.raises(BrokenProcessPool) as excinfo:
+                pipeline._compute_or_load_shap_values(artifacts)
+            assert excinfo.value is error
             assert not os.path.exists(shap_path)
             assert pipeline._rf_shap_cache == {}
         else:
@@ -1982,6 +2328,8 @@ class TestComputeOrLoadShapValuesCacheGuard:
                 result = TrainingPipeline._compute_or_load_shap_values(pipeline, artifacts)
             assert "falling back to zeros" in caplog.text
             assert not result["shap_values_logloss"].any()
+            assert result["shap_passes"]["logloss"]["fallback"]
+            assert not result["shap_passes"]["logloss"]["cut"]
             assert os.path.exists(shap_path)
 
     def test_consistent_cache_returned_without_recompute(self, monkeypatch):

@@ -396,6 +396,24 @@ def _add_train_flags_to(parser):
 
     # Random Forest configuration
     parser.add_argument(
+        "--shap-time-budget-minutes",
+        type=float,
+        default=None,
+        help="Shared SHAP time budget in minutes (default: 60, 0 disables the limit)",
+    )
+    parser.add_argument(
+        "--shap-max-samples-summary",
+        type=int,
+        default=None,
+        help="Maximum validation samples for SHAP summary and log-loss (default: 5000)",
+    )
+    parser.add_argument(
+        "--shap-max-samples-interaction",
+        type=int,
+        default=None,
+        help="Maximum validation samples for SHAP interactions (default: 1500)",
+    )
+    parser.add_argument(
         "--rf-n-estimators",
         type=int,
         default=None,
@@ -1400,6 +1418,13 @@ def apply_args_to_config(args: argparse.Namespace) -> None:
         config.beta_vae.alpha = args.vae_alpha
 
     # Random Forest configuration
+    for key in (
+        "shap_time_budget_minutes",
+        "shap_max_samples_summary",
+        "shap_max_samples_interaction",
+    ):
+        if (value := getattr(args, key, None)) is not None:
+            setattr(config.training, key, value)
     if hasattr(args, "rf_n_estimators") and args.rf_n_estimators is not None:
         config.rf.n_estimators = args.rf_n_estimators
     if hasattr(args, "rf_bootstrap") and args.rf_bootstrap is not None:
@@ -2000,6 +2025,32 @@ def collect_validation_errors(
             )
 
         # ---------------------------------------------------------- Random Forest
+        budget = _resolve(
+            args, "shap_time_budget_minutes", config.training.shap_time_budget_minutes
+        )
+        if budget < 0:
+            errors.append(
+                ValidationError(
+                    field="training.shap_time_budget_minutes",
+                    current=budget,
+                    message=f"--shap-time-budget-minutes must be >= 0, got {budget}",
+                    fix_kind="clamp_low",
+                    min_val=0,
+                )
+            )
+        require_finite("training.shap_time_budget_minutes", budget)
+        for key in ("shap_max_samples_summary", "shap_max_samples_interaction"):
+            count = _resolve(args, key, getattr(config.training, key))
+            if type(count) is not int or count < 1:
+                errors.append(
+                    ValidationError(
+                        field=f"training.{key}",
+                        current=count,
+                        message=f"{cli_flag_for(f'training.{key}')} must be a positive integer",
+                        fix_kind="format",
+                    )
+                )
+
         n_estimators = _resolve(args, "rf_n_estimators", config.rf.n_estimators)
         require_positive("rf.n_estimators", n_estimators, flag="rf-n-estimators")
         rfmf = _resolve(args, "rf_max_features", config.rf.max_features)

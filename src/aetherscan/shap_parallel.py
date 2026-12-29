@@ -32,7 +32,11 @@ Design notes:
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
+from collections.abc import Callable
+from concurrent.futures import FIRST_COMPLETED, Future, wait
+from time import monotonic
 
 import numpy as np
 
@@ -40,6 +44,8 @@ from aetherscan.manager.manager import (
     block_shutdown_retry_for_children,
     plot_worker_pool,
 )
+
+logger = logging.getLogger(__name__)
 
 # Kinds of SHAP pass a worker can run.
 _RAW_KINDS = ("summary", "interaction")
@@ -53,9 +59,14 @@ _RF = None
 _BACKGROUND = None
 _EXPLAINERS: dict[str, object] = {}
 
-# Chunks submitted per worker per pass: >1 smooths stragglers (TreeSHAP cost varies per sample, so
-# a worker stuck on a slow chunk no longer idles the rest for the whole tail of the pass).
-_CHUNKS_PER_WORKER = 4
+# Rows per chunk. The overrun past a deadline is one chunk per worker, so chunks are small:
+# eight rows for summary and log-loss, one for interaction, whose rows cost far more (about 80
+# times a summary row at 48 features). The chunking cannot change the numbers: TreeSHAP is
+# per-sample exact and per-sample independent.
+_CHUNK_SIZES = {"summary": 8, "interaction": 1, "logloss": 8}
+_PROGRESS_SECONDS = 300.0
+
+_ChunkTask = tuple[str, np.ndarray, np.ndarray | None]
 
 
 def select_positive_class_shap(values, log_loss: bool = False) -> np.ndarray:
@@ -145,9 +156,9 @@ def _get_explainer(kind: str):
     return explainer
 
 
-def _worker(task):
+def _worker(task: _ChunkTask) -> np.ndarray:
     """Compute one SHAP pass on one chunk of samples using the module-global RF. Returns the
-    positive-class array for the chunk; ProcessPoolExecutor.map preserves input order."""
+    positive-class array for the chunk."""
     kind, x_chunk, y_chunk = task
     explainer = _get_explainer(kind)
 
@@ -169,26 +180,133 @@ def _validate_pass(kind: str, n: int) -> None:
         raise ValueError("cannot explain zero samples")
 
 
+def _run_chunks(
+    submit: Callable[[_ChunkTask], Future[np.ndarray]],
+    kind: str,
+    x: np.ndarray,
+    y: np.ndarray | None,
+    chunks: list[slice],
+    *,
+    n_workers: int,
+    deadline: float | None = None,
+    clock: Callable[[], float] = monotonic,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Return input positions, SHAP values, and elapsed seconds in one pass."""
+    started = clock()
+    next_progress = started + _PROGRESS_SECONDS
+    limit = (
+        "no time limit"
+        if deadline is None
+        else f"limit in {max(0, deadline - started) / 60:.1f} min"
+    )
+    logger.info(
+        f"SHAP {kind} starting: {len(x)} samples, {len(chunks)} chunks, {n_workers} workers, "
+        f"{limit}"
+    )
+
+    pending: dict[Future[np.ndarray], int] = {}
+    results: dict[int, np.ndarray] = {}
+    next_chunk = held = 0
+    while pending or next_chunk < len(chunks):
+        now = clock()
+        if now >= next_progress:
+            elapsed = now - started
+            eta = f"{elapsed * (len(x) - held) / held / 60:.1f} min" if held else "unknown"
+            limit = (
+                "no time limit"
+                if deadline is None
+                else f"limit in {max(0, deadline - now) / 60:.1f} min"
+            )
+            logger.info(
+                f"SHAP {kind} progress: {held}/{len(x)} samples in {elapsed / 60:.1f} min, "
+                f"ETA {eta}, {limit}"
+            )
+            next_progress = now + _PROGRESS_SECONDS
+
+        while (
+            next_chunk < len(chunks)
+            and len(pending) < n_workers
+            and (deadline is None or clock() < deadline)
+        ):
+            chunk = chunks[next_chunk]
+            task = kind, x[chunk], None if y is None else y[chunk]
+            pending[submit(task)] = next_chunk
+            next_chunk += 1
+        if not pending:
+            break
+
+        # At the deadline, stop submitting and keep every submitted chunk. Draining leaves
+        # the pool clean, and keeping chunks regardless of their own cost avoids favoring
+        # cheap samples. A cancelled future means the pool was stopped and its error must
+        # end the pass.
+        now = clock()
+        wake_at = next_progress
+        if deadline is not None and now < deadline:
+            wake_at = min(wake_at, deadline)
+        done = {future for future in pending if future.done()}
+        if not done:
+            done, _ = wait(pending, timeout=max(0, wake_at - now), return_when=FIRST_COMPLETED)
+        for future in done:
+            values = future.result()
+            results[pending.pop(future)] = values
+            held += len(values)
+
+    elapsed = clock() - started
+    cut = held < len(x)
+    rate = held / elapsed if elapsed else 0.0
+    report = logger.warning if cut else logger.info
+    report(
+        f"SHAP {kind} held {held}/{len(x)} samples in {elapsed:.1f} s ({rate:.3f} samples/s)"
+        f"{', time limit' if cut else ''}"
+    )
+    if not results:
+        shape = (0, x.shape[1], x.shape[1]) if kind == "interaction" else (0, x.shape[1])
+        return np.empty(0, dtype=np.intp), np.empty(shape), elapsed
+
+    ordered = sorted(results)
+    positions = np.concatenate([np.arange(*chunks[i].indices(len(x))) for i in ordered])
+    return positions, np.concatenate([results[i] for i in ordered]), elapsed
+
+
 @contextlib.contextmanager
 def shap_pool(rf_path: str, n_workers: int, *, background: np.ndarray | None = None):
     """
     One worker pool shared by every SHAP pass computed inside the block.
 
-    Yields ``run(kind, x, y=None) -> np.ndarray`` computing the positive-class SHAP values for
+    Yields ``run(kind, x, y=None, *, deadline=None)`` computing the positive-class SHAP values for
     one pass ``kind`` in ``{"summary", "interaction", "logloss"}``. Each pass historically spun
     up (and tore down) its own pool; sharing one pool starts the workers — and parses the RF
     into per-worker explainers (see ``_get_explainer``) — once per session instead of once per
     pass. ``background`` must be supplied at pool creation when a ``"logloss"`` pass will run
     (workers receive it through the initializer, not per task). ``n_workers <= 1`` runs every
     pass in-process (no pool) — single-core hosts or tiny inputs.
+
+    Each pass returns ``(positions, values, seconds)``. Positions refer to rows of ``x``, in
+    submission order. The optional deadline is monotonic.
     """
+    worker_count = max(1, n_workers)
+
+    def run(
+        kind: str,
+        x: np.ndarray,
+        y: np.ndarray | None = None,
+        *,
+        deadline: float | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, float]:
+        _validate_pass(kind, len(x))
+        size = _CHUNK_SIZES[kind]
+        chunks = [slice(i, min(i + size, len(x))) for i in range(0, len(x), size)]
+        return _run_chunks(submit, kind, x, y, chunks, n_workers=worker_count, deadline=deadline)
+
     if n_workers <= 1:
         _worker_init(rf_path, background)
 
-        def run(kind: str, x: np.ndarray, y: np.ndarray | None = None) -> np.ndarray:
-            _validate_pass(kind, len(x))
-            return _worker((kind, x, y))
+        def submit_in_process(task: _ChunkTask) -> Future[np.ndarray]:
+            future = Future()
+            future.set_result(_worker(task))
+            return future
 
+        submit = submit_in_process
         yield run
         return
 
@@ -201,20 +319,12 @@ def shap_pool(rf_path: str, n_workers: int, *, background: np.ndarray | None = N
         initargs=(rf_path, background),
     ) as pool:
 
-        def run(kind: str, x: np.ndarray, y: np.ndarray | None = None) -> np.ndarray:
-            _validate_pass(kind, len(x))
-            # ~_CHUNKS_PER_WORKER chunks per worker smooth stragglers. The chunk count cannot
-            # change the numbers: TreeSHAP is per-sample exact and per-sample independent, and
-            # pool.map yields chunk results in submission order, so concatenating them is
-            # bitwise-identical to the serial result for ANY chunking.
-            n_chunks = min(len(x), n_workers * _CHUNKS_PER_WORKER)
-            chunks = np.array_split(np.arange(len(x)), n_chunks)
-            tasks = [(kind, x[c], (None if y is None else y[c])) for c in chunks if len(c)]
+        def submit_to_pool(task: _ChunkTask) -> Future[np.ndarray]:
             # On rf-shap-compute the mask protects child bootstrap; Python handles retries on main.
             with block_shutdown_retry_for_children():
-                results = pool.map(_worker, tasks)
-            return np.concatenate(list(results), axis=0)
+                return pool.submit(_worker, task)
 
+        submit = submit_to_pool
         yield run
 
 
@@ -239,4 +349,5 @@ def parallel_shap(
     """
     _validate_pass(kind, len(x))
     with shap_pool(rf_path, max(1, min(n_workers, len(x))), background=background) as run:
-        return run(kind, x, y)
+        _, values, _ = run(kind, x, y)
+        return values

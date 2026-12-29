@@ -308,9 +308,11 @@ Explicit flags take precedence.
 
 A full-tag relaunch compares the result-affecting configuration, including the v2 compiled
 background identity. You can pass a new `--background-dir` for the same compiled backgrounds.
-With a stored configuration, training allows changes to the seven runtime-only settings
-listed in the [training guide](TRAINING_PIPELINE.md#the-run-state-manifest) (five GPU settings, `--round-data-dir`
-and `--keep-round-data`). Other mismatches, `--overlap-data-generation` among them,
+With a stored configuration, training allows changes to the ten runtime-only settings
+listed in the [training guide](TRAINING_PIPELINE.md#the-run-state-manifest) (five GPU settings,
+`--round-data-dir`, `--keep-round-data`, the two SHAP sample caps and the SHAP dependence panel
+count). The SHAP time budget is not part of the fingerprint at all. Other mismatches,
+`--overlap-data-generation` among them,
 refuse the relaunch and list the differing settings. A hash-only manifest requires an exact
 hash match, and a matching relaunch adds the configuration record to it. To keep both runs,
 drop the old `--load-tag` and use a new `--save-tag`.
@@ -616,6 +618,24 @@ flags registered lexically inside the two `_add_*_flags_to` bodies — `--seed` 
 must be counted by hand. As of this writing the command yields 15 flags; with the three
 helper-registered ones the shared surface is 18 — 14 Pattern B + 3 Pattern C + `--save-tag`
 (the special case above).
+
+### SHAP plot options
+
+| Option | Training setting | Default and validation |
+| --- | --- | --- |
+| `--shap-time-budget-minutes` | `shap_time_budget_minutes` | 60 minutes shared across all three passes. Use 0 for no limit. The value must be finite and nonnegative. |
+| `--shap-max-samples-summary` | `shap_max_samples_summary` | 5000 validation rows requested for each of summary and log-loss, capped by the validation set size. The value must be a positive integer. |
+| `--shap-max-samples-interaction` | `shap_max_samples_interaction` | 1500 validation rows requested for interactions, capped by the validation set size. The value must be a positive integer. |
+
+With one worker, the passes run in-process. With a worker pool, starting the workers, loading
+their forests, and building their explainers count against the budget. A pass fails the SHAP
+computation for too few rows when the time limit cuts it below its plot minimum.
+
+Pending RF plots reuse a valid cache computed for the sample counts now requested, including
+time-limited results. To recompute with a larger budget, delete `rf_shap_values_{tag}.joblib`
+from the model directory before relaunching. The
+[training guide](TRAINING_PIPELINE.md#shap-explainability-performance-cpu-multiprocessing-gpu-is-a-documented-alternative)
+describes how the passes share time.
 
 ### Training generator selection
 

@@ -683,3 +683,19 @@ def test_unseeded_inference_fingerprint_stays_stable():
         "tf_deterministic_ops"
     ]
     assert inference_config_fingerprint(first) != inference_config_fingerprint(second)
+
+
+def test_shap_budget_does_not_change_training_fingerprint():
+    config = get_config().to_dict()
+    original = config_fingerprint(config)
+    for minutes in (0.0, 60.0, 90.0):
+        config["training"]["shap_time_budget_minutes"] = minutes
+        assert config_fingerprint(config) == original
+
+
+def test_training_differences_accept_manifest_without_shap_budget():
+    current = get_config().to_dict()
+    recorded = copy.deepcopy(current)
+    del recorded["training"]["shap_time_budget_minutes"]
+    assert run_state.config_differences(recorded, current) == []
+    assert run_state.config_differences(current, recorded) == []
