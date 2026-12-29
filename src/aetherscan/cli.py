@@ -793,7 +793,14 @@ def _add_train_flags_to(parser):
         "--load-tag",
         type=str,
         default=None,
-        help="Checkpoint to load. A full run tag ({command}_YYYYMMDD_HHMMSS) resumes that run in place (its tag is adopted, so the resumed attempt writes under the same run). round_XX (requires --load-dir checkpoints) seeds a fresh run from that per-round checkpoint, resuming from round XX+1 unless --start-round is given.",
+        help=(
+            "A full run tag ({command}_YYYYMMDD_HHMMSS) adopts that tag and resumes with a "
+            "matching training configuration. The manifest supplies omitted --generator, "
+            "--background-dir, --normalization and --injection-spec. A mismatch refuses "
+            "unless --force-tag starts over under that tag. round_XX (requires --load-dir "
+            "checkpoints) seeds a fresh run from that per-round checkpoint, starting at "
+            "round XX+1 unless --start-round is given."
+        ),
     )
     parser.add_argument(
         "--start-round",
@@ -811,7 +818,12 @@ def _add_train_flags_to(parser):
         "--force-tag",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Override the fail-early save-tag collision guard: proceed even when an explicitly-provided --save-tag matches existing artifacts, DB rows, or (with --hf-upload) an existing HuggingFace tag (default: disabled)",
+        help=(
+            "Override collisions between an explicit --save-tag and existing artifacts, DB rows, "
+            "or (with --hf-upload) a Hugging Face tag. On a training configuration mismatch, "
+            "start over under the same tag and overwrite the earlier attempt's outputs "
+            "(default: disabled)."
+        ),
     )
 
 
@@ -1303,6 +1315,35 @@ def apply_saved_config(config_path: str, *, decision_score_override: str | None 
             f"difference(s); the #303 allowlist reserves these fields for runtime settings): "
             f"{'; '.join(ignored_diffs)}"
         )
+
+
+def restore_run_options(args: argparse.Namespace, run_config: dict) -> list[str]:
+    """Apply the recorded values of omitted data options before startup validation."""
+    config = get_config()
+    if config is None:
+        raise ValueError("get_config() returned None")
+
+    training, data = run_config.get("training", {}), run_config.get("data", {})
+    notes = []
+    for name, target, recorded in (
+        ("generator", config.training, training),
+        ("background_dir", config.data, data),
+        ("normalization", config.data, data),
+        ("injection_spec", config.training, training),
+    ):
+        if getattr(args, name, None) is not None or name not in recorded:
+            continue
+        value = recorded[name]
+        changed = getattr(target, name) != value
+        setattr(target, name, value)
+        if name == "normalization":
+            version = TRANSFORM_VERSIONS[value]
+            changed |= config.data.normalization_version != version
+            config.data.normalization_version = version
+        if changed:
+            label = name.replace("_", "-")
+            notes.append(f"{label} {'restored' if name == 'injection_spec' else value}")
+    return notes
 
 
 def apply_args_to_config(args: argparse.Namespace) -> None:

@@ -6,11 +6,13 @@ from __future__ import annotations
 import copy
 import json
 import os
+from itertools import product
 from unittest import mock
 
 import pytest
 
-from aetherscan.config import NORMALIZATION_CHOICES, get_config
+from aetherscan import run_state
+from aetherscan.config import NORMALIZATION_CHOICES, TRANSFORM_VERSIONS, get_config
 from aetherscan.run_state import (
     STAGE_FINAL_SAVE,
     STAGE_HF_UPLOAD,
@@ -20,7 +22,6 @@ from aetherscan.run_state import (
     STAGE_VAE_ROUNDS,
     TRAINING_STAGES,
     TrainingRunState,
-    config_changed,
     config_fingerprint,
     inference_config_fingerprint,
     load_run_state,
@@ -217,8 +218,7 @@ class TestBookkeeping:
 
 
 class TestConfigFingerprint:
-    """config_fingerprint() + config_changed(): the config-drift guard that stops a reused
-    --save-tag from silently resuming/skipping under a changed config."""
+    """Training configuration fields that do or do not affect its fingerprint."""
 
     BASE = {
         "paths": {"data_path": "/data", "output_path": "/out", "model_path": "/models"},
@@ -287,27 +287,153 @@ class TestConfigFingerprint:
             self.BASE
         )
 
-    def test_config_changed_none_state_is_false(self):
-        assert config_changed(None, "abc") is False
-
-    def test_config_changed_matching_is_false(self):
-        state = TrainingRunState(tag="t", run_start_time=1.0, config_fingerprint="abc")
-        assert config_changed(state, "abc") is False
-
-    def test_config_changed_mismatch_is_true(self):
-        state = TrainingRunState(tag="t", run_start_time=1.0, config_fingerprint="abc")
-        assert config_changed(state, "xyz") is True
-
-    def test_config_changed_pre_fingerprint_manifest_is_true(self):
-        # A manifest written before fingerprinting has "" and must be treated as changed.
-        state = TrainingRunState(tag="t", run_start_time=1.0, config_fingerprint="")
-        assert config_changed(state, "abc") is True
-
     def test_fingerprint_round_trips_through_manifest(self, tmp_path):
         path = run_state_path(str(tmp_path), "final_v1")
         state = TrainingRunState(tag="final_v1", run_start_time=1.0, config_fingerprint="deadbeef")
         save_run_state(state, path)
         assert load_run_state(path).config_fingerprint == "deadbeef"
+
+
+def _fingerprint_config(generator, mode, has_spec):
+    config = {
+        "paths": {"output_path": "/out"},
+        "beta_vae": {"kernel_size": (3, 3)},
+        "data": {
+            "normalization": mode,
+            "normalization_version": TRANSFORM_VERSIONS[mode],
+            "background_dir": "/compiled",
+            "width_bin": 16,
+        },
+        "training": {
+            "generator": generator,
+            "max_retries": 3,
+            "hit_fraction": 0.25,
+            "injection_spec": {"snr": {"min": 1, "max": 3}} if has_spec else None,
+        },
+    }
+    if generator == "v2":
+        config["training"]["background_identity"] = "compiled-id"
+    return config
+
+
+@pytest.mark.parametrize(
+    ("generator", "mode", "without_spec", "with_spec"),
+    [
+        (
+            "legacy",
+            "legacy_split",
+            "aa4ad9e7d74870fa40778a8232e165f6a92befff3c5fa0d348d1c59df2fee227",
+            "aa4ad9e7d74870fa40778a8232e165f6a92befff3c5fa0d348d1c59df2fee227",
+        ),
+        (
+            "legacy",
+            "cadence_minmax_log",
+            "008ccfd147cf4336606103c3b5815dfcaf6a096aaf1dbf8b2cea874bf48e0795",
+            "008ccfd147cf4336606103c3b5815dfcaf6a096aaf1dbf8b2cea874bf48e0795",
+        ),
+        (
+            "legacy",
+            "observation_robust_log",
+            "ac9bd84db2004e9d068d1fe8679334a29cd523717c49d27c842b562d7d940d8f",
+            "ac9bd84db2004e9d068d1fe8679334a29cd523717c49d27c842b562d7d940d8f",
+        ),
+        (
+            "legacy",
+            "observation_minmax_log",
+            "3128cc82b4a69ed07d0c499f618bf58950d610bb3ad8371a40ea9ef4a349c537",
+            "3128cc82b4a69ed07d0c499f618bf58950d610bb3ad8371a40ea9ef4a349c537",
+        ),
+        (
+            "v2",
+            "legacy_split",
+            "57838ca7f7e37411ca37d3661393e64dffdf2237cc7b51da3185989254d657a3",
+            "0e2cac764324fa1f5c3d98f390819ca92bc86aa4b52b14517dc93a995b4d1c4b",
+        ),
+        (
+            "v2",
+            "cadence_minmax_log",
+            "ee423f8aa065beaab4a18bb53d737c85008d3c2fdbeacb066fb6c101ef0c69d0",
+            "5d62045eafba2c4934b7a4f233cdd58c6830dbb1004e3fbb7bc6ed63b189a541",
+        ),
+        (
+            "v2",
+            "observation_robust_log",
+            "58ffd884a3622ceef1f2ca16fb8e106d0894aeca082188cace805a70bf4acaa8",
+            "ab39344a804ddaab2b530d8463b714974a7842096e63dae0a265a4ba6583664f",
+        ),
+        (
+            "v2",
+            "observation_minmax_log",
+            "06bb86e0ba9a077257aaad0d93b8af9b980a2ea40b0b6eb2558c7136c1bb327d",
+            "d003d2c77e9cc58fab7cb143defad0cdfebf9dbcf2361d936f50baefa7a374d3",
+        ),
+    ],
+)
+def test_training_fingerprint_matches_base(generator, mode, without_spec, with_spec):
+    assert config_fingerprint(_fingerprint_config(generator, mode, False)) == without_spec
+    assert config_fingerprint(_fingerprint_config(generator, mode, True)) == with_spec
+
+
+def test_training_differences_match_hash_equality():
+    configs = []
+    for generator, mode, has_spec in product(
+        ("legacy", "v2"), NORMALIZATION_CHOICES, (False, True)
+    ):
+        original = _fingerprint_config(generator, mode, has_spec)
+        configs.append(original)
+        variant = json.loads(json.dumps(original))
+        variant["paths"]["output_path"] = "/elsewhere"
+        variant["data"]["background_dir"] = "/relocated"
+        variant["data"]["normalization_version"] += 1
+        variant["training"]["max_retries"] += 1
+        variant["training"]["hit_fraction"] = 0.5
+        configs.append(variant)
+
+    for recorded, current in product(configs, repeat=2):
+        assert (run_state.config_differences(recorded, current) == []) == (
+            config_fingerprint(recorded) == config_fingerprint(current)
+        )
+
+
+def test_training_differences_report_sorted_dotted_keys_and_json_values():
+    recorded = _fingerprint_config("v2", "legacy_split", True)
+    current = _fingerprint_config("v2", "observation_robust_log", True)
+    current["training"]["injection_spec"]["snr"] = {"min": 1.0, "step": 2}
+    assert [
+        (key, repr(old), repr(new))
+        for key, old, new in run_state.config_differences(recorded, current)
+    ] == [
+        ("data.normalization", "'legacy_split'", "'observation_robust_log'"),
+        ("data.normalization_version", "1", "1"),
+        ("training.injection_spec.snr.max", "3", "(not set)"),
+        ("training.injection_spec.snr.min", "1", "1.0"),
+        ("training.injection_spec.snr.step", "(not set)", "2"),
+    ]
+
+
+def test_training_differences_name_the_changed_shard_by_index():
+    recorded = _fingerprint_config("v2", "observation_robust_log", False)
+    recorded["training"]["background_identity"] = {
+        "shards": [{"a.npy": "a" * 64}, {"b.npy": "b" * 64}, {"c.npy": "c" * 64}]
+    }
+    current = copy.deepcopy(recorded)
+    current["training"]["background_identity"]["shards"][2]["c.npy"] = "d" * 64
+
+    assert run_state.config_differences(recorded, current) == [
+        ("training.background_identity.shards[2].c.npy", "c" * 64, "d" * 64)
+    ]
+
+
+def test_training_run_config_round_trip_and_missing_key(tmp_path):
+    path = tmp_path / "run_state_train.json"
+    path.write_text('{"tag": "train", "run_start_time": 1.0}')
+    state = load_run_state(str(path))
+    assert state.run_config is None
+
+    state.run_config = {"training": {"generator": "v2", "background_identity": {"shards": []}}}
+    save_run_state(state, str(path))
+    assert json.loads(path.read_text())["run_config"] == state.run_config
+    assert load_run_state(str(path)).run_config == state.run_config
 
 
 class TestInferenceConfigFingerprint:

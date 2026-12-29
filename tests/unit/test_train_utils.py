@@ -13,10 +13,11 @@ import json
 import logging
 import math
 import os
+import sqlite3
 import sys
 import threading
 import types
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from pathlib import Path
 from unittest.mock import Mock, call
 
@@ -24,10 +25,10 @@ import joblib
 import numpy as np
 import pytest
 
-from aetherscan import data_generation, main, owned_tmp, train
-from aetherscan.config import get_config
-from aetherscan.db import get_machine_name
-from aetherscan.db.db import DatabaseWriteError
+from aetherscan import cli, data_generation, main, owned_tmp, train
+from aetherscan.config import RandomForestConfig, get_config
+from aetherscan.db import get_db, get_machine_name
+from aetherscan.db.db import Database, DatabaseWriteError
 from aetherscan.display_tag import display_tag
 from aetherscan.manager.manager import ResourceManager, ShutdownRequested
 from aetherscan.normalization import normalize
@@ -45,6 +46,7 @@ from aetherscan.run_state import (
     load_run_state,
     run_state_path,
     save_run_state,
+    training_config_snapshot,
 )
 from aetherscan.train import (
     ResumeRefusedError,
@@ -333,24 +335,375 @@ class TestResumeLoadPlan:
         pipeline = self._pipeline(tmp_path, load_tag=None)
         assert pipeline._init_run_state() is None
 
-    def test_config_drift_cannot_restart_a_run_with_completed_rounds(self, tmp_path):
-        pipeline = self._pipeline(tmp_path, load_tag="train_20260101_120000", completed_rounds=[1])
-        pipeline.config.beta_vae.latent_dim += 1
-        with pytest.raises(ResumeRefusedError, match="original training configuration"):
-            pipeline._init_run_state()
-        assert load_run_state(pipeline._run_state_path).completed_rounds == [1]
-        pipeline.db.mark_superseded.assert_not_called()
-
-    def test_config_drift_with_final_weights_still_starts_fresh(self, tmp_path):
+    @pytest.mark.parametrize("change", ["refuse", "force", "match"])
+    def test_hash_only_manifest(self, tmp_path, change, caplog):
         tag = "train_20260101_120000"
-        pipeline = self._pipeline(tmp_path, load_tag=tag, completed_rounds=[1], final_on_disk=True)
-        pipeline.config.beta_vae.latent_dim += 1
+        pipeline = self._pipeline(tmp_path, load_tag=tag, completed_rounds=[1])
+        config = pipeline.config
+        path = Path(run_state_path(config.output_path, display_tag(tag, get_machine_name())))
+        payload = json.loads(path.read_text())
+        payload.pop("run_config", None)
+        path.write_text(json.dumps(payload))
+        before = path.read_bytes()
+        if change != "match":
+            config.beta_vae.latent_dim += 1
+        config.checkpoint.force_tag = change == "force"
 
-        assert pipeline._init_run_state() == (tag, None)
+        if change == "refuse":
+            with pytest.raises(ResumeRefusedError, match="differing options cannot be named"):
+                pipeline._init_run_state()
+            assert path.read_bytes() == before
+            pipeline.db.mark_superseded.assert_not_called()
+        elif change == "force":
+            with caplog.at_level(logging.WARNING, logger="aetherscan.train"):
+                assert pipeline._init_run_state() is None
+            assert load_run_state(str(path)).attempt == 1
+            assert "differing options cannot be named" in caplog.text
+        else:
+            assert pipeline._init_run_state() == ("round_01", "checkpoints")
+            state = load_run_state(str(path))
+            assert state.attempt == 2
+            assert state.run_config["beta_vae"]["latent_dim"] == config.beta_vae.latent_dim
 
-        assert pipeline._start_round == 1
-        assert load_run_state(pipeline._run_state_path).completed_rounds == []
-        pipeline.db.mark_superseded.assert_not_called()
+    @pytest.mark.parametrize("force", [False, True])
+    def test_retry_after_rf_sweep_keeps_progress(self, tmp_path, force):
+        pipeline = self._pipeline(tmp_path, load_tag=None)
+        pipeline.config.checkpoint.force_tag = force
+        pipeline._init_run_state()
+        state = pipeline.run_state
+        state.completed_rounds = [1, 2]
+        state.stages_done = [STAGE_VAE_ROUNDS, STAGE_VAE_PLOTS, STAGE_RF_TRAIN]
+        pipeline._persist_run_state()
+        outputs = {
+            "latent_variant": "z_mean",
+            "active_dims": [0, 2],
+            "calibration_active": True,
+            "calibration_method": "isotonic",
+        }
+        for key, value in outputs.items():
+            setattr(pipeline.config.rf, key, value)
+        current = pipeline.config.to_dict()
+        pipeline.db.mark_superseded.reset_mock()
+
+        assert pipeline._init_run_state() == ("round_02", "checkpoints")
+        resumed = pipeline.run_state
+        assert resumed.attempt == 2
+        assert resumed.completed_rounds == state.completed_rounds
+        assert resumed.stages_done == state.stages_done
+        assert resumed.run_config == state.run_config
+        assert resumed.config_fingerprint == config_fingerprint(current) == state.config_fingerprint
+        defaults = RandomForestConfig()
+        rf_snapshot = training_config_snapshot(current)["rf"]
+        assert {key: rf_snapshot[key] for key in outputs} == {
+            key: getattr(defaults, key) for key in outputs
+        }
+        assert {key: getattr(pipeline.config.rf, key) for key in outputs} == outputs
+        assert {call.kwargs["round_ge"] for call in pipeline.db.mark_superseded.call_args_list} == {
+            3
+        }
+
+    @pytest.mark.parametrize("replica_change", [False, True])
+    def test_relaunch_compares_gpu_replicas_but_ignores_allocator(
+        self, tmp_path, replica_change, caplog
+    ):
+        pipeline = self._pipeline(tmp_path, load_tag=None)
+        pipeline._init_run_state()
+        old = pipeline.run_state
+        config = pipeline.config
+        config.checkpoint.load_tag = old.tag
+        config.gpu.use_async_allocator = False
+        assert config_fingerprint(config.to_dict()) != old.config_fingerprint
+
+        if replica_change:
+            config.gpu.num_replicas = 2
+            with pytest.raises(ResumeRefusedError) as refused:
+                pipeline._init_run_state()
+            assert str(refused.value).splitlines()[1:-1] == [
+                "  gpu.num_replicas: recorded None, this launch 2"
+            ]
+        else:
+            with caplog.at_level(logging.INFO, logger="aetherscan.train"):
+                assert pipeline._init_run_state() is None
+            assert [line for line in caplog.messages if "GPU runtime settings" in line] == [
+                "Resuming with changed GPU runtime settings: "
+                "gpu.use_async_allocator: recorded True, this launch False"
+            ]
+            persisted = load_run_state(pipeline._run_state_path)
+            assert persisted.attempt == 2
+            assert persisted.run_config == old.run_config
+            assert persisted.config_fingerprint == old.config_fingerprint
+
+    @pytest.mark.parametrize("repeat_mode", [False, True])
+    def test_relaunch_compares_current_transform_version(self, tmp_path, monkeypatch, repeat_mode):
+        pipeline = self._pipeline(tmp_path, load_tag=None)
+        config = pipeline.config
+        mode = "observation_robust_log"
+        config.data.normalization = mode
+        pipeline._init_run_state()
+        old = pipeline.run_state
+        config.data.normalization = "legacy_split"
+        monkeypatch.setitem(cli.TRANSFORM_VERSIONS, mode, 2)
+        flags = ["--normalization", mode] if repeat_mode else []
+        args = cli.setup_argument_parser().parse_args(["train", "--load-tag", old.tag, *flags])
+        cli.restore_run_options(args, old.run_config)
+        cli.apply_args_to_config(args)
+
+        with pytest.raises(ResumeRefusedError) as refused:
+            pipeline._init_run_state()
+        assert str(refused.value).splitlines()[1:-1] == [
+            "  data.normalization_version: recorded 1, this launch 2"
+        ]
+
+    @pytest.mark.parametrize("recorded_v2", [False, True])
+    def test_refusal_shows_generator_and_normalization_values_in_both_directions(
+        self, tmp_path, recorded_v2
+    ):
+        pipeline = self._pipeline(tmp_path, load_tag=None)
+        config = pipeline.config
+        modes = [("legacy", "legacy_split"), ("v2", "observation_robust_log")]
+        old_gen, old_norm = modes[recorded_v2]
+        new_gen, new_norm = modes[not recorded_v2]
+        config.training.generator, config.data.normalization = old_gen, old_norm
+        pipeline._init_run_state()
+        config.checkpoint.load_tag = pipeline.run_state.tag
+        config.training.generator, config.data.normalization = new_gen, new_norm
+
+        with pytest.raises(ResumeRefusedError) as refused:
+            pipeline._init_run_state()
+        assert f"  training.generator: recorded {old_gen!r}, this launch {new_gen!r}" in str(
+            refused.value
+        )
+        assert f"  data.normalization: recorded {old_norm!r}, this launch {new_norm!r}" in str(
+            refused.value
+        )
+
+
+@pytest.fixture
+def prior_training_run(tmp_path):
+    config = get_config()
+    tag = "train_20260101_120000"
+    file_tag = display_tag(tag, get_machine_name())
+    config.checkpoint.save_tag = tag
+    config.training.round_data_dir = str(tmp_path / "rounds")
+    config.data.normalization = "observation_robust_log"
+    path = run_state_path(config.output_path, file_tag)
+    payload = {
+        "tag": tag,
+        "run_start_time": 1.0,
+        "attempt": 4,
+        "config_fingerprint": config_fingerprint(config.to_dict()),
+        "completed_rounds": [1],
+        "run_config": config.to_dict(),
+    }
+    Path(path).write_text(json.dumps(payload))
+    _touch_pair(config.model_path, tag)
+    args = cli.setup_argument_parser().parse_args(
+        ["train", "--load-tag", tag, "--normalization", "observation_minmax_log"]
+    )
+    cli.apply_args_to_config(args)
+    return config, tag, path
+
+
+@pytest.mark.parametrize("adopts", [True, False], ids=["adopted-tag", "reused-tag"])
+def test_training_config_drift_refusal_preserves_outputs(
+    tmp_path, prior_training_run, monkeypatch, adopts
+):
+    config, tag, path = prior_training_run
+    config.rf.latent_variant = "z_mean"
+    config.rf.active_dims = [0, 2]
+    config.rf.calibration_active = True
+    config.rf.calibration_method = "isotonic"
+    if not adopts:
+        config.checkpoint.load_tag = None
+    file_tag = display_tag(tag, get_machine_name())
+    round_dir = Path(config.training.round_data_dir) / file_tag / "round_01"
+    round_dir.mkdir(parents=True)
+    (round_dir / "data.npy").write_bytes(b"original round data")
+    _touch_pair(Path(config.model_path) / "checkpoints", "round_01")
+    reap = Mock()
+    db = Mock()
+    monkeypatch.setattr(train, "reap_stale_producer", reap)
+    monkeypatch.setattr(train, "get_db", lambda: db)
+    monkeypatch.setattr(train, "seed_tensorflow", lambda *args: None)
+    monkeypatch.setattr(train, "DataGenerator", Mock(side_effect=AssertionError("entered setup")))
+    before = _snapshot_tree(tmp_path)
+
+    with pytest.raises(ResumeRefusedError) as refusal:
+        TrainingPipeline(background_data=None)
+
+    assert str(refusal.value).splitlines() == [
+        f"The manifest of run {tag!r} ({path}) records a different training configuration.",
+        "  data.normalization: recorded 'observation_robust_log', "
+        "this launch 'observation_minmax_log'",
+        "Repeat the recorded options to resume, start a new run with a new --save-tag, "
+        "or pass --force-tag to start over under this tag and overwrite the earlier "
+        "attempt's outputs.",
+    ]
+    db.mark_superseded.assert_not_called()
+    reap.assert_not_called()
+    assert _snapshot_tree(tmp_path) == before
+
+
+def test_force_tag_restarts_and_supersedes_all_prior_rows(prior_training_run, caplog):
+    config, tag, path = prior_training_run
+    config.checkpoint.force_tag = True
+    Database()  # Use the actual SQLite schema and synchronous write path.
+    pipeline = TrainingPipeline.__new__(TrainingPipeline)
+    pipeline.config = config
+    pipeline.db = get_db()
+    rows = {
+        "training_stats": ("timestamp, model_name, stat_name, value", "1, 'vae', 'loss', 1"),
+        "injection_stats": ("timestamp, stat_name, value", "1, 'snr', 1"),
+        "latent_snapshots": (
+            "timestamp, model_name, epoch_number, step_number, cadence_index, "
+            "signal_type, latent_vector",
+            "1, 'vae', 1, 1, 1, 'signal', '[]'",
+        ),
+    }
+    with closing(sqlite3.connect(pipeline.db.db_path)) as conn:
+        with conn:
+            for table, (columns, values) in rows.items():
+                rounds = [1, 3] if table == "latent_snapshots" else [1, 3, None]
+                conn.executemany(
+                    f"INSERT INTO {table} (tag, round_number, {columns}) VALUES (?, ?, {values})",
+                    [(tag, number) for number in rounds] + [("another-tag", 1)],
+                )
+
+        with caplog.at_level(logging.WARNING, logger="aetherscan.train"):
+            plan = pipeline._init_run_state()
+        for table in rows:
+            marked = conn.execute(f"SELECT tag, superseded FROM {table} ORDER BY id").fetchall()
+            count = 2 if table == "latent_snapshots" else 3
+            assert marked == [(tag, 1)] * count + [("another-tag", 0)]
+        assert plan is None
+
+    state = load_run_state(path)
+    assert state.attempt == 1
+    assert state.run_start_time > 1.0
+    assert state.completed_rounds == []
+    assert state.run_config["training"]["generator"] == "legacy"
+    assert state.run_config["data"]["normalization"] == "observation_minmax_log"
+    assert state.run_config["data"]["background_dir"] is None
+    assert "checkpoint" not in state.run_config
+    assert "data.normalization: recorded 'observation_robust_log'" in caplog.text
+    assert "the earlier attempt's outputs will be overwritten" in caplog.text
+
+    # After an interruption in the replacement run, only its checkpoints can be selected.
+    state.completed_rounds = [1]
+    save_run_state(state, path)
+    assert pipeline._init_run_state() == ("round_01", "checkpoints")
+
+
+@pytest.fixture
+def forced_archive(prior_training_run):
+    config, tag, path = prior_training_run
+    config.checkpoint.force_tag = True
+    file_tag = display_tag(tag, get_machine_name())
+    model_dir = Path(config.model_path)
+    artifacts = {
+        f"vae_encoder_{file_tag}.keras",
+        f"vae_decoder_{file_tag}.keras",
+        f"random_forest_{file_tag}.joblib",
+        f"rf_eval_artifacts_{file_tag}.joblib",
+        f"rf_calibrator_{file_tag}.joblib",
+        *(
+            f"random_forest_{file_tag}_{variant}.joblib"
+            for variant in (
+                "z_mean",
+                "z",
+                "z_aug",
+                "z_mean_total_kl",
+                "z_mean_obs_logvar",
+                "z_mean_dim_logvar",
+                "z_mean_logvar_active",
+                "z_mean_logvar",
+            )
+        ),
+    }
+    for filename in artifacts:
+        (model_dir / filename).write_text(filename)
+    archive = model_dir / "archive" / f"{file_tag}_1"
+    pipeline = TrainingPipeline.__new__(TrainingPipeline)
+    pipeline.config, pipeline.db = config, Mock()
+    return pipeline, Path(path), archive, artifacts
+
+
+def test_forced_restart_archives_the_tagged_model_artifacts(forced_archive):
+    pipeline, path, archive, artifacts = forced_archive
+    model_dir = Path(pipeline.config.model_path)
+    file_tag = display_tag(pipeline.config.checkpoint.save_tag, get_machine_name())
+    other_files = [
+        model_dir / "rf_calibrator_another-tag.joblib",
+        model_dir / f"rf_shap_values_{file_tag}.joblib",
+        model_dir / f"rf_shap_clustering_{file_tag}.joblib",
+    ]
+    for file in other_files:
+        file.touch()
+
+    assert pipeline._init_run_state() is None
+    assert {file.name for file in archive.iterdir()} == artifacts
+    assert all((archive / name).read_text() == name for name in artifacts)
+    assert all(not (model_dir / name).exists() for name in artifacts)
+    assert all(file.is_file() for file in other_files)
+    assert load_run_state(str(path)).attempt == 1
+
+
+def test_forced_restart_reuses_the_archive_after_a_failed_move(forced_archive, monkeypatch):
+    pipeline, path, archive, artifacts = forced_archive
+    before = path.read_bytes()
+    replace = os.replace
+
+    def fail_on_decoder(src, dst):
+        if Path(src).name.startswith("vae_decoder_"):
+            raise OSError("simulated move failure")
+        replace(src, dst)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", fail_on_decoder)
+        with pytest.raises(OSError, match="simulated move failure"):
+            pipeline._init_run_state()
+
+    assert path.read_bytes() == before
+    pipeline.db.mark_superseded.assert_not_called()
+    (moved,) = archive.iterdir()
+    assert moved.name.startswith("vae_encoder_")
+    assert pipeline._init_run_state() is None
+    assert list(archive.parent.iterdir()) == [archive]
+    assert {file.name for file in archive.iterdir()} == artifacts
+    assert load_run_state(str(path)).attempt == 1
+
+
+def test_forced_restart_can_retry_after_supersede_fails(forced_archive):
+    pipeline, path, archive, artifacts = forced_archive
+    before = path.read_bytes()
+    pipeline.db.mark_superseded.side_effect = [True, False]
+    with pytest.raises(RuntimeError, match="Could not supersede injection_stats"):
+        pipeline._init_run_state()
+
+    assert path.read_bytes() == before
+    assert {file.name for file in archive.iterdir()} == artifacts
+    pipeline.db.mark_superseded.side_effect = None
+    pipeline.db.mark_superseded.reset_mock()
+
+    assert pipeline._init_run_state() is None
+    assert pipeline.db.mark_superseded.call_count == 3
+    assert list(archive.parent.iterdir()) == [archive]
+    assert {file.name for file in archive.iterdir()} == artifacts
+    assert load_run_state(str(path)).attempt == 1
+
+
+def test_forced_relaunch_logs_that_start_round_is_ignored(prior_training_run, caplog):
+    config, tag, _ = prior_training_run
+    config.checkpoint.force_tag = True
+    config.checkpoint.start_round = 3
+    pipeline = TrainingPipeline.__new__(TrainingPipeline)
+    pipeline.config, pipeline.db = config, Mock()
+
+    with caplog.at_level(logging.INFO, logger="aetherscan.train"):
+        assert pipeline._init_run_state() is None
+
+    assert pipeline._start_round == 1
+    assert f"--start-round 3 has no effect for run {tag!r}" in caplog.text
 
 
 @pytest.fixture
@@ -521,16 +874,11 @@ def test_relaunch_after_interruption_in_first_round_epochs(round_pipeline):
     assert load_run_state(second._run_state_path).completed_rounds == [1]
 
 
-@pytest.mark.parametrize("changed_config", [False, True])
-def test_resume_plan_restarts_round_one_from_own_empty_manifest(
-    round_pipeline, caplog, changed_config
-):
+def test_resume_plan_restarts_round_one_from_own_empty_manifest(round_pipeline, caplog):
     first = round_pipeline()
     config = first.config
     config.checkpoint.load_tag = config.checkpoint.save_tag
     config.checkpoint.start_round = 3
-    if changed_config:
-        config.beta_vae.latent_dim += 1
     pipeline = TrainingPipeline.__new__(TrainingPipeline)
     pipeline.config = config
     pipeline.db = first.db
@@ -880,7 +1228,7 @@ def test_in_process_rounds_use_configured_normalization(tmp_path, monkeypatch, r
 
 
 def test_a_refused_start_touches_nothing_else_of_the_tag(tmp_path, monkeypatch):
-    # #523: the stale-producer guard runs before the run manifest is loaded or written, rows
+    # #523: the stale-producer guard runs before the run manifest is written, rows
     # are superseded, checkpoints are archived or a round directory is cleared. A start that
     # is refused because the tag's producer belongs to a run that is still alive must leave
     # that run's state as it found it.
@@ -893,11 +1241,12 @@ def test_a_refused_start_touches_nothing_else_of_the_tag(tmp_path, monkeypatch):
         guarded.append(base_dir)
         raise RuntimeError("appears to be in use")
 
-    monkeypatch.setattr("aetherscan.train.get_db", Mock)
+    db = Mock()
+    monkeypatch.setattr("aetherscan.train.get_db", lambda: db)
     monkeypatch.setattr("aetherscan.train.seed_tensorflow", lambda *args: None)
     monkeypatch.setattr("aetherscan.train.reap_stale_producer", _refuse)
-    init_run_state, setup_directories = Mock(), Mock()
-    monkeypatch.setattr(TrainingPipeline, "_init_run_state", init_run_state)
+    persist_run_state, setup_directories = Mock(), Mock()
+    monkeypatch.setattr(TrainingPipeline, "_persist_run_state", persist_run_state)
     monkeypatch.setattr(TrainingPipeline, "_setup_directories", setup_directories)
 
     pipeline = TrainingPipeline.__new__(TrainingPipeline)
@@ -910,7 +1259,8 @@ def test_a_refused_start_touches_nothing_else_of_the_tag(tmp_path, monkeypatch):
             display_tag("train_20260101_000000", get_machine_name()),
         )
     ]
-    init_run_state.assert_not_called()
+    persist_run_state.assert_not_called()
+    db.mark_superseded.assert_not_called()
     setup_directories.assert_not_called()
 
 

@@ -46,28 +46,16 @@ python -m aetherscan.main train --generator v2 --background-dir /path/to/shards 
     --normalization observation_robust_log --save-tag train
 ```
 
-When resuming a v2 run with `--load-tag`, pass `--generator v2`, `--background-dir` and
-`--normalization` again, and `--injection-spec` if the run used one (a resume without it
-has the default spec and so a different fingerprint). Training does not restore these
-options from the saved config.
-With v2 selected, omitting the background directory or shared normalisation stops startup.
-Without `--generator v2`, either `--background-dir` or `--injection-spec` also stops
-startup. If you omit the generator and both v2-only options, startup uses the legacy
-generator. If legacy startup succeeds, the fingerprint changes. The outcome of a full-tag
-relaunch with a changed fingerprint depends on the manifest and checkpoints:
+With v2 selected, a fresh start requires a background directory and a shared normalization.
+Without `--generator v2`, either `--background-dir` or `--injection-spec` stops startup.
+If you omit the generator and both v2-only options on a fresh start, training uses the
+legacy generator.
 
-- With no completed rounds and the VAE stage still unfinished, training restarts at round 1
-  with fresh weights under the same tag.
-- If the manifest records a completed round or the VAE stage is marked done, training refuses
-  to resume when final weights are missing. The earlier attempt's manifest, database training
-  rows, checkpoints, plots, and round data are preserved.
-  The CLI appends to the tag's log before constructing the pipeline. The stale-producer guard
-  has already run by the time the fingerprint check refuses the relaunch.
-- If the manifest records a completed round or the VAE stage is marked done, and final weights
-  exist, training loads those weights and starts from the configured starting round (round 1 by
-  default). It resets the manifest and overwrites the earlier attempt's output under the same tag
-  (except its log, which is appended to).
-  [#531](https://github.com/zachtheyek/Aetherscan/issues/531)
+For a full-tag v2 relaunch, the run manifest supplies any omitted generator, background
+directory, normalization and injection spec. If you relocate the compiled backgrounds,
+pass the new path with `--background-dir`. The same compiled background identity resumes
+the run. Older manifests require the original options on the command line until a matching
+relaunch records them. See [The run-state manifest](#the-run-state-manifest).
 
 The [background compiler and loader](TRAINING_DATA.md) retain raw power. v2 checks the
 catalog once at start-up and assigns each observing session to train, validation or test.
@@ -739,8 +727,8 @@ per-PID worker init) are catalogued in the module docstring; don't "fix" them.
 Both `seed` and `tf_deterministic_ops` are emitted by `Config.to_dict()["reproducibility"]`
 (alongside a provenance-only `derived_rf_seed`), so they are part of the run-manifest config
 fingerprint: a tag started before these fields existed — or under a different seed — cannot
-resume across the change under the same `--save-tag`; the guard downgrades to a fresh run with
-a loud warning. See [`CONFIG_AND_CLI.md`](CONFIG_AND_CLI.md) for the config/CLI plumbing and
+resume across the change under the same `--save-tag`. The guard refuses the mismatch unless
+you pass `--force-tag` to start over. See [`CONFIG_AND_CLI.md`](CONFIG_AND_CLI.md) and
 the [CLI Reference](../README.md#cli-reference) for commands that print the flag help.
 
 ## Checkpointing, the run manifest, and retries
@@ -773,6 +761,9 @@ equal-length active-dim sets (see [`INFERENCE_PIPELINE.md`](INFERENCE_PIPELINE.m
   `self.start_time` from it, so every DB query and plot spans the whole run, not just the
   current attempt (earlier attempts' epochs stay in the loss curves).
 - `attempt` — incremented per pipeline rebuild.
+- `config_fingerprint` / `run_config` — the result-affecting configuration hash and the
+  configuration record. The record keeps complete training configuration sections and
+  includes the compiled background identity for generator v2.
 - `completed_rounds` — rounds whose checkpoint landed; the round loop resumes at
   `max(completed_rounds) + 1`, reloading `round_{k:02d}` weights from `checkpoints/`.
 - `stages_done` / `stages_failed` — drive the stage machine
@@ -800,7 +791,34 @@ children and those started by exec do not inherit it. A file system without `flo
 allows startup with a warning, so a second start can use the same tag. If the log already has
 content, the relaunch appends a continuation line with the time and the new process's PID before
 startup messages.
-The constructor checks for a stale round-data producer before updating the run's state.
+
+Before validation, a full-tag training relaunch takes omitted `--generator`, `--background-dir`,
+`--normalization`, and `--injection-spec` from the manifest. The launch uses the current
+version of the normalization transform and compares it with the recorded version. The resolved
+injection spec is in the manifest, so its original JSON file is optional on relaunch.
+Explicit options take precedence. Other settings come from the current configuration and
+command line.
+
+Training compares the same settings used for the fingerprint, including the v2 compiled
+background identity. The comparison omits the background directory path, retry knobs,
+runtime-only sections, inactive v2 settings, and legacy normalization settings. The fingerprint
+uses the startup defaults for the four RF sweep outputs, so recording those outputs during
+training does not interrupt an in-process retry. With a stored configuration, changes to GPU
+memory limit, NCCL pack count, async allocator, or GPU thread settings are logged and allowed.
+The replica count still has to match. Other mismatches refuse the relaunch and list the
+differing settings with their recorded and current values.
+The refusal preserves the manifest, training rows, checkpoints, plots, and round data.
+An older hash-only manifest still requires an exact hash match and cannot name differences.
+The next matching relaunch fills in its configuration record.
+
+Repeat the recorded options to resume, use a new `--save-tag` without the old `--load-tag`,
+or pass `--force-tag` to start over under the adopted tag. A forced restart on a mismatch
+warns that it will overwrite the earlier attempt's outputs. It archives the tag's encoder,
+decoder, forests, RF evaluation artifacts, and calibrator in
+`{model_path}/archive/{display_tag}_{integer_run_start_time}/`. It then supersedes all prior
+rows for the tag in the three training tables above and writes the new manifest at attempt 1.
+The constructor checks for a stale round-data producer after checking the configuration and
+before updating the run's state.
 
 The local tag guard treats a run as unfinished when any of `vae_rounds`, `vae_plots`,
 `rf_train`, `final_save`, or `rf_plots` is incomplete, or any stage has a pending failure.

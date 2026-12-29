@@ -30,6 +30,7 @@ from aetherscan.cli import (
     apply_args_to_config,
     apply_saved_config,
     resolve_save_tag,
+    restore_run_options,
     setup_argument_parser,
     validate_args,
 )
@@ -1721,12 +1722,17 @@ def _run_command():
         sys.exit(1)
 
     # A full-tag training relaunch needs its own manifest before the log is opened.
+    restored_options = []
     if args.command == "train" and adopts_tag:
         try:
-            load_training_resume_manifest(run_state_path(output_path, file_tag), save_tag)
+            manifest = load_training_resume_manifest(
+                run_state_path(output_path, file_tag), save_tag
+            )
         except ResumeRefusedError as e:
             sys.stderr.write(f"{e}\n")
             sys.exit(1)
+        if manifest.run_config is not None:
+            restored_options = restore_run_options(args, manifest.run_config)
 
     config.checkpoint.save_tag = save_tag
 
@@ -1739,6 +1745,8 @@ def _run_command():
             init_logger(log_path=log_path, append=adopts_tag)
         if lock_warning is not None:
             logger.warning(lock_warning)
+        if restored_options:
+            logger.info(f"Options taken from the run's manifest: {', '.join(restored_options)}")
         logger.info("Logger initialization successful, but not yet registered for cleanup.")
         logger.info("Awaiting resource manager initialization. Do not terminate the process!")
     except Exception as e:

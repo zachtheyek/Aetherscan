@@ -300,6 +300,21 @@ Current Pattern B flags:
 > artifacts all share one timestamp). Its neighbor `--force-tag`, by contrast, **is** a
 > genuine Pattern B `apply_args_to_config` block (→ `config.checkpoint.force_tag`).
 
+For training, `--load-tag {full-tag}` adopts an existing run's tag. Before validation, the
+run manifest supplies omitted `--generator`, `--background-dir`, `--normalization` (with its
+version), and `--injection-spec`. The manifest stores the resolved injection spec, so there
+is no need to pass its file again. Explicit flags take precedence.
+
+A full-tag relaunch compares the result-affecting configuration, including the v2 compiled
+background identity. You can pass a new `--background-dir` for the same compiled backgrounds.
+On a mismatch, training refuses and lists the differing settings. A hash-only manifest can
+report a mismatch, and a matching relaunch adds the configuration record to it. To keep
+both runs, drop the old `--load-tag` and use a new `--save-tag`.
+
+In training, `--force-tag` also allows a configuration mismatch to start over under the
+existing tag and overwrite the earlier attempt's outputs.
+[The run-state manifest](TRAINING_PIPELINE.md#the-run-state-manifest).
+
 #### Pattern C — shared flag, divergent destination
 
 The flag is registered in _both_ subparsers but the _destination differs_ by mode. The

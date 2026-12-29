@@ -1125,10 +1125,11 @@ published v1.2.0. The kill script's process selection is addressed by
 [#494](https://github.com/zachtheyek/Aetherscan/issues/494).
 [#503](https://github.com/zachtheyek/Aetherscan/issues/503) is fixed in the training pipeline.
 Training flushes queued foreground statistics, checkpoints the round, and records it before
-plotting. A full-tag relaunch requires the run's readable manifest and restarts at round 1
-under the same tag if the manifest records no completed rounds and does not mark the VAE
-stage done. A refused relaunch exits without retrying. The temporary stamp file issue in
-[entry 37](#37-interrupted-inference-can-leave-large-temporary-stamp-files) remains **open**.
+plotting. A full-tag relaunch requires the run's readable manifest. With a matching
+configuration, it restarts at round 1 under the same tag if the manifest records no completed
+rounds and does not mark the VAE stage done. A refused relaunch exits without retrying. The
+temporary stamp file issue in [entry 37](#37-interrupted-inference-can-leave-large-temporary-stamp-files)
+remains **open**.
 [Audit section 4](docs/audits/2026-12-pre-roadmap-audit.md#4-operations-and-robustness).
 
 ---
@@ -1758,11 +1759,9 @@ v1.0.0 one) reproduces the same numerics it always did.
 The same field removal also shifts the **training-resume** config fingerprint. `config_fingerprint`
 hashes the whole `beta_vae` section, so a run-state manifest persisted **mid-training** under
 v1.0.0 (whose `beta_vae` dict still carried `regularization_active`) hashes differently after the
-#324 upgrade → `config_changed()` returns True, and an in-place `--load-tag` resume is treated as a
-config change and **restarts from round 1** rather than resuming. This is inherent to removing any
-fingerprinted field and is the intended clean-break behavior — the config-drift guard logs the
-mismatch loudly (nothing silent) — and it only bites the narrow window of upgrading the codebase
-mid-v1.0.0-training and relaunching to resume. A fresh (post-#324) training run is unaffected.
+#324 upgrade. An in-place `--load-tag` relaunch refuses the mismatch. Use a new run tag or pass
+`--force-tag` to start over under the existing tag and overwrite the older attempt's outputs.
+A fresh (post-#324) training run is unaffected.
 
 ## Pre-#458/#459 cadence geometry
 
