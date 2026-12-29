@@ -58,6 +58,7 @@ comparing against the baselines.
 | `bench_datagen.py` | Seeded round generation through the REAL pooled `generate_round_to_memmap` path (shared-memory plates, `_init_worker`, per-task seed derivation, batched memmap tasks) with per-array sha256 checksums — the byte-compatibility gate for generation-path changes; `--preload-tf` mirrors the producer workers' TF import graph | The producer wall (`train.round_XX.data_generation`) that `bench_injection.py`'s single-process kernel can't reach — see [Producer/data-generation follow-up](#producerdata-generation-follow-up) |
 | `bench_injection_index.py` | The schema-v7 secondary `injection_stats` index (`idx_injection_stats_by_stat` vs the original `idx_injection_stats_filter`): bulk-insert write cost and the end-of-run plot query shape (equality on stat/type/stage + run-wide time bounds), timed with and without `ANALYZE`, with an `EXPLAIN QUERY PLAN` per setup — SQLite, no TF/GPU | The `plot_injection_stats` end-of-run query pass — the ~165-query tag-partition scan the second index targets — see [Producer/data-generation follow-up](#producerdata-generation-follow-up) |
 | `bench_db_index_shapes.py` | The schema-v7 index reshapes on `training_stats` and `latent_snapshots` (old filter index vs the equality-first replacement): every production query shape + insert throughput against production-shaped synthetic DBs, `EXPLAIN QUERY PLAN` per shape (companion to `bench_injection_index.py`) — SQLite, no TF/GPU | The latent-GIF frame fetch (`train.plot_latent_space_gif`) plus the training-stats/dashboard reads — the schema-v7 DB-index audit |
+| `bench_track_vetting.py` | `track_vetting.vet_event` on synthetic cadences with injected lines, OFF counterparts and background structure: tiers, OFF limits and their coverage per scenario; `--tables` prints the published tables from a summary | Candidate vetting (standalone; not yet called by the pipeline) |
 | `parse_xplane_occupancy.py` | Post-processor, not a benchmark: per-GPU busy time / occupancy from a `--profile` run's XPlane trace (merged event intervals, strict kernel-time measure) | The "GPUs idle >90%" profiler evidence in the [#276 audit](#input-pipeline-audit-276) and its follow-up |
 
 ## Baseline numbers
@@ -561,3 +562,247 @@ with numbers**: both change how UMAP consumes its `random_state` stream, so they
 constraint for a ~9% / ~24 s-per-fit saving. The two other UMAP sites #278 flags land at
 benchmark scale: decision-boundary fit 10.2 s + inverse-transform grid 29.4 s per combo, and
 SHAP-space UMAP 9.4 s + KMeans 4.1 s — minutes per run, not hours; deferred.
+
+## Candidate vetting calibration (#500)
+
+On 2026-12-28 the release-container run completed 372 synthetic scenarios × 500 independent
+cadences, or 186,000 event records, on the module as committed (method version 5). It exited 0
+after 7 h 37 min with 12 single-threaded workers on a node that other jobs were using. The image
+was the release image `ghcr.io/zachtheyek/aetherscan:v1.2.0` (manifest digest
+`sha256:a9c108d2011b5ba507895a4757c242f4c67f2b82527fbafd46ee9badd8c038ff`). SHA-256 prefixes for
+the measured inputs are `2d480586cb76` (module) and `7a1b41fe0a46` (benchmark); the summary's is
+`85eb7a069ac94758`.
+
+The same matrix was first measured on method version 3 (module `4f8e17b0fd0e`, summary
+`fb5258f4e949cf43`; 5 h 48 min with 14 workers). Versions 4 and 5 made the module fail closed
+where it could pass on a missing value: the three `on_only` gates and the requirement of a
+measured power in every ON member fail closed on a missing or non-finite quantity; a channel
+with a sample above the largest finite float32 number in magnitude (about 3.4e38) or a time mean
+below the smallest normal one (about 1.2e-38) is unusable, and so is a row with a gain-corrected
+residual above the former; quantities in thermal units need a finite positive thermal error;
+control minima above the cap and a search reach that is not finite are refused; an unused
+parameter (`chance_max`) is gone from the parameter record; and some reasons are worded
+differently. The two runs were compared event by event. All 186,000 events are in both, and
+apart from the timing, the version number, the dropped parameter and the reworded reasons (three
+wordings that said `None` and now say `unavailable`, in 2,032, 2,032 and 1,586 places, and one
+renamed reason in 363 tracks) no field of any event differs. The tables below are the same for
+both runs, row for row, except the row of vetting times, which is this run's.
+
+Every cadence contains a stationary 1 Hz FWHM line at the central channel in three ONs,
+at S/N 30. Structured cells pair empty OFF injections with a line in all three OFFs at
+power ratio 0.1 (S/N 3). Clean cells also include ratios 0.05 and 0.2. “Empty” here refers
+to the injected counterpart: stationary structure or other lines can still supply OFF power.
+The search covers 129 of 8,192 channels with widths 1/2/4, maximum drift 0.04 Hz/s and
+up to three passes, with a candidate supplied for every event. **These are not the module's
+defaults** (widths 1 to 64, 4 Hz/s, ten passes): no rate below was measured with the defaults
+(#574).
+
+- Bumps and dips begin 4, 8 or 16 channels above the track, with widths 10, 30 or 100
+  channels and gain changes of 5%, 10% or 20%. Single 10% or 20% rises begin at 0, 4 or 8.
+- Repeated steps have periods 32, 80 or 200 channels and heights 5%, 10% or 20%.
+  Sinusoidal ripples have periods 32, 100 or 400 and amplitudes 5% or 10%.
+- Plateaus have half-widths 3, 8 or 20 channels. Notches additionally include 1 and 2.
+  Both are centered on the track at 5%, 10% or 20%. Gain structures multiply signal and noise.
+- Additive comb teeth at S/N 2, 4, 8 or 25 start 3 or 8 channels away on both sides,
+  recur every 2, 3, 5, 10 or 20 channels and stop before offset 60. They occur in all
+  observations or only in OFFs. Single neighbours have S/N 25 and FWHM 3 Hz at offsets
+  4, 8 or 14 channels, or S/N 100 and FWHM 1 Hz at offsets 4 or 12.
+
+Run the matrix in the container, regenerate its scenario summaries from the JSONL event
+records, or regenerate the tables directly from the archived summary:
+
+```sh
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
+python benchmarks/bench_track_vetting.py --scenario round4 --list-scenarios
+python benchmarks/bench_track_vetting.py --scenario round4 --events 500 --workers 14 --out events.jsonl
+python benchmarks/bench_track_vetting.py --summarise events.jsonl > summary.jsonl
+python benchmarks/bench_track_vetting.py --tables summary.jsonl
+```
+
+Earlier calibration tables are in repository history before this change.
+
+### Without an injected counterpart
+
+| Class | Cells | on_only pooled | on_only lowest cell | Incomplete pooled | off_counterpart pooled | off_counterpart highest cell | No track pooled |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| bump | 27 | 72.9% (9847/13500) | 0.0% (0/500) | 23.8% (3212/13500) | 3.3% (441/13500) | 80.0% (400/500) | 0.0% (0/13500) |
+| clean | 1 | 91.0% (455/500) | 91.0% (455/500) | 9.0% (45/500) | 0.0% (0/500) | 0.0% (0/500) | 0.0% (0/500) |
+| comb S/N 2, lines in all | 10 | 59.4% (2971/5000) | 12.2% (61/500) | 40.3% (2016/5000) | 0.3% (13/5000) | 0.8% (4/500) | 0.0% (0/5000) |
+| comb S/N 2, lines in off | 10 | 59.7% (2987/5000) | 12.2% (61/500) | 40.0% (1998/5000) | 0.3% (15/5000) | 1.8% (9/500) | 0.0% (0/5000) |
+| comb S/N 4, lines in all | 10 | 22.2% (1111/5000) | 0.0% (0/500) | 63.4% (3170/5000) | 14.4% (719/5000) | 72.2% (361/500) | 0.0% (0/5000) |
+| comb S/N 4, lines in off | 10 | 21.8% (1092/5000) | 0.0% (0/500) | 63.3% (3166/5000) | 14.8% (742/5000) | 73.0% (365/500) | 0.0% (0/5000) |
+| comb S/N 8, lines in all | 10 | 4.7% (235/5000) | 0.0% (0/500) | 51.7% (2586/5000) | 43.6% (2179/5000) | 100.0% (500/500) | 0.0% (0/5000) |
+| comb S/N 8, lines in off | 10 | 4.2% (208/5000) | 0.0% (0/500) | 51.9% (2595/5000) | 43.9% (2197/5000) | 100.0% (500/500) | 0.0% (0/5000) |
+| comb S/N 25, lines in all | 10 | 0.0% (1/5000) | 0.0% (0/500) | 4.3% (213/5000) | 57.7% (2887/5000) | 98.8% (494/500) | 38.0% (1899/5000) |
+| comb S/N 25, lines in off | 10 | 0.0% (0/5000) | 0.0% (0/500) | 20.1% (1007/5000) | 79.9% (3993/5000) | 100.0% (500/500) | 0.0% (0/5000) |
+| dip | 27 | 14.7% (1980/13500) | 0.0% (0/500) | 84.8% (11446/13500) | 0.5% (74/13500) | 1.4% (7/500) | 0.0% (0/13500) |
+| line | 5 | 36.4% (910/2500) | 0.0% (0/500) | 24.5% (612/2500) | 39.1% (978/2500) | 100.0% (500/500) | 0.0% (0/2500) |
+| notch, half-width 1 | 3 | 83.7% (1256/1500) | 60.0% (300/500) | 16.3% (244/1500) | 0.0% (0/1500) | 0.0% (0/500) | 0.0% (0/1500) |
+| notch, half-width 2 | 3 | 60.5% (908/1500) | 5.8% (29/500) | 39.5% (592/1500) | 0.0% (0/1500) | 0.0% (0/500) | 0.0% (0/1500) |
+| notch, half-width 3 | 3 | 59.7% (895/1500) | 3.8% (19/500) | 40.3% (605/1500) | 0.0% (0/1500) | 0.0% (0/500) | 0.0% (0/1500) |
+| notch, half-width 8 | 3 | 94.7% (1421/1500) | 93.6% (468/500) | 5.3% (79/1500) | 0.0% (0/1500) | 0.0% (0/500) | 0.0% (0/1500) |
+| notch, half-width 20 | 3 | 27.7% (416/1500) | 0.0% (0/500) | 72.3% (1084/1500) | 0.0% (0/1500) | 0.0% (0/500) | 0.0% (0/1500) |
+| plateau, half-width 3 | 3 | 2.5% (37/1500) | 0.0% (0/500) | 22.4% (336/1500) | 75.1% (1127/1500) | 100.0% (500/500) | 0.0% (0/1500) |
+| plateau, half-width 8 | 3 | 0.9% (13/1500) | 0.0% (0/500) | 60.7% (911/1500) | 38.4% (576/1500) | 96.8% (484/500) | 0.0% (0/1500) |
+| plateau, half-width 20 | 3 | 3.5% (53/1500) | 0.0% (0/500) | 96.1% (1441/1500) | 0.4% (6/1500) | 1.0% (5/500) | 0.0% (0/1500) |
+| ripple | 6 | 29.3% (879/3000) | 0.0% (0/500) | 70.7% (2120/3000) | 0.0% (1/3000) | 0.2% (1/500) | 0.0% (0/3000) |
+| single step | 6 | 36.4% (1093/3000) | 0.0% (0/500) | 63.2% (1895/3000) | 0.4% (12/3000) | 1.4% (7/500) | 0.0% (0/3000) |
+| steps | 9 | 25.7% (1155/4500) | 0.0% (0/500) | 74.3% (3345/4500) | 0.0% (0/4500) | 0.0% (0/500) | 0.0% (0/4500) |
+
+### With an injected counterpart
+
+| Class | Cells | off_counterpart pooled | off_counterpart lowest cell | on_only pooled | on_only highest cell | Limits below truth pooled | Highest cell | No track pooled |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| bump | 27 | 27.7% (3737/13500) | 0.0% (0/500) | 0.3% (34/13500) | 0.8% (4/500) | 1.5% (591/40500) | 2.1% (32/1500) | 0.0% (0/13500) |
+| clean | 3 | 68.8% (1032/1500) | 17.4% (87/500) | 8.6% (129/1500) | 25.2% (126/500) | 1.2% (52/4500) | 2.1% (31/1500) | 0.0% (0/1500) |
+| comb S/N 2, lines in all | 10 | 65.4% (3270/5000) | 16.0% (80/500) | 0.7% (33/5000) | 2.6% (13/500) | 3.2% (477/15000) | 7.1% (106/1500) | 0.0% (0/5000) |
+| comb S/N 2, lines in off | 10 | 67.1% (3356/5000) | 25.4% (127/500) | 0.5% (23/5000) | 1.2% (6/500) | 3.4% (511/15000) | 8.5% (128/1500) | 0.0% (0/5000) |
+| comb S/N 4, lines in all | 10 | 44.9% (2244/5000) | 0.0% (0/500) | 0.1% (3/5000) | 0.4% (2/500) | 3.2% (479/15000) | 5.4% (81/1500) | 0.0% (0/5000) |
+| comb S/N 4, lines in off | 10 | 44.3% (2216/5000) | 0.0% (0/500) | 0.1% (6/5000) | 0.4% (2/500) | 4.5% (682/15000) | 11.0% (165/1500) | 0.0% (0/5000) |
+| comb S/N 8, lines in all | 10 | 48.5% (2425/5000) | 0.0% (0/500) | 0.0% (0/5000) | 0.0% (0/500) | 2.6% (388/15000) | 3.9% (58/1500) | 0.0% (0/5000) |
+| comb S/N 8, lines in off | 10 | 48.8% (2438/5000) | 0.0% (0/500) | 0.0% (0/5000) | 0.0% (0/500) | 4.6% (690/15000) | 11.9% (178/1500) | 0.0% (0/5000) |
+| comb S/N 25, lines in all | 10 | 58.1% (2904/5000) | 0.0% (0/500) | 0.0% (0/5000) | 0.0% (0/500) | 1.6% (151/9196) | 2.6% (38/1454) | 37.6% (1880/5000) |
+| comb S/N 25, lines in off | 10 | 79.8% (3992/5000) | 0.0% (0/500) | 0.0% (0/5000) | 0.0% (0/500) | 4.4% (660/15000) | 11.4% (171/1500) | 0.0% (0/5000) |
+| dip | 27 | 95.5% (12890/13500) | 90.6% (453/500) | 0.0% (0/13500) | 0.0% (0/500) | 0.2% (72/40500) | 1.2% (18/1500) | 0.0% (0/13500) |
+| line | 5 | 75.2% (1881/2500) | 0.0% (0/500) | 0.0% (1/2500) | 0.2% (1/500) | 1.8% (105/5973) | 2.3% (35/1494) | 0.0% (1/2500) |
+| notch, half-width 1 | 3 | 4.5% (68/1500) | 0.0% (0/500) | 47.9% (719/1500) | 74.0% (370/500) | 22.3% (1002/4500) | 32.3% (484/1500) | 0.0% (0/1500) |
+| notch, half-width 2 | 3 | 4.7% (70/1500) | 0.0% (0/500) | 1.7% (25/1500) | 3.0% (15/500) | 2.0% (91/4500) | 4.3% (64/1500) | 0.0% (0/1500) |
+| notch, half-width 3 | 3 | 5.4% (81/1500) | 0.0% (0/500) | 1.9% (28/1500) | 2.6% (13/500) | 1.6% (74/4500) | 3.3% (50/1500) | 0.0% (0/1500) |
+| notch, half-width 8 | 3 | 6.5% (97/1500) | 0.0% (0/500) | 0.9% (14/1500) | 1.6% (8/500) | 1.1% (48/4500) | 1.7% (26/1500) | 0.0% (0/1500) |
+| notch, half-width 20 | 3 | 9.7% (145/1500) | 0.0% (0/500) | 0.1% (1/1500) | 0.2% (1/500) | 1.2% (54/4500) | 2.1% (31/1500) | 0.0% (0/1500) |
+| plateau, half-width 3 | 3 | 100.0% (1500/1500) | 100.0% (500/500) | 0.0% (0/1500) | 0.0% (0/500) | 0.0% (1/4500) | 0.1% (1/1500) | 0.0% (0/1500) |
+| plateau, half-width 8 | 3 | 98.3% (1474/1500) | 97.0% (485/500) | 0.0% (0/1500) | 0.0% (0/500) | 0.0% (1/4500) | 0.1% (1/1500) | 0.0% (0/1500) |
+| plateau, half-width 20 | 3 | 97.2% (1458/1500) | 96.6% (483/500) | 0.0% (0/1500) | 0.0% (0/500) | 0.1% (3/4500) | 0.2% (3/1500) | 0.0% (0/1500) |
+| ripple | 6 | 22.0% (659/3000) | 0.0% (0/500) | 0.0% (1/3000) | 0.2% (1/500) | 0.2% (17/9000) | 0.8% (12/1500) | 0.0% (0/3000) |
+| single step | 6 | 33.1% (992/3000) | 0.0% (0/500) | 0.1% (2/3000) | 0.2% (1/500) | 0.7% (63/9000) | 1.4% (21/1500) | 0.0% (0/3000) |
+| steps | 9 | 2.5% (111/4500) | 0.0% (0/500) | 0.2% (9/4500) | 1.6% (8/500) | 0.2% (24/13500) | 0.9% (14/1500) | 0.0% (0/4500) |
+
+### Costly errors and clutter
+
+| Class | Cells | Costly pooled | Worst cell | Scenario | Gate clear | Missed limits when clear | Worst clear cell (≥100 limits) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| bump | 27 | 0.1% (19/13500) | 0.8% (4/500) | bump_10_w100_d8_r0.1 | 97.7% (13186/13500) | 1.5% (577/39558) | 2.1% (31/1482) |
+| clean | 3 | 0.1% (2/1500) | 0.4% (2/500) | clean_r0.1 | 99.7% (1495/1500) | 1.2% (52/4485) | 2.1% (31/1491) |
+| comb S/N 2, lines in all | 10 | 0.3% (16/5000) | 0.8% (4/500) | comb_2_e2_d3_all_r0.1 | 71.3% (3567/5000) | 2.6% (281/10701) | 6.8% (16/237) |
+| comb S/N 2, lines in off | 10 | 0.4% (19/5000) | 1.0% (5/500) | comb_2_e3_d3_off_r0.1 | 71.1% (3554/5000) | 2.8% (301/10662) | 7.0% (15/213) |
+| comb S/N 4, lines in all | 10 | 0.1% (3/5000) | 0.4% (2/500) | comb_4_e10_d8_all_r0.1 | 48.9% (2445/5000) | 2.5% (184/7335) | 3.7% (27/738) |
+| comb S/N 4, lines in off | 10 | 0.1% (3/5000) | 0.4% (2/500) | comb_4_e5_d8_off_r0.1 | 49.6% (2480/5000) | 3.1% (228/7440) | 5.3% (42/795) |
+| comb S/N 8, lines in all | 10 | 0.0% (0/5000) | 0.0% (0/500) | — | 49.0% (2449/5000) | 2.5% (187/7347) | 3.8% (27/711) |
+| comb S/N 8, lines in off | 10 | 0.0% (0/5000) | 0.0% (0/500) | — | 49.0% (2450/5000) | 3.3% (242/7350) | 5.6% (38/675) |
+| comb S/N 25, lines in all | 10 | 0.0% (0/5000) | 0.0% (0/500) | — | 45.9% (2296/5000) | 1.8% (123/6882) | 2.6% (38/1476) |
+| comb S/N 25, lines in off | 10 | 0.0% (0/5000) | 0.0% (0/500) | — | 49.5% (2475/5000) | 2.8% (210/7425) | 5.0% (37/747) |
+| dip | 27 | 0.0% (0/13500) | 0.0% (0/500) | — | 97.0% (13099/13500) | 0.2% (66/39297) | 1.2% (18/1497) |
+| line | 5 | 0.0% (1/2500) | 0.2% (1/500) | line_25_w3_d14_r0.1 | 79.3% (1982/2500) | 1.8% (105/5943) | 2.4% (35/1488) |
+| notch, half-width 1 | 3 | 32.3% (485/1500) | 47.8% (239/500) | notch_20_half1_r0.1 | 99.7% (1496/1500) | 22.3% (999/4488) | 32.3% (483/1497) |
+| notch, half-width 2 | 3 | 1.1% (16/1500) | 2.0% (10/500) | notch_5_half2_r0.1 | 99.4% (1491/1500) | 2.0% (91/4473) | 4.3% (64/1497) |
+| notch, half-width 3 | 3 | 0.7% (10/1500) | 1.6% (8/500) | notch_5_half3_r0.1 | 99.4% (1491/1500) | 1.6% (72/4473) | 3.3% (49/1494) |
+| notch, half-width 8 | 3 | 0.3% (5/1500) | 0.8% (4/500) | notch_5_half8_r0.1 | 98.1% (1472/1500) | 1.0% (45/4416) | 1.7% (26/1494) |
+| notch, half-width 20 | 3 | 0.1% (1/1500) | 0.2% (1/500) | notch_5_half20_r0.1 | 30.3% (454/1500) | 2.1% (28/1362) | 2.1% (28/1362) |
+| plateau, half-width 3 | 3 | 0.0% (0/1500) | 0.0% (0/500) | — | 100.0% (1500/1500) | 0.0% (1/4500) | 0.1% (1/1500) |
+| plateau, half-width 8 | 3 | 0.0% (0/1500) | 0.0% (0/500) | — | 99.9% (1498/1500) | 0.0% (1/4494) | 0.1% (1/1494) |
+| plateau, half-width 20 | 3 | 0.0% (0/1500) | 0.0% (0/500) | — | 34.9% (523/1500) | 0.1% (2/1569) | 0.1% (2/1476) |
+| ripple | 6 | 0.0% (0/3000) | 0.0% (0/500) | — | 47.7% (1430/3000) | 0.4% (17/4290) | 0.8% (12/1494) |
+| single step | 6 | 0.0% (0/3000) | 0.0% (0/500) | — | 99.5% (2986/3000) | 0.7% (62/8958) | 1.4% (21/1497) |
+| steps | 9 | 0.0% (1/4500) | 0.2% (1/500) | steps_5_p32_r0.1 | 35.8% (1611/4500) | 0.4% (18/4833) | 0.9% (9/1002) |
+| All | 187 | 0.6% (581/93500) | 47.8% (239/500) | notch_20_half1_r0.1 | 72.1% (67430/93500) | 1.9% (3892/202281) | 32.3% (483/1497) |
+| All notches | 15 | 6.9% (517/7500) | 47.8% (239/500) | notch_20_half1_r0.1 | 85.4% (6404/7500) | 6.4% (1235/19212) | 32.3% (483/1497) |
+| Outside notches | 172 | 0.1% (64/86000) | 1.0% (5/500) | comb_2_e3_d3_off_r0.1 | 71.0% (61026/86000) | 1.5% (2657/183069) | 7.0% (15/213) |
+
+### Clean cells
+
+| Scenario | Events | ON-only | Incomplete | Counterpart | Costly | Below / measurable | Gate clear | Below / measurable when clear |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| clean_r0 | 500 | 455 | 45 | 0 | — | 0.0% (0/1500) | — | — |
+| clean_r0.05 | 500 | 126 | 287 | 87 | 0 | 0.0% (0/1500) | 499 | 0.0% (0/1497) |
+| clean_r0.1 | 500 | 3 | 52 | 445 | 2 | 2.1% (31/1500) | 497 | 2.1% (31/1491) |
+| clean_r0.2 | 500 | 0 | 0 | 500 | 0 | 1.4% (21/1500) | 499 | 1.4% (21/1497) |
+
+### Notches, plateaus, neighbours and dense combs
+
+| Scenario | Events | ON-only | Incomplete | Counterpart | Costly | Below / measurable | Gate clear | Below / measurable when clear |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| notch_5_half1_r0.1 | 500 | 75 | 358 | 67 | 49 | 10.3% (155/1500) | 498 | 10.3% (154/1494) |
+| notch_10_half1_r0.1 | 500 | 274 | 225 | 1 | 197 | 24.2% (363/1500) | 499 | 24.2% (362/1497) |
+| notch_20_half1_r0.1 | 500 | 370 | 130 | 0 | 239 | 32.3% (484/1500) | 499 | 32.3% (483/1497) |
+| notch_5_half2_r0.1 | 500 | 15 | 415 | 70 | 10 | 4.3% (64/1500) | 499 | 4.3% (64/1497) |
+| notch_10_half2_r0.1 | 500 | 8 | 492 | 0 | 6 | 1.5% (23/1500) | 498 | 1.5% (23/1494) |
+| notch_20_half2_r0.1 | 500 | 2 | 498 | 0 | 0 | 0.3% (4/1500) | 494 | 0.3% (4/1482) |
+| notch_5_half3_r0.1 | 500 | 13 | 408 | 79 | 8 | 3.3% (50/1500) | 498 | 3.3% (49/1494) |
+| notch_10_half3_r0.1 | 500 | 11 | 487 | 2 | 2 | 1.2% (18/1500) | 499 | 1.2% (18/1497) |
+| notch_20_half3_r0.1 | 500 | 4 | 496 | 0 | 0 | 0.4% (6/1500) | 494 | 0.3% (5/1482) |
+| notch_5_half8_r0.1 | 500 | 5 | 400 | 95 | 4 | 1.7% (26/1500) | 498 | 1.7% (26/1494) |
+| notch_10_half8_r0.1 | 500 | 1 | 497 | 2 | 0 | 1.3% (20/1500) | 494 | 1.1% (17/1482) |
+| notch_20_half8_r0.1 | 500 | 8 | 492 | 0 | 1 | 0.1% (2/1500) | 480 | 0.1% (2/1440) |
+| notch_5_half20_r0.1 | 500 | 1 | 354 | 145 | 1 | 2.1% (31/1500) | 454 | 2.1% (28/1362) |
+| notch_10_half20_r0.1 | 500 | 0 | 500 | 0 | 0 | 1.1% (17/1500) | 0 | n/a (0/0) |
+| notch_20_half20_r0.1 | 500 | 0 | 500 | 0 | 0 | 0.4% (6/1500) | 0 | n/a (0/0) |
+| plateau_5_half3_r0 | 500 | 37 | 335 | 128 | — | 0.0% (0/1500) | — | — |
+| plateau_10_half3_r0 | 500 | 0 | 1 | 499 | — | 0.0% (0/1500) | — | — |
+| plateau_20_half3_r0 | 500 | 0 | 0 | 500 | — | 0.0% (0/1500) | — | — |
+| plateau_5_half8_r0 | 500 | 13 | 473 | 14 | — | 0.0% (0/1500) | — | — |
+| plateau_10_half8_r0 | 500 | 0 | 422 | 78 | — | 0.0% (0/1500) | — | — |
+| plateau_20_half8_r0 | 500 | 0 | 16 | 484 | — | 0.0% (0/1500) | — | — |
+| plateau_5_half20_r0 | 500 | 53 | 446 | 1 | — | 0.0% (0/1500) | — | — |
+| plateau_10_half20_r0 | 500 | 0 | 495 | 5 | — | 0.0% (0/1500) | — | — |
+| plateau_20_half20_r0 | 500 | 0 | 500 | 0 | — | 0.0% (0/1500) | — | — |
+| comb_2_e2_d3_all_r0.1 | 500 | 13 | 407 | 80 | 4 | 7.1% (106/1500) | 79 | 6.8% (16/237) |
+| comb_2_e2_d3_off_r0.1 | 500 | 4 | 369 | 127 | 4 | 8.5% (128/1500) | 71 | 7.0% (15/213) |
+| comb_4_e2_d3_all_r0.1 | 500 | 0 | 500 | 0 | 0 | 4.9% (74/1500) | 0 | n/a (0/0) |
+| comb_4_e2_d3_off_r0.1 | 500 | 0 | 500 | 0 | 0 | 11.0% (165/1500) | 0 | n/a (0/0) |
+| comb_8_e2_d3_all_r0.1 | 500 | 0 | 462 | 38 | 0 | 3.9% (58/1500) | 0 | n/a (0/0) |
+| comb_8_e2_d3_off_r0.1 | 500 | 0 | 476 | 24 | 0 | 11.9% (178/1500) | 0 | n/a (0/0) |
+| comb_25_e2_d3_all_r0.1 | 500 | 0 | 0 | 1 | 0 | 0.0% (0/3) | 0 | n/a (0/0) |
+| comb_25_e2_d3_off_r0.1 | 500 | 0 | 0 | 500 | 0 | 11.4% (171/1500) | 0 | n/a (0/0) |
+| line_25_w3_d4_r0 | 500 | 0 | 0 | 500 | — | 0.0% (0/1500) | — | — |
+| line_25_w3_d8_r0 | 500 | 1 | 22 | 477 | — | 0.0% (0/1500) | — | — |
+| line_25_w3_d14_r0 | 500 | 454 | 46 | 0 | — | 0.0% (0/1491) | — | — |
+| line_100_w1_d4_r0 | 500 | 0 | 500 | 0 | — | n/a (0/0) | — | — |
+| line_100_w1_d12_r0 | 500 | 455 | 44 | 1 | — | 0.0% (0/1500) | — | — |
+
+### Comb intervals
+
+| Sample | Count / total | Rate | Exact binomial 95% interval |
+| --- | --- | --- | --- |
+| All combs, clear cadences (limits) | 1756/65142 | 2.70% | 2.57–2.82% |
+| All combs, remaining cadences (limits) | 2282/49054 | 4.65% | 4.47–4.84% |
+| comb_2_e2_d3_all_r0.1 clear limits | 16/237 | 6.75% | 3.91–10.73% |
+| comb_2_e2_d3_all_r0.1 on_only_with_limit_below_truth | 4/500 | 0.80% | 0.22–2.04% |
+| comb_2_e2_d3_off_r0.1 clear limits | 15/213 | 7.04% | 3.99–11.35% |
+| comb_2_e2_d3_off_r0.1 on_only_with_limit_below_truth | 4/500 | 0.80% | 0.22–2.04% |
+
+### Vetting time per event
+
+| Cell means | Minimum | Lower quartile | Median | Upper quartile | Maximum | Slowest scenario |
+| --- | --- | --- | --- | --- | --- | --- |
+| 372 | 0.86 s | 1.28 s | 1.32 s | 2.08 s | 13.48 s | dip_10_w30_d16_r0.1 |
+
+### Reading the tables
+
+**Without an injected counterpart.** ON-only retention uses every injected ON candidate,
+including unmatched events. The lowest retention and highest claim columns select extrema
+separately. Dense combs in all observations can also prevent target recovery: the last
+column of both class tables counts events that returned `no_track`.
+
+**With an injected counterpart.** Recognition and ON-only rates count cadences.
+Limit misses count individual measurable OFF apertures. Pooled percentages divide sums
+of counts by sums of denominators, so cells with few measurable limits carry less weight.
+
+**Costly errors and clutter.** A costly event is ON-only with any OFF limit below truth.
+Gate clear requires all three OFF clutter measurements to pass. The worst clear cell uses
+only cells with at least 100 measurable clear limits. Where no cell of a class has a costly
+event, no scenario is named; ties for the worst event rate use the first cell in summary
+order.
+
+**Clean cells.** Read across a row to distinguish recognition from the chance of retaining
+a weak counterpart. A covered but unrecognized line is compatible with the reported limit.
+
+**Notches, plateaus, neighbours and dense combs.** These individual cells expose failures hidden
+by a class average. A missing limit contributes to neither the numerator nor the denominator.
+
+**Comb intervals.** Remaining cadences are the complement of all-three-clear, including
+unavailable gate measurements. The Clopper–Pearson intervals are nominal for pooled limits
+because the three OFFs share an ON denominator and track fit. The costly-event intervals count
+independent cadences.
+
+**Vetting time per event.** Each input is one scenario's mean elapsed vetting call.
+These quantiles describe variation between cells and include the load on the cluster.
