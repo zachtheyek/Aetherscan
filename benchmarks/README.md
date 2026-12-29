@@ -571,7 +571,9 @@ after 7 h 37 min with 12 single-threaded workers on a node that other jobs were 
 was the release image `ghcr.io/zachtheyek/aetherscan:v1.2.0` (manifest digest
 `sha256:a9c108d2011b5ba507895a4757c242f4c67f2b82527fbafd46ee9badd8c038ff`). SHA-256 prefixes for
 the measured inputs are `2d480586cb76` (module) and `7a1b41fe0a46` (benchmark); the summary's is
-`85eb7a069ac94758`.
+`85eb7a069ac94758`. Since that run, five module-private names have been renamed for readability
+(#592), which gives the module the prefix `d6bdb735cdab`: its syntax tree is otherwise the
+measured file's, node for node, and a re-run of 153 of the events gave the same records.
 
 The same matrix was first measured on method version 3 (module `4f8e17b0fd0e`, summary
 `fb5258f4e949cf43`; 5 h 48 min with 14 workers). Versions 4 and 5 made the module fail closed

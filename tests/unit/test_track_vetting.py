@@ -418,7 +418,7 @@ def test_confirmation_pair_split_and_matched_width(monkeypatch):
     node = tv._Cell(2048, 0, 1, 8.0)
     tested = []
 
-    def mock_window(panel, channel, n, h, dn, widths, limit, params, *args):
+    def mock_window(panel, channel, n, h, drift_slack, widths, limit, params, *args):
         tested.append(widths)
         return tv._Test(node, 0.006, 0.01, 100)
 
@@ -513,7 +513,7 @@ def test_member_aperture_uses_largest(monkeypatch):
     second = replace(first, width=4)
     seen = []
 
-    def aperture(panel, c, n, w, p, matched_width, position_error, curvature):
+    def aperture(panel, c, n, w, params, matched_width, position_error, curvature):
         seen.append(w)
         return tv._Power(1, 0.1)
 

@@ -268,8 +268,8 @@ def _low_scale(values: NDArray, median: float) -> float:
     return float(_MAD * np.median(median - below)) if below.size else 0.0
 
 
-def _bandpass(spectrum: NDArray, usable: NDArray, p: VettingParams) -> NDArray:
-    block = p.baseline_block
+def _bandpass(spectrum: NDArray, usable: NDArray, params: VettingParams) -> NDArray:
+    block = params.baseline_block
     count = max(1, spectrum.size // block)
     last = (count - 1) * block
     medians = np.full(count, np.nan)
@@ -280,17 +280,17 @@ def _bandpass(spectrum: NDArray, usable: NDArray, p: VettingParams) -> NDArray:
         )
     if usable[last:].any():
         medians[-1] = np.nanmedian(spectrum[last:])
-    half = p.baseline_smooth_blocks // 2
+    half = params.baseline_smooth_blocks // 2
     padded = np.pad(medians, half, constant_values=np.nan)
-    windows = np.lib.stride_tricks.sliding_window_view(padded, p.baseline_smooth_blocks)
+    windows = np.lib.stride_tricks.sliding_window_view(padded, params.baseline_smooth_blocks)
     known = np.isfinite(windows).any(axis=1)
     centers = (np.arange(count) + 0.5) * block - 0.5
     centers[-1] = (last + spectrum.size - 1) / 2
     return np.interp(np.flatnonzero(usable), centers[known], np.nanmedian(windows[known], axis=1))
 
 
-def _relative_scale(z: NDArray, usable: NDArray, p: VettingParams) -> NDArray:
-    width = min(p.noise_block, z.shape[1])
+def _relative_scale(z: NDArray, usable: NDArray, params: VettingParams) -> NDArray:
+    width = min(params.noise_block, z.shape[1])
     starts = np.arange(0, z.shape[1] - width + 1, max(1, width // 2))
     if starts[-1] + width != z.shape[1]:
         starts = np.append(starts, z.shape[1] - width)
@@ -319,7 +319,7 @@ def _relative_scale(z: NDArray, usable: NDArray, p: VettingParams) -> NDArray:
     )
 
 
-def _flatten(raw: NDArray, masked: NDArray, p: VettingParams) -> _Panel:
+def _flatten(raw: NDArray, masked: NDArray, params: VettingParams) -> _Panel:
     with np.errstate(over="ignore"):  # An overflowed mean is not finite: unusable.
         spec = raw.mean(axis=0, dtype=np.float64)
     peak = np.abs(raw).max(axis=0)
@@ -340,7 +340,7 @@ def _flatten(raw: NDArray, masked: NDArray, p: VettingParams) -> _Panel:
     detail = f" (including {detail})" if detail else ""
     if not usable.any():
         raise ValueError(f"all {raw.shape[1]} channels are unusable{detail}")
-    shape = _bandpass(np.where(usable, spec, np.nan), usable, p)
+    shape = _bandpass(np.where(usable, spec, np.nan), usable, params)
     if not np.isfinite(shape).all() or (shape <= 0).any():
         raise ValueError("no finite positive bandpass shape")
     pixels = raw[:, usable] if not usable.all() else raw
@@ -360,13 +360,13 @@ def _flatten(raw: NDArray, masked: NDArray, p: VettingParams) -> _Panel:
     if rows.size < raw.shape[0]:
         missing = np.setdiff1d(np.arange(raw.shape[0]), rows) + 1
         reasons.append(f"Unusable rows (1-based): {', '.join(map(str, missing))}.")
-    if rows.size < math.ceil(p.min_rows_fraction * raw.shape[0]):
+    if rows.size < math.ceil(params.min_rows_fraction * raw.shape[0]):
         raise ValueError(f"only {rows.size} usable rows; {' '.join(reasons)}")
     r = np.zeros(raw.shape)
     z = np.zeros(raw.shape)
     r[np.ix_(rows, usable)] = flat[good_noise]
     z[rows] = r[rows] / sigma[good_noise, None]
-    z /= _relative_scale(z[rows], usable, p)
+    z /= _relative_scale(z[rows], usable, params)
     bandpass = np.ones(raw.shape[1])
     bandpass[usable] = shape
     panel = _Panel(r, z, rows, usable, np.zeros(raw.shape, dtype=bool), tuple(reasons), bandpass)
@@ -389,7 +389,7 @@ def _shifts(grid: NDArray, panel: _Panel) -> NDArray:
 @dataclass(frozen=True)
 class _Cell:
     channel: float
-    n: int
+    drift: int
     width: int
     z: float
     scan_p: float = 1.0
@@ -475,14 +475,14 @@ def _tiles(
     h: int,
     shifts: NDArray,
     width: int,
-    p: VettingParams,
+    params: VettingParams,
     stride_floor: int = 0,
 ) -> tuple[NDArray, int]:
     left, right, stride = _footprint(shifts, h, width)
     stride = max(stride, stride_floor)
     n_chan = panel.z.shape[1]
     margin = width + int(abs(shifts).max())
-    exclusion = p.exclusion_channels + h + width
+    exclusion = params.exclusion_channels + h + width
     first = (exclusion + h) // stride + 1
     steps = np.arange(first, n_chan // stride + 2)
     centers = c + (stride * steps[:, None] * np.array([-1, 1])).ravel()
@@ -490,10 +490,10 @@ def _tiles(
     if not panel.usable.all():
         bad_channels = np.pad(np.cumsum(~panel.usable), (1, 0))
         centers = centers[bad_channels[centers - h] == bad_channels[centers + h + 1]]
-    centers = centers[_clear(panel, centers, left, right)][: p.max_tiles]
-    needed = 2 * (margin + h + (first + math.ceil(p.min_tiles / 2) - 1) * stride) + 1
-    if centers.size < p.min_tiles:
-        needed = max(needed, n_chan + stride * (p.min_tiles - centers.size))
+    centers = centers[_clear(panel, centers, left, right)][: params.max_tiles]
+    needed = 2 * (margin + h + (first + math.ceil(params.min_tiles / 2) - 1) * stride) + 1
+    if centers.size < params.min_tiles:
+        needed = max(needed, n_chan + stride * (params.min_tiles - centers.size))
     return centers, needed
 
 
@@ -708,15 +708,15 @@ def _window(
     channel: float,
     n: float,
     h: int,
-    dn: int,
+    drift_slack: int,
     widths: tuple[int, ...],
     limit: int,
-    p: VettingParams,
+    params: VettingParams,
     stride_floor: int = 0,
 ) -> _Test:
     c = int(_round(channel))
     n = int(_round(n))
-    grid = np.arange(max(-limit, n - dn), min(limit, n + dn) + 1)
+    grid = np.arange(max(-limit, n - drift_slack), min(limit, n + drift_slack) + 1)
     if not grid.size:
         return _Test(reason="Predicted drift is outside the drift grid.")
     if not 0 <= c < panel.z.shape[1]:
@@ -733,7 +733,7 @@ def _window(
             return _Test(reason="Window intersects missing pixels or the stamp edge.")
         _, cc = np.nonzero(rows)
         dist = int(np.min(abs(cc - c))) if cc.size else 0
-        low, high = math.ceil(p.position_slack_channels), h - 1
+        low, high = math.ceil(params.position_slack_channels), h - 1
         clear_half = None
         while low <= high:
             half = (low + high) // 2
@@ -753,9 +753,9 @@ def _window(
                 reason=f"Track could not be tested: missing pixels or neighbouring track (nearest peeled pixel {dist} channels from prediction)."
             )
         h = clear_half
-    centers, needed = _tiles(panel, c, h, shifts, max(widths), p, stride_floor)
+    centers, needed = _tiles(panel, c, h, shifts, max(widths), params, stride_floor)
     count = centers.size
-    if count < p.min_tiles:
+    if count < params.min_tiles:
         return _Test(
             tiles=count,
             reason=f"Only {count} reference tiles clear of masks and stamp edges; pass a slice of at least {needed} channels.",
@@ -771,9 +771,11 @@ def _window(
     absence = -np.inf
     for i, w, d in _scores(panel, grid, channels, widths):
         if not np.isfinite(d[:, ti]).all():
-            core = math.ceil(p.position_slack_channels)
+            core = math.ceil(params.position_slack_channels)
             if panel.peeled.any() and h > core:
-                return _window(panel, channel, n, core, dn, widths, limit, p, stride_floor)
+                return _window(
+                    panel, channel, n, core, drift_slack, widths, limit, params, stride_floor
+                )
             return _Test(
                 reason="Window reference intersects missing or peeled pixels or the stamp edge."
             )
@@ -790,7 +792,7 @@ def _window(
         return _Test(reason="No positive control scatter.")
     good = np.isfinite(controls).all(axis=0)
     count = int(good.sum())
-    if count < p.min_tiles:
+    if count < params.min_tiles:
         return _Test(
             tiles=count,
             reason=f"Only {count} complete reference tiles after masks and stamp edges.",
@@ -840,15 +842,15 @@ class _Search:
 
 
 def _family(panels: list[_Panel | None], on: tuple[int, ...], context: _Search):
-    p = context.params
-    on_params = replace(p, min_tiles=p.min_on_tiles)
-    cutoff = p.alpha_on / (len(on) * (len(on) - 1))
+    params = context.params
+    on_params = replace(params, min_tiles=params.min_on_tiles)
+    cutoff = params.alpha_on / (len(on) * (len(on) - 1))
     seeds = {}
     for a in on:
-        reach = math.ceil(p.max_drift_hz_s * abs(context.times[a]) / context.df)
+        reach = math.ceil(params.max_drift_hz_s * abs(context.times[a]) / context.df)
         lo = max(0, context.search[0] - reach)
         hi = min(panels[a].z.shape[1], context.search[1] + reach)
-        seed = _seed(panels[a], np.arange(-context.limit, context.limit + 1), lo, hi, p.widths)
+        seed = _seed(panels[a], np.arange(-context.limit, context.limit + 1), lo, hi, params.widths)
         if seed is not None:
             seeds[a] = seed
     best = None
@@ -858,21 +860,30 @@ def _family(panels: list[_Panel | None], on: tuple[int, ...], context: _Search):
     for a, seed in seeds.items():
         members = {a: seed}
         tests = {}
-        error = max(p.node_drift_steps, math.ceil(1.5 * seed.width))
-        widths = _matched(p.widths, seed.width)
+        error = max(params.node_drift_steps, math.ceil(1.5 * seed.width))
+        widths = _matched(params.widths, seed.width)
         for k in on:
             if k == a:
                 continue
             dt = context.times[k] - context.times[a]
             walk = dt / context.duration
-            channel = seed.channel + seed.n * walk
-            hc = math.ceil(
-                p.position_slack_channels
+            channel = seed.channel + seed.drift * walk
+            position_half = math.ceil(
+                params.position_slack_channels
                 + error * abs(walk)
                 + 0.5 * context.jerk * dt**2 / context.df
             )
-            hn = error + math.ceil(context.jerk * abs(dt) / context.delta)
-            test = _window(panels[k], channel, seed.n, hc, hn, widths, context.limit, on_params)
+            drift_half = error + math.ceil(context.jerk * abs(dt) / context.delta)
+            test = _window(
+                panels[k],
+                channel,
+                seed.drift,
+                position_half,
+                drift_half,
+                widths,
+                context.limit,
+                on_params,
+            )
             tests[k] = test
             if "neighbouring" in test.reason:
                 blocked.append(f"Observation {k + 1}: {test.reason}")
@@ -944,7 +955,7 @@ def _fit(times: NDArray, channels: NDArray, context: _Search) -> tuple[_Model, s
 _STATUS_ORDER = ("present", "marginal", "undetermined", "absent")
 
 
-def _off_status(windows, single_fixed, p, combined):
+def _off_status(windows, single_fixed, params, combined):
     joint, fixed_sum = combined
     k = len(windows)
     n = 2 * k + 2 * (k >= 2)
@@ -952,14 +963,14 @@ def _off_status(windows, single_fixed, p, combined):
     def classify(test):
         if not _finite(test.p):
             return "undetermined"
-        if test.p <= p.alpha_off / n:
+        if test.p <= params.alpha_off / n:
             return "present"
         if test.reason and test.absence_p is None:
             return "undetermined"
         absence = test.absence_p if test.absence_p is not None else test.p
         if not _finite(absence):
             return "undetermined"
-        return "marginal" if absence <= p.alpha_marginal / n else "absent"
+        return "marginal" if absence <= params.alpha_marginal / n else "absent"
 
     window_states = {i: classify(test) for i, test in windows.items()}
     fixed_states = {i: classify(test) for i, test in single_fixed.items()}
@@ -987,7 +998,7 @@ def _scatter(values):
     return _MAD * np.median(abs(values - np.median(values, axis=-1, keepdims=True)), axis=-1)
 
 
-def _combine(tests, p, fixed=False):
+def _combine(tests, params, fixed=False):
     values = [t for t in tests if t.reference is not None]
     minimum = 1 if fixed and len(tests) == 1 else 2
     if len(values) < minimum:
@@ -995,7 +1006,7 @@ def _combine(tests, p, fixed=False):
     offsets = values[0].offsets
     for t in values[1:]:
         offsets = np.intersect1d(offsets, t.offsets)
-    if len(offsets) < p.min_tiles:
+    if len(offsets) < params.min_tiles:
         return _Test(reason=f"Only {len(offsets)} shared reference positions.")
     ref = np.zeros(len(offsets))
     absence_ref = np.zeros(len(offsets))
@@ -1009,7 +1020,7 @@ def _combine(tests, p, fixed=False):
     stat = sum(t.cell.z for t in values)
 
     def tail(value, ref):
-        if len(ref) < p.min_tiles or not np.isfinite(value):
+        if len(ref) < params.min_tiles or not np.isfinite(value):
             return None
         if fixed:
             sd = _scatter(ref)
@@ -1158,7 +1169,7 @@ def _absence_levels(spectrum, valid, starts, w, geometry):
     return np.stack((level, quantile(blocks, 0.2, axis=1)))
 
 
-def _aperture(panel, c, n, w, p, matched_width, position_error, curvature=0.0):
+def _aperture(panel, c, n, w, params, matched_width, position_error, curvature=0.0):
     phase = _fractions(panel.r.shape[0])[panel.rows]
     start = _round(c + phase * (n + 0.5 * curvature * phase) - (w - 1) / 2)
     origin = int(_round(c - (w - 1) / 2))
@@ -1178,7 +1189,7 @@ def _aperture(panel, c, n, w, p, matched_width, position_error, curvature=0.0):
     reach = gap + 3 * span
     offsets = w * np.arange(-size // w, size // w + 1)
     offsets = offsets[
-        (abs(offsets) > max(p.exclusion_channels + w, reach + w))
+        (abs(offsets) > max(params.exclusion_channels + w, reach + w))
         & (origin + offsets >= 0)
         & (origin + w + offsets <= size)
     ]
@@ -1193,14 +1204,14 @@ def _aperture(panel, c, n, w, p, matched_width, position_error, curvature=0.0):
         )
     # The same surviving aperture pixels and temporal trim at every translation.
     accepted = []
-    for j in range(0, len(starts), p.max_tiles):
-        pos = starts[j : j + p.max_tiles, None] + np.arange(w)
+    for j in range(0, len(starts), params.max_tiles):
+        pos = starts[j : j + params.max_tiles, None] + np.arange(w)
         ok = (valid[:, pos] | ~pattern[:, None, :]).all(axis=(0, 2))
-        accepted.extend(j + np.flatnonzero(ok & good[j : j + p.max_tiles]))
-        if len(accepted) > p.max_tiles:
+        accepted.extend(j + np.flatnonzero(ok & good[j : j + params.max_tiles]))
+        if len(accepted) > params.max_tiles:
             break
-    selected = np.asarray(accepted[: p.max_tiles + 1], dtype=int)
-    if len(selected) - 1 < p.min_tiles:
+    selected = np.asarray(accepted[: params.max_tiles + 1], dtype=int)
+    if len(selected) - 1 < params.min_tiles:
         return _Power(
             fraction=fraction, reason=f"Only {len(selected) - 1} complete model-aperture controls."
         )
@@ -1228,7 +1239,7 @@ def _aperture(panel, c, n, w, p, matched_width, position_error, curvature=0.0):
         scales = np.full(len(residual), np.nan)
         for i, row in enumerate(residual):
             values = row[1:][np.isfinite(row[1:])]
-            if len(values) >= p.min_tiles:
+            if len(values) >= params.min_tiles:
                 zero = np.median(values)
                 centered[i] = row - zero
                 scales[i] = _MAD * np.median(abs(values - zero))
@@ -1353,16 +1364,19 @@ def _contrast(
 
 
 def _measure(panels, roles, errors, seed_index, members, on_tests, off, context, channel0):
-    p = context.params
+    params = context.params
     indices = list(members)
     model, fallback = _fit(
         context.times[indices], np.array([members[k].channel for k in indices]), context
     )
     frequency, drift = model.evaluate(context.times)
     width = sorted(node.width for node in members.values())[len(members) // 2]
-    off_widths = _matched(p.widths, width)
+    off_widths = _matched(params.widths, width)
     windows = {k: model.window(context.times[k], context) for k in off}
-    stride = max((2 * h + max(off_widths) + dn + 1 for h, dn in windows.values()), default=1)
+    stride = max(
+        (2 * h + max(off_widths) + drift_slack + 1 for h, drift_slack in windows.values()),
+        default=1,
+    )
     tests = {
         k: _window(
             panels[k],
@@ -1371,7 +1385,7 @@ def _measure(panels, roles, errors, seed_index, members, on_tests, off, context,
             *windows[k],
             off_widths,
             context.limit,
-            p,
+            params,
             stride,
         )
         for k in off
@@ -1393,17 +1407,17 @@ def _measure(panels, roles, errors, seed_index, members, on_tests, off, context,
                 frequency[k] / context.df,
                 drift[k] / context.delta,
                 aperture,
-                p,
+                params,
                 max(off_widths),
                 uncertainty,
                 (model.acceleration or 0.0) * context.duration**2 / context.df,
             )
     samples = {k: powers[k].test if k in powers else _Test() for k in off}
-    single_fixed = {k: _combine([sample], p, True) for k, sample in samples.items()}
-    joint_test = _combine(tests.values(), p) if len(off) >= 2 else _Test()
-    fixed = _combine(samples.values(), p, True) if len(off) >= 2 else _Test()
+    single_fixed = {k: _combine([sample], params, True) for k, sample in samples.items()}
+    joint_test = _combine(tests.values(), params) if len(off) >= 2 else _Test()
+    fixed = _combine(samples.values(), params, True) if len(off) >= 2 else _Test()
     off_status, decisions, states, window_states = _off_status(
-        tests, single_fixed, p, (joint_test, fixed)
+        tests, single_fixed, params, (joint_test, fixed)
     )
     tier = (
         "off_counterpart"
@@ -1465,7 +1479,7 @@ def _measure(panels, roles, errors, seed_index, members, on_tests, off, context,
                 test.tiles,
                 channel0 + node.channel * context.df if node else None,
                 node.channel * context.df - frequency[k] if node else None,
-                node.n * context.delta if node else None,
+                node.drift * context.delta if node else None,
                 node.width if node else None,
                 node.width * context.df if node else None,
                 power.power,
@@ -1484,7 +1498,7 @@ def _measure(panels, roles, errors, seed_index, members, on_tests, off, context,
                 aperture_fraction=power.fraction,
                 model_frequency_hz=channel0 + frequency[k],
                 model_drift_hz_s=drift[k],
-                drift_offset_hz_s=node.n * context.delta - drift[k] if node else None,
+                drift_offset_hz_s=node.drift * context.delta - drift[k] if node else None,
                 window_status=window_states.get(k),
                 fixed_track_p_value=single.p,
                 fixed_track_tiles=single.tiles,
@@ -1512,19 +1526,19 @@ def _measure(panels, roles, errors, seed_index, members, on_tests, off, context,
                     "does not exclude the mean ON power."
                 )
             units = records[k].upper_limit_thermal
-            if not _finite(units) or units > p.limit_gate:
+            if not _finite(units) or units > params.limit_gate:
                 tier = "on_only_incomplete"
                 reasons.append(
                     f"Observation {k + 1} OFF upper limit in thermal errors {_shown(units)}, "
                     f"control/thermal error {_shown(records[k].control_to_thermal)} "
-                    f"(gate {p.limit_gate:g})."
+                    f"(gate {params.limit_gate:g})."
                 )
             clutter = records[k].surroundings_to_thermal
-            if not _finite(clutter) or clutter > p.clutter_gate:
+            if not _finite(clutter) or clutter > params.clutter_gate:
                 tier = "on_only_incomplete"
                 reasons.append(
                     f"Observation {k + 1} OFF surroundings_to_thermal {_shown(clutter)} "
-                    f"(gate {p.clutter_gate:g})."
+                    f"(gate {params.clutter_gate:g})."
                 )
         # Last, so that a family the gates have already demoted keeps its record as it was:
         # a family that would be ON-only needs a measured power in every ON member.
@@ -1562,7 +1576,7 @@ def _measure(panels, roles, errors, seed_index, members, on_tests, off, context,
 
 
 def _peel(panel: _Panel, cell: _Cell) -> None:
-    center = cell.channel + cell.n * _fractions(panel.z.shape[0])
+    center = cell.channel + cell.drift * _fractions(panel.z.shape[0])
     reach = cell.width / 2 + max(2, cell.width)
     channels = np.arange(panel.z.shape[1])
     inside = np.abs(channels - center[:, None]) <= reach
@@ -1689,7 +1703,7 @@ def vet_event(
                 SeedExcess(
                     k,
                     channel0_frequency_hz + seed.channel * df,
-                    seed.n * context.delta,
+                    seed.drift * context.delta,
                     seed.width,
                     seed.width * df,
                     seed.z,
@@ -1699,7 +1713,7 @@ def vet_event(
         if winner is not None:
             for k, tests in winner[6].items():
                 seed = seeds[k]
-                rate = seed.n * context.delta
+                rate = seed.drift * context.delta
                 channel = seed.channel - rate * context.times[k] / df
                 freq = channel0_frequency_hz + channel * df
                 if candidate:
