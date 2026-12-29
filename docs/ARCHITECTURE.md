@@ -293,18 +293,17 @@ Three roots, set by `AETHERSCAN_{DATA,MODEL,OUTPUT}_PATH` (defaults under
 > they keep the **plain** tag so a cross-host reader (inference on another node) can reconstruct
 > their path from the *training* run's DB tag.
 
-The tag lock file stays on disk: the pipeline never removes one. Removing one by hand is safe
-only while nothing can be starting or running under that tag (a start that had already opened
-the old file and one that creates a new file would both acquire; a surviving worker may still
-hold the old one); for a tag whose run ended long ago that is the case. Each output root and
-host has its own lock for the tag. Starts on
-different hosts or with `--output-path` values that select different roots can both acquire
-the same tag even if they share the model and data roots. On local file systems, forked
-children can keep the lock after the parent exits (measured on the cluster's XFS). Where
-`flock` is emulated with POSIX record locks, as on NFS, a forked child is not expected to keep
-it (not measured here). Children started by spawn or exec do not inherit it. If the file
-system lacks `flock` support, startup proceeds with a warning and a second start can use the
-same tag.
+The tag lock file stays on disk: the pipeline never removes one. Removing one by hand is safe only
+while nothing can be starting or running under that tag (a start that had already opened the old
+file and one that creates a new file would both acquire; a surviving worker may still hold the old
+one); for a tag whose run ended long ago that is the case. Each output root and host has its own
+lock for the tag. Starts on different hosts or with `--output-path` values that select different
+roots can both acquire the same tag even if they share the model and data roots. On local file
+systems, forked children can keep the lock after the parent exits (measured on the cluster's XFS).
+Where `flock` is emulated with POSIX record locks, as on NFS, a forked child is not expected to
+keep it (not measured here). Children started by spawn or exec do not inherit it. If the file
+system lacks `flock` support, startup proceeds with a warning and a second start can use the same
+tag.
 
 Startup hygiene: `train.py:archive_directory()` moves (fresh run) or copies (resume) existing
 checkpoints/plots into `archive/<timestamp>/` and deletes `round_XX`-stamped files at or above

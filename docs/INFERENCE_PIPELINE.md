@@ -303,11 +303,12 @@ proportionally longer.)
 
 Starts with the same prefix in the same second can resolve to the same tag. Startup takes the
 tag's advisory lock before opening the log, and a second writer is refused even with
-`--force-tag`. The lock covers in-process retries. On a local file system, forked children
-(the energy-detection pool's workers, where the multiprocessing start method is `fork`, the
-Linux default) can keep it after the main process exits. Spawned
-children and those started by exec do not inherit it. On a file system without `flock`
-support, startup warns and a second start can use the same tag.
+`--force-tag`. The lock covers in-process retries. On a local file system, forked children can
+keep it after the main process exits: the workers of pools created in the main process (the
+energy-detection pool and, on the legacy `--test-files` path, `load_inference_data`'s chunk pool),
+where the multiprocessing start method is `fork`, the Linux default. Spawned children and those
+started by exec do not inherit it. On a file system without `flock` support, startup warns and a
+second start can use the same tag.
 
 ## The streaming loop
 
