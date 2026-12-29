@@ -959,7 +959,7 @@ def test_slice_reach_that_is_not_finite_is_refused():
         (geom, {"max_drift_hz_s": 1e308}),  # The drift term alone.
         # The curvature term, far past the ceiling.
         (starting(1e8), {"curvature_factor": 1e308}),
-        (starting(1e155), {}),  # Observation times alone.
+        (starting(1e155), {}),  # The observation times alone, overflowing in max_time**2.
     )
     for cadence_geometry, changes in cases:
         with pytest.raises(ValueError, match="slice reach is finite"):

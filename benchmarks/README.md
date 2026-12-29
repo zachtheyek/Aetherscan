@@ -566,24 +566,27 @@ SHAP-space UMAP 9.4 s + KMeans 4.1 s — minutes per run, not hours; deferred.
 ## Candidate vetting calibration (#500)
 
 On 2026-12-28 the release-container run completed 372 synthetic scenarios × 500 independent
-cadences, or 186,000 event records. It exited 0 after 5 h 48 min with 14 single-threaded
-workers. The image was the release image `ghcr.io/zachtheyek/aetherscan:v1.2.0` (manifest
-digest `sha256:a9c108d2011b5ba507895a4757c242f4c67f2b82527fbafd46ee9badd8c038ff`). SHA-256 prefixes
-for the measured inputs are `4f8e17b0fd0e` (module) and `7ccf477e2ec3` (benchmark before
-the table printer); the summary's is `fb5258f4e949cf43`.
+cadences, or 186,000 event records, on the module as committed (method version 5). It exited 0
+after 7 h 37 min with 12 single-threaded workers on a node that other jobs were using. The image
+was the release image `ghcr.io/zachtheyek/aetherscan:v1.2.0` (manifest digest
+`sha256:a9c108d2011b5ba507895a4757c242f4c67f2b82527fbafd46ee9badd8c038ff`). SHA-256 prefixes for
+the measured inputs are `2d480586cb76` (module) and `7a1b41fe0a46` (benchmark); the summary's is
+`85eb7a069ac94758`.
 
-The measured file was method version 3. The module as committed is version 5. Since the
-measurement, the three `on_only` gates and the requirement of a measured power in every
-ON member fail closed on a missing or non-finite quantity; a channel with a sample above
-the largest finite float32 number in magnitude (about 3.4e38) or a time mean below the
-smallest normal one (about 1.2e-38) is unusable, and so is a row with a gain-corrected
-residual above the former; quantities in thermal units need a finite positive thermal
-error; control minima above the cap and a search reach that is not finite are refused;
-an unused parameter (`chance_max`) is gone from the parameter record; and some reasons
-are worded differently. **The tables below have not been re-measured on version 5.**
-Two facts about this run bear on the difference: none of its 30,951 `on_only` events
-rests on a missing or non-finite gate quantity, and none of its 30,954 `on_only` tracks
-has an ON member without a measured power.
+The same matrix was first measured on method version 3 (module `4f8e17b0fd0e`, summary
+`fb5258f4e949cf43`; 5 h 48 min with 14 workers). Versions 4 and 5 made the module fail closed
+where it could pass on a missing value: the three `on_only` gates and the requirement of a
+measured power in every ON member fail closed on a missing or non-finite quantity; a channel
+with a sample above the largest finite float32 number in magnitude (about 3.4e38) or a time mean
+below the smallest normal one (about 1.2e-38) is unusable, and so is a row with a gain-corrected
+residual above the former; quantities in thermal units need a finite positive thermal error;
+control minima above the cap and a search reach that is not finite are refused; an unused
+parameter (`chance_max`) is gone from the parameter record; and some reasons are worded
+differently. The two runs were compared event by event. All 186,000 events are in both, and
+apart from the timing, the version number, the dropped parameter and the reworded reasons (three
+wordings that said `None` and now say `unavailable`, in 2,032, 2,032 and 1,586 places, and one
+renamed reason in 363 tracks) no field of any event differs. The tables below are the same for
+both runs, row for row, except the row of vetting times, which is this run's.
 
 Every cadence contains a stationary 1 Hz FWHM line at the central channel in three ONs,
 at S/N 30. Structured cells pair empty OFF injections with a line in all three OFFs at
@@ -771,7 +774,7 @@ Earlier calibration tables are in repository history before this change.
 
 | Cell means | Minimum | Lower quartile | Median | Upper quartile | Maximum | Slowest scenario |
 | --- | --- | --- | --- | --- | --- | --- |
-| 372 | 0.87 s | 1.27 s | 1.33 s | 1.38 s | 7.32 s | comb_8_e10_d3_all_r0.1 |
+| 372 | 0.86 s | 1.28 s | 1.32 s | 2.08 s | 13.48 s | dip_10_w30_d16_r0.1 |
 
 ### Reading the tables
 
