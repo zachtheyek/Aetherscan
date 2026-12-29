@@ -230,7 +230,7 @@ a DB row, `save_tag` included, changes:
 
 `round_XX` is the intermediate per-round checkpoint tag and is **load-only** (rejected on
 `--save-tag`). A full-tag training relaunch requires the run's own readable manifest. A
-configuration mismatch refuses the relaunch unless `--force-tag` requests a fresh run under the
+configuration mismatch refuses the relaunch unless `--restart-tag` requests a fresh run under the
 same tag. With a matching configuration, a manifest with no completed rounds and an unfinished
 VAE stage resumes at round 1 with fresh weights. Otherwise the resume plan selects the run's
 own final weights or its last completed round, and refuses the relaunch when it has neither.

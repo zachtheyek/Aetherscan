@@ -283,8 +283,13 @@ _RESUME_RUNTIME_KEYS = frozenset(
         "gpu.use_async_allocator",
         "gpu.gpu_thread_mode",
         "gpu.gpu_thread_count",
+        "training.round_data_dir",
+        "training.keep_round_data",
     }
 )
+# NOTE: training.overlap_data_generation is still compared. The two modes are meant to
+# write the same round data, and tests pin that for the v2 generator and for the legacy
+# RF dataset, but not for the legacy generator's VAE rounds.
 
 
 def _format_config_difference(difference: tuple[str, object, object]) -> str:
@@ -1540,12 +1545,13 @@ class TrainingPipeline:
     #         self.val_writer.close()
 
     def _resume_load_plan(
-        self, manifest: TrainingRunState | None
+        self, state: TrainingRunState | None
     ) -> tuple[str | None, str | None] | None:
-        """Choose which checkpoint to load using the manifest as it existed on disk.
+        """Choose a checkpoint using the selected resume state, or None on a fresh start.
 
-        The caller checks the configuration first. Raise ResumeRefusedError when a full-tag
-        relaunch has a completed VAE stage but lacks final weights and completed rounds.
+        The caller passes no state for a restart, so a full-tag restart loads no old weights.
+        Raise ResumeRefusedError when a full-tag resume has a completed VAE stage but lacks
+        final weights and completed rounds.
         """
         load_tag = self.config.checkpoint.load_tag
         load_dir = self.config.checkpoint.load_dir
@@ -1556,8 +1562,8 @@ class TrainingPipeline:
         # only the run's own completed rounds can supply a fallback checkpoint.
         resume_in_place = load_tag is not None and load_tag == save_tag
         if resume_in_place:
-            if manifest is None or (
-                not manifest.completed_rounds and not manifest.is_stage_done(STAGE_VAE_ROUNDS)
+            if state is None or (
+                not state.completed_rounds and not state.is_stage_done(STAGE_VAE_ROUNDS)
             ):
                 start_round = self.config.checkpoint.start_round
                 if start_round > 1:
@@ -1565,13 +1571,13 @@ class TrainingPipeline:
                         f"--start-round {start_round} has no effect for run {load_tag!r} "
                         f"because it has no completed round to start from."
                     )
-                if manifest is not None:
+                if state is not None:
                     logger.info(
                         f"Resuming run {load_tag!r} in place, starting round 1 with fresh weights"
                     )
                 return None
             if not _model_pair_exists(self.config.model_path, load_tag):
-                if not manifest.completed_rounds:
+                if not state.completed_rounds:
                     raise ResumeRefusedError(
                         f"Cannot resume run {load_tag!r}: the VAE stage is recorded as done, and "
                         f"the run has no completed round or final weights of its own. "
@@ -1611,7 +1617,7 @@ class TrainingPipeline:
         - Supersede marking: on resume of round k, rows for (tag, round >= k) in
           training_stats / injection_stats / latent_snapshots are stale output of the failed
           attempt and get flagged before the rerun re-writes them — otherwise duplicated
-          epochs corrupt the loss-curve plots (which sort by (round, epoch)). A forced
+          epochs corrupt the loss-curve plots (which sort by (round, epoch)). An explicit
           restart supersedes every previous row of the tag.
         """
         tag = self.config.checkpoint.save_tag
@@ -1653,23 +1659,33 @@ class TrainingPipeline:
             ]
             if manifest.run_config is None:
                 lines.append(
-                    "  This manifest predates the configuration record, so the differing options "
-                    "cannot be named. Compare the command lines."
+                    "  This manifest holds no readable record of its configuration "
+                    "(it predates the record, or the record is damaged), so the differing "
+                    "options cannot be named. Compare the command lines."
                 )
             else:
                 lines.extend(f"  {_format_config_difference(change)}" for change in differences)
-            if not self.config.checkpoint.force_tag:
+            if not (resume_in_place and self.config.checkpoint.restart_tag):
                 lines.append(
                     "Repeat the recorded options to resume, start a new run with a new "
-                    "--save-tag, or pass --force-tag to start over under this tag and overwrite "
+                    "--save-tag, or pass --restart-tag to start over under this tag and overwrite "
                     "the earlier attempt's outputs."
                 )
                 raise ResumeRefusedError("\n".join(lines))
-            lines.append(
-                "--force-tag starts a fresh run under this tag and the earlier attempt's "
-                "outputs will be overwritten."
+            archive = os.path.join(
+                self.config.model_path, "archive", f"{file_tag}_{int(manifest.run_start_time)}"
             )
-            logger.warning("\n".join(lines))
+            lines.extend(
+                (
+                    "--restart-tag starts a fresh run under this tag and the earlier attempt's "
+                    "outputs will be overwritten.",
+                    f"Earlier model artifacts will be archived in {archive}.",
+                    "All rows for this tag in training_stats, injection_stats, and "
+                    "latent_snapshots will be superseded.",
+                )
+            )
+            banner = "=" * 60
+            logger.warning("\n".join((banner, *lines, banner)))
         state = None if restarting else manifest
         self._resumed = state is not None
 
@@ -1695,7 +1711,12 @@ class TrainingPipeline:
 
         if ignored and not restarting:
             settings = "; ".join(_format_config_difference(change) for change in ignored)
-            logger.info(f"Resuming with changed GPU runtime settings: {settings}")
+            logger.info(f"Resuming with changed runtime settings: {settings}")
+        if resume_in_place and state is not None and self.config.checkpoint.restart_tag:
+            logger.info(
+                f"--restart-tag has no effect for run {tag!r}: the training configuration "
+                f"matches for resume."
+            )
 
         if state is None:
             state = TrainingRunState(
@@ -1752,9 +1773,6 @@ class TrainingPipeline:
                 if os.path.isfile(os.path.join(model_dir, filename))
             ]
             if artifacts:
-                archive = os.path.join(
-                    model_dir, "archive", f"{file_tag}_{int(manifest.run_start_time)}"
-                )
                 os.makedirs(archive, exist_ok=True)
                 for filename in artifacts:
                     os.replace(os.path.join(model_dir, filename), os.path.join(archive, filename))
@@ -1762,7 +1780,7 @@ class TrainingPipeline:
 
         # Flag the failed attempt's partial rows before this attempt re-writes them.
         # Rows from completed rounds (< _start_round) stay live — they're valid history
-        # (including latent-GIF snapshot frames). A forced restart retires the whole tag.
+        # (including latent-GIF snapshot frames). An explicit restart retires the whole tag.
         if self._resumed or restarting:
             round_ge = None if restarting else self._start_round
             for table in ("training_stats", "injection_stats", "latent_snapshots"):
@@ -3188,7 +3206,7 @@ class TrainingPipeline:
         logger.info("Training Random Forest classifier...")
 
         # A previous attempt of this run may have already trained and persisted the RF.
-        # Load it on resume to avoid regenerating the data and retraining. A forced restart
+        # Load it on resume to avoid regenerating the data and retraining. An explicit restart
         # archives the earlier run's RF artifacts and starts with self._resumed false.
         if self._resumed and self.try_load_rf_for_resume():
             # Nothing below will read the producer's pre-generated RF dataset — don't

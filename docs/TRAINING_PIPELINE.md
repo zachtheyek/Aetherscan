@@ -379,6 +379,10 @@ prefetch/callback threads used to make round-2+ generation far slower than round
   configuration check and before it writes the manifest, supersedes rows, or archives
   model artifacts. `prepare_round_data_dir()` checks again before clearing any round
   directories. A new run therefore cannot race an orphan's live writes.
+  A launch refused on configuration does not reap. An orphan can keep writing to the
+  tag's round directories until a launch proceeds with that round-data root or you stop it
+  with `./utils/kill_pipeline.sh --tag FULL_DISPLAY_TAG --round-data-root /path/to/round_data`
+  on the same machine.
 
   With a producer record a process is known by its PID and start time
   together, within one host, PID namespace and boot. The start time has to
@@ -728,7 +732,7 @@ Both `seed` and `tf_deterministic_ops` are emitted by `Config.to_dict()["reprodu
 (alongside a provenance-only `derived_rf_seed`), so they are part of the run-manifest config
 fingerprint: a tag started before these fields existed — or under a different seed — cannot
 resume across the change under the same `--save-tag`. The guard refuses the mismatch unless
-you pass `--force-tag` to start over. See [`CONFIG_AND_CLI.md`](CONFIG_AND_CLI.md) and
+you pass `--restart-tag` to start over. See [`CONFIG_AND_CLI.md`](CONFIG_AND_CLI.md) and
 the [CLI Reference](../README.md#cli-reference) for commands that print the flag help.
 
 ## Checkpointing, the run manifest, and retries
@@ -785,7 +789,7 @@ before the pipeline constructor wrote it, because the file is unreadable, or bec
 written on another host whose name is part of the filename. In those cases, start a new run
 without `--load-tag` or supply a tag with a readable manifest on this host. The CLI takes the
 tag's advisory lock before checking the manifest or opening the log. A live run holds the tag
-in every stage and across retries, and startup refuses a second start even with `--force-tag`.
+in every stage and across retries, and startup refuses a second start even with `--restart-tag`.
 On a local file system, forked children can keep the lock after the main process exits. Spawned
 children and those started by exec do not inherit it. A file system without `flock` support
 allows startup with a warning, so a second start can use the same tag. If the log already has
@@ -803,20 +807,26 @@ Training compares the same settings used for the fingerprint, including the v2 c
 background identity. The comparison omits the background directory path, retry knobs,
 runtime-only sections, inactive v2 settings, and legacy normalization settings. The fingerprint
 uses the startup defaults for the four RF sweep outputs, so recording those outputs during
-training does not interrupt an in-process retry. With a stored configuration, changes to GPU
-memory limit, NCCL pack count, async allocator, or GPU thread settings are logged and allowed.
-The replica count still has to match. Other mismatches refuse the relaunch and list the
-differing settings with their recorded and current values.
+training does not interrupt an in-process retry. With a stored configuration, changes to
+seven runtime-only settings are logged and allowed: the GPU memory limit, the NCCL pack
+count, the async allocator, the GPU thread mode and count, the round-data directory and
+round-data retention. The replica count still has to match, and so does the generation mode
+(`overlap_data_generation`): the two modes are meant to write the same round data, but that
+is pinned by tests only for the v2 generator and the legacy RF dataset, not for the legacy
+generator's VAE rounds. Other mismatches refuse the relaunch and list the differing settings
+with their recorded and current values.
 The refusal preserves the manifest, training rows, checkpoints, plots, and round data.
-An older hash-only manifest still requires an exact hash match and cannot name differences.
+A manifest with a missing or damaged configuration record still requires an exact hash match.
 The next matching relaunch fills in its configuration record.
 
 Repeat the recorded options to resume, use a new `--save-tag` without the old `--load-tag`,
-or pass `--force-tag` to start over under the adopted tag. A forced restart on a mismatch
+or pass `--restart-tag` with a full `--load-tag` to start over under the adopted tag.
+A matching configuration resumes even with `--restart-tag`. With a mismatch, the restart
 warns that it will overwrite the earlier attempt's outputs. It archives the tag's encoder,
 decoder, forests, RF evaluation artifacts, calibrator, and saved UMAP models in
 `{model_path}/archive/{display_tag}_{integer_run_start_time}/`. It then supersedes all prior
 rows for the tag in the three training tables above and writes the new manifest at attempt 1.
+`--force-tag` overrides tag collision guards, including the Hub guard for `--hf-upload`.
 The constructor checks for a stale round-data producer after checking the configuration and
 before updating the run's state.
 

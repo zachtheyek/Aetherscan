@@ -397,8 +397,11 @@ def save_run_state(state: TrainingRunState, path: str) -> None:
         os.makedirs(parent, exist_ok=True)
     tmp_path = path + ".tmp"
     try:
+        payload = asdict(state)
+        if state.run_config is None:
+            del payload["run_config"]
         with open(tmp_path, "w") as f:
-            json.dump(asdict(state), f, indent=2)
+            json.dump(payload, f, indent=2)
         os.replace(tmp_path, path)
     except Exception:
         with contextlib.suppress(OSError):
@@ -418,6 +421,10 @@ def load_run_state(path: str) -> TrainingRunState | None:
         if not isinstance(run_config, dict) or not all(
             isinstance(section, dict) for section in run_config.values()
         ):
+            if run_config is not None:
+                logger.warning(
+                    f"Run state at {path} has a damaged run_config — using the fingerprint only"
+                )
             run_config = None
         return TrainingRunState(
             tag=str(payload["tag"]),

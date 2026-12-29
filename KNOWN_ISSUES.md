@@ -337,8 +337,10 @@ main of a generating producer with eight workers (blpc3), and a producer could
 wait in its pool's teardown until it was signalled again. What the sweep, or
 `--tag`, reaps is an orphan from an older version, or a producer that was
 stopped (SIGSTOP) when its main died.
-A training start with the same tag stops such an orphan before updating the
-run's state. It knows the producer by the record that the producer's start
+A training launch that proceeds stops such an orphan before updating the run's state.
+A configuration refusal leaves the orphan running until a launch proceeds with that
+round-data root or `kill_pipeline.sh --tag` stops it.
+The pipeline knows the producer by the record that the producer's start
 leaves next to the pidfile (`producer.json`: the PID with its start time, and
 the same for the main that started it), so it never signals a process that
 merely holds the PID. It refuses to start while the producer still runs under
@@ -1760,7 +1762,7 @@ The same field removal also shifts the **training-resume** config fingerprint. `
 hashes the whole `beta_vae` section, so a run-state manifest persisted **mid-training** under
 v1.0.0 (whose `beta_vae` dict still carried `regularization_active`) hashes differently after the
 #324 upgrade. An in-place `--load-tag` relaunch refuses the mismatch. Use a new run tag or pass
-`--force-tag` to start over under the existing tag and overwrite the older attempt's outputs.
+`--restart-tag` to start over under the existing tag and overwrite the older attempt's outputs.
 A fresh (post-#324) training run is unaffected.
 
 ## Pre-#458/#459 cadence geometry

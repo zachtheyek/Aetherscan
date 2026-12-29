@@ -797,7 +797,7 @@ def _add_train_flags_to(parser):
             "A full run tag ({command}_YYYYMMDD_HHMMSS) adopts that tag and resumes with a "
             "matching training configuration. The manifest supplies omitted --generator, "
             "--background-dir, --normalization and --injection-spec. A mismatch refuses "
-            "unless --force-tag starts over under that tag. round_XX (requires --load-dir "
+            "unless --restart-tag starts over under that tag. round_XX (requires --load-dir "
             "checkpoints) seeds a fresh run from that per-round checkpoint, starting at "
             "round XX+1 unless --start-round is given."
         ),
@@ -819,10 +819,18 @@ def _add_train_flags_to(parser):
         action=argparse.BooleanOptionalAction,
         default=None,
         help=(
-            "Override collisions between an explicit --save-tag and existing artifacts, DB rows, "
-            "or (with --hf-upload) a Hugging Face tag. On a training configuration mismatch, "
-            "start over under the same tag and overwrite the earlier attempt's outputs "
-            "(default: disabled)."
+            "Override local artifact or DB collisions for an explicit --save-tag, or an "
+            "existing Hugging Face tag with --hf-upload (default: disabled)."
+        ),
+    )
+    parser.add_argument(
+        "--restart-tag",
+        action="store_true",
+        default=None,
+        help=(
+            "With a full --load-tag, start over under that tag on a training configuration "
+            "mismatch. Archives prior model artifacts and supersedes prior training rows. "
+            "A matching configuration resumes."
         ),
     )
 
@@ -1626,6 +1634,8 @@ def apply_args_to_config(args: argparse.Namespace) -> None:
     # hf_upload above)
     if hasattr(args, "force_tag") and args.force_tag is not None:
         config.checkpoint.force_tag = args.force_tag
+    if getattr(args, "restart_tag", None) is not None:
+        config.checkpoint.restart_tag = args.restart_tag
 
     # Inference configuration
     if hasattr(args, "encoder_path") and args.encoder_path is not None:
@@ -2791,6 +2801,17 @@ def collect_validation_errors(
         # TODO: Deferred -- save_tag uniqueness check requires the DB (init_db runs
         # after validate_args).
         load_tag = _resolve(args, "load_tag", config.checkpoint.load_tag)
+        if _resolve(args, "restart_tag", config.checkpoint.restart_tag) and (
+            load_tag is None or not _FULL_TAG_PATTERN.fullmatch(load_tag)
+        ):
+            errors.append(
+                ValidationError(
+                    field="checkpoint.restart_tag",
+                    current=True,
+                    message="--restart-tag requires --load-tag with a full run tag",
+                    fix_kind="cross_param",
+                )
+            )
         if load_tag is not None and not _LOAD_TAG_PATTERN.match(load_tag):
             errors.append(
                 ValidationError(

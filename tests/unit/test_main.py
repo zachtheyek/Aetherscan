@@ -250,14 +250,14 @@ def test_startup_locks_before_manifest_and_logger_then_warns_once_if_unsupported
     assert calls.mock_calls == expected.mock_calls
 
 
-@pytest.mark.parametrize("run_config", [[], {"training": None}, "oops"])
+@pytest.mark.parametrize("run_config", [[], {"training": None}, "oops", None])
 def test_training_relaunch_treats_malformed_run_config_as_absent(
-    monkeypatch, startup_without_pipeline, run_config
+    monkeypatch, startup_without_pipeline, run_config, caplog
 ):
     config = get_config()
     tag = "train_20260101_000000"
     path = run_state_path(config.output_path, display_tag(tag, main.get_machine_name()))
-    save_run_state(TrainingRunState(tag=tag, run_start_time=1.0, run_config=run_config), path)
+    Path(path).write_text(json.dumps({"tag": tag, "run_start_time": 1.0, "run_config": run_config}))
     monkeypatch.setattr(sys, "argv", ["aetherscan", "train", "--load-tag", tag])
     restore = Mock(wraps=main.restore_run_options)
     monkeypatch.setattr(main, "restore_run_options", restore)
@@ -265,8 +265,18 @@ def test_training_relaunch_treats_malformed_run_config_as_absent(
     started = Mock()
     monkeypatch.setattr(main, "train_command", started)
 
-    main._run_command()
+    with caplog.at_level(logging.WARNING, logger="aetherscan.run_state"):
+        main._run_command()
 
+    # A null is how an absent record reads; anything else that is not a record is damaged.
+    expected = (
+        []
+        if run_config is None
+        else [f"Run state at {path} has a damaged run_config — using the fingerprint only"]
+    )
+    assert [
+        message for name, _, message in caplog.record_tuples if name == "aetherscan.run_state"
+    ] == expected
     assert load_run_state(path).run_config is None
     restore.assert_not_called()
     started.assert_called_once_with()

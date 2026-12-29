@@ -335,7 +335,7 @@ class TestResumeLoadPlan:
         pipeline = self._pipeline(tmp_path, load_tag=None)
         assert pipeline._init_run_state() is None
 
-    @pytest.mark.parametrize("change", ["refuse", "force", "match"])
+    @pytest.mark.parametrize("change", ["refuse", "restart", "match"])
     def test_hash_only_manifest(self, tmp_path, change, caplog):
         tag = "train_20260101_120000"
         pipeline = self._pipeline(tmp_path, load_tag=tag, completed_rounds=[1])
@@ -347,14 +347,19 @@ class TestResumeLoadPlan:
         before = path.read_bytes()
         if change != "match":
             config.beta_vae.latent_dim += 1
-        config.checkpoint.force_tag = change == "force"
+        config.checkpoint.restart_tag = change == "restart"
 
         if change == "refuse":
-            with pytest.raises(ResumeRefusedError, match="differing options cannot be named"):
+            with pytest.raises(ResumeRefusedError, match="holds no readable record") as refused:
                 pipeline._init_run_state()
+            assert (
+                "This manifest holds no readable record of its configuration (it predates the "
+                "record, or the record is damaged), so the differing options cannot be named. "
+                "Compare the command lines."
+            ) in str(refused.value)
             assert path.read_bytes() == before
             pipeline.db.mark_superseded.assert_not_called()
-        elif change == "force":
+        elif change == "restart":
             with caplog.at_level(logging.WARNING, logger="aetherscan.train"):
                 assert pipeline._init_run_state() is None
             assert load_run_state(str(path)).attempt == 1
@@ -365,10 +370,10 @@ class TestResumeLoadPlan:
             assert state.attempt == 2
             assert state.run_config["beta_vae"]["latent_dim"] == config.beta_vae.latent_dim
 
-    @pytest.mark.parametrize("force", [False, True])
-    def test_retry_after_rf_sweep_keeps_progress(self, tmp_path, force):
+    @pytest.mark.parametrize("restart", [False, True])
+    def test_retry_after_rf_sweep_keeps_progress(self, tmp_path, restart):
         pipeline = self._pipeline(tmp_path, load_tag=None)
-        pipeline.config.checkpoint.force_tag = force
+        pipeline.config.checkpoint.restart_tag = restart
         pipeline._init_run_state()
         state = pipeline.run_state
         state.completed_rounds = [1, 2]
@@ -402,11 +407,11 @@ class TestResumeLoadPlan:
             3
         }
 
-    @pytest.mark.parametrize("force", [False, True])
-    def test_unseeded_retry_keeps_progress(self, tmp_path, monkeypatch, force):
+    @pytest.mark.parametrize("restart", [False, True])
+    def test_unseeded_retry_keeps_progress(self, tmp_path, monkeypatch, restart):
         pipeline = self._pipeline(tmp_path, load_tag=None)
         pipeline.config.reproducibility.seed = None
-        pipeline.config.checkpoint.force_tag = force
+        pipeline.config.checkpoint.restart_tag = restart
         monkeypatch.setattr(seeding, "derive_seed", Mock(side_effect=[101, 102]))
         pipeline._init_run_state()
         pipeline.run_state.completed_rounds = [1, 2]
@@ -441,14 +446,73 @@ class TestResumeLoadPlan:
         else:
             with caplog.at_level(logging.INFO, logger="aetherscan.train"):
                 assert pipeline._init_run_state() is None
-            assert [line for line in caplog.messages if "GPU runtime settings" in line] == [
-                "Resuming with changed GPU runtime settings: "
+            assert [line for line in caplog.messages if "runtime settings" in line] == [
+                "Resuming with changed runtime settings: "
                 "gpu.use_async_allocator: recorded True, this launch False"
             ]
             persisted = load_run_state(pipeline._run_state_path)
             assert persisted.attempt == 2
             assert persisted.run_config == old.run_config
             assert persisted.config_fingerprint == old.config_fingerprint
+
+    @pytest.mark.parametrize("key", ["round_data_dir", "keep_round_data"])
+    def test_relaunch_ignores_round_data_runtime_setting(self, tmp_path, monkeypatch, caplog, key):
+        pipeline = self._pipeline(tmp_path, load_tag=None)
+        pipeline._init_run_state()
+        recorded = pipeline.run_state
+        config = pipeline.config
+        config.checkpoint.load_tag = recorded.tag
+        old = getattr(config.training, key)
+        monkeypatch.chdir(tmp_path)
+        new = "new-round-data" if key == "round_data_dir" else not old
+        setattr(config.training, key, new)
+
+        with caplog.at_level(logging.INFO, logger="aetherscan.train"):
+            assert pipeline._init_run_state() is None
+
+        assert [line for line in caplog.messages if "runtime settings" in line] == [
+            f"Resuming with changed runtime settings: "
+            f"training.{key}: recorded {old!r}, this launch {new!r}"
+        ]
+        assert pipeline.run_state.attempt == 2
+        assert pipeline.run_state.config_fingerprint == recorded.config_fingerprint
+        assert pipeline.run_state.run_config == recorded.run_config
+
+    def test_relaunch_still_compares_the_generation_mode(self, tmp_path):
+        # Overlapped and sequential generation are meant to give the same round data, but
+        # no test pins that for the legacy generator's VAE rounds: the setting is compared.
+        pipeline = self._pipeline(tmp_path, load_tag=None)
+        pipeline._init_run_state()
+        config = pipeline.config
+        config.checkpoint.load_tag = pipeline.run_state.tag
+        old = config.training.overlap_data_generation
+        config.training.overlap_data_generation = not old
+
+        with pytest.raises(ResumeRefusedError) as refused:
+            pipeline._init_run_state()
+
+        assert str(refused.value).splitlines()[1:-1] == [
+            f"  training.overlap_data_generation: recorded {old!r}, this launch {not old!r}"
+        ]
+
+    def test_restart_tag_with_equal_configuration_resumes(self, tmp_path, caplog):
+        pipeline = self._pipeline(tmp_path, load_tag=None)
+        pipeline._init_run_state()
+        tag = pipeline.run_state.tag
+        pipeline.run_state.completed_rounds = [1]
+        pipeline._persist_run_state()
+        args = cli.setup_argument_parser().parse_args(["train", "--load-tag", tag, "--restart-tag"])
+        cli.apply_args_to_config(args)
+
+        with caplog.at_level(logging.INFO, logger="aetherscan.train"):
+            assert pipeline._init_run_state() == ("round_01", "checkpoints")
+
+        assert pipeline.run_state.attempt == 2
+        assert pipeline.run_state.completed_rounds == [1]
+        assert [message for message in caplog.messages if "--restart-tag" in message] == [
+            f"--restart-tag has no effect for run {tag!r}: the training configuration "
+            "matches for resume."
+        ]
 
     @pytest.mark.parametrize("repeat_mode", [False, True])
     def test_relaunch_compares_current_transform_version(self, tmp_path, monkeypatch, repeat_mode):
@@ -521,9 +585,13 @@ def prior_training_run(tmp_path):
     return config, tag, path
 
 
-@pytest.mark.parametrize("adopts", [True, False], ids=["adopted-tag", "reused-tag"])
+@pytest.mark.parametrize(
+    ("adopts", "force"),
+    [(True, False), (False, False), (True, True)],
+    ids=["adopted-tag", "reused-tag", "force-tag-for-upload"],
+)
 def test_training_config_drift_refusal_preserves_outputs(
-    tmp_path, prior_training_run, monkeypatch, adopts
+    tmp_path, prior_training_run, monkeypatch, adopts, force
 ):
     config, tag, path = prior_training_run
     config.rf.latent_variant = "z_mean"
@@ -532,6 +600,11 @@ def test_training_config_drift_refusal_preserves_outputs(
     config.rf.calibration_method = "isotonic"
     if not adopts:
         config.checkpoint.load_tag = None
+    if force:
+        args = cli.setup_argument_parser().parse_args(
+            ["train", "--load-tag", tag, "--hf-upload", "--force-tag"]
+        )
+        cli.apply_args_to_config(args)
     file_tag = display_tag(tag, get_machine_name())
     round_dir = Path(config.training.round_data_dir) / file_tag / "round_01"
     round_dir.mkdir(parents=True)
@@ -553,7 +626,7 @@ def test_training_config_drift_refusal_preserves_outputs(
         "  data.normalization: recorded 'observation_robust_log', "
         "this launch 'observation_minmax_log'",
         "Repeat the recorded options to resume, start a new run with a new --save-tag, "
-        "or pass --force-tag to start over under this tag and overwrite the earlier "
+        "or pass --restart-tag to start over under this tag and overwrite the earlier "
         "attempt's outputs.",
     ]
     db.mark_superseded.assert_not_called()
@@ -561,9 +634,14 @@ def test_training_config_drift_refusal_preserves_outputs(
     assert _snapshot_tree(tmp_path) == before
 
 
-def test_force_tag_restarts_and_supersedes_all_prior_rows(prior_training_run, caplog):
+@pytest.mark.parametrize("force", [False, True], ids=["restart-only", "restart-and-force"])
+def test_restart_tag_restarts_and_supersedes_all_prior_rows(prior_training_run, caplog, force):
     config, tag, path = prior_training_run
-    config.checkpoint.force_tag = True
+    flags = ["--force-tag"] if force else []
+    args = cli.setup_argument_parser().parse_args(
+        ["train", "--load-tag", tag, "--restart-tag", *flags]
+    )
+    cli.apply_args_to_config(args)
     Database()  # Use the actual SQLite schema and synchronous write path.
     pipeline = TrainingPipeline.__new__(TrainingPipeline)
     pipeline.config = config
@@ -602,8 +680,23 @@ def test_force_tag_restarts_and_supersedes_all_prior_rows(prior_training_run, ca
     assert state.run_config["data"]["normalization"] == "observation_minmax_log"
     assert state.run_config["data"]["background_dir"] is None
     assert "checkpoint" not in state.run_config
-    assert "data.normalization: recorded 'observation_robust_log'" in caplog.text
-    assert "the earlier attempt's outputs will be overwritten" in caplog.text
+    archive = Path(config.model_path) / "archive" / f"{display_tag(tag, get_machine_name())}_1"
+    banner = "=" * 60
+    assert [message.splitlines() for message in caplog.messages if message.startswith(banner)] == [
+        [
+            banner,
+            f"The manifest of run {tag!r} ({path}) records a different training configuration.",
+            "  data.normalization: recorded 'observation_robust_log', "
+            "this launch 'observation_minmax_log'",
+            "--restart-tag starts a fresh run under this tag and the earlier attempt's "
+            "outputs will be overwritten.",
+            f"Earlier model artifacts will be archived in {archive}.",
+            "All rows for this tag in training_stats, injection_stats, and "
+            "latent_snapshots will be superseded.",
+            banner,
+        ]
+    ]
+    assert len(list(archive.iterdir())) == 2
 
     # After an interruption in the replacement run, only its checkpoints can be selected.
     state.completed_rounds = [1]
@@ -614,7 +707,7 @@ def test_force_tag_restarts_and_supersedes_all_prior_rows(prior_training_run, ca
 @pytest.fixture
 def forced_archive(prior_training_run):
     config, tag, path = prior_training_run
-    config.checkpoint.force_tag = True
+    config.checkpoint.restart_tag = True
     file_tag = display_tag(tag, get_machine_name())
     model_dir = Path(config.model_path)
     artifacts = {
@@ -716,7 +809,7 @@ def test_forced_restart_can_retry_after_supersede_fails(forced_archive):
 
 def test_forced_relaunch_logs_that_start_round_is_ignored(prior_training_run, caplog):
     config, tag, _ = prior_training_run
-    config.checkpoint.force_tag = True
+    config.checkpoint.restart_tag = True
     config.checkpoint.start_round = 3
     pipeline = TrainingPipeline.__new__(TrainingPipeline)
     pipeline.config, pipeline.db = config, Mock()
