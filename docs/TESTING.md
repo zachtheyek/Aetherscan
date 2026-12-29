@@ -228,17 +228,17 @@ restores the signal handlers and streams.
 
 **Log levels** — `pyproject.toml` sets pytest's `log_level` to `INFO`: for each test pytest
 lowers the root logger to INFO (it keeps a level that is already lower, as
-`--log-cli-level=DEBUG` gives) and restores the root's level afterwards. A wrapper around
-each test in `tests/conftest.py` (`pytest_runtest_protocol`) does the same for the named
-loggers: it records their levels before the test's fixtures are set up and puts them back
-after the last teardown, also when a fixture fails. The two loggers the pipeline's logger
-configures when it starts (`tensorflow`, `py.warnings`) are created by the wrapper so that
-they are covered from the first test on; any other logger that first appears during a test
-keeps the level it was given. One consequence: a level that a module- or session-scoped
-fixture sets on a logger that already exists is undone after the first test that uses the
-fixture, so a fixture that sets a logger's level must be function-scoped. Before this, the level a test saw was whatever an earlier
-test had left, and what `caplog` captured depended on the test order and on the selection
-(#595).
+`--log-cli-level=DEBUG` gives) and restores the root's level afterwards. A wrapper around each
+test in `tests/conftest.py` (`pytest_runtest_protocol`) does the same for the named loggers: it
+records their levels before the test's fixtures are set up and puts them back after the last
+teardown, also when a fixture fails. The two loggers the pipeline's logger configures when it
+starts (`tensorflow`, `py.warnings`) are created by the wrapper so that they are covered from
+the first test on; any other logger that first appears during a test keeps the level it was
+given. One consequence: a level that a module- or session-scoped fixture sets on a logger that
+already exists is undone after the first test that uses the fixture, so a fixture that sets a
+logger's level must be function-scoped. Before this, the level a test saw was whatever an
+earlier test had left, and what `caplog` captured depended on the test order and on the
+selection (#595).
 
 Consequences worth knowing:
 

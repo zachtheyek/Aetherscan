@@ -107,7 +107,9 @@ def _logger_of(call: ast.Call) -> str | None:
     if not isinstance(call.func, ast.Attribute):
         return None
     if call.func.attr == "get_logger":
-        return "tensorflow"
+        # The package has a get_logger() of its own (the pipeline's logger object), so
+        # only TensorFlow's is read as the `tensorflow` logger; any other is reported.
+        return "tensorflow" if ast.unparse(call.func.value) in {"tf", "tensorflow"} else _COMPUTED
     if call.func.attr != "getLogger":
         return None
     arguments = list(call.args) + [keyword.value for keyword in call.keywords]
@@ -128,11 +130,12 @@ def _loggers_given_a_level(source: str) -> tuple[set[str], list[str]]:
     the variable it was assigned to in that scope: from `logging.getLogger(...)` with a literal
     name (positional or `name=`), from `logging.getLogger()` (the root: pytest's job, not
     counted) or from `tf.get_logger()` (the `tensorflow` logger). A variable bound to two
-    different loggers in one scope, a computed name, and a receiver that is neither a known
-    logger nor named like a handler are reported. Not seen, by design: a level set by
-    assigning to `.level`, through a bound `setLevel` passed elsewhere, through a helper in
-    another module or through `logging.config`; revisit this reader if the logger module
-    starts doing any of that.
+    different loggers in one scope, a computed name, a `get_logger()` that is not
+    TensorFlow's, and a receiver that is neither a known logger nor named like a handler
+    are reported. Not seen, by design: a level set by assigning to `.level`, through a
+    bound `setLevel` passed elsewhere, through a helper that takes the logger as an
+    argument or through `logging.config`; revisit this reader if the package starts doing
+    any of that.
     """
     tree = ast.parse(source)
     scopes: list[ast.AST] = [tree] + [
@@ -180,13 +183,18 @@ def _loggers_given_a_level(source: str) -> tuple[set[str], list[str]]:
 
 
 def test_the_wrapper_knows_every_logger_the_pipeline_gives_a_level():
-    """The wrapper pre-creates the loggers that the pipeline's logger configures. If the logger
-    module starts setting a level on another named logger, that logger must join the list in
-    tests/conftest.py, or its level leaks from the first test that starts a real logger. Read
-    from the source, so that the check does not depend on which loggers exist or on their
-    levels, and starts nothing."""
-    source = Path(__file__).resolve().parents[2] / "src" / "aetherscan" / "logger" / "logger.py"
-    named, unread = _loggers_given_a_level(source.read_text(encoding="utf-8"))
+    """The wrapper pre-creates the loggers that the pipeline gives a level. If any module of the
+    package starts setting a level on another named logger, that logger must join the list in
+    tests/conftest.py, or its level leaks from the first test that runs that code. Read from
+    the source of the whole package, so that the check does not depend on which loggers exist
+    or on their levels, and starts nothing."""
+    package = Path(__file__).resolve().parents[2] / "src" / "aetherscan"
+    named: set[str] = set()
+    unread: list[str] = []
+    for source in sorted(package.rglob("*.py")):
+        module_named, module_unread = _loggers_given_a_level(source.read_text(encoding="utf-8"))
+        named |= module_named
+        unread += [f"{source.relative_to(package)}: {line}" for line in module_unread]
     assert not unread, unread
     assert named == set(_conftest()._PIPELINE_SET_LOGGERS)
 
@@ -222,6 +230,9 @@ def test_the_reader_of_the_logger_module_sees_what_it_should():
         "    twice = logging.getLogger('y')\n"
         "    twice.setLevel(10)\n"
         "    unknown.setLevel(10)\n"
+        "def fourth():\n"
+        "    own = pipeline.get_logger()\n"
+        "    own.setLevel(10)\n"
     )
     assert named == {
         "one",
@@ -231,7 +242,8 @@ def test_the_reader_of_the_logger_module_sees_what_it_should():
         "named_like_a_handler",
         "shadowed",
     }
-    assert len(unread) == 3, unread
+    assert len(unread) == 4, unread
     assert any("computed" in line and "c.setLevel" in line for line in unread)
+    assert any("computed" in line and "own.setLevel" in line for line in unread)
     assert any("more than one logger" in line and "twice.setLevel" in line for line in unread)
     assert any(line.endswith("unknown.setLevel") for line in unread)

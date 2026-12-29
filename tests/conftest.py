@@ -114,7 +114,7 @@ def _teardown_singletons():
 # sets is test-made state like any other and is put back. Any other logger that first appears
 # during a test (a library imported late) keeps the level it was given, so that a default a
 # library sets at import is not undone. tests/unit/test_isolation.py checks this list against
-# what a real logger start changes.
+# the `setLevel` calls it reads from the package's source.
 _PIPELINE_SET_LOGGERS = ("tensorflow", "py.warnings")
 
 
