@@ -60,6 +60,7 @@ from aetherscan.run_state import (
     STAGE_RF_PLOTS,
     STAGE_RF_TRAIN,
     STAGE_VAE_PLOTS,
+    TRAINING_STAGES,
     TrainingRunState,
     inference_config_fingerprint,
     load_run_state,
@@ -569,8 +570,13 @@ def test_main_config_path_only_cli_width_overrides(
     main.main()
 
 
-def _pipeline_with(stages_failed):
-    state = TrainingRunState(tag="t", run_start_time=1.0, stages_failed=list(stages_failed))
+def _pipeline_with(stages_failed, stages_done=TRAINING_STAGES[:-1]):
+    state = TrainingRunState(
+        tag="t",
+        run_start_time=1.0,
+        stages_done=list(stages_done),
+        stages_failed=list(stages_failed),
+    )
     return types.SimpleNamespace(run_state=state)
 
 
@@ -578,6 +584,13 @@ class TestReportFinalTrainingStatus:
     def test_success_when_no_failed_stages(self):
         # No permanently-failed stage -> returns normally, no SystemExit.
         main._report_final_training_status(_pipeline_with([]))
+
+    def test_exits_nonzero_when_rf_plots_are_unfinished_without_failure(self, caplog):
+        pipeline = _pipeline_with([], [s for s in TRAINING_STAGES[:-1] if s != STAGE_RF_PLOTS])
+        with pytest.raises(SystemExit) as exc:
+            main._report_final_training_status(pipeline)
+        assert exc.value.code == 1
+        assert "required stages are incomplete" in caplog.text
 
     @pytest.mark.parametrize(
         "failed", [[STAGE_VAE_PLOTS], [STAGE_RF_PLOTS], [STAGE_VAE_PLOTS, STAGE_RF_PLOTS]]
@@ -630,7 +643,7 @@ class TestReportFinalTrainingStatus:
             raise main.DatabaseWriteError("write retry limit exceeded")
 
         pipeline = TrainingPipeline.__new__(TrainingPipeline)
-        pipeline.run_state = _pipeline_with(initial_failed).run_state
+        pipeline.run_state = _pipeline_with(initial_failed, stages_done=()).run_state
         pipeline._run_state_path = path
         pipeline.db = types.SimpleNamespace(raise_if_failed=failed_db)
         with pytest.raises(main.DatabaseWriteError, match="write retry limit exceeded"):

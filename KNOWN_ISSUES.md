@@ -43,6 +43,15 @@ and borderline verdicts may differ.
 
 ---
 
+## RF diagnostics can take hours (#583, #587)
+
+SHAP work in `rf_plots` can take hours on large forests. `final_save` runs immediately
+after `rf_train` so the trained models and resolved config are available during RF plotting.
+An interrupted plot stage leaves the run resumable under the same tag. Optional Hugging
+Face upload runs after the plots.
+
+---
+
 ## 1. CUDA Factory Registration Warnings
 
 ### Symptom

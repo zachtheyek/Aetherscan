@@ -453,10 +453,13 @@ Two details keep it readable and correct:
   line uses the same `dimgray` color (`_ANNOTATION_COLOR`) and is labeled (once, on the CPU
   panel) with the leaf component (`round_03`).
 - **Flush before the span query.** The method calls `db.flush()` so spans recorded moments
-  before shutdown (`final_save`, `inference.viz`) make it onto the plot. This is safe because
+  before shutdown (`rf_plots`, `inference.viz`) make it onto the plot. This is safe because
   the writer thread outlives the monitor in the cleanup order. If the flush does not complete,
   the plot still draws the spans already in the database, and the INFO summary says the newest
   spans may be missing. An annotation failure is reported as one WARNING after rendering.
+
+Training records `train.final_save` before `train.rf_plots` so the models and config are
+available during long diagnostics. Optional Hugging Face upload follows the plots.
 
 ## Live monitoring dashboard
 

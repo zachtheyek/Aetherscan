@@ -16,7 +16,13 @@ import pytest
 
 from aetherscan import hf_hub, owned_tmp, tag_guards
 from aetherscan.config import get_config
-from aetherscan.run_state import STAGE_FINAL_SAVE, STAGE_VAE_PLOTS, run_state_path
+from aetherscan.run_state import (
+    STAGE_FINAL_SAVE,
+    STAGE_RF_PLOTS,
+    STAGE_VAE_PLOTS,
+    TRAINING_STAGES,
+    run_state_path,
+)
 from aetherscan.tag_guards import (
     enforce_tag_guards,
     find_inference_tag_collisions,
@@ -376,17 +382,25 @@ class TestEnforceTagGuardsTrain:
             json.dump({"tag": TAG, "run_start_time": 1.0}, f)
         enforce_tag_guards(_args("train"))  # must not exit
 
-    def test_completed_manifest_does_not_exempt_collision(self, fake_db):
-        # A COMPLETED run's manifest (final_save done, no pending failures) persists on success,
-        # but must NOT keep disabling the collision guard — otherwise a reused --save-tag would
-        # silently overwrite a finished model with no warning (TG-1).
+    def test_collision_exempt_during_rf_plots_and_active_after_completion(self, fake_db):
         config = _set_tag()
         _touch(os.path.join(config.model_path, f"vae_encoder_{TAG}.keras"))
-        with open(run_state_path(config.output_path, TAG), "w") as f:
-            json.dump({"tag": TAG, "run_start_time": 1.0, "stages_done": [STAGE_FINAL_SAVE]}, f)
-        with pytest.raises(SystemExit) as excinfo:
-            enforce_tag_guards(_args("train"))
-        assert excinfo.value.code == 1
+        path = run_state_path(config.output_path, TAG)
+        manifest = {
+            "tag": TAG,
+            "run_start_time": 1.0,
+            "stages_done": [s for s in TRAINING_STAGES[:-1] if s != STAGE_RF_PLOTS],
+        }
+        with open(path, "w") as f:
+            json.dump(manifest, f)
+        enforce_tag_guards(_args("train"))  # interrupted without a recorded failure
+
+        for stages_done in (TRAINING_STAGES[:-1], TRAINING_STAGES):
+            with open(path, "w") as f:
+                json.dump({**manifest, "stages_done": stages_done}, f)
+            with pytest.raises(SystemExit) as excinfo:
+                enforce_tag_guards(_args("train"))
+            assert excinfo.value.code == 1
 
     def test_manifest_with_pending_failure_stays_resumable(self, fake_db):
         # final_save done but a non-critical stage still failed -> resumable (the relaunch
