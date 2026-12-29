@@ -88,7 +88,7 @@ def _normalization_fingerprint_fields(data: dict) -> dict:
 
 
 def _training_config_sections(config_dict: dict) -> dict:
-    """Select training sections and canonicalize the RF outputs to startup defaults."""
+    """Select training sections and canonicalize the RF outputs and unseeded RF seed."""
     sections = {
         section: values
         for section, values in config_dict.items()
@@ -100,6 +100,14 @@ def _training_config_sections(config_dict: dict) -> dict:
             key: getattr(defaults, key) if key in _RF_OUTPUT_KEYS else value
             for key, value in rf.items()
         }
+    reproducibility = sections.get("reproducibility")
+    if (
+        isinstance(reproducibility, dict)
+        and "derived_rf_seed" in reproducibility
+        and reproducibility.get("seed") is None
+        and (not isinstance(rf, dict) or rf.get("seed") is None)
+    ):
+        sections["reproducibility"] = {**reproducibility, "derived_rf_seed": None}
     return sections
 
 
@@ -182,14 +190,14 @@ def config_differences(recorded: dict, current: dict) -> list[tuple[str, object,
     previous_full, launch_full = map(training_config_snapshot, (recorded, current))
     differences = []
     for path in sorted(previous.keys() | launch.keys(), key=dotted):
+        old = previous[path] if path in previous else value_at_path(previous_full, path)
+        new = launch[path] if path in launch else value_at_path(launch_full, path)
         # JSON distinguishes values that Python considers equal, such as 1 and 1.0.
         if (
-            path not in previous
-            or path not in launch
-            or json.dumps(previous[path]) != json.dumps(launch[path])
+            old is _MISSING_CONFIG_VALUE
+            or new is _MISSING_CONFIG_VALUE
+            or json.dumps(old) != json.dumps(new)
         ):
-            old = previous[path] if path in previous else value_at_path(previous_full, path)
-            new = launch[path] if path in launch else value_at_path(launch_full, path)
             differences.append((dotted(path), old, new))
     return differences
 

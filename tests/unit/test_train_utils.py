@@ -25,7 +25,7 @@ import joblib
 import numpy as np
 import pytest
 
-from aetherscan import cli, data_generation, main, owned_tmp, train
+from aetherscan import cli, data_generation, main, owned_tmp, seeding, train
 from aetherscan.config import RandomForestConfig, get_config
 from aetherscan.db import get_db, get_machine_name
 from aetherscan.db.db import Database, DatabaseWriteError
@@ -402,6 +402,23 @@ class TestResumeLoadPlan:
             3
         }
 
+    @pytest.mark.parametrize("force", [False, True])
+    def test_unseeded_retry_keeps_progress(self, tmp_path, monkeypatch, force):
+        pipeline = self._pipeline(tmp_path, load_tag=None)
+        pipeline.config.reproducibility.seed = None
+        pipeline.config.checkpoint.force_tag = force
+        monkeypatch.setattr(seeding, "derive_seed", Mock(side_effect=[101, 102]))
+        pipeline._init_run_state()
+        pipeline.run_state.completed_rounds = [1, 2]
+        pipeline.run_state.stages_done = [STAGE_VAE_ROUNDS]
+        pipeline._persist_run_state()
+
+        assert pipeline._init_run_state() == ("round_02", "checkpoints")
+        state = load_run_state(pipeline._run_state_path)
+        assert state.attempt == 2
+        assert state.completed_rounds == [1, 2]
+        assert state.stages_done == [STAGE_VAE_ROUNDS]
+
     @pytest.mark.parametrize("replica_change", [False, True])
     def test_relaunch_compares_gpu_replicas_but_ignores_allocator(
         self, tmp_path, replica_change, caplog
@@ -606,6 +623,9 @@ def forced_archive(prior_training_run):
         f"random_forest_{file_tag}.joblib",
         f"rf_eval_artifacts_{file_tag}.joblib",
         f"rf_calibrator_{file_tag}.joblib",
+        f"umap_obs_nn15_md0.1_{tag}.joblib",
+        f"umap_obs_nn25_md0.01_{tag}.joblib",
+        f"umap_cadence_nn40_md0.5_{tag}.joblib",
         *(
             f"random_forest_{file_tag}_{variant}.joblib"
             for variant in (
@@ -634,6 +654,8 @@ def test_forced_restart_archives_the_tagged_model_artifacts(forced_archive):
     file_tag = display_tag(pipeline.config.checkpoint.save_tag, get_machine_name())
     other_files = [
         model_dir / "rf_calibrator_another-tag.joblib",
+        model_dir / "umap_cadence_nn40_md0.5_train_20260101_120001.joblib",
+        model_dir / f"umap_obs_nn15_md0.1_{file_tag}.joblib",
         model_dir / f"rf_shap_values_{file_tag}.joblib",
         model_dir / f"rf_shap_clustering_{file_tag}.joblib",
     ]

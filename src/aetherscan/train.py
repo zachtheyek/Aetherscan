@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import gc
+import glob
 import hashlib
 import json
 import logging
@@ -1739,6 +1740,14 @@ class TrainingPipeline:
                     *(f"random_forest_{file_tag}_{variant}.joblib" for variant in VARIANT_ORDER),
                     f"rf_eval_artifacts_{file_tag}.joblib",
                     f"rf_calibrator_{file_tag}.joblib",
+                    # Latent GIFs save UMAP models with the plain tag.
+                    *(
+                        filename
+                        for mode in ("obs", "cadence")
+                        for filename in glob.iglob(
+                            f"umap_{mode}_nn*_md*_{glob.escape(tag)}.joblib", root_dir=model_dir
+                        )
+                    ),
                 )
                 if os.path.isfile(os.path.join(model_dir, filename))
             ]

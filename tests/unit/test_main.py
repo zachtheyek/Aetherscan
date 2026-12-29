@@ -65,14 +65,16 @@ from aetherscan.run_state import (
     STAGE_VAE_PLOTS,
     TRAINING_STAGES,
     TrainingRunState,
+    config_fingerprint,
     inference_config_fingerprint,
     load_run_state,
     run_state_path,
     save_run_state,
+    training_config_snapshot,
 )
 from aetherscan.seeding import legacy_file_content_key
 from aetherscan.signal_model import InjectionSpec
-from aetherscan.train import TrainingPipeline, _execute_training_stages
+from aetherscan.train import ResumeRefusedError, TrainingPipeline, _execute_training_stages
 
 
 @pytest.fixture
@@ -268,6 +270,40 @@ def test_training_relaunch_treats_malformed_run_config_as_absent(
     assert load_run_state(path).run_config is None
     restore.assert_not_called()
     started.assert_called_once_with()
+
+
+def test_training_relaunch_refuses_unknown_recorded_normalization(
+    monkeypatch, startup_without_pipeline
+):
+    config = get_config()
+    tag = "train_20260101_000000"
+    recorded = config.to_dict()
+    recorded["data"]["normalization"] = "retired_transform"
+    path = Path(run_state_path(config.output_path, display_tag(tag, main.get_machine_name())))
+    save_run_state(
+        TrainingRunState(
+            tag=tag,
+            run_start_time=1.0,
+            config_fingerprint=config_fingerprint(recorded),
+            run_config=training_config_snapshot(recorded),
+        ),
+        str(path),
+    )
+    before = path.read_bytes()
+    monkeypatch.setattr(sys, "argv", ["aetherscan", "train", "--load-tag", tag])
+    monkeypatch.setattr(main, "init_logger", Mock())
+    pipeline = TrainingPipeline.__new__(TrainingPipeline)
+    pipeline.config, pipeline.db = config, Mock()
+    monkeypatch.setattr(main, "train_command", pipeline._init_run_state)
+
+    with pytest.raises(ResumeRefusedError) as refused:
+        main._run_command()
+
+    assert str(refused.value).splitlines()[1:-1] == [
+        "  data.normalization: recorded 'retired_transform', this launch 'legacy_split'"
+    ]
+    assert config.data.normalization == LEGACY_NORMALIZATION
+    assert path.read_bytes() == before
 
 
 @pytest.mark.parametrize("relocated", [False, True], ids=["omitted-options", "moved-background"])

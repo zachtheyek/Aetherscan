@@ -11,7 +11,7 @@ from unittest import mock
 
 import pytest
 
-from aetherscan import run_state
+from aetherscan import run_state, seeding
 from aetherscan.config import NORMALIZATION_CHOICES, TRANSFORM_VERSIONS, get_config
 from aetherscan.run_state import (
     STAGE_FINAL_SAVE,
@@ -374,6 +374,35 @@ def test_training_fingerprint_matches_base(generator, mode, without_spec, with_s
     assert config_fingerprint(_fingerprint_config(generator, mode, True)) == with_spec
 
 
+def test_training_fingerprint_pins_nondefault_root_seed():
+    config = get_config()
+    config.reproducibility.seed = 531
+    assert config_fingerprint(config.to_dict()) == (
+        "030a11699b7cc654ecc1ff6e8e9f35e59a141bde7f4fb225a67e14ccaa4ea421"
+    )
+
+
+def test_unseeded_training_config_snapshot_is_stable(monkeypatch):
+    config = get_config()
+    config.reproducibility.seed = None
+    monkeypatch.setattr(seeding, "derive_seed", mock.Mock(side_effect=[101, 102]))
+    first = config.to_dict()
+    second = config.to_dict()
+
+    snapshot = run_state.training_config_snapshot(first)
+    assert snapshot == run_state.training_config_snapshot(second)
+    assert snapshot["reproducibility"]["derived_rf_seed"] is None
+    assert first["reproducibility"]["derived_rf_seed"] == 101
+    assert second["reproducibility"]["derived_rf_seed"] == 102
+    assert config_fingerprint(first) == config_fingerprint(second)
+
+    config.rf.seed = 0
+    assert (
+        run_state.training_config_snapshot(config.to_dict())["reproducibility"]["derived_rf_seed"]
+        == 0
+    )
+
+
 def test_training_differences_match_hash_equality():
     configs = []
     for generator, mode, has_spec in product(
@@ -404,11 +433,28 @@ def test_training_differences_report_sorted_dotted_keys_and_json_values():
         for key, old, new in run_state.config_differences(recorded, current)
     ] == [
         ("data.normalization", "'legacy_split'", "'observation_robust_log'"),
-        ("data.normalization_version", "1", "1"),
         ("training.injection_spec.snr.max", "3", "(not set)"),
         ("training.injection_spec.snr.min", "1", "1.0"),
         ("training.injection_spec.snr.step", "(not set)", "2"),
     ]
+
+
+@pytest.mark.parametrize(
+    ("section", "key", "old", "new"),
+    [
+        ("training", "generator", "legacy", "v2"),
+        ("data", "normalization", "legacy_split", "observation_robust_log"),
+    ],
+)
+def test_training_differences_omit_equal_values_when_the_view_changes(section, key, old, new):
+    recorded = _fingerprint_config("legacy", "legacy_split", True)
+    recorded["training"]["epochs_per_round"] = 4
+    current = copy.deepcopy(recorded)
+    current[section][key] = new
+
+    assert run_state.config_differences(recorded, current) == [(f"{section}.{key}", old, new)]
+    assert run_state.config_differences(current, recorded) == [(f"{section}.{key}", new, old)]
+    assert config_fingerprint(recorded) != config_fingerprint(current)
 
 
 def test_training_differences_name_the_changed_shard_by_index():

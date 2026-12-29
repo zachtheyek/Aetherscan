@@ -1334,6 +1334,10 @@ def restore_run_options(args: argparse.Namespace, run_config: dict) -> list[str]
         if getattr(args, name, None) is not None or name not in recorded:
             continue
         value = recorded[name]
+        if name == "normalization" and (
+            not isinstance(value, str) or value not in TRANSFORM_VERSIONS
+        ):
+            continue
         changed = getattr(target, name) != value
         setattr(target, name, value)
         if name == "normalization":

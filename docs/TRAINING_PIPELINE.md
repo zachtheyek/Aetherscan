@@ -375,10 +375,10 @@ prefetch/callback threads used to make round-2+ generation far slower than round
   and verifies its Python spawn command line. It removes the pidfile of a
   reaped orphan and leaves other pidfiles in place for the pipeline's
   `reap_stale_producer()`. Use `--pid` for a live run without a producer.
-- **Restart-race guard.** `reap_stale_producer()` runs first of all in a
-  training attempt, before the run manifest is loaded, rows are superseded or
-  checkpoints are archived, and again in `prepare_round_data_dir()` before any
-  `rmtree`. A new run therefore cannot race an orphan's live writes.
+- **Restart-race guard.** `_init_run_state()` calls `reap_stale_producer()` after the
+  configuration check and before it writes the manifest, supersedes rows, or archives
+  model artifacts. `prepare_round_data_dir()` checks again before clearing any round
+  directories. A new run therefore cannot race an orphan's live writes.
 
   With a producer record a process is known by its PID and start time
   together, within one host, PID namespace and boot. The start time has to
@@ -814,7 +814,7 @@ The next matching relaunch fills in its configuration record.
 Repeat the recorded options to resume, use a new `--save-tag` without the old `--load-tag`,
 or pass `--force-tag` to start over under the adopted tag. A forced restart on a mismatch
 warns that it will overwrite the earlier attempt's outputs. It archives the tag's encoder,
-decoder, forests, RF evaluation artifacts, and calibrator in
+decoder, forests, RF evaluation artifacts, calibrator, and saved UMAP models in
 `{model_path}/archive/{display_tag}_{integer_run_start_time}/`. It then supersedes all prior
 rows for the tag in the three training tables above and writes the new manifest at attempt 1.
 The constructor checks for a stale round-data producer after checking the configuration and

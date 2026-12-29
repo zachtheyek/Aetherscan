@@ -301,15 +301,18 @@ Current Pattern B flags:
 > genuine Pattern B `apply_args_to_config` block (→ `config.checkpoint.force_tag`).
 
 For training, `--load-tag {full-tag}` adopts an existing run's tag. Before validation, the
-run manifest supplies omitted `--generator`, `--background-dir`, `--normalization` (with its
-version), and `--injection-spec`. The manifest stores the resolved injection spec, so there
-is no need to pass its file again. Explicit flags take precedence.
+run manifest supplies omitted `--generator`, `--background-dir`, `--normalization`, and
+`--injection-spec`. The launch uses the current version of the normalization transform.
+The manifest stores the resolved injection spec, so there is no need to pass its file again.
+Explicit flags take precedence.
 
 A full-tag relaunch compares the result-affecting configuration, including the v2 compiled
 background identity. You can pass a new `--background-dir` for the same compiled backgrounds.
-On a mismatch, training refuses and lists the differing settings. A hash-only manifest can
-report a mismatch, and a matching relaunch adds the configuration record to it. To keep
-both runs, drop the old `--load-tag` and use a new `--save-tag`.
+With a stored configuration, training allows changes to the five runtime-only GPU settings
+listed in the [training guide](TRAINING_PIPELINE.md#the-run-state-manifest). Other mismatches
+refuse the relaunch and list the differing settings. A hash-only manifest requires an exact
+hash match, and a matching relaunch adds the configuration record to it. To keep both runs,
+drop the old `--load-tag` and use a new `--save-tag`.
 
 In training, `--force-tag` also allows a configuration mismatch to start over under the
 existing tag and overwrite the earlier attempt's outputs.
