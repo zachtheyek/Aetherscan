@@ -3815,10 +3815,11 @@ class TrainingPipeline:
         # The new pair is incomplete until the forest is saved. If the run stops earlier,
         # final_save must stay done so the next launch keeps the existing config. Once the
         # new pair is on disk, the prior save, plots, and upload describe the previous forest.
+        # Keep rf_train as recorded because a relaunch can reload the new pair.
         # Issue #589 covers a mixed pair and the gap between saving the forest and the manifest.
         self.rf_model.save(rf_model_path)
         logger.info(f"Saved Random Forest to {rf_model_path}")
-        invalidated = self._invalidate_stages_from(STAGE_RF_TRAIN)
+        invalidated = self._invalidate_stages_from(STAGE_FINAL_SAVE)
         if invalidated:
             message = (
                 "A new Random Forest has been trained and saved for a run whose manifest "
@@ -8379,7 +8380,7 @@ def _execute_training_stages(pipeline) -> None:
     """
     state = pipeline.run_state
 
-    # Stage 1/5: vae_rounds — the beta-VAE round loop (per-round sub-resume happens inside
+    # Stage 1/6: vae_rounds — the beta-VAE round loop (per-round sub-resume happens inside
     # train_beta_vae via the manifest's completed_rounds)
     if state.is_stage_done(STAGE_VAE_ROUNDS):
         logger.info(f"Stage '{STAGE_VAE_ROUNDS}' already complete — skipping")
@@ -8387,7 +8388,7 @@ def _execute_training_stages(pipeline) -> None:
         pipeline.train_beta_vae()
         pipeline._mark_stage_done(STAGE_VAE_ROUNDS)
 
-    # Stage 2/5: vae_plots (non-critical)
+    # Stage 2/6: vae_plots (non-critical)
     if state.is_stage_done(STAGE_VAE_PLOTS):
         logger.info(f"Stage '{STAGE_VAE_PLOTS}' already complete — skipping")
     else:
@@ -8405,7 +8406,7 @@ def _execute_training_stages(pipeline) -> None:
             # free it (a few hundred MB at full-scale defaults) before rf_train
             pipeline._clear_latent_viz_data()
 
-    # Stage 3/5: rf_train. A completed stage reloads the persisted RF for downstream use.
+    # Stage 3/6: rf_train. A completed stage reloads the persisted RF for downstream use.
     # If reload fails, train_random_forest decides whether to reuse an in-memory forest.
     if state.is_stage_done(STAGE_RF_TRAIN) and pipeline.try_load_rf_for_resume():
         logger.info(f"Stage '{STAGE_RF_TRAIN}' already complete — loaded persisted RF model")
@@ -8424,7 +8425,7 @@ def _execute_training_stages(pipeline) -> None:
             raise  # Re-raise to propagate error
         pipeline._mark_stage_done(STAGE_RF_TRAIN)
 
-    # Stage 4/5: final_save — persist the models and config before expensive RF diagnostics.
+    # Stage 4/6: final_save — persist the models and config before expensive RF diagnostics.
     if state.is_stage_done(STAGE_FINAL_SAVE):
         logger.info(f"Stage '{STAGE_FINAL_SAVE}' already complete — skipping")
     else:
@@ -8432,7 +8433,7 @@ def _execute_training_stages(pipeline) -> None:
             pipeline.final_save()
         pipeline._mark_stage_done(STAGE_FINAL_SAVE)
 
-    # Stage 5/5: rf_plots (non-critical)
+    # Stage 5/6: rf_plots (non-critical)
     if state.is_stage_done(STAGE_RF_PLOTS):
         logger.info(f"Stage '{STAGE_RF_PLOTS}' already complete — skipping")
     else:
@@ -8450,7 +8451,7 @@ def _execute_training_stages(pipeline) -> None:
             # caches before upload and teardown. Only the plot calls populate these caches.
             pipeline._clear_rf_caches()
 
-    # Stage 6: hf_upload (opt-in via config.hf.upload_after_training; non-critical) —
+    # Stage 6/6: hf_upload (opt-in via config.hf.upload_after_training; non-critical) —
     # publish the final artifacts + model card to the HuggingFace Hub. A failure is recorded
     # for relaunch and reported at exit, with the weights already saved locally.
     if not pipeline.config.hf.upload_after_training:

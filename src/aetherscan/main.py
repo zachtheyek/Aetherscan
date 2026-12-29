@@ -242,6 +242,9 @@ def _report_final_training_status(pipeline) -> None:
                 f"{', '.join(failed_stages)}"
             )
         else:
+            # Defensive: a normal stage-machine return cannot reach this state. Critical
+            # stages raise and non-critical failures are recorded. Keep the exit status
+            # and the tag guard based on the same predicate.
             logger.error("Training stopped while required stages are incomplete")
         logger.error(
             "Re-run the identical command to resume — completed stages are skipped "

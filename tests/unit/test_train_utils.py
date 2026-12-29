@@ -18,7 +18,7 @@ import threading
 import types
 from contextlib import nullcontext
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import joblib
 import numpy as np
@@ -2359,7 +2359,7 @@ class TestExecuteTrainingStages:
         stub = _StageMachineStub(state, rf_load_ok=False, hf_upload=True)
 
         def train_new_forest():
-            stub.run_state.invalidate_from(STAGE_RF_TRAIN)
+            stub.run_state.invalidate_from(STAGE_FINAL_SAVE)
             stub._invoke("train_random_forest")
 
         monkeypatch.setattr(stub, "train_random_forest", train_new_forest)
@@ -2563,13 +2563,14 @@ class TestRFTrainingInvalidation:
                 artifacts_path,
             )
         if point == "p6":
-            joblib.dump(
-                types.SimpleNamespace(n_jobs=1, aetherscan_latent_variant_=variant), forest_path
+            first.rf_model.model = types.SimpleNamespace(
+                n_jobs=1, aetherscan_latent_variant_=variant
             )
+            first.rf_model.is_trained = True
+            first._save_trained_forest(str(forest_path))
             persisted = load_run_state(first._run_state_path)
             assert persisted is not None
-            persisted.invalidate_from(STAGE_RF_TRAIN)
-            save_run_state(persisted, first._run_state_path)
+            assert persisted.stages_done == [STAGE_VAE_ROUNDS, STAGE_VAE_PLOTS, STAGE_RF_TRAIN]
 
         second = make_pipeline()
         saved_rf_config = []
@@ -2580,15 +2581,24 @@ class TestRFTrainingInvalidation:
                 (rf.latent_variant, rf.active_dims, rf.calibration_active, rf.calibration_method)
             )
 
-        second.final_save = Mock(side_effect=record_final_save)
-        second.plot_rf_diagnostics = Mock()
+        stage_calls = Mock()
+        stage_calls.try_load_rf_for_resume.side_effect = second.try_load_rf_for_resume
+        stage_calls.train_random_forest.side_effect = second.train_random_forest
+        stage_calls.final_save.side_effect = record_final_save
+        second.try_load_rf_for_resume = stage_calls.try_load_rf_for_resume
+        second.train_random_forest = stage_calls.train_random_forest
+        second.final_save = stage_calls.final_save
+        second.plot_rf_diagnostics = stage_calls.plot_rf_diagnostics
         second._clear_rf_caches = Mock()
         _execute_training_stages(second)
 
         assert encoder_checks == [first.vae.encoder]
         if point == "p6":
-            second._shutdown_round_producer.assert_called_once_with()
-            second.final_save.assert_called_once_with()
+            assert stage_calls.mock_calls == [
+                call.try_load_rf_for_resume(),
+                call.final_save(),
+                call.plot_rf_diagnostics(),
+            ]
             assert saved_rf_config == [(variant, [0, 2], True, "isotonic")]
             assert second.rf_model.model.aetherscan_latent_variant_ == variant
         else:
@@ -2603,6 +2613,7 @@ class TestRFTrainingInvalidation:
             pass  # check_encoder_trained errors derived from Exception are recoverable
 
         pipeline._resumed = False
+        caplog.set_level(logging.WARNING, logger=train.logger.name)
         monkeypatch.setattr(train, "check_encoder_trained", Mock(side_effect=StopBeforeTraining))
         with pytest.raises(StopBeforeTraining):
             pipeline.train_random_forest()
@@ -2614,6 +2625,7 @@ class TestRFTrainingInvalidation:
     def test_save_trained_forest_persists_only_after_save(
         self, pipeline, tmp_path, caplog, resumed
     ):
+        caplog.set_level(logging.WARNING, logger=train.logger.name)
         path = str(tmp_path / "forest.joblib")
         pipeline.rf_model = types.SimpleNamespace(save=Mock(side_effect=lambda p: Path(p).touch()))
         pipeline.run_state.stages_done = list(TRAINING_STAGES) if resumed else []
@@ -2634,13 +2646,13 @@ class TestRFTrainingInvalidation:
             assert file_present_at_persist == [True]
             persisted = load_run_state(pipeline._run_state_path)
             assert persisted is not None
-            assert persisted.stages_done == [STAGE_VAE_ROUNDS, STAGE_VAE_PLOTS]
+            assert persisted.stages_done == [STAGE_VAE_ROUNDS, STAGE_VAE_PLOTS, STAGE_RF_TRAIN]
             assert caplog.record_tuples == [
                 (
                     train.logger.name,
                     logging.WARNING,
                     "A new Random Forest has been trained and saved for a run whose manifest "
-                    "recorded rf_train, final_save, rf_plots, hf_upload as done: they described "
+                    "recorded final_save, rf_plots, hf_upload as done: they described "
                     "the previous forest and no longer count as done. The copy uploaded to the "
                     "Hub in 'example/test-forest' under this tag is the previous forest; "
                     "replacing it takes a launch with the upload enabled and --force-tag.",

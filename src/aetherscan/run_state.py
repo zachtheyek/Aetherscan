@@ -266,6 +266,10 @@ class TrainingRunState:
 
     def is_unfinished(self) -> bool:
         """A required stage is incomplete or a stage failure is still pending."""
+        # NOTE: hf_upload is optional. If a shutdown stops the upload before it is done and
+        # no failure is recorded, the run counts as finished, as before. A relaunch that also
+        # passes --save-tag is then stopped by the collision guard unless --force-tag is set;
+        # a relaunch by --load-tag alone skips that guard and resumes into the upload (#591).
         return bool(self.stages_failed) or any(
             not self.is_stage_done(stage) for stage in TRAINING_STAGES if stage != STAGE_HF_UPLOAD
         )

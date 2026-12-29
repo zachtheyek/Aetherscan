@@ -815,8 +815,9 @@ in-process retry; a relaunch by full tag loads the forest while the pipeline is 
 unreadable forest file stops that launch instead,
 [#589](https://github.com/zachtheyek/Aetherscan/issues/589)), or when its eval artifacts are
 missing and no forest is in memory. Once the new forest has been saved, the manifest clears
-completion for `rf_train`, `final_save`, `rf_plots`, and `hf_upload`. A launch that stops
-before the forest is saved keeps the existing saved models and config. The new forest then gets
+completion for `final_save`, `rf_plots`, and `hf_upload`. An existing `rf_train` completion
+mark stays in place because the new forest and its eval artifacts can be reloaded. A launch
+that stops before the forest is saved keeps the existing saved models and config. The new forest gets
 its own model and config save, RF plots, and an upload if enabled. When the forest is already
 in memory but its eval artifacts are missing or unreadable, the pipeline reuses the forest and
 keeps the existing completion marks and saved models and config. Any pending RF plots fail for
