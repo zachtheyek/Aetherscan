@@ -131,6 +131,34 @@ def test_startup_refuses_held_tag_before_manifest_and_logger(
     load_manifest.assert_not_called()
 
 
+def test_startup_names_the_live_holder_of_a_tag(
+    monkeypatch, tmp_path, capsys, startup_without_pipeline
+):
+    # The message a user sees when the run is alive: taken by the real hold_tag (a second
+    # open in this process is refused like another process would be), read by the real start.
+    tag = "train_20260101_000000"
+    file_tag = display_tag(tag, main.get_machine_name())
+    output = tmp_path / "overridden-output"
+    argv = ["aetherscan", "train", "--output-path", str(output), "--load-tag", tag]
+    monkeypatch.setattr(sys, "argv", argv)
+    init_logger, load_manifest = Mock(), Mock()
+    monkeypatch.setattr(main, "init_logger", init_logger)
+    monkeypatch.setattr(main, "load_training_resume_manifest", load_manifest)
+    tag_guards.hold_tag(str(output), file_tag, command="train", tag=tag)
+    lock = output / "logs" / f"aetherscan_{file_tag}.lock"
+    started = json.loads(lock.read_text())["started_at"]
+
+    with pytest.raises(SystemExit) as exc:
+        main._run_command()
+
+    assert exc.value.code == 1
+    assert capsys.readouterr().err.splitlines() == [
+        f"Tag {tag!r} ({str(lock)!r}) is held by PID {os.getpid()} (train, started {started})"
+    ]
+    init_logger.assert_not_called()
+    load_manifest.assert_not_called()
+
+
 @pytest.mark.parametrize("identity_failure", ["foreign-process-table", "access-denied"])
 def test_startup_with_unreadable_lock_identity_reaches_logger(
     monkeypatch, tmp_path, capsys, startup_without_pipeline, identity_failure

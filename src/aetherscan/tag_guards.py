@@ -30,6 +30,7 @@ enforce_tag_guards() is called from main() immediately before command dispatch
 from __future__ import annotations
 
 import argparse
+import contextlib
 import errno
 import fcntl
 import json
@@ -57,25 +58,46 @@ class TagHeldError(RuntimeError):
     """The tag's lock is held by a running process."""
 
 
+# The holder's record is one short line. A contender reads no more of the file than this,
+# and a file that is longer is not a record.
+_LOCK_RECORD_LIMIT = 4096
+
+
+def _holder_details(record: dict) -> str:
+    """' (train, started <ISO time>)' from a holder's record, leaving out what is malformed."""
+    details = []
+    command = record.get("command")
+    if command in ("train", "inference"):
+        details.append(command)
+    with contextlib.suppress(KeyError, TypeError, ValueError):
+        details.append(f"started {datetime.fromisoformat(record['started_at']).isoformat()}")
+    return f" ({', '.join(details)})" if details else ""
+
+
 def _describe_lock_holder(lock: TextIO) -> str:
     try:
         lock.seek(0)
-        record = json.load(lock)
+        text = lock.read(_LOCK_RECORD_LIMIT + 1)
+        if len(text) > _LOCK_RECORD_LIMIT:
+            return "is held by another process"
+        record = json.loads(text)
         pid, start = record["pid"], record["start"]
-        started_at = datetime.fromisoformat(record["started_at"]).isoformat()
         if (
             record["scope"] != owned_tmp.owner_scope()
+            or isinstance(pid, bool)
             or not isinstance(pid, int)
             or pid <= 0
+            or isinstance(start, bool)
             or not isinstance(start, int)
             or start < 0
         ):
             return "is held by another process"
-        if owned_tmp.process_is_live(pid, start):
-            return f"is held by PID {pid} (started {started_at})"
+        live = owned_tmp.process_is_live(pid, start)
     except (OSError, ValueError, KeyError, TypeError, IndexError, RecursionError, psutil.Error):
         return "is held by another process"
 
+    if live:
+        return f"is held by PID {pid}{_holder_details(record)}"
     return (
         f"was last recorded for PID {pid}, which is no longer running; a process of that run "
         "that has not exited yet, or a start that has only just taken the tag, still holds it. "
