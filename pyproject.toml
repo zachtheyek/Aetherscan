@@ -125,6 +125,10 @@ pythonpath = ["src"]
 testpaths = ["tests"]
 # Reject undeclared markers so a typo'd @pytest.mark.gpu can't silently slip into CI
 addopts = "--strict-markers"
+# One ambient log level for every test, restored by pytest after each one. Without it the
+# level a test sees is whatever an earlier test left on the root logger (the pipeline's
+# logger sets it when it starts), so captured records depended on test order (#595).
+log_level = "INFO"
 markers = [
     "slow: slower tests (e.g. builds TF graphs on CPU); included in the default CI selection",
     "gpu: requires one or more physical GPUs; excluded from CI",
