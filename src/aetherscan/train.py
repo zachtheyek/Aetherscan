@@ -289,7 +289,7 @@ _RESUME_RUNTIME_KEYS = frozenset(
 )
 # NOTE: training.overlap_data_generation is still compared. The two modes are meant to
 # write the same round data, and tests pin that for the v2 generator and for the legacy
-# RF dataset, but not for the legacy generator's VAE rounds.
+# RF dataset, but not for the legacy generator's VAE rounds (#600).
 
 
 def _format_config_difference(difference: tuple[str, object, object]) -> str:

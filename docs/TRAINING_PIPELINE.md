@@ -826,7 +826,10 @@ warns that it will overwrite the earlier attempt's outputs. It archives the tag'
 decoder, forests, RF evaluation artifacts, calibrator, and saved UMAP models in
 `{model_path}/archive/{display_tag}_{integer_run_start_time}/`. It then supersedes all prior
 rows for the tag in the three training tables above and writes the new manifest at attempt 1.
-`--force-tag` overrides tag collision guards, including the Hub guard for `--hf-upload`.
+`--force-tag` overrides tag collision guards, including the Hub guard for `--hf-upload`. A
+restart that also uploads needs both options when the tag already exists on the Hub: the Hub
+guard runs at start-up whatever else is given, and stops the launch before the pipeline is
+built.
 The constructor checks for a stale round-data producer after checking the configuration and
 before updating the run's state.
 

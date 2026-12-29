@@ -309,7 +309,7 @@ Explicit flags take precedence.
 A full-tag relaunch compares the result-affecting configuration, including the v2 compiled
 background identity. You can pass a new `--background-dir` for the same compiled backgrounds.
 With a stored configuration, training allows changes to the seven runtime-only settings
-listed in the [training guide](TRAINING_PIPELINE.md) (five GPU settings, `--round-data-dir`
+listed in the [training guide](TRAINING_PIPELINE.md#the-run-state-manifest) (five GPU settings, `--round-data-dir`
 and `--keep-round-data`). Other mismatches, `--overlap-data-generation` among them,
 refuse the relaunch and list the differing settings. A hash-only manifest requires an exact
 hash match, and a matching relaunch adds the configuration record to it. To keep both runs,

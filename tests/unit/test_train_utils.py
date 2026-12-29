@@ -705,7 +705,7 @@ def test_restart_tag_restarts_and_supersedes_all_prior_rows(prior_training_run, 
 
 
 @pytest.fixture
-def forced_archive(prior_training_run):
+def restart_archive(prior_training_run):
     config, tag, path = prior_training_run
     config.checkpoint.restart_tag = True
     file_tag = display_tag(tag, get_machine_name())
@@ -741,8 +741,8 @@ def forced_archive(prior_training_run):
     return pipeline, Path(path), archive, artifacts
 
 
-def test_forced_restart_archives_the_tagged_model_artifacts(forced_archive):
-    pipeline, path, archive, artifacts = forced_archive
+def test_restart_archives_the_tagged_model_artifacts(restart_archive):
+    pipeline, path, archive, artifacts = restart_archive
     model_dir = Path(pipeline.config.model_path)
     file_tag = display_tag(pipeline.config.checkpoint.save_tag, get_machine_name())
     other_files = [
@@ -763,8 +763,8 @@ def test_forced_restart_archives_the_tagged_model_artifacts(forced_archive):
     assert load_run_state(str(path)).attempt == 1
 
 
-def test_forced_restart_reuses_the_archive_after_a_failed_move(forced_archive, monkeypatch):
-    pipeline, path, archive, artifacts = forced_archive
+def test_restart_reuses_the_archive_after_a_failed_move(restart_archive, monkeypatch):
+    pipeline, path, archive, artifacts = restart_archive
     before = path.read_bytes()
     replace = os.replace
 
@@ -788,8 +788,8 @@ def test_forced_restart_reuses_the_archive_after_a_failed_move(forced_archive, m
     assert load_run_state(str(path)).attempt == 1
 
 
-def test_forced_restart_can_retry_after_supersede_fails(forced_archive):
-    pipeline, path, archive, artifacts = forced_archive
+def test_restart_can_retry_after_supersede_fails(restart_archive):
+    pipeline, path, archive, artifacts = restart_archive
     before = path.read_bytes()
     pipeline.db.mark_superseded.side_effect = [True, False]
     with pytest.raises(RuntimeError, match="Could not supersede injection_stats"):
@@ -807,7 +807,7 @@ def test_forced_restart_can_retry_after_supersede_fails(forced_archive):
     assert load_run_state(str(path)).attempt == 1
 
 
-def test_forced_relaunch_logs_that_start_round_is_ignored(prior_training_run, caplog):
+def test_restart_logs_that_start_round_is_ignored(prior_training_run, caplog):
     config, tag, _ = prior_training_run
     config.checkpoint.restart_tag = True
     config.checkpoint.start_round = 3
