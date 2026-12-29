@@ -131,15 +131,18 @@ def _loggers_given_a_level(source: str) -> tuple[set[str], list[str]]:
     name (positional or `name=`), from `logging.getLogger()` (the root: pytest's job, not
     counted) or from `tf.get_logger()` (the `tensorflow` logger). A variable bound to two
     different loggers in one scope, a computed name, a `get_logger()` that is not
-    TensorFlow's, and a receiver that is neither a known logger nor named like a handler
-    are reported. Not seen, by design: a level set by assigning to `.level`, through a
+    TensorFlow's, a `setLevel` inside a lambda, and a receiver that is neither a known logger
+    nor named like a handler are reported. Not seen, by design: a level set by assigning to `.level`, through a
     bound `setLevel` passed elsewhere, through a helper that takes the logger as an
     argument or through `logging.config`; revisit this reader if the package starts doing
     any of that.
     """
     tree = ast.parse(source)
+    # A lambda is a scope too. It cannot bind a name, so a `setLevel` in one is reported.
     scopes: list[ast.AST] = [tree] + [
-        node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))
     ]
     named: set[str] = set()
     unread: list[str] = []
@@ -233,6 +236,9 @@ def test_the_reader_of_the_logger_module_sees_what_it_should():
         "def fourth():\n"
         "    own = pipeline.get_logger()\n"
         "    own.setLevel(10)\n"
+        "def fifth():\n"
+        "    late = logging.getLogger('in_a_lambda')\n"
+        "    rollback.callback(lambda: late.setLevel(10))\n"
     )
     assert named == {
         "one",
@@ -242,7 +248,8 @@ def test_the_reader_of_the_logger_module_sees_what_it_should():
         "named_like_a_handler",
         "shadowed",
     }
-    assert len(unread) == 4, unread
+    assert len(unread) == 5, unread
+    assert any(line.endswith("late.setLevel") for line in unread)
     assert any("computed" in line and "c.setLevel" in line for line in unread)
     assert any("computed" in line and "own.setLevel" in line for line in unread)
     assert any("more than one logger" in line and "twice.setLevel" in line for line in unread)

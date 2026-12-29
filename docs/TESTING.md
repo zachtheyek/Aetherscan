@@ -100,6 +100,8 @@ tests/
 │   ├── test_dashboard_cli.py        # aetherscan-dashboard console entry: exec-argv builder + streamlit-missing guard
 │   ├── test_dashboard_launcher.py   # dashboard launcher argv builder + guard paths
 │   ├── test_logger.py               # StreamToLogger redirect probes + log_path_for_tag / tagged FileHandler
+│   ├── test_isolation.py            # per-test log-level isolation: the wrapper's restore, the configured level,
+│   │                                #   and the guard over the package's setLevel calls
 │   ├── test_legacy_keras_env.py     # TF_USE_LEGACY_KERAS default: import sets it, explicit value kept, tf.keras == tf_keras
 │   ├── test_dependency_ranges.py    # runtime pin and CI ranges, Ruff coupling, Bitshuffle HDF5 round-trip
 │   ├── test_security_md.py          # the Slack token check in SECURITY.md: one command, a program that parses as written

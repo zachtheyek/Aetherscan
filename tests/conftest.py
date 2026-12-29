@@ -138,7 +138,7 @@ def _restore_logger_levels(levels: dict[str, int]) -> None:
             logger.setLevel(level)
 
 
-@pytest.hookimpl(hookwrapper=True)
+@pytest.hookimpl(wrapper=True)
 def pytest_runtest_protocol(item, nextitem):
     """Put the named loggers' levels back after each test (#595).
 
@@ -153,7 +153,7 @@ def pytest_runtest_protocol(item, nextitem):
     """
     levels = _snapshot_logger_levels()
     try:
-        yield
+        return (yield)
     finally:
         _restore_logger_levels(levels)
 
