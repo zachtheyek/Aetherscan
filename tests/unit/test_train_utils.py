@@ -1378,16 +1378,17 @@ def test_verified_live_checkpoint_load_error_routing(recorded_round_plan, monkey
         with pytest.raises(ResumeRefusedError) as refused:
             pipeline._load_planned_models(*plan)
         message = str(refused.value)
+        assert [call.args[0] for call in digest.call_args_list] == [str(path) for path in pair * 2]
         if error == "read":
             assert message.splitlines()[0] == str(failures[error])
-            assert [call.args[0] for call in digest.call_args_list] == [
-                str(path) for path in pair * 2
-            ]
             assert (
                 message.count("If the error was temporary, the same command can be repeated.") == 1
             )
         else:
-            assert "ValueError: incompatible weight shapes" in message.splitlines()[0]
+            assert message.splitlines()[0] == (
+                f"Cannot load requested weights from the checkpoint pair ({pair[0]}, {pair[1]}): "
+                "ValueError: incompatible weight shapes"
+            )
             assert train._SHARED_ROUND_CHECKPOINTS not in message
         loader.assert_called_once_with(tag="round_01", dir="checkpoints")
         search.assert_not_called()
@@ -1492,6 +1493,57 @@ def test_archive_search_skips_unreadable_encoder(recorded_round_plan, monkeypatc
     hashed = [call.args[0] for call in hash_file.call_args_list]
     assert str(unreadable / pair[0].name) in hashed
     assert str(unreadable / pair[1].name) not in hashed
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can traverse a directory with mode 0")
+def test_archive_search_counts_untraversable_directory(recorded_round_plan):
+    pipeline, plan, pair = recorded_round_plan
+    inaccessible = _archive_round_pair(pair, "20260101_120000")
+    nonmatching = _archive_round_pair(pair, "20260101_120100")
+    (nonmatching / pair[0].name).write_bytes(b"another run's encoder")
+    pair[0].unlink()
+    mode = inaccessible.stat().st_mode & 0o7777
+
+    inaccessible.chmod(0)
+    try:
+        with pytest.raises(ResumeRefusedError) as refused:
+            pipeline._load_planned_models(*plan)
+    finally:
+        inaccessible.chmod(mode)
+
+    assert (
+        f"No copy with the recorded contents was found in {inaccessible.parent}; "
+        "1 of its directories could not be read."
+    ) in str(refused.value).splitlines()
+
+
+@pytest.mark.parametrize("entry_kind", ["loose-file", "encoder-only"])
+def test_archive_search_does_not_count_entries_missing_pair(
+    recorded_round_plan, monkeypatch, entry_kind
+):
+    pipeline, plan, pair = recorded_round_plan
+    archive_root = pair[0].parent / "archive"
+    archive_root.mkdir()
+    entry = archive_root / "20260101_120000"
+    encoder = entry / pair[0].name
+    decoder = entry / pair[1].name
+    if entry_kind == "loose-file":
+        entry.write_bytes(b"loose file")
+    else:
+        entry.mkdir()
+        encoder.write_bytes(pair[0].read_bytes())
+    pair[0].unlink()
+    digest = Mock(wraps=train._file_digest)
+    monkeypatch.setattr(train, "_file_digest", digest)
+
+    with pytest.raises(ResumeRefusedError) as refused:
+        pipeline._load_planned_models(*plan)
+
+    assert f"No copy with the recorded contents was found in {archive_root}." in (
+        str(refused.value).splitlines()
+    )
+    attempted = [pair[0], encoder] if entry_kind == "loose-file" else [pair[0], encoder, decoder]
+    assert [call.args[0] for call in digest.call_args_list] == [str(path) for path in attempted]
 
 
 @pytest.mark.parametrize(
@@ -1650,9 +1702,11 @@ def test_fallback_refusal_places_temporary_retry_once(
 
 
 @pytest.mark.parametrize("has_archive", [True, False], ids=["archived", "refused"])
-@pytest.mark.parametrize("read_fails", [False, True], ids=["read-succeeds", "read-fails"])
+@pytest.mark.parametrize(
+    "load_failure", [None, "read", "shape"], ids=["read-succeeds", "read-fails", "shape-error"]
+)
 def test_relaunch_detects_live_round_replacement_during_load(
-    recorded_checkpoints, monkeypatch, caplog, has_archive, read_fails
+    recorded_checkpoints, monkeypatch, caplog, has_archive, load_failure
 ):
     pipeline, _, paths = recorded_checkpoints
     pair = paths["round_01"]
@@ -1666,8 +1720,10 @@ def test_relaunch_detects_live_round_replacement_during_load(
     def replace_during_live_load(*, tag, dir):
         if dir == "checkpoints":
             replacement.replace(pair[0])
-            if read_fails:
+            if load_failure == "read":
                 raise train._ModelReadError(str(pair[0]), OSError("unreadable replacement"))
+            if load_failure == "shape":
+                raise ValueError("incompatible weight shapes")
 
     load_models = Mock(side_effect=replace_during_live_load)
     monkeypatch.setattr(pipeline, "load_models", load_models)

@@ -1485,12 +1485,13 @@ def _find_checkpoint_archive(
         encoder, decoder = (os.path.join(directory, name) for name in names)
         try:
             if (
-                os.path.isfile(encoder)
-                and _file_digest(encoder) == expected["encoder"].lower()
-                and os.path.isfile(decoder)
+                _file_digest(encoder) == expected["encoder"].lower()
                 and _file_digest(decoder) == expected["decoder"].lower()
             ):
                 return directory, skipped
+        except (FileNotFoundError, NotADirectoryError) as e:
+            raise_if_shutdown_requested(e)
+            continue
         except OSError as e:
             raise_if_shutdown_requested(e)
             skipped += 1
@@ -1696,8 +1697,9 @@ class TrainingPipeline:
                 _verify_checkpoint(model_paths, expected)
                 try:
                     self.load_models(tag=round_tag, dir="checkpoints")
-                except _ModelReadError as read_error:
-                    raise_if_shutdown_requested(read_error)
+                except Exception as load_error:
+                    raise_if_shutdown_requested(load_error)
+                    # Any load failure can be a replacement: check before refusing.
                     _verify_checkpoint(model_paths, expected)
                     raise
                 # Checked again: another run can replace either file between the check above and the

@@ -961,8 +961,9 @@ error was temporary, the same command can be repeated. Fresh launches and restar
 no weights start with fresh weights.
 
 If a recorded live round pair is missing, cannot be read for the digest check, or does not match,
-the pipeline searches `checkpoints/archive/` in reverse order of directory names. Start-up
-archives use date and time in their names, so the most recent of those comes first. The search
+or if loading fails and the pair no longer verifies against its record, the pipeline searches
+`checkpoints/archive/` in reverse order of directory names. Start-up archives use date and time in
+their names, so the most recent of those comes first. The search
 also considers directories with other names. The pipeline checks the archive copy against the
 recorded digests before and after reading it. The warning names the archive directory. Loading
 from it leaves the live and archived files in place. The usual start-up archiving then runs. If
