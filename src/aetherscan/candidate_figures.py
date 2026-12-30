@@ -28,6 +28,7 @@ import os
 import numpy as np
 from matplotlib.figure import Figure
 
+from aetherscan.db.db import preferred_cadence_id
 from aetherscan.manager.manager import (
     block_shutdown_retry_for_children,
     plot_worker_pool,
@@ -170,9 +171,12 @@ def candidate_annotation(row: dict) -> str:
     lines = [f"confidence: {row.get('confidence', float('nan')):.4f}"]
     if row.get("frequency_mhz") is not None:
         lines.append(f"frequency: {row['frequency_mhz']:.6f} MHz")
-    for label in ("target", "session", "band", "cadence_id"):
+    for label in ("target", "session", "band"):
         if row.get(label) is not None:
             lines.append(f"{label}: {row[label]}")
+    cadence_id = preferred_cadence_id(row)
+    if cadence_id is not None:
+        lines.append(f"cadence_id: {cadence_id}")
     if row.get("timestamp_observed") is not None:
         lines.append(f"tstart (MJD): {row['timestamp_observed']:.5f}")
     if row.get("h5_path"):

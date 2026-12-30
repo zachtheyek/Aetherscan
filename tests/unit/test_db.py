@@ -866,6 +866,71 @@ class TestMarkSuperseded:
             db.mark_superseded("training_stats", "")
 
 
+@pytest.mark.parametrize(
+    ("value", "catalog_id", "integer_id"),
+    [
+        ("57899_3577", "57899_3577", None),
+        ("007", "007", None),
+        ("5.0", "5.0", None),
+        ("1e3", "1e3", None),
+        ("52305_blc03", "52305_blc03", None),
+        ("24777", "24777", 24777),
+        (" 24777 ", "24777", 24777),
+        (np.int64(24777), "24777", 24777),
+        (0, "0", 0),
+        ("0", "0", 0),
+        ("٣", "٣", None),
+        ("1٣", "1٣", None),
+        ("9223372036854775807", "9223372036854775807", 9223372036854775807),
+        ("9223372036854775808", "9223372036854775808", None),
+    ],
+)
+def test_catalog_cadence_id_storage_and_filter(db, value, catalog_id, integer_id):
+    db.write_inference_result("/a.npy", 0, 1, 0.99, cadence_id=value)
+    assert db.flush(timeout=10)
+    with db._get_connection() as conn:
+        row = conn.execute(
+            "SELECT catalog_cadence_id, typeof(catalog_cadence_id), cadence_id, typeof(cadence_id) "
+            "FROM inference_results"
+        ).fetchone()
+    assert row == (catalog_id, "text", integer_id, "null" if integer_id is None else "integer")
+    [result] = db.query_inference_result(cadence_id=value)
+    assert db.query_inference_result(cadence_id=catalog_id) == [result]
+    assert result["catalog_cadence_id"] == catalog_id
+    assert result["cadence_id"] == integer_id
+
+
+def test_catalog_cadence_id_filter_falls_back_only_for_canonical_integer(db):
+    db.write_inference_result("/new.npy", 0, 1, 0.99, cadence_id="24777")
+    db.write_inference_result("/padded.npy", 0, 1, 0.99, cadence_id="024777")
+    assert db.flush(timeout=10)
+    with db._get_connection() as conn:
+        conn.execute(
+            "INSERT INTO inference_results "
+            "(timestamp, npy_path, snippet_index, prediction, confidence, cadence_id) "
+            "VALUES (1, '/old.npy', 0, 1, 0.99, 24777)"
+        )
+        conn.commit()
+
+    integer = db.query_inference_result(cadence_id=24777)
+    assert db.query_inference_result(cadence_id="24777") == integer
+    assert db.query_inference_result(cadence_id=" 24777 ") == integer
+    assert {row["npy_path"] for row in integer} == {"/new.npy", "/old.npy"}
+    assert db.query_inference_result(
+        cadence_id="024777", columns=["npy_path", "catalog_cadence_id", "cadence_id"]
+    ) == [{"npy_path": "/padded.npy", "catalog_cadence_id": "024777", "cadence_id": None}]
+
+
+@pytest.mark.parametrize("value", [True, 24777.0, np.float64(24777.0), b"24777"])
+@pytest.mark.parametrize("operation", ["write", "query"])
+def test_catalog_cadence_id_rejects_unsupported_types(db, operation, value):
+    with pytest.raises(TypeError, match=rf"cadence_id.*\b{type(value).__name__}\b"):
+        if operation == "write":
+            db.write_inference_result("/a.npy", 0, 1, 0.99, cadence_id=value)
+        else:
+            db.query_inference_result(cadence_id=value)
+
+
 class TestInferenceCadences:
     """The per-cadence inference run manifest (schema v2): write/query round-trip, JSON
     field serialization, status filtering, and the supersede-on-retry flow the stage-aware
@@ -880,6 +945,7 @@ class TestInferenceCadences:
             tag=tag,
             csv_path="/catalog.csv",
             cadence_key=("HIP110750", "AGBT21B_999_31", "L", "0", "1400"),
+            cadence_identity="a" * 64,
             n_stamps=4,
             n_candidates=1,
             confidence_summary=summary,
@@ -894,6 +960,10 @@ class TestInferenceCadences:
         assert row["status"] == "inferred"
         assert row["csv_path"] == "/catalog.csv"
         assert json.loads(row["cadence_key"]) == ["HIP110750", "AGBT21B_999_31", "L", "0", "1400"]
+        assert row["cadence_identity"] == "a" * 64
+        assert db.query_inference_cadences(tag=tag, columns=["cadence_identity"]) == [
+            {"cadence_identity": "a" * 64}
+        ]
         assert row["n_stamps"] == 4
         assert row["n_candidates"] == 1
         assert json.loads(row["confidence_summary"]) == summary
@@ -905,6 +975,7 @@ class TestInferenceCadences:
         assert db.flush(timeout=10) is True
         row = db.query_inference_cadences(tag="test_v1")[0]
         assert row["cadence_key"] is None
+        assert row["cadence_identity"] is None
         assert row["confidence_summary"] is None
         assert row["n_candidates"] is None
 
@@ -1385,6 +1456,56 @@ class TestSchemaMigration:
             assert len(second.query_training_stat(tag="test_v1")) == 1
         finally:
             second.stop()
+
+    def test_v9_adds_cadence_identity_and_catalog_id_without_backfill(self):
+        db_path = self._create_v0_db(get_config())
+        conn = sqlite3.connect(db_path)
+        with conn:
+            for table in self._MIGRATED_TABLES:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN superseded INTEGER DEFAULT 0")
+            for column in ("screening_proba", "mc_mean", "mc_std"):
+                conn.execute(f"ALTER TABLE inference_results ADD COLUMN {column} REAL")
+            conn.execute("ALTER TABLE training_stats ADD COLUMN is_finite INTEGER DEFAULT 1")
+            conn.execute(
+                "CREATE TABLE inference_cadences (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                " timestamp REAL NOT NULL, tag TEXT, csv_path TEXT, cadence_key TEXT,"
+                " npy_path TEXT NOT NULL, status TEXT NOT NULL, n_stamps INTEGER,"
+                " n_candidates INTEGER, confidence_summary TEXT, duration_s REAL,"
+                " config_fingerprint TEXT, superseded INTEGER DEFAULT 0)"
+            )
+            conn.execute(
+                "INSERT INTO inference_cadences (timestamp, npy_path, status) "
+                "VALUES (1, '/old.npy', 'inferred')"
+            )
+            conn.execute(
+                "INSERT INTO inference_results "
+                "(timestamp, npy_path, snippet_index, prediction, confidence, cadence_id) "
+                "VALUES (1, '/old.npy', 0, 1, 0.99, 24777), (1, '/null.npy', 0, 1, 0.99, NULL)"
+            )
+            conn.execute("PRAGMA user_version = 9")
+        conn.close()
+
+        for reset_version in (False, False, True):
+            if reset_version:
+                conn = sqlite3.connect(db_path)
+                conn.execute("PRAGMA user_version = 0")
+                conn.close()
+            database = Database()
+            try:
+                assert self._user_version(db_path) == 10
+                [manifest] = database.query_inference_cadences()
+                assert manifest["status"] == "inferred"
+                assert manifest["cadence_identity"] is None
+                [old] = database.query_inference_result(npy_path="/old.npy", cadence_id="24777")
+                assert type(old["cadence_id"]) is int
+                assert old["cadence_id"] == 24777
+                assert old["catalog_cadence_id"] is None
+                [missing] = database.query_inference_result(npy_path="/null.npy")
+                assert missing["cadence_id"] is None
+                assert missing["catalog_cadence_id"] is None
+            finally:
+                database.stop()
+                Database._reset()
 
     def test_fresh_db_created_at_current_version(self, db):
         for table in self._MIGRATED_TABLES:

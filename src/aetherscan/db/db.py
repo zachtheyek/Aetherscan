@@ -13,12 +13,14 @@ import json
 import logging
 import math
 import os
+import re
 import socket
 import sqlite3
 import threading
 import time
 from contextlib import contextmanager
 from enum import Enum, auto
+from numbers import Integral
 from queue import Empty, Full, Queue
 from typing import Any
 
@@ -195,7 +197,32 @@ class _WriteRequest:
 #     untouched. Also added idx_latent_snapshots_keys, a covering partial index (WHERE
 #     superseded = 0) for query_latent_snapshot_keys' DISTINCT scan — previously a
 #     whole-partition row fetch through latent_vector JSON payloads once per GIF pass.
-_SCHEMA_VERSION = 9
+# v10: added inference_results.catalog_cadence_id and inference_cadences.cadence_identity.
+_SCHEMA_VERSION = 10
+
+
+def _normalize_cadence_id(value: str | int | None) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value.strip() or None
+    if isinstance(value, Integral) and not isinstance(value, bool):
+        return str(int(value))
+    raise TypeError(f"cadence_id must be a string, an integer, or None, got {type(value).__name__}")
+
+
+def _canonical_integer_cadence_id(value: str | None) -> int | None:
+    """Return the integer mirror of a canonical decimal ID that fits in SQLite."""
+    if value is None or not re.fullmatch(r"0|[1-9][0-9]{0,18}", value):
+        return None
+    number = int(value)
+    return number if number <= 2**63 - 1 else None
+
+
+def preferred_cadence_id(row: dict[str, Any]) -> str | int | None:
+    """Read the catalogue ID, falling back to the integer on historical rows."""
+    catalog_id = row.get("catalog_cadence_id")
+    return catalog_id if catalog_id is not None else row.get("cadence_id")
 
 
 # Per-process cache for get_system_metadata(): every field (hostname, user, outbound IP, PID)
@@ -585,7 +612,7 @@ class Database:
                     latent_vector TEXT,
                     target TEXT,
                     session TEXT,
-                    cadence_id INTEGER,
+                    cadence_id INTEGER, -- Canonical decimal IDs that fit in SQLite.
                     band TEXT,
                     frequency_mhz REAL,
                     timestamp_observed REAL,
@@ -595,7 +622,8 @@ class Database:
                     superseded INTEGER DEFAULT 0,
                     screening_proba REAL,
                     mc_mean REAL,
-                    mc_std REAL
+                    mc_std REAL,
+                    catalog_cadence_id TEXT
                 )
             """)
 
@@ -633,7 +661,8 @@ class Database:
                     confidence_summary TEXT,
                     duration_s REAL,
                     config_fingerprint TEXT,
-                    superseded INTEGER DEFAULT 0
+                    superseded INTEGER DEFAULT 0,
+                    cadence_identity TEXT
                 )
             """)
 
@@ -815,6 +844,16 @@ class Database:
                 "Schema migration: v9 index audit applied "
                 "(injection_stats by_round + latent_snapshots keys partial)"
             )
+
+        if version < 10:
+            for table, column in (
+                ("inference_results", "catalog_cadence_id"),
+                ("inference_cadences", "cadence_identity"),
+            ):
+                columns = {row[1] for row in cursor.execute(f"PRAGMA table_info({table})")}
+                if column not in columns:
+                    cursor.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
+                    logger.info(f"Schema migration: added {table}.{column}")
 
         # PRAGMA doesn't support parameter binding; _SCHEMA_VERSION is a module-level int constant
         cursor.execute(f"PRAGMA user_version = {_SCHEMA_VERSION:d}")
@@ -1452,8 +1491,8 @@ class Database:
                     INSERT INTO inference_results
                     (timestamp, npy_path, snippet_index, prediction, confidence, latent_vector,
                      target, session, cadence_id, band, frequency_mhz, timestamp_observed,
-                     h5_path, tag, metadata, screening_proba, mc_mean, mc_std)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     h5_path, tag, metadata, screening_proba, mc_mean, mc_std, catalog_cadence_id)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     inference_results_records,
                     isolate,
@@ -1466,8 +1505,9 @@ class Database:
                     """
                     INSERT INTO inference_cadences
                     (timestamp, tag, csv_path, cadence_key, npy_path, status, n_stamps,
-                     n_candidates, confidence_summary, duration_s, config_fingerprint)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     n_candidates, confidence_summary, duration_s, config_fingerprint,
+                     cadence_identity)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     inference_cadences_records,
                     isolate,
@@ -1882,7 +1922,7 @@ class Database:
         latent_vector: np.ndarray | None = None,
         target: str | None = None,
         session: str | None = None,
-        cadence_id: int | None = None,
+        cadence_id: str | int | None = None,
         band: str | None = None,
         frequency_mhz: float | None = None,
         timestamp_observed: float | None = None,
@@ -1902,11 +1942,13 @@ class Database:
         provided, is a (6 * latent_dim,) array that gets serialized to JSON for later analysis.
         target, session, cadence_id, band, frequency_mhz, timestamp_observed, and h5_path carry
         the observational provenance (e.g. target='DDO210', session='AGBT18A_999_103', band='L').
+        The stripped ID goes in catalog_cadence_id. Canonical integers also populate cadence_id.
         Timestamp defaults to current wall time (distinct from timestamp_observed, which is the
         original observation time). Candidate confidence is the selected decision probability.
         screening_proba is the deterministic probability. mc_mean and mc_std report optional
         uncertainty and are NULL when the stamp was not sampled.
         """
+        catalog_cadence_id = _normalize_cadence_id(cadence_id)
         metadata_json = get_system_metadata()
 
         # Convert latent vector to JSON string if provided
@@ -1925,7 +1967,7 @@ class Database:
                 latent_json,
                 target,
                 session,
-                cadence_id,
+                _canonical_integer_cadence_id(catalog_cadence_id),
                 band,
                 frequency_mhz,
                 timestamp_observed,
@@ -1935,6 +1977,7 @@ class Database:
                 screening_proba,
                 mc_mean,
                 mc_std,
+                catalog_cadence_id,
             ),
         )
         if write_buffer is None:
@@ -1957,6 +2000,7 @@ class Database:
         config_fingerprint: str | None = None,
         timestamp: float | None = None,
         *,
+        cadence_identity: str | None = None,
         write_buffer: list[tuple[str, tuple]] | None = None,
     ):
         """
@@ -1967,7 +2011,8 @@ class Database:
         completes (aggregates set and older rows superseded in the cadence transaction),
         status='failed' when inference fails, and status='skipped_<reason>' when
         preprocessing did not produce stamps. Recoverable failures can be retried.
-        cadence_key and confidence_summary are JSON-serialized. On inferred rows,
+        cadence_key and confidence_summary are JSON-serialized. cadence_identity is the
+        full digest of the ordered observation paths when available. On inferred rows,
         confidence_summary holds the decision rule, confidence aggregates, and n_load_rejected.
         The inference driver records failure_reason on failed rows and n_load_rejected
         when rows were discarded. Skipped rows may carry pre-read h5_paths and h5_file_stats.
@@ -1994,6 +2039,7 @@ class Database:
                 confidence_summary_json,
                 duration_s,
                 config_fingerprint,
+                cadence_identity,
             ),
         )
         if write_buffer is None:
@@ -2102,6 +2148,7 @@ class Database:
         "target",
         "session",
         "cadence_id",
+        "catalog_cadence_id",
         "band",
         "frequency_mhz",
         "timestamp_observed",
@@ -2119,6 +2166,7 @@ class Database:
         "tag",
         "csv_path",
         "cadence_key",
+        "cadence_identity",
         "npy_path",
         "status",
         "n_stamps",
@@ -2768,7 +2816,7 @@ class Database:
         max_confidence: float | None = None,
         target: str | list[str] | None = None,
         session: str | list[str] | None = None,
-        cadence_id: int | None = None,
+        cadence_id: str | int | None = None,
         band: str | list[str] | None = None,
         min_frequency_mhz: float | None = None,
         max_frequency_mhz: float | None = None,
@@ -2786,11 +2834,14 @@ class Database:
 
         String filters (npy_path, target, session, band, h5_path, tag) accept either a single
         value (= filter) or a list (IN filter). prediction is exact-match (0=RFI, 1=candidate).
+        cadence_id matches catalogue text after stripping whitespace, with canonical integers
+        also matching the integer ID on rows whose catalogue text is NULL.
         start_*/end_*/min_*/max_* pairs bound the corresponding numeric column (inclusive).
         timestamp_observed is the original observation time (distinct from the write-time
         timestamp). include_superseded (default False) controls whether rows flagged stale by
         mark_superseded() are returned. columns is validated against _INFERENCE_RESULTS_COLUMNS.
         """
+        catalog_id = _normalize_cadence_id(cadence_id)
         with self._get_connection() as conn:
             cursor = conn.cursor()
 
@@ -2835,8 +2886,12 @@ class Database:
                 query = self._add_str_filter(query, params, "session", session)
 
             if cadence_id is not None:
-                query += " AND cadence_id = ?"
-                params.append(cadence_id)
+                integer_id = _canonical_integer_cadence_id(catalog_id)
+                query += (
+                    " AND (catalog_cadence_id = ?"
+                    " OR (catalog_cadence_id IS NULL AND cadence_id = ?))"
+                )
+                params.extend((catalog_id, integer_id))
 
             if band:
                 query = self._add_str_filter(query, params, "band", band)
