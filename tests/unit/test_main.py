@@ -1439,6 +1439,11 @@ def test_reference_snapshot_precedes_manifest_commit(streaming_reference_snapsho
     monkeypatch.setattr(db, "commit_inference_cadence", check_snapshot)
     _run_streaming_csv_inference(preprocessor, strategy)
     assert commits == [unit.npy_path]
+    assert db.flush()
+    stages = {row["stage"] for row in db.query_pipeline_stages(tag="test_v1")}
+    assert {stage for stage in stages if stage.endswith(".reference_cloud_snapshot")} == {
+        f"inference.infer_cadence_{unit.index:03d}.reference_cloud_snapshot"
+    }
 
 
 def test_reference_snapshot_legacy_file_coverage_precedes_result_write(
@@ -1547,10 +1552,11 @@ def test_reference_snapshot_legacy_completed_cadences_are_known_gaps(
         assert int(result["n_contributing_cadences"]) == 1
 
 
+@pytest.mark.parametrize("stamps_present", [True, False])
 def test_reference_snapshot_older_copy_repairs_only_uncovered_cadences(
-    streaming_reference_snapshot, monkeypatch, caplog
+    streaming_reference_snapshot, monkeypatch, caplog, stamps_present
 ):
-    _, make_preprocessor, strategy = streaming_reference_snapshot
+    db, make_preprocessor, strategy = streaming_reference_snapshot
     monkeypatch.setattr(main, "InferencePipeline", InferencePipeline)
     _run_streaming_csv_inference(make_preprocessor(keys=[("A", "1")]), strategy)
     [snapshot] = Path(get_config().output_path).glob("inference_reference_cloud_state_*.npz")
@@ -1558,15 +1564,60 @@ def test_reference_snapshot_older_copy_repairs_only_uncovered_cadences(
     _run_streaming_csv_inference(make_preprocessor(), strategy)
     snapshot.write_bytes(old_snapshot)
 
-    caplog.clear()
     resumed = make_preprocessor()
-    assert _run_streaming_csv_inference(resumed, strategy)["n_skipped"] == 1
-    assert resumed.processed_keys == [("B", "2")]
+    missing = resumed.units[1]
+    if not stamps_present:
+        Path(missing.npy_path).unlink()
+    caplog.clear()
+    assert _run_streaming_csv_inference(resumed, strategy)["n_skipped"] == (
+        1 if stamps_present else 2
+    )
     warnings = [
         r.message for r in caplog.records if "missing from the reference-cloud" in r.message
     ]
     assert len(warnings) == 1 and "('B', '2')" in warnings[0]
-    assert ReferenceCloudReservoir.load(get_config()).cadences_offered == 2
+    reservoir = ReferenceCloudReservoir.load(get_config())
+    if stamps_present:
+        assert resumed.processed_keys == [("B", "2")]
+        assert reservoir.cadences_offered == 2
+        assert not reservoir.known_gaps
+    else:
+        assert "Recording a known gap" in warnings[0]
+        assert resumed.processed_keys == []
+        assert reservoir.cadences_offered == 1
+        assert reservoir.known_gaps == {cadence_content_key(missing.group.h5_paths)}
+        assert len(db.query_inference_cadences(tag="test_v1", status="inferred")) == 2
+        [cloud] = snapshot.parent.glob("inference_reference_cloud_test_v1*.npz")
+        with np.load(cloud) as result:
+            assert int(result["n_contributing_cadences"]) == 1
+
+
+@pytest.mark.parametrize("cloud_state", ["current", "missing", "older"])
+def test_reference_snapshot_all_skipped_only_finalizes_stale_cloud(
+    streaming_reference_snapshot, monkeypatch, caplog, cloud_state
+):
+    _, make_preprocessor, strategy = streaming_reference_snapshot
+    monkeypatch.setattr(main, "InferencePipeline", InferencePipeline)
+    _run_streaming_csv_inference(make_preprocessor(), strategy)
+    output = Path(get_config().output_path)
+    [cloud] = output.glob("inference_reference_cloud_test_v1*.npz")
+    [snapshot] = output.glob("inference_reference_cloud_state_*.npz")
+    snapshot_mtime = snapshot.stat().st_mtime_ns
+    if cloud_state == "missing":
+        cloud.unlink()
+    else:
+        cloud_mtime = snapshot_mtime if cloud_state == "current" else snapshot_mtime - 10**9
+        os.utime(cloud, ns=(cloud_mtime, cloud_mtime))
+
+    build = Mock(wraps=InferencePipeline)
+    monkeypatch.setattr(main, "InferencePipeline", build)
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="aetherscan.main"):
+        assert _run_streaming_csv_inference(make_preprocessor(), strategy)["n_skipped"] == 2
+    assert build.call_count == (0 if cloud_state == "current" else 1)
+    infos = [r for r in caplog.records if "nothing pending; loading the models" in r.message]
+    assert len(infos) == build.call_count
+    assert cloud.stat().st_mtime_ns >= snapshot_mtime
 
 
 def test_reference_snapshot_records_completed_gap_outside_catalog(

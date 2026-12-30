@@ -370,7 +370,7 @@ class TestReferenceCloudReservoir:
     membership is a pure function of the offered (key, row) content, never arrival order."""
 
     def _batch(self, n, offset=0, key_seed=0):
-        keys = np.random.default_rng(key_seed).random(n)
+        keys = np.random.default_rng(key_seed).integers(0, 2**53, size=n, dtype=np.uint64)
         mean = np.arange(n * 4, dtype=np.float32).reshape(n, 4) + offset
         log_var = np.full((n, 4), -2.0, dtype=np.float32)
         screening = np.linspace(0, 0.4, n).astype(np.float32)
@@ -386,13 +386,13 @@ class TestReferenceCloudReservoir:
 
     def test_keeps_exactly_the_smallest_keys(self):
         reservoir = ReferenceCloudReservoir(capacity=3)
-        keys = np.array([0.9, 0.1, 0.5, 0.3, 0.7])
+        keys = np.array([9, 1, 5, 3, 7], dtype=np.uint64)
         mean = np.arange(5, dtype=np.float32).reshape(5, 1)
         log_var = np.zeros((5, 1), dtype=np.float32)
         screening = np.arange(5, dtype=np.float32) / 10
         reservoir.offer(keys, mean, log_var, screening, _reservoir_ids(0, len(keys)))
         mean_rows, _, screening_vals, _ = reservoir.arrays()
-        # Bottom-3 keys are 0.1, 0.3, 0.5 -> rows 1, 3, 2, returned key-ascending
+        # Bottom-3 keys are 1, 3, 5 -> rows 1, 3, 2, returned key-ascending
         np.testing.assert_array_equal(mean_rows[:, 0], [1.0, 3.0, 2.0])
         np.testing.assert_allclose(screening_vals, [0.1, 0.3, 0.2], atol=1e-6)
 
@@ -429,7 +429,7 @@ class TestReferenceCloudReservoir:
         # (the #401 rework that replaced the sequential algorithm-R goldens was one).
         reservoir = ReferenceCloudReservoir(capacity=3)
         for chunk in range(4):
-            keys = np.random.default_rng(100 + chunk).random(5)
+            keys = np.random.default_rng(100 + chunk).integers(0, 2**53, size=5, dtype=np.uint64)
             mean = (np.arange(5, dtype=np.float32) + 10 * chunk).reshape(5, 1)
             log_var = np.full((5, 1), -2.0, dtype=np.float32)
             screening = (np.arange(5, dtype=np.float32) + 10 * chunk) / 100.0
@@ -611,7 +611,9 @@ def test_reference_snapshot_round_trip(snapshot_pipeline):
     reservoir.offer(
         np.full(5, 2**63 + 7, dtype=np.uint64), means, -means, means[:, 0] / 10, tied_ids
     )
-    reservoir.offer(np.array([1]), means[:1], -means[:1], np.zeros(1), _reservoir_ids(9, 1))
+    reservoir.offer(
+        np.array([1], dtype=np.uint64), means[:1], -means[:1], np.zeros(1), _reservoir_ids(9, 1)
+    )
     reservoir.save()
     loaded = ReferenceCloudReservoir.load(get_config())
     for actual, expected in zip(loaded.arrays(), reservoir.arrays(), strict=True):
@@ -622,7 +624,13 @@ def test_reference_snapshot_round_trip(snapshot_pipeline):
     # The next two evictions distinguish the original insertion order of exact ties
     # from the order those tied rows occupy in the saved heap.
     for sample in (reservoir, loaded):
-        sample.offer(np.array([2, 3]), means[:2], -means[:2], np.zeros(2), _reservoir_ids(3, 2))
+        sample.offer(
+            np.array([2, 3], dtype=np.uint64),
+            means[:2],
+            -means[:2],
+            np.zeros(2),
+            _reservoir_ids(3, 2),
+        )
     for actual, expected in zip(loaded.arrays(), reservoir.arrays(), strict=True):
         np.testing.assert_array_equal(actual, expected)
 
@@ -690,6 +698,36 @@ def test_reference_snapshot_waits_for_cadence_completion(snapshot_pipeline):
             np.testing.assert_array_equal(saved[field], split_cloud[field], err_msg=field)
 
 
+def test_reference_snapshot_save_refuses_open_split(snapshot_pipeline):
+    pipeline = snapshot_pipeline()
+    _score_snapshot_cadence(pipeline, 2)
+    reservoir = pipeline._reference_reservoir
+    snapshot = Path(reservoir.snapshot_path)
+    previous = snapshot.read_bytes()
+    pipeline.run_inference(_make_data(2), "split.npy", cadence_key=1, completes_cadence=False)
+
+    with pytest.raises(ValueError, match="cadence 1 is still open"):
+        reservoir.save()
+    assert snapshot.read_bytes() == previous
+
+
+def test_reference_snapshot_offers_covered_cadence_to_reservoir(snapshot_pipeline, monkeypatch):
+    pipeline = snapshot_pipeline()
+    _score_snapshot_cadence(pipeline, 1)
+    reservoir = pipeline._reference_reservoir
+    offer = reservoir.offer
+    offered = []
+
+    def record(*args, **kwargs):
+        offered.append(kwargs["cadence_key"])
+        return offer(*args, **kwargs)
+
+    monkeypatch.setattr(reservoir, "offer", record)
+    _score_snapshot_cadence(pipeline, 1)
+    assert offered == [1]
+    assert reservoir.seen == 4
+
+
 @pytest.mark.parametrize(("pending", "other"), [(1, 3), (4, 2)])
 def test_reference_snapshot_rejects_interleaved_cadences(snapshot_pipeline, pending, other):
     pipeline = snapshot_pipeline()
@@ -726,6 +764,30 @@ def test_reference_snapshot_read_error_preserves_file(snapshot_pipeline, monkeyp
     assert path.read_bytes() == original
     assert not path.with_suffix(".npz.refused").exists()
     assert snapshot_pipeline()._reference_reservoir.covered == {1}
+
+
+def test_reference_snapshot_refusal_rename_failure_is_recoverable(
+    snapshot_pipeline, monkeypatch, caplog
+):
+    _score_snapshot_cadence(snapshot_pipeline(), 1)
+    [path] = Path(get_config().output_path).glob("inference_reference_cloud_state_*.npz")
+    path.write_bytes(b"not an npz")
+    replace = inference.os.replace
+
+    def fail_refusal(src, dst):
+        if str(dst).endswith(".refused"):
+            raise OSError("refusal rename denied")
+        return replace(src, dst)
+
+    monkeypatch.setattr(inference.os, "replace", fail_refusal)
+    caplog.clear()
+    resumed = snapshot_pipeline()
+    assert not resumed._reference_reservoir.covered
+    assert path.read_bytes() == b"not an npz"
+    [warning] = [r.message for r in caplog.records if r.levelname == "WARNING"]
+    assert "refusal rename denied" in warning and "will be overwritten" in warning
+    _score_snapshot_cadence(resumed, 2)
+    assert snapshot_pipeline()._reference_reservoir.covered == {2}
 
 
 def test_reference_snapshot_large_seed_round_trips(snapshot_pipeline):
@@ -828,7 +890,9 @@ def test_forest_scorer_rejects_sparse_features():
 def test_empty_reference_cloud_offer_is_a_noop():
     reservoir = ReferenceCloudReservoir(capacity=4)
     empty = np.empty((0, 2))
-    reservoir.offer(np.empty(0), empty, empty, np.empty(0), empty.astype(np.uint64))
+    reservoir.offer(
+        np.empty(0, dtype=np.uint64), empty, empty, np.empty(0), empty.astype(np.uint64)
+    )
     assert reservoir.seen == reservoir.cadences_offered == 0
     assert all(len(values) == 0 for values in reservoir.arrays())
 

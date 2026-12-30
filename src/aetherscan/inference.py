@@ -297,7 +297,8 @@ class ReferenceCloudReservoir:
     """Keep the bottom-k pass-1 rejects by content-keyed priority.
 
     The cadence and stamp identities break priority ties and travel with the posterior
-    parameters so the selected rows can be MC-scored in any order.
+    parameters so the selected rows can be MC-scored in any order. Priority keys are
+    offered and persisted as uint64 and stored in the heap as Python ints.
     """
 
     def __init__(self, capacity: int):
@@ -306,6 +307,7 @@ class ReferenceCloudReservoir:
         self.covered: set[int] = set()
         self.known_gaps: set[int] = set()
         self.snapshot_path: str | None = None
+        self._snapshot_config: dict[str, int | str] = {}
         self.snapshot_loaded = False
         self._pending_cadence: int | None = None
         # Max-heap via negated keys; the monotonic counter breaks exact key ties without
@@ -331,7 +333,11 @@ class ReferenceCloudReservoir:
             if n_rows == 0:
                 return
             cadence_key = int(identities[0, 0])
-        self._check_pending_cadence(cadence_key)
+        if self._pending_cadence is not None and self._pending_cadence != cadence_key:
+            raise ValueError(
+                f"Cadence {self._pending_cadence} is still open. A split cadence must be "
+                f"completed before another one is offered."
+            )
         if cadence_key in self.covered:
             return
         self._pending_cadence = None if completes_cadence else cadence_key
@@ -366,13 +372,6 @@ class ReferenceCloudReservoir:
             elif priority > self._heap[0][0]:
                 heapq.heapreplace(self._heap, item)
 
-    def _check_pending_cadence(self, cadence_key: int) -> None:
-        if self._pending_cadence is not None and self._pending_cadence != cadence_key:
-            raise ValueError(
-                f"Cadence {self._pending_cadence} is still open. A split cadence must be "
-                f"completed before another one is offered."
-            )
-
     @property
     def cadences_offered(self) -> int:
         return len(self.covered)
@@ -391,18 +390,22 @@ class ReferenceCloudReservoir:
 
     def save(self) -> None:
         """Atomically publish the snapshot when configured by load()."""
+        if self._pending_cadence is not None:
+            raise ValueError(
+                f"Cannot save the reference-cloud snapshot while cadence "
+                f"{self._pending_cadence} is still open."
+            )
         path = self.snapshot_path
         if path is None:
             return
         os.makedirs(os.path.dirname(path), exist_ok=True)
         keys = [-item[0][0] for item in self._heap]
-        key_dtype = np.float64 if keys and isinstance(keys[0], float) else np.uint64
         with owned_tmp_path(path) as tmp_path:
             with open(tmp_path, "wb") as handle:
                 np.savez(
                     handle,
                     **self._snapshot_config,
-                    priority_keys=np.asarray(keys, dtype=key_dtype),
+                    priority_keys=np.asarray(keys, dtype=np.uint64),
                     tiebreaks=np.asarray([item[1] for item in self._heap], dtype=np.int64),
                     identities=np.asarray(
                         [(-item[0][1], -item[0][2]) for item in self._heap], dtype=np.uint64
@@ -500,10 +503,18 @@ class ReferenceCloudReservoir:
         ) as e:
             raise_if_shutdown_requested(e)
             refused_path = f"{path}.refused"
-            os.replace(path, refused_path)
-            logger.warning(
-                f"Refused reference-cloud snapshot {path} ({e}). Moved to {refused_path}"
-            )
+            try:
+                os.replace(path, refused_path)
+            except OSError as move_error:
+                raise_if_shutdown_requested(move_error)
+                logger.warning(
+                    f"Refused reference-cloud snapshot {path} ({e}). Could not move it to "
+                    f"{refused_path} ({move_error}). The snapshot will be overwritten."
+                )
+            else:
+                logger.warning(
+                    f"Refused reference-cloud snapshot {path} ({e}). Moved to {refused_path}"
+                )
             return reservoir
 
         reservoir.seen = seen
@@ -513,6 +524,12 @@ class ReferenceCloudReservoir:
         reservoir._tiebreak = itertools.count(int(tiebreaks.max()) + 1 if heap else 0)
         reservoir.snapshot_loaded = True
         return reservoir
+
+
+def reference_cloud_path(config: Config) -> str:
+    """Path to the finalized reference cloud for this run."""
+    tag = display_tag(config.checkpoint.save_tag, get_machine_name())
+    return os.path.join(config.output_path, f"inference_reference_cloud_{tag}.npz")
 
 
 def _derive_encode_model(encoder):
@@ -901,26 +918,23 @@ class InferencePipeline:
                     self.config, self.rf_model, self.calibrator, mean_flat, logvar_flat, identities
                 )
                 predictions = scores.candidates.astype(int)
-                reservoir = self._reference_reservoir
-                if self.config.inference.mc_draws and reservoir.capacity > 0:
-                    if coverage_key is None:
-                        coverage_key = cadence_key
-                    if coverage_key not in reservoir.covered:
-                        rejects = ~scores.screened
-                        reject_ids = identities[rejects]
-                        reservoir.offer(
-                            reference_cloud_priorities(root_seed, cadence_key, reject_ids[:, 1]),
-                            mean_flat[rejects],
-                            logvar_flat[rejects],
-                            scores.screening[rejects],
-                            reject_ids,
-                            cadence_key=coverage_key,
-                            completes_cadence=completes_cadence,
-                        )
-                    else:
-                        reservoir._check_pending_cadence(coverage_key)
-                    if completes_cadence:
-                        # Publish coverage before the database writer can complete the cadence.
+
+            reservoir = self._reference_reservoir
+            if self.config.inference.mc_draws and reservoir.capacity > 0:
+                rejects = ~scores.screened
+                reject_ids = identities[rejects]
+                reservoir.offer(
+                    reference_cloud_priorities(root_seed, cadence_key, reject_ids[:, 1]),
+                    mean_flat[rejects],
+                    logvar_flat[rejects],
+                    scores.screening[rejects],
+                    reject_ids,
+                    cadence_key=cadence_key if coverage_key is None else coverage_key,
+                    completes_cadence=completes_cadence,
+                )
+                if completes_cadence:
+                    # Publish coverage before the database writer can complete the cadence.
+                    with stage_timer("reference_cloud_snapshot"):
                         reservoir.save()
 
             # Write results to database
@@ -1223,11 +1237,7 @@ class InferencePipeline:
             identities,
         )
 
-        tag = self.config.checkpoint.save_tag
-        cloud_path = os.path.join(
-            self.config.output_path,
-            f"inference_reference_cloud_{display_tag(tag, get_machine_name())}.npz",
-        )
+        cloud_path = reference_cloud_path(self.config)
         os.makedirs(os.path.dirname(cloud_path), exist_ok=True)
         np.savez_compressed(
             cloud_path,
@@ -1244,9 +1254,8 @@ class InferencePipeline:
             root_seed=np.int64(
                 -1 if self.config.reproducibility.seed is None else self.config.reproducibility.seed
             ),
-            # Survey-representativeness signal (#401): how many cadences fed the
-            # reservoir. OOD consumers compare this with the inferred-cadence count
-            # and annotate when there are gaps in coverage.
+            # Historical field name. Counts covered cadences, including those with zero screen
+            # rejects. OOD consumers compare it with the inferred-cadence count to flag gaps.
             n_contributing_cadences=np.int64(self._reference_reservoir.cadences_offered),
             seed_scheme_version=np.int64(INFERENCE_SEED_VERSION),
             reservoir_key_stream=np.array([STREAM_REFERENCE_CLOUD], dtype=np.int64),

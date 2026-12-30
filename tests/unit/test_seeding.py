@@ -46,6 +46,24 @@ def _draws(rng: np.random.Generator, n: int = 16) -> list[int]:
     return rng.integers(0, 2**63, size=n).tolist()
 
 
+def test_legacy_file_coverage_key_resolves_aliases_and_includes_content(tmp_path):
+    source = tmp_path / "stamps.npy"
+    source.write_bytes(b"rows")
+    alias = tmp_path / "alias.npy"
+    alias.symlink_to(source)
+    other = tmp_path / "other" / source.name
+    other.parent.mkdir()
+    other.write_bytes(b"rows")
+    key = seeding.legacy_file_coverage_key(str(source))
+    assert seeding.legacy_file_coverage_key(str(alias)) == key
+    assert seeding.legacy_file_coverage_key(str(other)) != key
+
+    source.write_bytes(b"more rows")
+    resized_key = seeding.legacy_file_coverage_key(str(source))
+    assert resized_key != key
+    assert seeding.legacy_file_coverage_key(str(alias)) == resized_key
+
+
 class TestDeriveRng:
     def test_same_key_reproduces_stream(self):
         assert _draws(derive_rng(42, STREAM_DATA_GEN, 1)) == _draws(

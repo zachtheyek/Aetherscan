@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import contextlib
 import gc
-import hashlib
 import importlib.util
 import json
 import logging
@@ -48,6 +47,7 @@ from aetherscan.inference import (
     NonRetryableInferenceError,
     PermanentCadenceInferenceError,
     ReferenceCloudReservoir,
+    reference_cloud_path,
     summarize_confidences,
     validate_stamp_frequency_count,
 )
@@ -72,7 +72,11 @@ from aetherscan.preprocessing import (
     refusal_provenance_matches,
 )
 from aetherscan.run_state import inference_config_fingerprint, run_state_path
-from aetherscan.seeding import cadence_content_key, legacy_file_content_key
+from aetherscan.seeding import (
+    cadence_content_key,
+    legacy_file_content_key,
+    legacy_file_coverage_key,
+)
 from aetherscan.tag_guards import TagHeldError, enforce_tag_guards, hold_tag
 from aetherscan.train import (
     ResumeRefusedError,
@@ -995,7 +999,8 @@ def _run_streaming_csv_inference(
                 gap_key = int(key_hex, 16)
             reservoir.known_gaps.add(gap_key)
         if reservoir.known_gaps:
-            reservoir.save()
+            with stage_timer("inference.reference_cloud_snapshot"):
+                reservoir.save()
             logger.warning(
                 f"Tag {tag}: {len(reservoir.known_gaps)} completed cadence(s) have no usable "
                 f"reference-cloud snapshot. Recording known gaps in the reference cloud."
@@ -1033,12 +1038,22 @@ def _run_streaming_csv_inference(
         if reservoir.capacity > 0:
             cadence_key = cadence_content_key(unit.group.h5_paths)
             if cadence_key not in reservoir.covered and cadence_key not in reservoir.known_gaps:
+                if os.path.isfile(unit.npy_path):
+                    logger.warning(
+                        f"Cadence {unit.group.key} under tag {tag}: completed cadence is missing "
+                        f"from the reference-cloud snapshot. Scoring it again to restore coverage."
+                    )
+                    pending.append(unit)
+                    continue
+                # Keep the completed result when repair would require energy detection again.
+                reservoir.known_gaps.add(cadence_key)
+                with stage_timer("inference.reference_cloud_snapshot"):
+                    reservoir.save()
                 logger.warning(
                     f"Cadence {unit.group.key} under tag {tag}: completed cadence is missing from "
-                    f"the reference-cloud snapshot. Scoring it again to restore coverage."
+                    f"the reference-cloud snapshot and its stamp file is gone. "
+                    f"Recording a known gap."
                 )
-                pending.append(unit)
-                continue
         n_snippets = int(manifest_row.get("n_stamps") or 0)
         n_candidates = int(manifest_row.get("n_candidates") or 0)
         totals["n_cadence_snippets"] += n_snippets
@@ -1312,10 +1327,24 @@ def _run_streaming_csv_inference(
     if pipeline is not None or reservoir.seen:
         # A crash after the last commit can leave only the snapshot to finalize.
         try:
-            with stage_timer("inference.reference_cloud"):
-                if pipeline is None:
-                    pipeline = InferencePipeline(strategy=strategy, reference_reservoir=reservoir)
-                pipeline.finalize_reference_cloud()
+            cloud_current = False
+            if pipeline is None and reservoir.snapshot_path is not None:
+                with contextlib.suppress(FileNotFoundError):
+                    cloud_current = (
+                        os.stat(reference_cloud_path(config)).st_mtime_ns
+                        >= os.stat(reservoir.snapshot_path).st_mtime_ns
+                    )
+            if not cloud_current:
+                with stage_timer("inference.reference_cloud"):
+                    if pipeline is None:
+                        logger.info(
+                            "nothing pending; loading the models to finalize the reference "
+                            "cloud from the snapshot"
+                        )
+                        pipeline = InferencePipeline(
+                            strategy=strategy, reference_reservoir=reservoir
+                        )
+                    pipeline.finalize_reference_cloud()
         except Exception as e:
             raise_if_shutdown_requested(e)
             logger.error(
@@ -1437,23 +1466,14 @@ def _run_legacy_test_files_inference(
                 raise RuntimeError(f"Could not supersede stale inference results for {npy_path}")
             try:
                 with stage_timer(stage):
-                    cadence_key = legacy_file_content_key(filepath)
-                    coverage_path = os.path.realpath(filepath)
-                    coverage_content_key = legacy_file_content_key(coverage_path)
-                    coverage_key = int.from_bytes(
-                        hashlib.blake2b(
-                            coverage_content_key.to_bytes(8, "big") + os.fsencode(coverage_path),
-                            digest_size=8,
-                        ).digest(),
-                        "big",
-                    )
+                    # Seeding uses the path as given while coverage resolves it.
                     results = pipeline.run_inference(
                         data=cadence_data.data,
                         npy_path=npy_path,
                         snippet_indices=cadence_data.snippet_indices,
                         n_file_rows=cadence_data.n_file_rows,
-                        cadence_key=cadence_key,
-                        coverage_key=coverage_key,
+                        cadence_key=legacy_file_content_key(filepath),
+                        coverage_key=legacy_file_coverage_key(filepath),
                         stamp_starts=stamp_starts,
                     )
             except DatabaseWriteError:

@@ -71,6 +71,14 @@ def legacy_file_content_key(path: str) -> int:
     return int.from_bytes(hashlib.blake2b(payload, digest_size=8).digest(), "big")
 
 
+def legacy_file_coverage_key(path: str) -> int:
+    """Key coverage on the resolved file path and its content key."""
+    resolved_path = os.path.realpath(path)
+    content_key = legacy_file_content_key(resolved_path)
+    payload = content_key.to_bytes(8, "big") + os.fsencode(resolved_path)
+    return int.from_bytes(hashlib.blake2b(payload, digest_size=8).digest(), "big")
+
+
 def stamp_mc_noise(
     root_seed: int | None, identities: np.ndarray, draws: int, features: int
 ) -> np.ndarray:

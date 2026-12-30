@@ -469,8 +469,9 @@ second start can use the same tag.
 8. **Finalization.** On a pass with no unresolved transient failures, the reference cloud
    is MC-scored and persisted (`finalize_reference_cloud()`, best-effort — see below).
    If nothing is pending and the snapshot contains reject rows, the pass loads the models
-   once to finalize the cloud from the snapshot. On a laptop SSD, the reviewer measured
-   about 4.6 MB and 25 ms per snapshot write at default capacity with 41,000 covered cadences.
+   once to finalize the cloud only if the cloud file is missing or older than the snapshot.
+   On a laptop SSD, the reviewer measured about 4.6 MB and 25 ms per snapshot write at
+   default capacity with 41,000 covered cadences.
    With `inference.inference_viz_enabled`, `render_inference_visualizations()` then draws
    the whole suite, every figure individually exception-guarded.
 
@@ -611,11 +612,15 @@ Unseeded runs still sample across every covered cadence after a resume, but thei
 differ because priority keys and final MC scores use fresh entropy.
 
 If the snapshot is absent or refused for its content, completed cadences under the current
-configuration are skipped and recorded as known gaps. Refused snapshots are renamed with
-the `.refused` suffix. A read I/O error fails the pass, leaving the snapshot available for retry.
-A completed cadence missing from an otherwise usable snapshot is scored again to repair
-coverage. `n_contributing_cadences` counts only covered cadences, so consumers can annotate
-a partial cloud. The snapshot remains available after finalization.
+configuration are skipped and recorded as known gaps. Inference attempts to rename refused
+snapshots with the `.refused` suffix. If the rename fails, the next snapshot write overwrites
+the refused file. A read I/O error fails the pass, leaving the snapshot available for retry.
+A completed cadence missing from an otherwise usable snapshot is queued for rescoring if
+its stamp file exists. If the stamp file is gone, inference keeps the existing results and
+records a known gap to avoid rerunning energy detection. The historical field name
+`n_contributing_cadences` counts covered cadences, including those with zero screen rejects.
+Consumers compare that count with the inferred-cadence count to annotate a partial cloud.
+The snapshot remains available after finalization.
 
 ## Reproducibility
 
