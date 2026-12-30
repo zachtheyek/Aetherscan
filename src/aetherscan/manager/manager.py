@@ -1117,21 +1117,17 @@ class ResourceManager:
                             handler.close()
 
     def _get_memory_usage(self) -> float | None:
-        """Get the process tree's current PSS in GB when available."""
+        """Get the monitor's process-tree memory estimate in GB, or None when there is no
+        monitor or the tree could not be measured."""
         if self._monitor is None:
             return None
 
         from aetherscan.monitor import get_process_tree_stats  # noqa: PLC0415
 
         process = psutil.Process(self._main_process_pid)
-        # psutil exposes PSS on Linux. Cleanup must also run where PSS is unavailable.
-        try:
-            pss_available = hasattr(process.memory_full_info(), "pss")
-        except (psutil.Error, OSError):
-            return None
-        if not pss_available:
-            return None
-        return get_process_tree_stats(process)["ram_gb"]
+        stats = get_process_tree_stats(process)
+        # A reading that could not be made comes back as zeros; a live tree is never empty.
+        return stats["ram_gb"] if stats["ram_bytes"] > 0 else None
 
     def _register_plot_pool(self, managed: _ManagedPlotPool):
         with self._cleanup_lock:

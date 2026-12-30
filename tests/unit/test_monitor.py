@@ -9,7 +9,10 @@ fake Process objects; no monitor instance, GPU, or cluster data involved.
 
 from __future__ import annotations
 
+import builtins
+import io
 import logging
+import os
 import re
 import subprocess
 import sys
@@ -428,11 +431,11 @@ class FakeProcess:
     a given object has no baseline and returns 0.0; subsequent calls return `cpu`.
     """
 
-    def __init__(self, pid: int, cpu: float = 0.0, pss: int = 0):
+    def __init__(self, pid: int, cpu: float = 0.0, rss: int = 0):
         self.pid = pid
         self.cpu_calls = 0
         self._cpu = cpu
-        self._pss = pss
+        self._rss = rss
         self.dead = False
         self.access_denied = False
 
@@ -444,10 +447,10 @@ class FakeProcess:
         self.cpu_calls += 1
         return 0.0 if self.cpu_calls == 1 else self._cpu
 
-    def memory_full_info(self):
+    def memory_info(self):
         if self.dead:
             raise psutil.NoSuchProcess(self.pid)
-        return SimpleNamespace(pss=self._pss)
+        return SimpleNamespace(rss=self._rss)
 
 
 class FakeRoot(FakeProcess):
@@ -455,13 +458,13 @@ class FakeRoot(FakeProcess):
     call — exactly what psutil.Process.children(recursive=True) does, and the reason the
     cache is needed. `spawned` records every manufactured child for identity assertions."""
 
-    def __init__(self, pid: int = 1, cpu: float = 0.0, pss: int = 0):
-        super().__init__(pid, cpu, pss)
-        self.child_specs: list[tuple[int, float, int]] = []  # (pid, cpu, pss)
+    def __init__(self, pid: int = 1, cpu: float = 0.0, rss: int = 0):
+        super().__init__(pid, cpu, rss)
+        self.child_specs: list[tuple[int, float, int]] = []  # (pid, cpu, rss)
         self.spawned: list[FakeProcess] = []
 
     def children(self, recursive: bool = False) -> list[FakeProcess]:
-        procs = [FakeProcess(pid, cpu, pss) for pid, cpu, pss in self.child_specs]
+        procs = [FakeProcess(pid, cpu, rss) for pid, cpu, rss in self.child_specs]
         self.spawned.extend(procs)
         return procs
 
@@ -475,6 +478,12 @@ def _system_totals(monkeypatch):
     )
 
 
+@pytest.fixture
+def _no_resident_counters(monkeypatch):
+    monkeypatch.setattr(monitor_module, "_read_resident_counters", lambda pid: None)
+
+
+@pytest.mark.usefixtures("_no_resident_counters")
 class TestProcessCache:
     def test_cached_object_reused_for_stable_pid(self):
         root = FakeRoot()
@@ -558,22 +567,69 @@ class TestProcessCache:
         assert 2 in cache  # process still exists; only this sample is skipped
 
 
+@pytest.mark.usefixtures("_no_resident_counters")
 class TestAggregation:
-    def test_ram_sums_pss_across_tree(self):
-        root = FakeRoot(pss=1_000)
-        root.child_specs = [(2, 0.0, 2_000), (3, 0.0, 3_000)]
+    @pytest.fixture(autouse=True)
+    def _no_anon_cap(self, monkeypatch):
+        monkeypatch.setattr(monitor_module, "_read_system_anon_bytes", lambda: None)
+
+    def test_sampling_never_calls_memory_full_info(self, monkeypatch):
+        root = FakeRoot(rss=1_000)
+
+        def fail():
+            raise AssertionError("sampling must use resident counters or RSS")
+
+        monkeypatch.setattr(root, "memory_full_info", fail, raising=False)
+        assert get_process_tree_stats(root)["ram_bytes"] == 1_000
+
+    def test_ram_sums_anon_and_takes_each_shared_maximum(self, monkeypatch):
+        root = FakeRoot()
+        root.child_specs = [(2, 0.0, 0), (3, 0.0, 0)]
+        counters = {1: (100, 2_000, 600), 2: (200, 300, 3_400), 3: (300, 400, 1_000)}
+        monkeypatch.setattr(monitor_module, "_read_resident_counters", counters.get)
 
         stats = get_process_tree_stats(root, {})
         assert stats["ram_bytes"] == 6_000
         assert stats["ram_gb"] == pytest.approx(6_000 / 1e9)
         assert stats["ram_percent"] == pytest.approx(60.0)  # of the pinned 10_000 total
 
+    def test_thirty_workers_count_one_shared_segment(self, monkeypatch):
+        root = FakeRoot()
+        root.child_specs = [(pid, 0.0, 0) for pid in range(2, 32)]
+        monkeypatch.setattr(
+            monitor_module,
+            "_read_resident_counters",
+            lambda pid: (0, 0, 80 * 10**9 if pid > 1 else 0),
+        )
+        assert get_process_tree_stats(root)["ram_gb"] == pytest.approx(80.0)
+
+    def test_rss_used_for_process_without_counters(self, monkeypatch):
+        root = FakeRoot(rss=1_000)
+        root.child_specs = [(2, 0.0, 9_000)]
+        counters = {2: (100, 200, 300)}
+        monkeypatch.setattr(monitor_module, "_read_resident_counters", counters.get)
+        assert get_process_tree_stats(root)["ram_bytes"] == 1_600
+
+    def test_child_vanishing_during_memory_read_is_skipped(self, monkeypatch):
+        root = FakeRoot(rss=1_000)
+        child = FakeProcess(2, rss=9_000)
+
+        def gone():
+            raise psutil.NoSuchProcess(child.pid)
+
+        monkeypatch.setattr(root, "children", lambda recursive: [child])
+        monkeypatch.setattr(child, "memory_info", gone)
+        cache = {}
+        stats = get_process_tree_stats(root, cache)
+        assert set(cache) == {root.pid}
+        assert stats["ram_bytes"] == 1_000
+
     def test_no_cache_still_aggregates_ram(self):
         # RAM-only callers (manager._get_memory_usage) pass no cache and build a fresh root
-        # Process object per call; PSS aggregation must work regardless, while CPU stays at
+        # Process object per call; RAM aggregation must work regardless, while CPU stays at
         # the no-baseline 0.0
         for _ in range(2):
-            root = FakeRoot(cpu=40.0, pss=1_000)
+            root = FakeRoot(cpu=40.0, rss=1_000)
             root.child_specs = [(2, 100.0, 2_000)]
             stats = get_process_tree_stats(root)
             assert stats["cpu_percent"] == 0.0
@@ -596,6 +652,144 @@ class TestAggregation:
             "ram_bytes": 0,
             "ram_gb": 0.0,
         }
+
+
+@pytest.mark.parametrize(
+    ("contents", "expected"),
+    [
+        (
+            b"Name:\tpython\nPid:\t123\nVmRSS:\t  35 kB\nRssAnon:\t  12 kB\n"
+            b"RssFile:\t  20 kB\nRssShmem:\t   3 kB\nThreads:\t1\n",
+            (12 * 1024, 20 * 1024, 3 * 1024),
+        ),
+        (b"Name:\tpython\nVmRSS:\t  35 kB\n", None),
+        (b"RssAnon:\t  12 kB\nRssFile:\t  20 kB\n", None),
+        (None, None),
+        (b"RssFile: 20 kB\nRssShmem: 3 kB\nRssAnon: unknown kB\n", None),
+        (b"RssFile: 20 kB\nRssShmem: 3 kB\nRssAnon:\n", None),
+        (b"RssFile: 20 kB\nRssShmem: 3 kB\nRssAnon: 12", None),
+        (b"RssFile: 20 kB\nRssShmem: 3 kB\nRssAnon: 12 MB\n", None),
+    ],
+    ids=[
+        "complete",
+        "no-counters",
+        "missing-counter",
+        "missing-file",
+        "nonnumeric",
+        "empty",
+        "truncated",
+        "other-unit",
+    ],
+)
+def test_read_resident_counters(monkeypatch, tmp_path, contents, expected):
+    status = tmp_path / "status"
+    if contents is not None:
+        status.write_bytes(contents)
+
+    def open_status(path, mode):
+        assert path == "/proc/123/status"
+        return status.open(mode)
+
+    monkeypatch.setattr(monitor_module, "open", open_status, raising=False)
+    assert monitor_module._read_resident_counters(123) == expected
+
+
+@pytest.mark.parametrize(
+    "line",
+    [b"AnonPages: unknown kB\n", b"AnonPages:\n", b"AnonPages: 4", b"AnonPages: 4 MB\n"],
+    ids=["nonnumeric", "empty", "truncated", "other-unit"],
+)
+def test_read_system_anon_bytes_rejects_malformed_counter(monkeypatch, line):
+    monkeypatch.setattr(monitor_module, "open", lambda path, mode: io.BytesIO(line), raising=False)
+    assert monitor_module._read_system_anon_bytes() is None
+
+
+@pytest.mark.parametrize(
+    ("meminfo", "expected_anon"),
+    [
+        (b"MemTotal: 100 kB\nAnonPages: 4 kB\n", 4 * 1024),
+        (b"MemTotal: 100 kB\nAnonPages: 16 kB\n", 8 * 1024),
+        (b"MemTotal: 100 kB\nAnonPages: 2 kB\n", 8 * 1024),
+        (b"MemTotal: 100 kB\n", 8 * 1024),
+        (None, 8 * 1024),
+    ],
+    ids=[
+        "cap-applies",
+        "sum-below-cap",
+        "cap-below-one-process",
+        "missing-counter",
+        "unreadable",
+    ],
+)
+def test_anon_cap_uses_meminfo_when_available(monkeypatch, meminfo, expected_anon):
+    root = FakeRoot(rss=8_000)
+    root.child_specs = [(2, 0.0, 0), (3, 0.0, 0)]
+    counters = {2: (4096, 200, 300), 3: (4096, 100, 500)}
+    monkeypatch.setattr(monitor_module, "_read_resident_counters", counters.get)
+    opened = []
+
+    def open_meminfo(path, mode):
+        opened.append(path)
+        if meminfo is None:
+            raise PermissionError(path)
+        return io.BytesIO(meminfo)
+
+    monkeypatch.setattr(monitor_module, "open", open_meminfo, raising=False)
+    assert get_process_tree_stats(root)["ram_bytes"] == 8_000 + expected_anon + 200 + 500
+    assert opened == ["/proc/meminfo"]
+
+
+def test_tree_memory_reads_only_proc_counters(monkeypatch, tmp_path):
+    root = FakeRoot()
+    child = FakeProcess(2)
+    files = {
+        "/proc/1/status": b"RssAnon: 2 kB\nRssFile: 0 kB\nRssShmem: 0 kB\n",
+        "/proc/2/status": b"RssAnon: 2 kB\nRssFile: 0 kB\nRssShmem: 0 kB\n",
+        "/proc/meminfo": b"AnonPages: 4 kB\n",
+    }
+    for path, contents in files.items():
+        fixture_path = tmp_path / path.lstrip("/")
+        fixture_path.parent.mkdir(parents=True, exist_ok=True)
+        fixture_path.write_bytes(contents)
+
+    # Recorded, not raised: a call wrapped in a broad handler must not get past this test.
+    forbidden = []
+    for name in ("memory_full_info", "memory_maps"):
+        monkeypatch.setattr(
+            FakeProcess, name, lambda *args, _name=name: forbidden.append(_name), raising=False
+        )
+    monkeypatch.setattr(root, "children", lambda recursive: [child])
+    monkeypatch.setattr(psutil, "Process", {1: root, 2: child}.__getitem__)
+
+    opened = set()
+
+    def track_proc_open(opener):
+        def tracked(path, *args, **kwargs):
+            if not isinstance(path, int) and os.fsdecode(path).startswith("/proc/"):
+                proc_path = os.fsdecode(path)
+                opened.add(proc_path)
+                assert proc_path in files, f"unexpected proc read: {proc_path}"
+                path = tmp_path / proc_path.lstrip("/")
+            return opener(path, *args, **kwargs)
+
+        return tracked
+
+    with monkeypatch.context() as patch:
+        patch.setattr(builtins, "open", track_proc_open(builtins.open))
+        patch.setattr(io, "open", track_proc_open(io.open))
+        patch.setattr(os, "open", track_proc_open(os.open))
+        get_process_tree_stats(root)
+
+    assert forbidden == []
+    assert opened == files.keys()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux /proc status counters")
+def test_resident_counters_match_current_process_rss():
+    process = psutil.Process()
+    counters = monitor_module._read_resident_counters(process.pid)
+    assert counters is not None
+    assert sum(counters) == pytest.approx(process.memory_info().rss, rel=0.03)
 
 
 class TestSanitizeGpuDisplayName:

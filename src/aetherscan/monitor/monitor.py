@@ -232,6 +232,44 @@ def _draw_stage_boundaries(
         )
 
 
+_RESIDENT_COUNTER_FIELDS = (b"RssAnon", b"RssFile", b"RssShmem")
+
+
+def _read_resident_counters(pid: int) -> tuple[int, int, int] | None:
+    """Read RssAnon, RssFile, and RssShmem from Linux proc status in bytes."""
+    counters = {}
+    try:
+        with open(f"/proc/{pid}/status", "rb") as status:
+            for line in status:
+                field, _, value = line.partition(b":")
+                if field in _RESIDENT_COUNTER_FIELDS:
+                    amount, unit = value.split()
+                    if unit != b"kB":
+                        return None
+                    counters[field] = int(amount) * 1024
+                    if len(counters) == len(_RESIDENT_COUNTER_FIELDS):
+                        return counters[b"RssAnon"], counters[b"RssFile"], counters[b"RssShmem"]
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _read_system_anon_bytes() -> int | None:
+    """Read the system-wide AnonPages counter from Linux meminfo in bytes."""
+    try:
+        with open("/proc/meminfo", "rb") as meminfo:
+            for line in meminfo:
+                field, _, value = line.partition(b":")
+                if field == b"AnonPages":
+                    amount, unit = value.split()
+                    if unit != b"kB":
+                        return None
+                    return int(amount) * 1024
+    except (OSError, ValueError):
+        return None
+    return None
+
+
 def get_process_tree_stats(
     process: psutil.Process, proc_cache: dict[int, psutil.Process] | None = None
 ) -> dict[str, float]:
@@ -247,10 +285,19 @@ def get_process_tree_stats(
     tree are evicted. Without a cache (None), every call reads 0.0 CPU per process — fine for
     RAM-only callers.
 
-    cpu_percent is normalized against the system core count (0-100). ram_bytes uses PSS
-    (Proportional Set Size) rather than RSS so shared pages aren't double-counted across the
-    process tree — summing RSS would let the total exceed system RAM. Dead children that vanish
-    mid-iteration are silently skipped.
+    cpu_percent is normalized against the system core count (0-100). ram_bytes sums RssAnon
+    across the tree. This counts anonymous memory exactly for processes started by spawn.
+    Forked workers also count anonymous pages they inherited and have yet to write, so the
+    sum is capped at the machine's AnonPages when available. On a node used only by the run,
+    that cap is approximately the tree's own anonymous memory (it also holds the node's
+    services and the launching shell). A value below the largest single process's RssAnon
+    cannot be the machine's (a virtualised /proc/meminfo) and is ignored.
+
+    The largest RssFile and largest RssShmem are added separately. Each kind of shared memory
+    is counted once by its largest user, a lower bound for that part. If a process's counters
+    are unavailable, its RSS is added separately from the capped anonymous sum. On platforms
+    without the counters this becomes a sum of RSS, which can count shared memory several
+    times. Dead children that vanish mid-iteration are silently skipped.
     """
     if proc_cache is None:
         proc_cache = {}
@@ -265,7 +312,11 @@ def get_process_tree_stats(
         # Process object for any PID seen on a previous call — children() returns brand-new
         # objects every call, which would reset the cpu_percent baseline each interval
         total_cpu = 0.0
-        total_ram_bytes = 0
+        total_anon_bytes = 0
+        max_anon_bytes = 0
+        fallback_rss_bytes = 0
+        max_file_bytes = 0
+        max_shmem_bytes = 0
 
         for proc in processes:
             cached = proc_cache.setdefault(proc.pid, proc)
@@ -274,13 +325,15 @@ def get_process_tree_stats(
                 cpu = cached.cpu_percent(interval=0.0)  # Non-blocking
                 total_cpu += cpu
 
-                # RAM: Get PSS (Proportional Set Size)
-                # Use PSS instead of RSS to avoid double-counting shared memory across processes.
-                # RSS counts shared pages once per process, so summing RSS across a process tree
-                # can exceed system total RAM. PSS divides shared pages by # of sharing processes,
-                # making it additive and accurate when summing across multiple processes.
-                mem_info = cached.memory_full_info()
-                total_ram_bytes += mem_info.pss
+                counters = _read_resident_counters(cached.pid)
+                if counters is None:
+                    fallback_rss_bytes += cached.memory_info().rss
+                else:
+                    anon_bytes, file_bytes, shmem_bytes = counters
+                    total_anon_bytes += anon_bytes
+                    max_anon_bytes = max(max_anon_bytes, anon_bytes)
+                    max_file_bytes = max(max_file_bytes, file_bytes)
+                    max_shmem_bytes = max(max_shmem_bytes, shmem_bytes)
 
             except psutil.NoSuchProcess:
                 # Process died between children() and the stat calls — drop it immediately
@@ -301,7 +354,13 @@ def get_process_tree_stats(
         num_cores = psutil.cpu_count() or 0
         cpu_percent = total_cpu / num_cores if num_cores > 0 else 0.0
 
+        if total_anon_bytes:
+            system_anon_bytes = _read_system_anon_bytes()
+            if system_anon_bytes is not None and system_anon_bytes >= max_anon_bytes:
+                total_anon_bytes = min(total_anon_bytes, system_anon_bytes)
+
         # Convert RAM to percentage of total system RAM
+        total_ram_bytes = total_anon_bytes + max_file_bytes + max_shmem_bytes + fallback_rss_bytes
         total_system_ram = psutil.virtual_memory().total
         ram_percent = (total_ram_bytes / total_system_ram) * 100
 
