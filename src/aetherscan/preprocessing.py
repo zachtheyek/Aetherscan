@@ -17,6 +17,7 @@ import json
 import logging
 import math
 import os
+import re
 import signal
 import time
 from collections import OrderedDict
@@ -1229,6 +1230,8 @@ def group_observations_from_csv(
     group_by_cols: list[str],
     h5_path_col: str,
     expected_obs: int = 6,
+    *,
+    split_node_streams: bool = False,
 ) -> tuple[list[CadenceGroup], list[CadenceGroup]]:
     """
     Group rows of a CSV into cadences and return (valid_groups, flagged_groups).
@@ -1236,8 +1239,11 @@ def group_observations_from_csv(
     Rows are grouped by the joint value of group_by_cols and assumed to be already ordered
     correctly within each group in the source CSV. expected_obs (typically 6) is the required
     number of observations per cadence; groups with the wrong count are returned in
-    flagged_groups rather than valid_groups. The function is column-agnostic — it never assumes
-    specific column names beyond what the caller provides.
+    flagged_groups rather than valid_groups. When split_node_streams is enabled, oversized
+    groups can yield one cadence per backend node if every row has a node prefix and every
+    node has exactly expected_obs rows. The stripped Cadence ID must be nonempty, and every
+    qualified stream key must be distinct from that CSV's keys with stripped identifiers
+    and from previously issued stream keys.
 
     Raises FileNotFoundError if csv_path doesn't exist, and KeyError if any column in
     group_by_cols + [h5_path_col] is missing from the CSV header.
@@ -1278,7 +1284,91 @@ def group_observations_from_csv(
 
     valid: list[CadenceGroup] = []
     flagged: list[CadenceGroup] = []
+    cadence_id_index = None
+    taken_keys: set[tuple] = set()
+    if split_node_streams:
+        column_indices = {col.strip().lower(): i for i, col in enumerate(group_by_cols)}
+        cadence_id_index = column_indices.get("cadence id")
+        if cadence_id_index is not None:
+            taken_keys = {
+                (
+                    *key[:cadence_id_index],
+                    (key[cadence_id_index] or "").strip(),
+                    *key[cadence_id_index + 1 :],
+                )
+                for key in groups
+            }
+    split_groups = split_streams = 0
+
     for key, h5_paths in groups.items():
+        if split_node_streams and expected_obs > 0 and len(h5_paths) > expected_obs:
+            node_paths: dict[str, list[str]] = {}
+            missing_prefix = 0
+            for h5_path in h5_paths:
+                # NOTE: digits only. The first count for #434 used `blc[0-9o]+`; no node
+                # token of the production catalog (36,559 rows) has a letter, so the
+                # stricter form is deliberate.
+                match = re.match(r"^(blc[0-9]+)_", os.path.basename(h5_path))
+                if match:
+                    node_paths.setdefault(match[1], []).append(h5_path)
+                else:
+                    missing_prefix += 1
+
+            cadence_id = ""
+            collision = None
+            if cadence_id_index is not None:
+                cadence_id = (key[cadence_id_index] or "").strip()
+                if (
+                    cadence_id
+                    and missing_prefix == 0
+                    and all(len(paths) == expected_obs for paths in node_paths.values())
+                ):
+                    streams = {}
+                    for node, paths in node_paths.items():
+                        stream_id = f"{cadence_id}-{node}"
+                        stream_key = (
+                            *key[:cadence_id_index],
+                            stream_id,
+                            *key[cadence_id_index + 1 :],
+                        )
+                        streams[stream_key] = paths
+                    collision = next(
+                        (stream_key for stream_key in streams if stream_key in taken_keys), None
+                    )
+                    if collision is None:
+                        taken_keys.update(streams)
+                        valid.extend(
+                            CadenceGroup(stream_key, paths, csv_path, expected_obs, True)
+                            for stream_key, paths in streams.items()
+                        )
+                        split_groups += 1
+                        split_streams += len(streams)
+                        continue
+
+            if node_paths:
+                details = [
+                    f"{node}: {len(paths)} row{'' if len(paths) == 1 else 's'}"
+                    for node, paths in node_paths.items()
+                ]
+                if missing_prefix:
+                    details.append(
+                        f"{missing_prefix} file{'' if missing_prefix == 1 else 's'} "
+                        "without a node prefix"
+                    )
+                if cadence_id_index is None:
+                    details.append("the grouping columns have no Cadence ID column")
+                elif not cadence_id:
+                    details.append("the Cadence ID value is blank")
+                if collision is not None:
+                    details.append(
+                        f"qualified key {collision} is already used by another cadence "
+                        "of this catalog"
+                    )
+                logger.warning(
+                    f"Cadence group {key} in {csv_path}: flagged and skipped. Could not split "
+                    f"node streams ({', '.join(details)})"
+                )
+
         is_valid = len(h5_paths) == expected_obs
         cg = CadenceGroup(
             key=key,
@@ -1296,9 +1386,14 @@ def group_observations_from_csv(
             f"{expected_obs}; flagged and skipped. First {len(sample)}: {sample}"
         )
 
+    split_summary = (
+        f", split {split_groups} group(s) into {split_streams} node stream(s)"
+        if split_node_streams
+        else ""
+    )
     logger.info(
         f"Grouped {csv_path}: {len(valid)} valid cadence(s), {len(flagged)} flagged "
-        f"(expected_obs={expected_obs})"
+        f"(expected_obs={expected_obs}){split_summary}"
     )
 
     return valid, flagged
@@ -1966,6 +2061,7 @@ class DataPreprocessor:
                     group_by_cols=group_by_cols,
                     h5_path_col=h5_path_col,
                     expected_obs=expected_obs,
+                    split_node_streams=True,
                 )
             except (FileNotFoundError, KeyError) as e:
                 logger.error(f"Failed to group CSV {csv_path}: {e}")

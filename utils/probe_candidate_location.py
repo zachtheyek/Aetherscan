@@ -54,7 +54,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--session", help="Optional exact Session value for --catalog resolution")
     parser.add_argument(
         "--cadence-id",
-        help="Optional exact Cadence ID value for --catalog resolution",
+        help="Optional exact Cadence ID value for --catalog resolution (with the node suffix "
+        "for a per-node stream, e.g. 44740-blc46)",
     )
     parser.add_argument(
         "--frequency-mhz",
@@ -186,6 +187,7 @@ def _resolve_catalog(args: argparse.Namespace, config: Any) -> list[str]:
         group_by_cols=group_by_cols,
         h5_path_col=config.inference.cadence_h5_path_col,
         expected_obs=config.inference.cadence_expected_obs,
+        split_node_streams=True,
     )
 
     wanted = {

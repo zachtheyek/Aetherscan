@@ -17,9 +17,10 @@ Join (plan-index): the umbrella span carries only N, and the DB has no table map
 band, so the cadence -> band/frequency map is reconstructed from the catalog by mirroring
 preprocessing.group_observations_from_csv — cadences are the CSV rows grouped by
 config.inference.cadence_group_by_cols (default
-["Target", "Session", "Band", "Cadence ID", "Frequency"]), keeping only groups with exactly
-cadence_expected_obs (default 6) observations, in first-appearance order; the i-th such valid
-group is cadence N=i (== PendingCadence.index that names the span). ASSUMES the run used the
+["Target", "Session", "Band", "Cadence ID", "Frequency"]). Complete unspliced backend-node
+streams count as separate cadences with node-qualified keys, just as in the planner. Valid
+cadences follow first-appearance order and cadence N=i is the i-th one
+(== PendingCadence.index that names the span). ASSUMES the run used the
 default group-by columns / expected-obs. A runtime guard compares the mapped cadence count to
 the number of umbrella spans and skips the plot (warning, never a crash) if they disagree — so
 a resumed run or a non-default grouping degrades to no plot rather than a misleading one.
@@ -148,14 +149,14 @@ def _parse_float(value) -> float | None:
 
 
 def _group_catalog_csv(
-    csv_path: str, group_by_cols: list[str], h5_path_col: str
-) -> OrderedDict[tuple, dict] | None:
+    csv_path: str, group_by_cols: list[str], h5_path_col: str, expected_obs: int
+) -> list[tuple[tuple, str, float | None]] | None:
     """
     Group one catalog CSV's rows into cadences by `group_by_cols` (first-appearance order),
     mirroring preprocessing.group_observations_from_csv: rows with a missing/empty h5-path cell
-    are skipped (so they don't inflate a cadence's obs count). Each group records its member
-    count plus the band/frequency of its first row (both are group-by columns, so constant
-    within the group). Returns None when the CSV can't be read or is missing ANY required column
+    are skipped and each complete backend-node stream gets its own key. Return the valid
+    cadence keys with the band/frequency of each group's first row. Returns None when the
+    CSV can't be read or is missing ANY required column
     — 'Band'/'Frequency', any group-by column, or the h5-path column — matching
     group_observations_from_csv's all-columns-required contract (it degrades to no plot rather
     than silently regrouping on a subset of columns, which could mis-count cadences).
@@ -173,23 +174,65 @@ def _group_catalog_csv(
                 )
                 return None
 
-            groups: OrderedDict[tuple, dict] = OrderedDict()
+            groups: dict[tuple, tuple[list[str], str, float | None]] = {}
             for row in reader:
                 h5 = row.get(h5_path_col)
                 if h5 is None or not str(h5).strip():
                     continue
                 key = tuple(row.get(c) for c in group_by_cols)
                 if key not in groups:
-                    groups[key] = {
-                        "count": 0,
-                        "band": _norm_band(row.get("Band")),
-                        "frequency_mhz": _parse_float(row.get("Frequency")),
-                    }
-                groups[key]["count"] += 1
+                    groups[key] = (
+                        [],
+                        _norm_band(row.get("Band")),
+                        _parse_float(row.get("Frequency")),
+                    )
+                groups[key][0].append(h5)
     except FileNotFoundError:
         logger.warning(f"Per-band plot: catalog CSV not found: {csv_path}")
         return None
-    return groups
+
+    # Duplicate the planner's node split here so this report can run without aetherscan.
+    column_indices = {col.strip().lower(): i for i, col in enumerate(group_by_cols)}
+    cadence_id_index = column_indices.get("cadence id")
+    taken_keys: set[tuple] = set()
+    if cadence_id_index is not None:
+        taken_keys = {
+            (
+                *key[:cadence_id_index],
+                (key[cadence_id_index] or "").strip(),
+                *key[cadence_id_index + 1 :],
+            )
+            for key in groups
+        }
+    valid = []
+    for key, (paths, band, frequency) in groups.items():
+        if len(paths) == expected_obs:
+            valid.append((key, band, frequency))
+            continue
+        if cadence_id_index is None or expected_obs <= 0 or len(paths) < expected_obs:
+            continue
+        cadence_id = (key[cadence_id_index] or "").strip()
+        if not cadence_id:
+            continue
+
+        node_counts: dict[str, int] = {}
+        for path in paths:
+            # The planner's node token (digits only; see the NOTE in
+            # preprocessing.group_observations_from_csv).
+            match = re.match(r"^(blc[0-9]+)_", os.path.basename(path))
+            node = match[1] if match else ""
+            node_counts[node] = node_counts.get(node, 0) + 1
+        if "" in node_counts or any(count != expected_obs for count in node_counts.values()):
+            continue
+
+        stream_keys = [
+            (*key[:cadence_id_index], f"{cadence_id}-{node}", *key[cadence_id_index + 1 :])
+            for node in node_counts
+        ]
+        if not any(stream_key in taken_keys for stream_key in stream_keys):
+            taken_keys.update(stream_keys)
+            valid.extend((stream_key, band, frequency) for stream_key in stream_keys)
+    return valid
 
 
 def map_catalog_cadences(
@@ -200,7 +243,7 @@ def map_catalog_cadences(
 ) -> list[tuple[int, str, float | None]] | None:
     """
     Reconstruct the planner's cadence order across one or more catalog CSVs and return
-    [(N, band, frequency_mhz), ...] for every VALID cadence (obs count == expected_obs), with N
+    [(N, band, frequency_mhz), ...] for every valid cadence or node stream, with N
     the global 1-based planner index (== PendingCadence.index). CSVs are processed in the given
     order and their valid groups share one running index, matching plan_cadences(). Returns
     None when any CSV can't be read or is missing any column the planner grouping requires
@@ -214,14 +257,12 @@ def map_catalog_cadences(
     records: list[tuple[int, str, float | None]] = []
     n = 0
     for csv_path in catalog_csv_paths:
-        groups = _group_catalog_csv(str(csv_path), group_by_cols, h5_path_col)
+        groups = _group_catalog_csv(str(csv_path), group_by_cols, h5_path_col, expected_obs)
         if groups is None:
             return None
-        for info in groups.values():
-            if info["count"] != expected_obs:
-                continue  # flagged group — planner skips it, so it gets no index / span
+        for _, band, frequency in groups:
             n += 1
-            records.append((n, info["band"], info["frequency_mhz"]))
+            records.append((n, band, frequency))
     return records
 
 

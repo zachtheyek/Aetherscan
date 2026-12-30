@@ -38,6 +38,10 @@ cadence. Compilation fails if the same resolved HDF5 path belongs to more than o
 partition group. The error lists the resolved path and one catalog path per group.
 The check follows symbolic links. Shard provenance retains the catalog paths.
 
+The compiler draws from catalog groups with exactly six rows. An unspliced multi-node
+group, which inference searches as one stream per backend node, is not sampled
+([#616](https://github.com/zachtheyek/Aetherscan/issues/616)).
+
 The compiler visits groups round-robin within each band, with seeded group and within-group
 orders. Each pass visits up to one cadence per group. A skipped cadence leaves room for
 another cadence until the band quota is met or the band runs out. Identical ordered

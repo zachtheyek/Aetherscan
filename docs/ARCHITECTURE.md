@@ -100,7 +100,7 @@ flowchart TB
     end
 
     subgraph INF["inference"]
-        CSV["CSV catalog(s)<br/>{data_path}/inference/"] --> GROUP["group_observations_from_csv()<br/>rows → 6-obs cadences"]
+        CSV["CSV catalog(s)<br/>{data_path}/inference/"] --> GROUP["group_observations_from_csv()<br/>rows → 6-obs cadences<br/>(one per node for unspliced groups)"]
         H5[".h5 filterbank files"] --> ED
         GROUP --> ED["energy detection per cadence<br/>DC spike → bandpass flatten → k² threshold"]
         ED --> NPY["per-cadence stamp .npy + metadata .json<br/>cache/stamps/ed_&lt;fingerprint12&gt;/"]

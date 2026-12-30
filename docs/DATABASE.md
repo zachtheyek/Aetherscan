@@ -380,6 +380,10 @@ by `status` for catalog accounting. Historical runs may have skipped cadences wi
 | `cadence_key` | Catalogue group key as JSON. This label depends on the grouping columns and their values. |
 | `cadence_identity` | Full SHA-256 of the ordered h5 path list encoded with Python's default `json.dumps`. The first 12 hex characters name the stamp file. |
 
+For a per-node stream, `catalog_cadence_id` holds the qualified text identifier, for example
+`44740-blc46`. This identifier is noncanonical, so the INTEGER `cadence_id` is NULL.
+To find the stream in SQL, filter the text column on the full qualified identifier.
+
 SQLite's INTEGER affinity coerces numeric-looking text such as `007`, `5.0`, and `1e3`
 to integers. The TEXT column preserves their spelling. Leading zeros, signs, underscores,
 and other noncanonical forms leave the integer mirror NULL. The `cadence_id=` filter matches

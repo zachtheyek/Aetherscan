@@ -3,8 +3,8 @@
 Builds a tiny synthetic pipeline_stages SQLite DB (a few `inference.preprocess_cadence_<N>`
 umbrella spans plus `.extract`/`.read_ed`/`.dedup` children that must be excluded) and a tiny
 catalog CSV (mixed bands, one flagged cadence with the wrong obs count), then exercises the
-plan-index join, the per-band aggregation, and the PNG render. Stdlib + matplotlib + numpy only
-(no TensorFlow), so it runs fast; skipped cleanly when matplotlib isn't installed."""
+plan-index join, the per-band aggregation, and the PNG render. The node-stream parity test
+also calls the inference grouper. Skipped cleanly when matplotlib isn't installed."""
 
 from __future__ import annotations
 
@@ -106,6 +106,54 @@ def test_map_catalog_cadences_skips_flagged_group(make_inference_csv):
         (3, "L", 1500.0),
         (4, "X", 9000.0),
     ]
+
+
+def test_map_catalog_cadences_matches_inference_node_grouping(make_inference_csv):
+    from aetherscan.preprocessing import group_observations_from_csv  # noqa: PLC0415
+
+    ordinary, split, incomplete, colliding = [key for key, _ in _VALID_GROUPS]
+    node_paths = [
+        f"/data/{node}_guppi_{scan}.h5" for node in ("blc46", "blc26") for scan in range(6)
+    ]
+    ordinary_paths = [f"/data/spliced_guppi_{scan}.h5" for scan in range(6)]
+    other_node_paths = [f"/other{path}" for path in node_paths]
+    padded = {**colliding, "Cadence ID": " 4-blc26 "}
+    csv_path = str(
+        make_inference_csv(
+            "perband_nodes.csv",
+            groups=[
+                (ordinary, ordinary_paths),
+                ({**split, "Cadence ID": " 2 "}, node_paths),
+                (split, other_node_paths),
+                (incomplete, node_paths[:-1]),
+                ({**incomplete, "Cadence ID": "3-mixed"}, ordinary_paths + node_paths[:6]),
+                (colliding, node_paths),
+                (padded, ordinary_paths),
+                ({**colliding, "Cadence ID": " "}, node_paths),
+            ],
+        )
+    )
+    columns = perband_report.DEFAULT_GROUP_BY_COLS
+    h5_column = perband_report.DEFAULT_H5_PATH_COL
+    valid, _ = group_observations_from_csv(csv_path, columns, h5_column, split_node_streams=True)
+
+    grouped = perband_report._group_catalog_csv(csv_path, columns, h5_column, expected_obs=6)
+
+    assert (
+        [key for key, _, _ in grouped]
+        == [group.key for group in valid]
+        == [
+            tuple(ordinary.values()),
+            tuple({**split, "Cadence ID": "2-blc46"}.values()),
+            tuple({**split, "Cadence ID": "2-blc26"}.values()),
+            tuple(padded.values()),
+        ]
+    )
+    assert (
+        perband_report.map_catalog_cadences(csv_path)
+        == [(index, group.key[2], float(group.key[4])) for index, group in enumerate(valid, 1)]
+        == [(1, "L", 1400.0), (2, "C", 5000.0), (3, "C", 5000.0), (4, "X", 9000.0)]
+    )
 
 
 def test_aggregate_by_band_counts_and_order(make_inference_csv, tmp_path):

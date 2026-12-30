@@ -230,6 +230,19 @@ class TestCatalogKeyMap:
             probe._catalog_key_map(self._Group(("a", "b")), ["Target"])
 
 
+def test_catalog_resolves_a_node_qualified_cadence(make_inference_csv):
+    key = {"Target": "T", "Session": "S", "Band": "C", "Cadence ID": "44740", "Frequency": "5063"}
+    wanted = [f"/data/blc46_guppi_{scan}.h5" for scan in range(6)]
+    other = [f"/data/blc26_guppi_{scan}.h5" for scan in range(6)]
+    paths = [path for scan in zip(other, wanted, strict=True) for path in scan]
+    catalog = make_inference_csv("probe_nodes.csv", groups=[(key, paths)])
+    args = SimpleNamespace(
+        catalog=str(catalog), target="T", band="C", session="S", cadence_id="44740-blc46"
+    )
+
+    assert probe._resolve_catalog(args, get_config()) == wanted
+
+
 class TestCsvRowContract:
     def test_error_row_serializes_without_scores(self):
         result = location_probe.ProbeResult(

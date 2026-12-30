@@ -1333,31 +1333,43 @@ model trained in a shared mode; the native-resolution generator planned in
 
 ### Symptom
 
-The run logs flag cadence groups with the wrong observation count and skip them. This can
-happen even when the catalog contains a complete set of observations for each node.
+Before the fix, the run logs flagged and skipped multi-node cadence groups even when the
+catalog contained a complete set of observations for each node.
 
 ### Cause
 
 The default grouping columns omit the observing node. Rows for multiple nodes can land in
-one group, which the pipeline rejects because it expects six observations.
+one group, which the pipeline used to reject because it expected six observations.
 
 ### Impact
 
 **High.** The audit found 704 unique multi-node groups skipped in the galaxy catalog,
-representing 1,680 valid streams.
+representing 1,680 valid streams. Both counts are of the same catalog: it lists some
+cadences under more than one `Frequency` value, so there are 837 oversized groups by key
+with 704 distinct file lists, and the 1,680 streams by key are 1,414 distinct cadences
+(C 750, X 640, S 24). The planner drops repeated file lists, so 1,414 is the number of
+cadences that were not searched.
 
 ### Workaround
 
-Add a `Node` column to the catalog and populate it with the node for each observation. Add
-it to the existing `--cadence-group-by-cols` list. For the default grouping, pass
+On versions before the fix, add a `Node` column to the catalog and populate it with the
+node for each observation. Add it to the existing `--cadence-group-by-cols` list.
+For the default grouping, pass
 `--cadence-group-by-cols Target Session Band 'Cadence ID' Frequency Node`. Keep the
 observations in cadence order, and check that each node group is a complete six-observation
 cadence.
 
 ### Status
 
-**Open.** Tracked in [#434](https://github.com/zachtheyek/Aetherscan/issues/434), with related
-catalog-compiler work in [#484](https://github.com/zachtheyek/Aetherscan/issues/484).
+**Closed** for inference: fixed by [#615](https://github.com/zachtheyek/Aetherscan/pull/615)
+(on master, unreleased), closing [#434](https://github.com/zachtheyek/Aetherscan/issues/434).
+Inference searches each complete unspliced node stream separately as `{Cadence ID}-{node}`.
+The training-background compiler still skips these groups
+([#616](https://github.com/zachtheyek/Aetherscan/issues/616)).
+Wrong-count groups still get skipped if they have incomplete streams, missing node prefixes,
+a missing `Cadence ID` grouping column, a blank identifier, or a qualified key already used
+by another cadence in the catalog. Related catalog-compiler work is tracked in
+[#484](https://github.com/zachtheyek/Aetherscan/issues/484).
 [Audit section 3](docs/audits/2026-12-pre-roadmap-audit.md#3-data-geometry-and-provenance).
 
 ---
@@ -1511,18 +1523,21 @@ Its `cadence_key` is that run's group key as JSON text and preserves the origina
 when the grouping includes `Cadence ID`. The stamp sidecar is a fallback. Its group key
 comes from the catalog that first extracted the stamps into the shared cache.
 
-Keep any node label in its own grouping column, as in
-[entry 35](#35-catalog-inference-skips-multi-node-cadence-groups). Archive and reuse the same
-ordered catalog for reruns. When comparing historical runs, match cadences by their ordered
-observation files.
+Current inference qualifies the catalogue identifier as `{Cadence ID}-{node}` when it
+splits a multi-node group. See
+[entry 35](#35-catalog-inference-skips-multi-node-cadence-groups) for the workaround on older
+versions. Archive and reuse the same ordered catalog for reruns. When comparing historical
+runs, match cadences by their ordered observation files.
 
 ### Status
 
 **Closed.** Fixed by [#604](https://github.com/zachtheyek/Aetherscan/pull/604) in schema v10
 for [#470](https://github.com/zachtheyek/Aetherscan/issues/470). New candidate rows preserve
 the identifier in `catalog_cadence_id`, and manifest rows record `cadence_identity` when
-paths are known. Historical rows retain their values. Related multi-node grouping work is
-tracked in [#434](https://github.com/zachtheyek/Aetherscan/issues/434).
+paths are known. Historical rows retain their values. The multi-node grouping itself is
+entry 35 (closed for inference by
+[#615](https://github.com/zachtheyek/Aetherscan/pull/615); the training-background
+compiler's side is [#616](https://github.com/zachtheyek/Aetherscan/issues/616)).
 The original findings are in [Audit section 3](docs/audits/2026-12-pre-roadmap-audit.md#3-data-geometry-and-provenance).
 
 ---
