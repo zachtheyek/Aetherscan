@@ -974,6 +974,14 @@ the recorded contents into a directory of their own under `checkpoints/archive/`
 run from a trusted earlier checkpoint, use `--load-dir checkpoints --load-tag round_XX`. To start
 fresh, launch without `--load-tag`, `--load-dir`, `--start-round` and `--restart-tag`.
 
+Each start-up with files to archive creates its own folder under `checkpoints/archive/`. If the
+timestamp for that second is taken, archiving uses the first free suffix from `_01` to `_99` and
+fails before moving or copying files if all 100 names are taken. An exclusive lock on
+`checkpoints/` serialises its start-up archiving, and a start-up that has to wait logs
+`Waiting for another start-up's archiving of {base_dir}` at INFO. If `flock` is unsupported,
+as on NFS where a read-only directory descriptor cannot take an exclusive lock, every start-up
+warns and concurrent archiving can interleave.
+
 If a full-tag relaunch cannot verify or load the planned final pair in the model root and
 `final_save` is pending, it can try the round number recorded in the manifest and checks the
 fallback pair's digests when recorded. The same archive search applies to the fallback round. The
