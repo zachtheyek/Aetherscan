@@ -1,0 +1,97 @@
+# Candidate events
+
+Run the standalone report after inference to review one row per event. It reads live
+candidate rows and cadence identities from SQLite in read-only mode. A tag with no
+candidates exits successfully with a message.
+
+```sh
+python utils/candidate_event_report.py --save-tag inf_20261231_120000
+```
+
+Use the plain database tag with `--save-tag`. With no overrides, the command reads
+`{output_path}/db/aetherscan.db` and writes to
+`{output_path}/plots/inference/{display_tag}/`, the same directory as the candidate
+triage CSV. `AETHERSCAN_OUTPUT_PATH` sets the default output root.
+
+Survey OOD uses the run's `inference_reference_cloud_{display_tag}.npz` at the
+output root or the path supplied with `--reference-cloud`. Training OOD uses the
+training config and model directory recorded in the run's
+`config_{display_tag}.json` when those artifacts are available. Missing OOD scores
+appear as empty cells in CSV. The command warns if the reference cloud or snapshot
+is missing.
+
+## Away from the cluster
+
+Copy the database after inference has stopped and its WAL has been checkpointed.
+Copy the stamp JSON sidecars and the run's reference cloud. The report needs only
+the sidecars from the stamp files. Use `--stamp-dir` to look up each sidecar by
+basename and `--display-tag` to match the original host's artifact names. The
+report keeps the database's original paths and rejects duplicate basenames when
+remapping. Use `--reference-cloud` if the copied cloud is outside the output root.
+
+```sh
+python utils/candidate_event_report.py --save-tag inf_20261231_120000 \
+    --display-tag inf_cluster_20261231_120000 --db-path /copy/aetherscan.db \
+    --stamp-dir /copy/stamps --reference-cloud /copy/reference.npz --out-dir /copy/review
+```
+
+SQLite first opens the file read-only. If the WAL database requires side files
+and SQLite rejects the read-only open, the command retries in immutable mode and
+warns that it is reading the database as it exists on disk. A database read this
+way must not be written at the same time because a reader without write permission
+to the directory cannot take part in the write-ahead log.
+
+## Grouping and ranking
+
+- Within each cadence, overlapping or abutting native half-open channel ranges
+  connect. Each maximal chain is an event. Duplicate stamp starts share an event
+  and every source stamp stays in the membership list. The chain has no span cap.
+- Supported sidecars have `stamp_starts`, `stamp_width`, `stamp_frequencies_mhz`,
+  `stamp_statistics`, `overlap_search`, `overlap_fraction`,
+  `merged_hit_frequencies_mhz`, and either `geometry` or `header` with `fch1`,
+  `foff`, and `nchans`. The report checks `geometry` first. If it is absent,
+  incomplete, or disagrees with the sidecar's recorded stamp frequencies, the
+  report checks `header`.
+  The JSON counts distinct cadences that used each source. Sidecars written before
+  2026-07-12 lack the merged hit list, so each of their stamps is a singleton event.
+- Cadence identity comes from the manifest, then the digest of the ordered sidecar
+  `h5_paths`, then the stamp file's basename. These sources appear as
+  `manifest`, `sidecar`, and `stamp_file_name`. An ID based on the basename survives
+  a directory move. Renaming that file changes the ID. Singleton IDs cannot distinguish
+  stamps at the same index when one tag scores the same cadence from two cache
+  directories with stamp files of the same name.
+- The representative uses confidence descending, survey OOD distance descending,
+  and MC spread ascending with missing spread last. Ties prefer the centre copy
+  of its own hit, followed by start channel and snippet index. A report rank starts
+  at zero. Event order uses
+  the representative's confidence, survey OOD distance, and MC spread, followed
+  by the event's lower frequency, cadence identity, first channel, and
+  representative snippet index. The event ID resolves any remaining ties. Zero
+  spread sorts before positive spreads, and missing spread sorts last.
+- The anchor uses members with the largest energy detection statistic. Prefer the
+  centre copy (`center_stamp`), then the hit that produced a flank (`flank_hit`),
+  then the stamp centre (`stamp_center`). Centre and flank copies follow the
+  recorded extraction settings and row order within a duplicate start. Ties
+  between flanks of different hits use the lowest channel and the source
+  `flank_hit_ambiguous`. Merged hit channels are recovered by rounding
+  `(frequency_mhz - fch1) / foff`.
+- Missing or invalid sidecar data, a geometry mismatch, or a mismatch with the
+  database frequency leaves the stamp in a singleton event. The database supplies
+  its frequency. Its ID uses cadence identity, stamp basename, and snippet index,
+  and its channel bounds are empty. The JSON and the command's INFO log count each
+  reason separately.
+
+## Files
+
+- `candidate_events_{display_tag}.csv` holds one row per event in rank order.
+- `candidate_events_{display_tag}.json` holds the versioned event records with full
+  stamp membership, counts, and the input and ordering parameters.
+- `candidate_event_stamps_{display_tag}.csv` holds one row per source stamp with its
+  event ID, rank, representative marker, scores, and energy detection statistic.
+
+If publication stops between file replacements, the directory can contain files
+from different runs of the command, and rerunning the command repairs them.
+
+Event schema version 1 reserves the interference, recurrence, vetting, and figure
+fields. They are empty in this list-only report. Frequencies are in MHz, spans
+are in kHz, and `last_channel` is exclusive.

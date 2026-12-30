@@ -179,6 +179,7 @@ Aetherscan/
 │   ├── injection_recovery.py   # Physical injections and isolated/joint cascade replay
 │   ├── inference_viz.py        # Inference visualization suite
 │   ├── candidate_figures.py    # Per-candidate figure renderer (TF-free; forkserver pool; called by inference_viz.py)
+│   ├── candidate_events.py     # Group candidate stamps and write event catalogues
 │   ├── candidate_triage.py     # Report-time frequency exclusion + OOD review ordering (TF-free)
 │   ├── normalization.py        # Shared model input transforms and display inversion
 │   ├── preprocessing.py        # Data preprocessing + energy detection
@@ -229,6 +230,7 @@ Aetherscan/
 │                               #   see benchmarks/README.md + docs/BENCHMARKING.md)
 ├── utils/                      # Utility scripts
 │   ├── benchmark_report.py          # Render the stage-timing benchmark report
+│   ├── candidate_event_report.py    # Standalone read-only candidate event catalogue
 │   ├── candidate_rfi_report.py      # Standalone read-only candidate RFI-triage report (reads the run DB)
 │   ├── fetch_run_outputs.sh         # rsync a run's outputs from a remote node
 │   ├── find_optimal_configs.py      # Per-host config helper
