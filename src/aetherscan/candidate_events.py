@@ -10,17 +10,32 @@ import math
 import os
 import sqlite3
 from collections import defaultdict
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from typing import Any
 
-from aetherscan.candidate_triage import survey_ood_scores, training_ood_scores
+from aetherscan.candidate_triage import (
+    frequency_excluded,
+    report_exclusion_ranges,
+    survey_ood_scores,
+    training_ood_scores,
+)
 from aetherscan.display_tag import display_tag as make_display_tag
 
 logger = logging.getLogger(__name__)
+
+KNOWN_RFI_BANDS: list[tuple[str, float, float]] = [
+    ("GPS L1", 1574.4, 1576.4),
+    ("GPS L2", 1226.6, 1228.6),
+    ("GPS L5", 1175.4, 1177.5),
+    ("GLONASS L1", 1598.0, 1606.0),
+    ("GLONASS L2", 1242.0, 1249.0),
+    ("Iridium", 1616.0, 1626.5),
+]
 
 _EVENT_FIELDS = [
     "event_id",
@@ -100,6 +115,7 @@ _MEMBER_FIELDS = [
     "training_ood_percentile",
     "k2",
     "is_center_stamp",
+    "excluded_by_report_filter",
 ]
 _ROW_NUMBERS = ("frequency_mhz", "confidence", "mc_std", "mc_mean", "screening_proba")
 _RANK_KEYS = [
@@ -116,6 +132,7 @@ _RANK_KEYS = [
 _Row = dict[str, Any]
 _Scores = dict[tuple[str, int], tuple[float, float]]
 _StampFields = tuple[int, float, float]
+_Range = tuple[float, float]
 
 
 class ReportPublishError(OSError):
@@ -155,6 +172,17 @@ class _Stamp:
     @property
     def copy(self) -> tuple[int, bool] | None:
         return self.grid.copies.get(self.member["snippet_index"]) if self.grid else None
+
+
+@dataclass
+class _Extent:
+    event: _Row
+    low: float
+    high: float
+    target: str
+
+    def padded(self, padding: float) -> _Range:
+        return self.low - padding, self.high + padding
 
 
 def _read_json(path: Path) -> _Row:
@@ -497,6 +525,280 @@ def _event(stamps: list[_Stamp]) -> _Row:
     return event
 
 
+def _target(event: _Row) -> str:
+    name = (event["target"] or "").strip().casefold()
+    return "" if name in ("unknown", "?") else name
+
+
+def _extent(event: _Row) -> _Extent | None:
+    high = event["freq_hi_mhz"]
+    if high is not None:
+        return _Extent(event, event["freq_lo_mhz"], high, _target(event))
+    frequency = event["frequency_mhz"]
+    if frequency is not None:
+        return _Extent(event, frequency, frequency, _target(event))
+    return None
+
+
+def _maximum_counts(bounds: list[_Range], identities: list[str]) -> Iterator[int]:
+    """Sweep closed intervals after merging each identity, then query their peak counts."""
+    merged: dict[str, _Range] = {}
+    starts: dict[float, int] = defaultdict(int)
+    ends: dict[float, int] = defaultdict(int)
+    for (low, high), identity in zip(bounds, identities, strict=True):
+        if not identity:
+            continue
+        previous = merged.get(identity)
+        if previous is not None:
+            if low <= previous[1]:
+                merged[identity] = previous[0], max(previous[1], high)
+                continue
+            starts[previous[0]] += 1
+            ends[previous[1]] += 1
+        merged[identity] = low, high
+    for low, high in merged.values():
+        starts[low] += 1
+        ends[high] += 1
+
+    coordinates = sorted({edge for bound in bounds for edge in bound})
+    positions = {edge: i for i, edge in enumerate(coordinates)}
+    size = len(coordinates)
+    # A segment tree over endpoint counts, including queries' own endpoints.
+    peaks = [0] * (2 * size)
+    active = 0
+    for i, coordinate in enumerate(coordinates, size):
+        active += starts.get(coordinate, 0)
+        peaks[i] = active
+        active -= ends.get(coordinate, 0)
+    for i in range(size - 1, 0, -1):
+        peaks[i] = max(peaks[2 * i], peaks[2 * i + 1])
+    for low, high in bounds:
+        left, right = positions[low] + size, positions[high] + size + 1
+        peak = 0
+        while left < right:
+            if left % 2:
+                peak = max(peak, peaks[left])
+                left += 1
+            if right % 2:
+                right -= 1
+                peak = max(peak, peaks[right])
+            left //= 2
+            right //= 2
+        yield peak
+
+
+def _set_group_id(extents: list[_Extent], low: float, high: float) -> None:
+    digest = hashlib.sha256(json.dumps([repr(low), repr(high)]).encode()).hexdigest()[:12]
+    for extent in extents:
+        extent.event["recurrence_group"] = f"rg{digest}"
+
+
+def _assign_groups(extents: list[_Extent], padded: list[_Range]) -> None:
+    group: list[_Extent] = []
+    low = high = -math.inf
+    for extent, (start, stop) in zip(extents, padded, strict=True):
+        if start > high or not group:
+            if group:
+                _set_group_id(group, low, high)
+            group = []
+            low, high = start, stop
+        group.append(extent)
+        high = max(high, stop)
+    if group:
+        _set_group_id(group, low, high)
+
+
+def _group_records(events: list[_Row], padding: float) -> list[_Row]:
+    members: dict[str, list[_Extent]] = defaultdict(list)
+    for event in events:
+        if (extent := _extent(event)) is not None:
+            members[event["recurrence_group"]].append(extent)
+    records = []
+    for group, extents in members.items():
+        targets = sorted({extent.target for extent in extents if extent.target})
+        if len(targets) >= 2:
+            records.append(
+                {
+                    "group_id": group,
+                    "freq_lo_mhz": min(extent.low for extent in extents) - padding,
+                    "freq_hi_mhz": max(extent.high for extent in extents) + padding,
+                    "targets": targets,
+                    "event_ids": sorted(extent.event["event_id"] for extent in extents),
+                }
+            )
+    return sorted(records, key=lambda group: (group["freq_lo_mhz"], group["group_id"]))
+
+
+def _different_targets(extents: list[_Extent], direction: int) -> list[int]:
+    size = len(extents)
+    positions = [size if direction == 1 else -1] * size
+    order = range(size - 2, -1, -1) if direction == 1 else range(1, size)
+    for i in order:
+        neighbor = i + direction
+        positions[i] = (
+            neighbor if extents[i].target != extents[neighbor].target else positions[neighbor]
+        )
+    return positions
+
+
+def _evidence(
+    extents: list[_Extent], index: int, window: float, left: list[int], right: list[int]
+) -> list[int]:
+    own = extents[index]
+    sampled = []
+    for direction, jumps in ((-1, left), (1, right)):
+        position = index + direction
+        found = 0
+        for _ in range(32):
+            if not 0 <= position < len(extents):
+                break
+            other = extents[position]
+            if other.target == own.target:
+                position = jumps[position]
+                continue
+            gap = max(0, own.low - other.high, other.low - own.high)
+            if other.target and gap <= window:
+                sampled.append((gap, other.event["event_id"], position))
+                found += 1
+                if found == 5:
+                    break
+            position += direction
+    return [position for _, _, position in sorted(sampled)[:5]]
+
+
+def _detection(event: _Row, member: _Row) -> _Row:
+    return {
+        "npy_path": member["npy_path"],
+        "snippet_index": member["snippet_index"],
+        "cadence_identity": event["cadence_identity"],
+        "start_channel": member["start_channel"],
+    }
+
+
+def _representative_detection(extent: _Extent) -> _Row:
+    event = extent.event
+    member = next(
+        member
+        for member in event["members"]
+        if member["snippet_index"] == event["representative_snippet_index"]
+        and member["npy_path"] == event["npy_path"]
+    )
+    return _detection(event, member)
+
+
+def _annotate_recurrence(extents: list[_Extent], window: float, min_targets: int) -> None:
+    extents.sort(key=lambda extent: (extent.low, extent.high, extent.event["event_id"]))
+    padded = [extent.padded(window / 2) for extent in extents]
+    _assign_groups(extents, padded)
+    targets = [extent.target for extent in extents]
+    counts = _maximum_counts(padded, targets)
+    exact = _maximum_counts([(extent.low, extent.high) for extent in extents], targets)
+    cadences = _maximum_counts(padded, [extent.event["cadence_identity"] for extent in extents])
+    left, right = _different_targets(extents, -1), _different_targets(extents, 1)
+    detections = [_representative_detection(extent) for extent in extents]
+    for i, (extent, count, exact_count, cadence_count) in enumerate(
+        zip(extents, counts, exact, cadences, strict=True)
+    ):
+        event = extent.event
+        sample = _evidence(extents, i, window, left, right)
+        event_ids = [extents[position].event["event_id"] for position in sample]
+        names = {targets[position] for position in sample}
+        if extent.target:
+            names.add(extent.target)
+        target_sample = sorted(names)
+        event.update(
+            recurrence_n_targets=count,
+            recurrence_n_targets_exact=exact_count,
+            recurrence_n_cadences=cadence_count,
+            recurs_on_independent_targets=count >= min_targets,
+            recurrence_targets=target_sample,
+            recurrence_event_ids=event_ids,
+        )
+        if count >= min_targets:
+            event["flags"].append(
+                {
+                    "kind": "recurrence",
+                    "window_mhz": window,
+                    "min_targets": min_targets,
+                    "recurrence_n_targets": count,
+                    "recurrence_n_targets_exact": exact_count,
+                    "recurrence_n_cadences": cadence_count,
+                    "recurrence_group": event["recurrence_group"],
+                    "targets": target_sample,
+                    "event_ids": event_ids,
+                    "detections": [detections[position] for position in sample],
+                }
+            )
+
+
+def _annotate_interference(
+    events: list[_Row], window: float, min_targets: int, ranges: list[_Range]
+) -> int:
+    extents = []
+    for event in events:
+        event.update(
+            recurs_on_independent_targets=False,
+            recurrence_targets=[],
+            recurrence_event_ids=[],
+            known_allocations=[],
+            excluded_by_report_filter=False,
+            flags=[],
+        )
+        for member in event["members"]:
+            member["excluded_by_report_filter"] = frequency_excluded(
+                member["frequency_mhz"], ranges
+            )
+        if (extent := _extent(event)) is not None:
+            extents.append(extent)
+
+    _annotate_recurrence(extents, window, min_targets)
+    for extent in extents:
+        event = extent.event
+        bands = sorted(
+            (name, low, high)
+            for name, low, high in KNOWN_RFI_BANDS
+            if extent.low <= high and low <= extent.high
+        )
+        overlaps = [
+            (low, high) for low, high in ranges if extent.low <= high and low <= extent.high
+        ]
+        event["known_allocations"] = [name for name, _, _ in bands]
+        event["excluded_by_report_filter"] = bool(overlaps)
+        for kind, field, hits in (
+            ("allocation", "bands", bands),
+            ("exclusion", "ranges", overlaps),
+        ):
+            if hits:
+                event["flags"].append(
+                    {
+                        "kind": kind,
+                        field: hits,
+                        "event_ids": [event["event_id"]],
+                        "detections": [_detection(event, member) for member in event["members"]],
+                    }
+                )
+    for event in events:
+        event["flags"].sort(key=lambda flag: flag["kind"])
+        event["interference_flags"] = [flag["kind"] for flag in event["flags"]]
+        event["n_interference_flags"] = len(event["flags"])
+    return len(events) - len(extents)
+
+
+def _interference_parameters(
+    window: float, min_targets: int, ranges: Sequence[Sequence[float]] | None
+) -> list[_Range]:
+    if not math.isfinite(window) or window <= 0:
+        raise ValueError("--recurrence-window-mhz must be positive and finite")
+    if min_targets < 2:
+        raise ValueError("--min-targets must be at least 2")
+    checked = []
+    for low, high in ranges or ():
+        if not math.isfinite(low) or not math.isfinite(high) or low > high:
+            raise ValueError("--exclude-frequency-range requires finite LO <= HI")
+        checked.append((low, high))
+    return sorted(checked)
+
+
 def build_candidate_events(
     rows: list[_Row],
     identities: dict[str, str],
@@ -504,8 +806,12 @@ def build_candidate_events(
     stamp_dir: str | Path | None = None,
     survey: _Scores | None = None,
     training: _Scores | None = None,
+    recurrence_window_mhz: float = 0.2,
+    min_targets: int = 3,
+    exclusion_ranges: Sequence[Sequence[float]] | None = None,
 ) -> tuple[list[_Row], dict[str, int]]:
     """Build ranked event records and integrity counts for one tag."""
+    ranges = _interference_parameters(recurrence_window_mhz, min_targets, exclusion_ranges)
     survey, training = survey or {}, training or {}
     counts = {
         "stamps": len(rows),
@@ -569,9 +875,14 @@ def build_candidate_events(
                     cadences_without_hit_list.add(identity)
     for key in sorted(buckets):
         events.extend(_event(group) for group in _groups(buckets[key]))
+    missing = _annotate_interference(events, recurrence_window_mhz, min_targets, ranges)
+    counts["events_without_frequency"] = missing
     events.sort(key=_rank_key)
     for rank, event in enumerate(events):
-        event["rank"] = event["rank_triage"] = rank
+        event["rank_triage"] = rank
+    events.sort(key=lambda event: event["n_interference_flags"])
+    for rank, event in enumerate(events):
+        event["rank"] = rank
     counts["events"] = len(events)
     counts["cadences_without_hit_list"] = len(cadences_without_hit_list)
     counts.update({f"{source}_cadences": len(used) for source, used in grid_cadences.items()})
@@ -579,7 +890,8 @@ def build_candidate_events(
         f"Candidate events: {len(events)} event(s), {len(rows)} stamp(s), "
         f"{counts['sidecar_unusable']} unusable sidecar row(s), "
         f"{counts['frequency_mismatch']} frequency mismatch(es), "
-        f"{counts['geometry_mismatch']} geometry mismatch(es)"
+        f"{counts['geometry_mismatch']} geometry mismatch(es), "
+        f"{missing} event(s) without frequency"
     )
     return events, counts
 
@@ -662,10 +974,14 @@ def write_candidate_event_report(
     stamp_dir: str | Path | None = None,
     reference_cloud: str | Path | None = None,
     display_tag: str | None = None,
+    recurrence_window_mhz: float = 0.2,
+    min_targets: int = 3,
+    exclusion_ranges: Sequence[Sequence[float]] | None = None,
 ) -> tuple[Path, Path, Path] | None:
     """Write the event CSV, event JSON and stamp CSV for one tag."""
     from aetherscan.config import get_config, init_config  # noqa: PLC0415
 
+    ranges = _interference_parameters(recurrence_window_mhz, min_targets, exclusion_ranges)
     config = get_config() or init_config()
     output = Path(config.output_path)
     rows, identities = _load_candidates(
@@ -704,7 +1020,21 @@ def write_candidate_event_report(
             f"Candidate events: configuration snapshot unreadable at {snapshot} ({exc}). "
             "Training OOD columns are empty."
         )
-    training_config = (saved.get("inference") or {}).get("config_path")
+    inference = saved.get("inference") or {}
+    if exclusion_ranges is not None:
+        exclusion_source = "cli"
+    elif snapshot_warning is None:
+        exclusion_source = "config_snapshot"
+        ranges = report_exclusion_ranges(
+            SimpleNamespace(
+                inference=SimpleNamespace(
+                    report_exclude_frequency_ranges=inference.get("report_exclude_frequency_ranges")
+                )
+            )
+        )
+    else:
+        exclusion_source = "none"
+    training_config = inference.get("config_path")
     model_path = (saved.get("paths") or {}).get("model_path") or config.model_path
     cloud_found = cloud.is_file()
     survey = survey_ood_scores(rows, str(cloud)) if cloud_found else {}
@@ -713,14 +1043,26 @@ def write_candidate_event_report(
     )
 
     events, counts = build_candidate_events(
-        rows, identities, stamp_dir=stamp_dir, survey=survey, training=training
+        rows,
+        identities,
+        stamp_dir=stamp_dir,
+        survey=survey,
+        training=training,
+        recurrence_window_mhz=recurrence_window_mhz,
+        min_targets=min_targets,
+        exclusion_ranges=ranges,
     )
     report = {
         "schema_version": 1,
         "tag": save_tag,
         "parameters": {
             "link_rule": "same cadence identity, overlapping or abutting native channel ranges",
-            "ranking_key": _RANK_KEYS,
+            "ranking_key": ["n_interference_flags", *_RANK_KEYS],
+            "recurrence_window_mhz": recurrence_window_mhz,
+            "min_targets": min_targets,
+            "known_rfi_bands": KNOWN_RFI_BANDS,
+            "exclusion_ranges": ranges,
+            "exclusion_ranges_source": exclusion_source,
             "inputs": {
                 "manifest_identities": bool(identities),
                 "usable_sidecar_rows": len(rows)
@@ -730,6 +1072,7 @@ def write_candidate_event_report(
             },
         },
         "counts": counts,
+        "recurrence_groups": _group_records(events, recurrence_window_mhz / 2),
         "events": events,
     }
     destination.mkdir(parents=True, exist_ok=True)

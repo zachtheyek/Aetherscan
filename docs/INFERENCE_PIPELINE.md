@@ -810,6 +810,10 @@ python utils/candidate_rfi_report.py --save-tag <tag> \
     --db-path outputs/data/db/aetherscan.db --csv flagged.csv    # off-cluster, fetched DB
 ```
 
+The [candidate event report](CANDIDATE_EVENTS.md) groups overlapping or abutting
+stamps within each cadence. It ranks events using cross-target recurrence,
+allocation overlap, and report exclusions, with links to the evidence stamps.
+
 ## The cascade location probe (`utils/probe_candidate_location.py`)
 
 [`utils/probe_candidate_location.py`](../utils/probe_candidate_location.py) is the command line

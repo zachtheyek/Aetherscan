@@ -68,11 +68,13 @@ to the directory cannot take part in the write-ahead log.
 - The representative uses confidence descending, survey OOD distance descending,
   and MC spread ascending with missing spread last. Ties prefer the centre copy
   of its own hit, followed by start channel and snippet index. A report rank starts
-  at zero. Event order uses
+  at zero. The original triage order (`rank_triage`) uses
   the representative's confidence, survey OOD distance, and MC spread, followed
   by the event's lower frequency, cadence identity, first channel, and
   representative snippet index. The event ID resolves any remaining ties. Zero
   spread sorts before positive spreads, and missing spread sorts last.
+  The published order (`rank`) sorts by the number of interference flags first,
+  then by the original triage order.
 - The anchor uses members with the largest energy detection statistic. Prefer the
   centre copy (`center_stamp`), then the hit that produced a flank (`flank_hit`),
   then the stamp centre (`stamp_center`). Centre and flank copies follow the
@@ -90,6 +92,50 @@ to the directory cannot take part in the write-ahead log.
   basename, and snippet index, and its channel bounds are empty. The JSON and
   the command's INFO log count each reason separately.
 
+## Interference and evidence
+
+- **Recurrence** uses the whole frequency extent, or a single frequency for a
+  singleton without channel geometry. The default window is 0.2 MHz
+  (`--recurrence-window-mhz W`). Pad both ends by half the window. The largest
+  number of distinct targets covering any one point inside that padded extent
+  is `recurrence_n_targets`. Endpoints are inclusive. Pad endpoints with
+  floating-point arithmetic, so two events exactly one window apart can link
+  or stay separate. At 0.2 MHz, 1575.0 and 1575.2 stay separate, while 8421.7
+  and 8421.9 link. Each result is deterministic across platforms.
+  `recurrence_n_targets_exact` uses the original extents, and
+  `recurrence_n_cadences` counts distinct cadence identities using padded extents.
+  Target names are stripped and case-folded. A missing name, the empty string,
+  `unknown`, and `?` all mean unknown. An event with an unknown target
+  contributes no target to anyone's count. It still receives its own counts
+  from nearby events and contributes its cadence to `recurrence_n_cadences`.
+  At least three targets trigger the flag by default (`--min-targets N`).
+- Padded extents that connect form a recurrence group. The JSON lists groups
+  spanning at least two named targets, with their padded limits, all distinct
+  named targets, and all member event IDs. Events refer to their group by
+  `recurrence_group`. The counts are exact. The evidence list
+  (`recurrence_event_ids`) samples up to five nearby events on other named
+  targets. Each direction checks at most 32 steps and collects at most five
+  candidates. When more than 32 other events lie between an event and an
+  overlapping event on another target in frequency order, the sample can omit
+  that overlap or be empty. The target sample (`recurrence_targets` on the
+  event and `targets` on the recurrence flag) lists the sorted distinct names
+  from those evidence events and the event itself, up to six names. The sample
+  describes the evidence, while the count measures the peak overlap, so it can
+  list more or fewer names than the count.
+- **Allocation** matches any known band that overlaps the event's frequency
+  extent, including at its edges. **Exclusion** checks the event's extent
+  against the report's filter ranges. The stamp CSV marks each stamp by its
+  own frequency, following the candidate triage CSV's rule. Repeat
+  `--exclude-frequency-range LO HI` to override the saved ranges. Without an
+  override, the report uses the run's configuration snapshot when available.
+  The JSON parameters record the range source, ranges, allocation table,
+  recurrence window, and target threshold.
+- The JSON's `flags` list carries the values behind each flag and links to the
+  evidence events and detections. Recurrence links use representative stamps.
+  Allocation and exclusion use the event's member stamps. Events without a
+  frequency have no frequency flags or recurrence counts. The JSON always
+  includes their tally in `events_without_frequency`, including zero.
+
 ## Files
 
 - `candidate_events_{display_tag}.csv` holds one row per event in rank order.
@@ -102,6 +148,5 @@ to the directory cannot take part in the write-ahead log.
 If publication stops between file replacements, the directory can contain files
 from different runs of the command, and rerunning the command repairs them.
 
-Event schema version 1 reserves the interference, recurrence, vetting, and figure
-fields. They are empty in this list-only report. Frequencies are in MHz, spans
-are in kHz, and `last_channel` is exclusive.
+Event schema version 1 reserves the vetting and figure fields. Frequencies are
+in MHz, spans are in kHz, and `last_channel` is exclusive.
