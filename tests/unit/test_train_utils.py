@@ -3145,6 +3145,40 @@ class TestCalculateCurriculumSnr:
 
 
 class TestArchiveDirectory:
+    @pytest.fixture
+    def archive_timestamp(self, monkeypatch):
+        fixed_time = train.datetime(2026, 12, 31, 12, 34, 56)
+        monkeypatch.setattr(train, "datetime", types.SimpleNamespace(now=lambda: fixed_time))
+        return "20261231_123456"
+
+    @pytest.fixture
+    def directory_flock(self, tmp_path):
+        """Skip a test of the lock itself where a directory cannot be locked (NFS)."""
+        import fcntl  # noqa: PLC0415
+
+        probe_fd = os.open(tmp_path, os.O_RDONLY)
+        try:
+            fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as e:
+            pytest.skip(f"flock on a directory is unsupported here ({e})")
+        finally:
+            os.close(probe_fd)
+
+    @staticmethod
+    def _assert_directory_unlocked(base):
+        import fcntl  # noqa: PLC0415
+
+        probe_fd = os.open(base, os.O_RDONLY)
+        try:
+            fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise
+        except OSError:
+            # This file system cannot lock a directory, and the function does not either.
+            pass
+        finally:
+            os.close(probe_fd)
+
     def test_empty_directory_is_noop(self, tmp_path):
         base = tmp_path / "plots"
         archive_directory(str(base))
@@ -3200,6 +3234,172 @@ class TestArchiveDirectory:
         assert (base / "validation").exists()  # not a target -> untouched
         snapshot = next((base / "archive").iterdir())
         assert (snapshot / "train" / "events.1").exists()
+
+    def test_fresh_runs_in_same_second_archive_separately(self, tmp_path, archive_timestamp):
+        archive = tmp_path / "archive"
+        encoder = "vae_encoder_round_01.keras"
+        snapshots = (
+            (archive_timestamp, {encoder: b"first", "first.txt": b"a"}),
+            (f"{archive_timestamp}_01", {encoder: b"second", "second.txt": b"b"}),
+            (f"{archive_timestamp}_02", {"third.txt": b"c"}),
+        )
+        for _, files in snapshots:
+            for name, data in files.items():
+                (tmp_path / name).write_bytes(data)
+            archive_directory(str(tmp_path))
+            self._assert_directory_unlocked(tmp_path)
+
+        assert {path.name for path in archive.iterdir()} == {name for name, _ in snapshots}
+        for name, files in snapshots:
+            assert {path.name: path.read_bytes() for path in (archive / name).iterdir()} == files
+
+    def test_resumes_in_same_second_archive_separately(self, tmp_path, archive_timestamp):
+        archive = tmp_path / "archive"
+        encoder = "vae_encoder_round_01.keras"
+        first = {encoder: b"first", "vae_decoder_round_02.keras": b"old"}
+        second = {encoder: b"second", "vae_decoder_round_03.keras": b"new"}
+        for files in (first, second):
+            for name, data in files.items():
+                (tmp_path / name).write_bytes(data)
+            archive_directory(str(tmp_path), round_num=2)
+            self._assert_directory_unlocked(tmp_path)
+
+        assert {path.name for path in archive.iterdir()} == {
+            archive_timestamp,
+            f"{archive_timestamp}_01",
+        }
+        for name, files in ((archive_timestamp, first), (f"{archive_timestamp}_01", second)):
+            assert {path.name: path.read_bytes() for path in (archive / name).iterdir()} == files
+
+    @pytest.mark.usefixtures("directory_flock")
+    @pytest.mark.parametrize(("operation", "round_num"), [("move", 1), ("copy2", 2)])
+    @pytest.mark.parametrize("fails", [False, True], ids=["success", "error"])
+    def test_locks_directory_during_work(self, tmp_path, monkeypatch, operation, round_num, fails):
+        import fcntl  # noqa: PLC0415
+
+        (tmp_path / "vae_encoder_round_02.keras").write_bytes(b"checkpoint")
+        original = getattr(train.shutil, operation)
+        probe_fd = os.open(tmp_path, os.O_RDONLY)
+
+        def probe_during_work(src, dst):
+            # Even a shared request is refused: the lock held is exclusive.
+            for request in (fcntl.LOCK_SH, fcntl.LOCK_EX):
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(probe_fd, request | fcntl.LOCK_NB)
+            if fails:
+                raise RuntimeError("archive work failed")
+            return original(src, dst)
+
+        try:
+            monkeypatch.setattr(train.shutil, operation, probe_during_work)
+            expected = pytest.raises(RuntimeError, match="archive work failed")
+            with expected if fails else nullcontext():
+                archive_directory(str(tmp_path), round_num=round_num)
+            fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(probe_fd)
+
+    def test_second_start_with_no_files_creates_no_folder(
+        self, tmp_path, caplog, archive_timestamp
+    ):
+        (tmp_path / "a.png").write_bytes(b"plot")
+        archive_directory(str(tmp_path))
+        self._assert_directory_unlocked(tmp_path)
+        caplog.clear()
+
+        with caplog.at_level(logging.INFO, logger=train.__name__):
+            archive_directory(str(tmp_path))
+
+        assert {path.name for path in (tmp_path / "archive").iterdir()} == {archive_timestamp}
+        # Where a directory cannot be locked the function also warns, so look for the line.
+        assert f"Directory {tmp_path} is empty, nothing to archive" in caplog.messages
+
+    @pytest.mark.parametrize("round_num", [1, 2])
+    def test_archive_names_exhausted(self, tmp_path, archive_timestamp, round_num):
+        archive = tmp_path / "archive"
+        names = {archive_timestamp} | {
+            f"{archive_timestamp}_{suffix:02d}" for suffix in range(1, 100)
+        }
+        for name in names:
+            (archive / name).mkdir(parents=True)
+        source = tmp_path / "vae_encoder_round_02.keras"
+        source.write_bytes(b"checkpoint")
+
+        with pytest.raises(FileExistsError) as exc:
+            archive_directory(str(tmp_path), round_num=round_num)
+
+        assert str(archive) in str(exc.value)
+        assert archive_timestamp in str(exc.value)
+        assert source.read_bytes() == b"checkpoint"
+        assert {path.name for path in archive.iterdir()} == names
+        assert not any(archive.glob("*/*"))
+
+    @pytest.mark.usefixtures("directory_flock")
+    def test_waits_for_another_startup(self, tmp_path, monkeypatch, caplog):
+        import fcntl  # noqa: PLC0415
+        import time  # noqa: PLC0415
+
+        source = tmp_path / "a.png"
+        source.write_bytes(b"plot")
+        flock = fcntl.flock
+        holder_fd = os.open(tmp_path, os.O_RDONLY)
+        flock(holder_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        waiting = threading.Event()
+        released = threading.Event()
+
+        def release_lock():
+            waiting.wait(timeout=2)
+            time.sleep(0.05)
+            os.close(holder_fd)
+            released.set()
+
+        def bounded_flock(fd, operation):
+            if operation == fcntl.LOCK_EX:
+                # Verify contention, then give the blocking request a test-only deadline.
+                with pytest.raises(BlockingIOError):
+                    flock(fd, operation | fcntl.LOCK_NB)
+                assert source.exists()
+                waiting.set()
+                assert released.wait(timeout=2), "archiving lock was not released"
+            flock(fd, operation | fcntl.LOCK_NB)
+
+        monkeypatch.setattr(fcntl, "flock", bounded_flock)
+        holder = threading.Thread(target=release_lock, daemon=True)
+        holder.start()
+        try:
+            with caplog.at_level(logging.INFO, logger=train.__name__):
+                archive_directory(str(tmp_path))
+            assert waiting.is_set(), "archiving did not request a blocking lock"
+        finally:
+            waiting.set()
+            holder.join(timeout=3)
+        assert not holder.is_alive()
+        assert [message for message in caplog.messages if message.startswith("Waiting")] == [
+            f"Waiting for another start-up's archiving of {tmp_path}"
+        ]
+        assert not source.exists()
+        (snapshot,) = (tmp_path / "archive").iterdir()
+        assert (snapshot / "a.png").read_bytes() == b"plot"
+
+    def test_unsupported_flock_warns_and_archives(self, tmp_path, monkeypatch, caplog):
+        import fcntl  # noqa: PLC0415
+
+        def unsupported(*args):
+            raise OSError(errno.EOPNOTSUPP, "flock unsupported")
+
+        monkeypatch.setattr(fcntl, "flock", unsupported)
+        source = tmp_path / "a.png"
+        source.write_bytes(b"plot")
+
+        with caplog.at_level(logging.WARNING, logger=train.__name__):
+            archive_directory(str(tmp_path))
+
+        (warning,) = [record for record in caplog.records if record.levelno == logging.WARNING]
+        assert str(tmp_path) in warning.message
+        assert "two start-ups at the same moment could interleave" in warning.message
+        assert not source.exists()
+        (snapshot,) = (tmp_path / "archive").iterdir()
+        assert (snapshot / "a.png").read_bytes() == b"plot"
 
 
 class TestEncoderTrainedHeuristics:

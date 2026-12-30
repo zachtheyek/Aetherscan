@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import fcntl
 import gc
 import glob
 import hashlib
@@ -148,6 +149,30 @@ def archive_directory(base_dir: str, target_dirs: list[str] | None = None, round
     # Create base directory if it doesn't exist
     os.makedirs(base_dir, exist_ok=True)
 
+    directory_fd = os.open(base_dir, os.O_RDONLY)
+    try:
+        try:
+            try:
+                fcntl.flock(directory_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                logger.info(f"Waiting for another start-up's archiving of {base_dir}")
+                fcntl.flock(directory_fd, fcntl.LOCK_EX)
+        except OSError as e:
+            raise_if_shutdown_requested(e)
+            # Any OSError, not tag_guards' errno list: NFS refuses this lock with EBADF (a
+            # directory opened for reading cannot take an exclusive lock there), and archiving
+            # without the lock is what the function did before it had one.
+            logger.warning(
+                f"Could not lock directory {base_dir} ({e}): "
+                f"two start-ups at the same moment could interleave"
+            )
+        _archive_directory_locked(base_dir, target_dirs, round_num)
+    finally:
+        # Closing the descriptor also releases its lock.
+        os.close(directory_fd)
+
+
+def _archive_directory_locked(base_dir: str, target_dirs: list[str] | None, round_num: int) -> None:
     # Check if base_dir is empty
     is_empty = True
 
@@ -179,8 +204,18 @@ def archive_directory(base_dir: str, target_dirs: list[str] | None = None, round
 
     # Otherwise, archive and clean up
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    archive_dir = os.path.join(base_dir, "archive", timestamp)
-    os.makedirs(archive_dir, exist_ok=True)
+    archive_root = os.path.join(base_dir, "archive")
+    os.makedirs(archive_root, exist_ok=True)
+    for suffix in range(100):
+        name = timestamp if suffix == 0 else f"{timestamp}_{suffix:02d}"
+        archive_dir = os.path.join(archive_root, name)
+        try:
+            os.mkdir(archive_dir)
+            break
+        except FileExistsError:
+            continue
+    else:
+        raise FileExistsError(f"All archive names in {archive_root} for {timestamp} are taken")
 
     if round_num == 1:
         # Fresh run: move everything to archive

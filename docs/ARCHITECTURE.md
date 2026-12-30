@@ -278,7 +278,7 @@ Three roots, set by `AETHERSCAN_{DATA,MODEL,OUTPUT}_PATH` (defaults under
 ├── rf_shap_clustering_{tag}.joblib    # cached SHAP-space UMAP embedding + KMeans labels
 ├── umap_{obs,cadence}_nn{n}_md{m}_{tag}.joblib   # persisted UMAP projections
 └── checkpoints/                       # per-round vae_{encoder,decoder}_round_XX.keras
-    └── archive/<timestamp>/           # previous runs' checkpoints, moved aside at startup
+    └── archive/<timestamp>[_NN]/      # previous runs' checkpoints, moved aside at startup
 
 {output_path}/
 ├── config_{tag}.json                  # resolved config snapshot (written by final_save / inference)
@@ -324,6 +324,11 @@ checkpoints/plots into `archive/<timestamp>/` and deletes `round_XX`-stamped fil
 the resume round; `round_data.py:prepare_round_data_dir()` applies the same policy to round
 data, except it deletes rather than archives (a round is ~295 GB) and keeps completed rounds
 only when their `.done` manifest validates.
+If that second's timestamp is taken, the start-up uses the first free suffix from `_01` to `_99`.
+If all 100 names are taken, archiving fails before moving or copying files. An exclusive lock on
+the checkpoint or plot directory serialises its start-up archiving. If `flock` is unsupported,
+as on NFS where a read-only directory descriptor cannot take an exclusive lock, every start-up
+warns and concurrent archiving can interleave.
 
 ## Fault-tolerance model (summary)
 

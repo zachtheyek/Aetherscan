@@ -963,16 +963,24 @@ no weights start with fresh weights.
 If a recorded live round pair is missing, cannot be read for the digest check, or does not match,
 or if loading fails and the pair no longer verifies against its record, the pipeline searches
 `checkpoints/archive/` in reverse order of directory names. Start-up archives use date and time in
-their names, so the most recent of those comes first. The search
-also considers directories with other names. The pipeline checks the archive copy against the
-recorded digests before and after reading it. The warning names the archive directory. Loading
-from it leaves the live and archived files in place. The usual start-up archiving then runs. If
-the search finds no matching pair or cannot list the archive, the relaunch refuses and names the
-recorded round and expected paths. The refusal reports any unreadable directories it skipped or
-the error that prevented listing the archive. To resume the existing tag, restore both files with
-the recorded contents into a directory of their own under `checkpoints/archive/`. To seed a new
-run from a trusted earlier checkpoint, use `--load-dir checkpoints --load-tag round_XX`. To start
-fresh, launch without `--load-tag`, `--load-dir`, `--start-round` and `--restart-tag`.
+their names, so the most recent of those comes first. The search also considers directories with
+other names. The pipeline checks the archive copy against the recorded digests before and after
+reading it. The warning names the archive directory. Loading from it leaves the live and archived
+files in place. The usual start-up archiving then runs. If the search finds no matching pair or
+cannot list the archive, the relaunch refuses and names the recorded round and expected paths. The
+refusal reports any unreadable directories it skipped or the error that prevented listing the
+archive. To resume the existing tag, restore both files with the recorded contents into a
+directory of their own under `checkpoints/archive/`. To seed a new run from a trusted earlier
+checkpoint, use `--load-dir checkpoints --load-tag round_XX`. To start fresh, launch without
+`--load-tag`, `--load-dir`, `--start-round` and `--restart-tag`.
+
+Each start-up with files to archive creates its own folder under `checkpoints/archive/`. If the
+timestamp for that second is taken, archiving uses the first free suffix from `_01` to `_99` and
+fails before moving or copying files if all 100 names are taken. An exclusive lock on
+`checkpoints/` serialises its start-up archiving, and a start-up that has to wait logs
+`Waiting for another start-up's archiving of {base_dir}` at INFO. If `flock` is unsupported,
+as on NFS where a read-only directory descriptor cannot take an exclusive lock, every start-up
+warns and concurrent archiving can interleave.
 
 If a full-tag relaunch cannot verify or load the planned final pair in the model root and
 `final_save` is pending, it can try the round number recorded in the manifest and checks the

@@ -1832,7 +1832,7 @@ against SHA-256 digests recorded in its manifest and loads its own copy from the
 the live pair is another run's (see
 [the run-state manifest](docs/TRAINING_PIPELINE.md#the-run-state-manifest)). A manifest
 written before the fix has no digests; a relaunch from it warns that ownership could not
-be verified. Two start-ups in the same second still share one archive folder
+be verified. Each start-up with files to archive now gets its own archive folder
 ([#620](https://github.com/zachtheyek/Aetherscan/issues/620)).
 
 ---
