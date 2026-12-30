@@ -56,6 +56,9 @@ def test_scopes_named_in_the_check_come_from_the_reinstall_step():
     reinstall = next(line for line in text.splitlines() if line.startswith("5. Reinstall the "))
     granted = set(re.findall(r"`([a-z:.-]+)`", reinstall))
     start = text.index("7. Verify the new token by asking Slack")
-    scope = r"`((?:channels|chat|files|groups):[a-z.]+|incoming-webhook)`"
+    scope = r"`((?:channels|chat|files|groups):[a-z.]+)`"
     named = set(re.findall(scope, text[start : text.index("\n---\n", start)]))
     assert {"channels:read", "chat:write", "groups:read"} <= named <= granted
+    # Every scope of the reinstall step is one the pipeline's Slack code uses: listing
+    # channels (public and private), posting, and uploading plots. Nothing else is granted.
+    assert granted == {"channels:read", "chat:write", "files:write", "groups:read"}

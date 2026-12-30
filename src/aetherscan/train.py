@@ -1217,7 +1217,7 @@ def _silence_stderr():
     SHAP's TreeExplainer drives a tqdm progress bar that writes to stderr. The
     project-wide logger.py replaces sys.stderr with a StreamToLogger, so every
     progress-bar refresh becomes a WARNING record and is forwarded to Slack —
-    flooding the channel and triggering SSL EOFs from the webhook.
+    flooding the channel and triggering SSL EOFs from the Slack API.
 
     Python exceptions still propagate normally (they don't go through stderr
     text), so wrapping a block in this context manager only suppresses the
