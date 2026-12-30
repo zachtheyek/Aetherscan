@@ -153,6 +153,21 @@ class TestBookkeeping:
             STAGE_HF_UPLOAD,
         )
 
+    def test_interrupted_upload_is_only_unfinished_when_enabled(self):
+        state = TrainingRunState(
+            tag="test_v1", run_start_time=1.0, stages_done=list(TRAINING_STAGES[:-1])
+        )
+        assert state.is_unfinished(upload_enabled=True)
+        assert not state.is_unfinished(upload_enabled=False)
+
+        state.record_stage_failure(STAGE_HF_UPLOAD)
+        assert state.is_unfinished(upload_enabled=True)
+        assert state.is_unfinished(upload_enabled=False)
+
+        state.mark_stage_done(STAGE_HF_UPLOAD)
+        assert not state.is_unfinished(upload_enabled=True)
+        assert not state.is_unfinished(upload_enabled=False)
+
     def test_mark_stage_done_is_idempotent(self):
         state = TrainingRunState(tag="test_v1", run_start_time=1.0)
         state.mark_stage_done(STAGE_VAE_ROUNDS)

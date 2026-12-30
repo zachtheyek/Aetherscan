@@ -15,6 +15,8 @@ import pytest
 import aetherscan
 from aetherscan import hf_hub
 from aetherscan.config import get_config
+from aetherscan.db import get_machine_name
+from aetherscan.display_tag import display_tag
 from aetherscan.hf_hub import (
     HF_CALIBRATOR_FILENAME,
     HF_CARD_FILENAME,
@@ -711,14 +713,15 @@ class TestUploadRunToHf:
         finally:
             enable_progress_bars()
 
-    def test_tag_conflict_after_upload_points_at_force_tag(self, monkeypatch):
+    def test_tag_conflict_after_upload_names_resume_flags(self, monkeypatch):
         # TOCTOU: the tag appeared between the startup dedup check and the post-upload
-        # create_tag (e.g. a concurrent run). The wrapped error must point at --force-tag.
+        # create_tag (e.g. a concurrent run).
         import httpx  # noqa: PLC0415
         from huggingface_hub.errors import HfHubHTTPError  # noqa: PLC0415
 
         config = get_config()
-        _write_run_artifacts(config, "test_v1")
+        tag = "train_20261230_010203"
+        _write_run_artifacts(config, display_tag(tag, get_machine_name()))
         api = _FakeHfApi()
 
         def conflict(repo_id, *, tag):
@@ -732,10 +735,10 @@ class TestUploadRunToHf:
 
         api.create_tag = conflict
         monkeypatch.setattr(hf_hub, "_hf_api", lambda: api)
-        with pytest.raises(RuntimeError, match="--force-tag"):
+        with pytest.raises(RuntimeError, match=f"--load-tag {tag} and --force-tag"):
             upload_run_to_hf(
                 repo_id="ns/repo",
-                tag="test_v1",
+                tag=tag,
                 model_path=config.model_path,
                 output_path=config.output_path,
             )

@@ -49,7 +49,14 @@ from aetherscan.config import get_config
 from aetherscan.db import get_db, get_machine_name
 from aetherscan.display_tag import display_tag
 from aetherscan.logger import log_path_for_tag
-from aetherscan.run_state import load_run_state, run_state_path
+from aetherscan.manager.manager import raise_if_shutdown_requested
+from aetherscan.run_state import (
+    STAGE_HF_UPLOAD,
+    TRAINING_STAGES,
+    TrainingRunState,
+    load_run_state,
+    run_state_path,
+)
 
 logger = logging.getLogger(__name__)
 _tag_locks: list[TextIO] = []
@@ -239,7 +246,16 @@ def _exit_on_collisions(tag: str, collisions: list[str], resume_hint: str) -> No
     sys.exit(1)
 
 
-def _guard_hf_tag(tag: str, force: bool) -> None:
+def _upload_pending_after_training(state: TrainingRunState | None) -> bool:
+    return (
+        state is not None
+        and not state.is_stage_done(STAGE_HF_UPLOAD)
+        and STAGE_HF_UPLOAD not in state.stages_failed
+        and all(state.is_stage_done(stage) for stage in TRAINING_STAGES if stage != STAGE_HF_UPLOAD)
+    )
+
+
+def _guard_hf_tag(tag: str, force: bool, state: TrainingRunState | None) -> None:
     """
     HF-side dedup guard, run at startup when --hf-upload is enabled so a tag collision on the
     Hub surfaces now, not after ~30 h of training. A failed check (network/auth) only warns:
@@ -254,6 +270,7 @@ def _guard_hf_tag(tag: str, force: bool) -> None:
     try:
         exists = hf_tag_exists(repo_id, tag)
     except Exception as e:
+        raise_if_shutdown_requested(e)
         logger.warning(f"Could not check HF repo '{repo_id}' for tag collisions ({e}) — proceeding")
         return
     if not exists:
@@ -266,7 +283,13 @@ def _guard_hf_tag(tag: str, force: bool) -> None:
         return
     logger.error("=" * 60)
     logger.error(f"--hf-upload is enabled but tag '{tag}' already exists on HF repo '{repo_id}'.")
-    logger.error("Options: pick a new --save-tag, or pass --force-tag to move the HF tag.")
+    if _upload_pending_after_training(state):
+        logger.error(
+            "The Hub tag may be from this run's interrupted upload. "
+            "On relaunch, pass --force-tag to move it."
+        )
+    else:
+        logger.error("Options: pick a new --save-tag, or pass --force-tag to move the HF tag.")
     logger.error("=" * 60)
     sys.exit(1)
 
@@ -286,12 +309,14 @@ def enforce_tag_guards(args: argparse.Namespace) -> None:
     explicit = getattr(args, "save_tag", None) is not None
     command = getattr(args, "command", None)
 
-    if command == "train":
+    if command == "train" and (explicit or config.hf.upload_after_training):
+        manifest_path = run_state_path(config.output_path, display_tag(tag, get_machine_name()))
+        state = load_run_state(manifest_path)
         if explicit:
-            manifest_path = run_state_path(config.output_path, display_tag(tag, get_machine_name()))
             # The manifest persists on success, so only an unfinished run exempts the guard.
-            state = load_run_state(manifest_path)
-            if state is not None and state.is_unfinished():
+            if state is not None and state.is_unfinished(
+                upload_enabled=config.hf.upload_after_training
+            ):
                 logger.info(
                     f"Run-state manifest at {manifest_path} marks an unfinished run — tag "
                     f"'{tag}' is resumable, skipping the collision guard"
@@ -304,14 +329,20 @@ def enforce_tag_guards(args: argparse.Namespace) -> None:
                         f"collision(s) on tag '{tag}'"
                     )
                 elif collisions:
-                    _exit_on_collisions(
-                        tag,
-                        collisions,
-                        "to resume the previous run, re-run its identical command "
-                        "(resume requires its run-state manifest)",
-                    )
+                    if _upload_pending_after_training(state):
+                        resume_hint = (
+                            "this run has a pending Hub upload (interrupted or never enabled). "
+                            f"Re-run with --load-tag {tag} and --hf-upload to finish it. "
+                            "With upload disabled, the run is complete and the tag collides with "
+                            "its own files."
+                        )
+                    else:
+                        resume_hint = (
+                            f"to resume an unfinished run, re-run its command with --load-tag {tag}"
+                        )
+                    _exit_on_collisions(tag, collisions, resume_hint)
         if config.hf.upload_after_training:
-            _guard_hf_tag(tag, force)
+            _guard_hf_tag(tag, force, state)
 
     elif command == "inference" and explicit:
         collisions = find_inference_tag_collisions(tag)

@@ -16,12 +16,19 @@ import pytest
 
 from aetherscan import hf_hub, owned_tmp, tag_guards
 from aetherscan.config import get_config
+from aetherscan.db import get_machine_name
+from aetherscan.display_tag import display_tag
+from aetherscan.manager import init_manager
+from aetherscan.manager.manager import ShutdownRequested
 from aetherscan.run_state import (
     STAGE_FINAL_SAVE,
+    STAGE_HF_UPLOAD,
     STAGE_RF_PLOTS,
     STAGE_VAE_PLOTS,
     TRAINING_STAGES,
+    TrainingRunState,
     run_state_path,
+    save_run_state,
 )
 from aetherscan.tag_guards import (
     enforce_tag_guards,
@@ -72,6 +79,18 @@ def _set_tag(tag=TAG, force=False):
     config.checkpoint.save_tag = tag
     config.checkpoint.force_tag = force
     return config
+
+
+@pytest.fixture
+def interrupted_upload_tag():
+    tag = "train_20261230_010203"
+    config = _set_tag(tag)
+    file_tag = display_tag(tag, get_machine_name())
+    _touch(os.path.join(config.model_path, f"vae_encoder_{file_tag}.keras"))
+    _touch(os.path.join(config.output_path, f"config_{file_tag}.json"))
+    state = TrainingRunState(tag=tag, run_start_time=1.0, stages_done=list(TRAINING_STAGES[:-1]))
+    save_run_state(state, run_state_path(config.output_path, file_tag))
+    return tag
 
 
 class TestHoldTag:
@@ -364,12 +383,17 @@ class TestEnforceTagGuardsTrain:
         _touch(os.path.join(config.model_path, f"vae_encoder_{TAG}.keras"))
         enforce_tag_guards(_args("train", save_tag=None))  # must not exit
 
-    def test_explicit_tag_with_collision_exits(self, fake_db):
-        config = _set_tag()
-        _touch(os.path.join(config.model_path, f"vae_encoder_{TAG}.keras"))
+    def test_explicit_tag_with_collision_exits(self, fake_db, caplog):
+        tag = "train_20261230_010203"
+        config = _set_tag(tag)
+        file_tag = display_tag(tag, get_machine_name())
+        _touch(os.path.join(config.model_path, f"vae_encoder_{file_tag}.keras"))
         with pytest.raises(SystemExit) as excinfo:
             enforce_tag_guards(_args("train"))
         assert excinfo.value.code == 1
+        assert (
+            f"to resume an unfinished run, re-run its command with --load-tag {tag}" in caplog.text
+        )
 
     def test_explicit_tag_clean_slate_passes(self, fake_db):
         _set_tag()
@@ -401,6 +425,38 @@ class TestEnforceTagGuardsTrain:
             with pytest.raises(SystemExit) as excinfo:
                 enforce_tag_guards(_args("train"))
             assert excinfo.value.code == 1
+
+    @pytest.mark.parametrize("upload_enabled", [False, True], ids=["disabled", "enabled"])
+    @pytest.mark.parametrize("save_tag", [TAG, None], ids=["explicit", "omitted"])
+    def test_relaunch_after_interrupted_upload(
+        self, fake_db, interrupted_upload_tag, monkeypatch, caplog, upload_enabled, save_tag
+    ):
+        config = get_config()
+        config.hf.upload_after_training = upload_enabled
+        check_hub = Mock(return_value=False)
+        monkeypatch.setattr(hf_hub, "hf_tag_exists", check_hub)
+        args = _args("train", save_tag=save_tag, load_tag=interrupted_upload_tag)
+
+        if save_tag is not None and not upload_enabled:
+            with pytest.raises(SystemExit) as excinfo:
+                enforce_tag_guards(args)
+            assert excinfo.value.code == 1
+            assert "pending Hub upload (interrupted or never enabled)" in caplog.text
+            assert (
+                f"Re-run with --load-tag {interrupted_upload_tag} and --hf-upload to finish it."
+                in caplog.text
+            )
+            assert (
+                "With upload disabled, the run is complete and the tag collides with its own files."
+                in caplog.text
+            )
+            config.checkpoint.force_tag = True
+
+        enforce_tag_guards(args)
+        if upload_enabled:
+            check_hub.assert_called_once_with(config.hf.repo_id, interrupted_upload_tag)
+        else:
+            check_hub.assert_not_called()
 
     def test_manifest_with_pending_failure_stays_resumable(self, fake_db):
         # final_save done but a non-critical stage still failed -> resumable (the relaunch
@@ -440,6 +496,61 @@ class TestEnforceTagGuardsHf:
         with pytest.raises(SystemExit):
             enforce_tag_guards(_args("train", save_tag=None))
 
+    def test_hf_collision_after_interrupted_upload_explains_force_tag(
+        self, fake_db, interrupted_upload_tag, monkeypatch, caplog
+    ):
+        config = get_config()
+        config.hf.upload_after_training = True
+        monkeypatch.setattr(hf_hub, "hf_tag_exists", lambda repo_id, tag: True)
+        args = _args("train", save_tag=None, load_tag=interrupted_upload_tag)
+
+        with pytest.raises(SystemExit) as excinfo:
+            enforce_tag_guards(args)
+        assert excinfo.value.code == 1
+        assert "may be from this run's interrupted upload" in caplog.text
+        assert "pass --force-tag to move it" in caplog.text
+
+        config.checkpoint.force_tag = True
+        enforce_tag_guards(args)
+
+    @pytest.mark.parametrize(
+        ("stages_done", "stages_failed"),
+        [
+            pytest.param(TRAINING_STAGES[:-1], [STAGE_HF_UPLOAD], id="upload-failed"),
+            pytest.param(TRAINING_STAGES, [], id="upload-done"),
+            pytest.param(
+                [
+                    stage
+                    for stage in TRAINING_STAGES
+                    if stage not in (STAGE_RF_PLOTS, STAGE_HF_UPLOAD)
+                ],
+                [],
+                id="rf-plots-incomplete",
+            ),
+        ],
+    )
+    def test_hf_collision_uses_generic_message(
+        self, fake_db, interrupted_upload_tag, monkeypatch, caplog, stages_done, stages_failed
+    ):
+        config = get_config()
+        config.hf.upload_after_training = True
+        tag = interrupted_upload_tag
+        state = TrainingRunState(
+            tag=tag, run_start_time=1.0, stages_done=list(stages_done), stages_failed=stages_failed
+        )
+        save_run_state(
+            state, run_state_path(config.output_path, display_tag(tag, get_machine_name()))
+        )
+        monkeypatch.setattr(hf_hub, "hf_tag_exists", lambda repo_id, tag: True)
+
+        with pytest.raises(SystemExit) as excinfo:
+            enforce_tag_guards(_args("train", save_tag=None, load_tag=tag))
+        assert excinfo.value.code == 1
+        assert (
+            "Options: pick a new --save-tag, or pass --force-tag to move the HF tag." in caplog.text
+        )
+        assert "interrupted upload" not in caplog.text
+
     def test_hf_clean_tag_passes(self, fake_db, monkeypatch):
         config = _set_tag()
         config.hf.upload_after_training = True
@@ -455,6 +566,23 @@ class TestEnforceTagGuardsHf:
 
         monkeypatch.setattr(hf_hub, "hf_tag_exists", boom)
         enforce_tag_guards(_args("train"))  # must not exit
+
+    def test_hf_check_failure_propagates_pending_shutdown(self, fake_db, monkeypatch, caplog):
+        config = _set_tag()
+        config.hf.upload_after_training = True
+        manager = init_manager()
+        error = ConnectionError("Hub check failed during shutdown")
+
+        def interrupted_check(repo_id, tag):
+            manager._signal_exit_status = 143
+            raise error
+
+        monkeypatch.setattr(hf_hub, "hf_tag_exists", interrupted_check)
+        with pytest.raises(ShutdownRequested) as excinfo:
+            enforce_tag_guards(_args("train"))
+        assert excinfo.value.args == (143,)
+        assert excinfo.value.__cause__ is error
+        assert "Could not check HF repo" not in caplog.text
 
     def test_hf_collision_with_force_passes(self, fake_db, monkeypatch):
         config = _set_tag(force=True)
