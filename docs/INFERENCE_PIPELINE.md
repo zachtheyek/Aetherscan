@@ -604,8 +604,10 @@ reservoir to `{output_path}/inference_reference_cloud_state_{tag}.npz` (#493). A
 write failure fails the cadence and is retryable. The snapshot covers cadences with zero
 screen rejects too. Complete all parts of a split cadence before offering another cadence.
 Only the final part records coverage and publishes a snapshot. After a crash before that
-part completes, replay the split cadence from its first part. The next pass restores the
-snapshot and keeps the original rows for each covered cadence it scores again.
+part completes, or after a failure between two parts, replay the split cadence from its
+first part on a new pipeline: the reservoir of the old one stays open for that cadence and
+refuses every other. The next pass restores the snapshot and keeps the original rows for
+each covered cadence it scores again; such a cadence writes no new snapshot.
 With a root seed and deterministic scoring, the final cloud arrays are independent of
 cadence order and the number of resumes when cadences are offered whole or in back-to-back parts.
 Unseeded runs still sample across every covered cadence after a resume, but their arrays can

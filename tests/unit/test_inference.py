@@ -12,6 +12,7 @@ import pytest
 import tensorflow as tf
 
 from aetherscan import inference
+from aetherscan.benchmark import current_stage
 from aetherscan.config import get_config
 from aetherscan.inference import (
     InferencePipeline,
@@ -719,13 +720,35 @@ def test_reference_snapshot_offers_covered_cadence_to_reservoir(snapshot_pipelin
     offered = []
 
     def record(*args, **kwargs):
-        offered.append(kwargs["cadence_key"])
+        offered.append((kwargs["cadence_key"], current_stage()))
         return offer(*args, **kwargs)
 
     monkeypatch.setattr(reservoir, "offer", record)
+    saves = []
+    monkeypatch.setattr(reservoir, "save", lambda: saves.append(1))
     _score_snapshot_cadence(pipeline, 1)
-    assert offered == [1]
+    # The reservoir update is timed in the same leaf as the snapshot write.
+    [(cadence_key, stage)] = offered
+    assert cadence_key == 1
+    assert stage.endswith("reference_cloud_snapshot")
     assert reservoir.seen == 4
+    # The reservoir declined a cadence it already covers, so nothing is written again.
+    assert saves == []
+
+
+def test_reference_reservoir_offer_says_whether_it_took_the_rows():
+    reservoir = ReferenceCloudReservoir(4)
+    keys = np.array([5, 6], dtype=np.uint64)
+    rows = np.zeros((2, 3), dtype=np.float32)
+    probas = np.zeros(2, dtype=np.float32)
+    identities = np.array([[7, 0], [7, 1]], dtype=np.uint64)
+    assert reservoir.offer(keys, rows, rows, probas, identities) is True
+    assert reservoir.offer(keys, rows, rows, probas, identities) is False
+    assert reservoir.seen == 2
+    with pytest.raises(TypeError, match="unsigned integers, got float64"):
+        reservoir.offer(keys.astype(np.float64), rows, rows, probas, identities + 1)
+    assert reservoir.covered == {7}
+    assert ReferenceCloudReservoir(0).offer(keys, rows, rows, probas, identities) is False
 
 
 @pytest.mark.parametrize(("pending", "other"), [(1, 3), (4, 2)])

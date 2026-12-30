@@ -325,13 +325,19 @@ class ReferenceCloudReservoir:
         *,
         cadence_key: int | None = None,
         completes_cadence: bool = True,
-    ) -> None:
+    ) -> bool:
+        """Take a cadence's rejects; return False when nothing was taken because the
+        reservoir is disabled or the cadence is already covered."""
         n_rows = len(mean_flat)
         if self.capacity <= 0:
-            return
+            return False
+        if n_rows and not np.issubdtype(keys.dtype, np.unsignedinteger):
+            raise TypeError(
+                f"Reference-cloud priority keys must be unsigned integers, got {keys.dtype}."
+            )
         if cadence_key is None:
             if n_rows == 0:
-                return
+                return False
             cadence_key = int(identities[0, 0])
         if self._pending_cadence is not None and self._pending_cadence != cadence_key:
             raise ValueError(
@@ -339,12 +345,12 @@ class ReferenceCloudReservoir:
                 f"completed before another one is offered."
             )
         if cadence_key in self.covered:
-            return
+            return False
         self._pending_cadence = None if completes_cadence else cadence_key
         if completes_cadence:
             self.covered.add(cadence_key)
         if n_rows == 0:
-            return
+            return True
         self.seen += n_rows
 
         # Prefilter against the worst retained priority. Process ties by stamp identity.
@@ -371,6 +377,7 @@ class ReferenceCloudReservoir:
                 heapq.heappush(self._heap, item)
             elif priority > self._heap[0][0]:
                 heapq.heapreplace(self._heap, item)
+        return True
 
     @property
     def cadences_offered(self) -> int:
@@ -827,7 +834,10 @@ class InferencePipeline:
         use a key derived from the path string. coverage_key defaults to cadence_key.
         For a cadence scored in parts, set completes_cadence=False on each part before
         the last. Complete all parts before offering another cadence. Only the completing
-        call records coverage and saves the snapshot.
+        call records coverage and saves the snapshot. If a split cadence fails before its
+        completing call, the reservoir is left with that cadence open and refuses every other
+        cadence: discard the pipeline (the next pass builds one from the snapshot, which does
+        not hold the open cadence's rows) and replay the cadence from its first part.
 
         Safe to call repeatedly on one pipeline instance (the per-cadence streaming loop does):
         models stay loaded, and per-call dataset state is released in the finally block. The
@@ -923,18 +933,20 @@ class InferencePipeline:
             if self.config.inference.mc_draws and reservoir.capacity > 0:
                 rejects = ~scores.screened
                 reject_ids = identities[rejects]
-                reservoir.offer(
-                    reference_cloud_priorities(root_seed, cadence_key, reject_ids[:, 1]),
-                    mean_flat[rejects],
-                    logvar_flat[rejects],
-                    scores.screening[rejects],
-                    reject_ids,
-                    cadence_key=cadence_key if coverage_key is None else coverage_key,
-                    completes_cadence=completes_cadence,
-                )
-                if completes_cadence:
-                    # Publish coverage before the database writer can complete the cadence.
-                    with stage_timer("reference_cloud_snapshot"):
+                # The reservoir update and the snapshot write are one leaf of the cadence's span.
+                with stage_timer("reference_cloud_snapshot"):
+                    took = reservoir.offer(
+                        reference_cloud_priorities(root_seed, cadence_key, reject_ids[:, 1]),
+                        mean_flat[rejects],
+                        logvar_flat[rejects],
+                        scores.screening[rejects],
+                        reject_ids,
+                        cadence_key=cadence_key if coverage_key is None else coverage_key,
+                        completes_cadence=completes_cadence,
+                    )
+                    if took and completes_cadence:
+                        # Publish coverage before the database writer can complete the
+                        # cadence. A cadence that was already covered writes nothing.
                         reservoir.save()
 
             # Write results to database
