@@ -1222,7 +1222,7 @@ def test_unloadable_explicit_checkpoint(round_pipeline, monkeypatch, caplog, exi
     checkpoint_dir = model_dir / "checkpoints"
     if exists:
         _touch_pair(checkpoint_dir, "round_05")
-        train.tf.keras.models.load_model.side_effect = ValueError("truncated archive")
+        train.tf.keras.models.load_model.side_effect = OSError("truncated archive")
     before = config.to_dict()
 
     if entry == "command":
@@ -1250,6 +1250,16 @@ def test_unloadable_explicit_checkpoint(round_pipeline, monkeypatch, caplog, exi
 
     assert str(checkpoint_dir / "vae_encoder_round_05.keras") in message
     assert ("truncated archive" if exists else "missing or incomplete") in message
+    assert ("If the error was temporary, the same command can be repeated." in message) is exists
+    if exists:
+        line = (
+            f"Cannot load {checkpoint_dir / 'vae_encoder_round_05.keras'}: "
+            "OSError: truncated archive"
+        )
+        if entry == "command":
+            assert any(r.message.startswith(f"{line}\n") for r in caplog.records)
+        else:
+            assert message.splitlines()[0] == line
     assert config.to_dict() == before
     if entry == "reset":
         file_tag = display_tag(tag, get_machine_name())
@@ -1360,9 +1370,13 @@ def test_missing_manifest_round_checkpoint_has_resume_guidance(round_pipeline, b
     assert "To seed a new run from a trusted earlier checkpoint" in message
     assert "--load-dir checkpoints --load-tag round_XX" in message
     assert "--encoder-path" not in message
+    assert "If the error was temporary" not in message
 
 
-@pytest.mark.parametrize("outcome", ["fallback", "finished", "no-round", "bad-fallback", "round"])
+@pytest.mark.parametrize(
+    "outcome",
+    ["fallback", "finished", "no-round", "bad-fallback", "missing-fallback", "round"],
+)
 def test_unloadable_resume_weights(round_pipeline, outcome, caplog):
     pipeline = round_pipeline()
     config = pipeline.config
@@ -1375,7 +1389,8 @@ def test_unloadable_resume_weights(round_pipeline, outcome, caplog):
     saved_config = Path(pipeline._saved_config_path(final_tag))
     saved_config.write_text('{"previous": true}')
     _touch_pair(model_dir, tag)
-    _touch_pair(checkpoint_dir, "round_01")
+    if outcome != "missing-fallback":
+        _touch_pair(checkpoint_dir, "round_01")
     _touch_pair(checkpoint_dir, "round_02")
     if outcome != "round":
         config.checkpoint.load_tag = tag
@@ -1413,12 +1428,24 @@ def test_unloadable_resume_weights(round_pipeline, outcome, caplog):
         assert str(final_encoder) in warnings[0] and str(checkpoint_encoder) in warnings[0]
         assert "from the shared checkpoints/ directory" in warnings[0]
         assert "so a round file found there now may be another run's." in warnings[0]
+        assert "If the error was temporary" not in warnings[0]
     else:
         with pytest.raises(ResumeRefusedError) as refused:
             round_pipeline()
         message = str(refused.value)
         assert "truncated archive" in message
         assert all(str(path) in message for path in broken)
+        first_failed = checkpoint_encoder if outcome == "round" else final_encoder
+        assert (
+            message.splitlines()[0] == f"Cannot load {first_failed}: ValueError: truncated archive"
+        )
+        assert message.count("If the error was temporary, the same command can be repeated.") == 1
+        assert all(message.count(str(path)) == 1 for path in broken)
+        if outcome == "round":
+            assert str(checkpoint_dir / "vae_decoder_round_01.keras") in message
+        if outcome == "missing-fallback":
+            assert f"The fallback checkpoint pair ({checkpoint_encoder}, " in message
+            assert "is missing or incomplete." in message
         if outcome == "finished":
             assert "Restore the unreadable file from a copy you trust" in message
             assert "--save-tag" in message and "checkpoints/archive/" in message
@@ -1445,8 +1472,49 @@ def test_load_models_names_unreadable_decoder(round_pipeline, caplog):
         pipeline.load_models()
 
     assert str(model_dir / "vae_decoder_final.keras") in str(refused.value)
+    pipeline.vae.encoder.set_weights.assert_not_called()
+    pipeline.vae.decoder.set_weights.assert_not_called()
     errors = [r.message for r in caplog.records if r.levelno == logging.ERROR]
     assert errors == ["Failed to load models: truncated archive"]
+
+
+def test_load_models_preserves_weight_shape_error(round_pipeline):
+    pipeline = round_pipeline()
+    _touch_pair(pipeline.config.model_path, "final")
+    mismatch = ValueError("incompatible weight shapes")
+    pipeline.vae.encoder.set_weights.side_effect = mismatch
+
+    with pytest.raises(ValueError) as failed:
+        pipeline.load_models()
+
+    assert failed.value is mismatch
+    assert train.tf.keras.models.load_model.call_count == 2
+
+
+def test_finished_resume_weight_shape_error_does_not_suggest_restoring_files(round_pipeline):
+    pipeline = round_pipeline()
+    tag = pipeline.config.checkpoint.save_tag
+    _touch_pair(pipeline.config.model_path, tag)
+    pipeline.config.checkpoint.load_tag = tag
+    pipeline.run_state.stages_done = [STAGE_VAE_ROUNDS, STAGE_FINAL_SAVE]
+    pipeline._persist_run_state()
+    mismatch = ValueError("incompatible weight shapes")
+    pipeline.vae.encoder.set_weights.side_effect = mismatch
+
+    with pytest.raises(ResumeRefusedError) as refused:
+        round_pipeline()
+
+    assert refused.value.__cause__ is mismatch
+    message = str(refused.value)
+    first = message.splitlines()[0]
+    final_tag = display_tag(tag, get_machine_name())
+    model_dir = Path(pipeline.config.model_path)
+    assert first.startswith("Cannot load requested weights from the checkpoint pair (")
+    assert first.endswith("): ValueError: incompatible weight shapes")
+    assert all(
+        str(model_dir / f"vae_{part}_{final_tag}.keras") in first for part in ("encoder", "decoder")
+    )
+    assert "Restore" not in message and "If the error was temporary" not in message
 
 
 @pytest.mark.parametrize("boundary", ["resolve_tag", "load_model"])
@@ -1497,6 +1565,19 @@ def test_save_models_sweeps_both_abandoned_temporaries_before_writing(round_pipe
     pipeline.vae.encoder.save.side_effect = save
     pipeline.vae.decoder.save.side_effect = save
     pipeline.save_models()
+
+
+def test_save_models_publishes_only_the_two_model_files(round_pipeline):
+    pipeline = round_pipeline()
+    tag = display_tag(pipeline.config.checkpoint.save_tag, get_machine_name())
+    model_dir = Path(pipeline.config.model_path) / "clean"
+
+    pipeline.save_models(dir="clean")
+
+    assert {path.name: path.read_bytes() for path in model_dir.iterdir()} == {
+        f"vae_encoder_{tag}.keras": b"encoder",
+        f"vae_decoder_{tag}.keras": b"decoder",
+    }
 
 
 @pytest.mark.parametrize("part", ["encoder", "decoder"])

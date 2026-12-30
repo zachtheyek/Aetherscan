@@ -282,6 +282,13 @@ class ResumeRefusedError(FileNotFoundError):
     """A training launch cannot safely proceed with the requested run or weights."""
 
 
+class _ModelReadError(ValueError):
+    def __init__(self, path: str, error: Exception):
+        super().__init__(f"Cannot load {path}: {_exception_detail(error)}")
+        self.path = path
+
+
+_TEMPORARY_READ_RETRY = "\nIf the error was temporary, the same command can be repeated."
 _SHARED_ROUND_CHECKPOINTS = (
     "Round checkpoints are written to checkpoints/, which every run under this model path "
     "shares and archives into checkpoints/archive/, so a round file found there now may be "
@@ -1563,6 +1570,7 @@ class TrainingPipeline:
 
         if plan is not None:
             self._load_planned_models(*plan)
+        # A failed planned load ends the launch, so no later attempt needs these directories.
         self._setup_directories()
 
         # COMMENTED OUT: Removing TensorBoard support
@@ -1578,28 +1586,50 @@ class TrainingPipeline:
             state = self.run_state
             final_resume = directory is None and tag == checkpoint.save_tag
             missing = isinstance(e, FileNotFoundError)
+            read_failed = isinstance(e, _ModelReadError)
+            retry = _TEMPORARY_READ_RETRY if read_failed else ""
             base_dir = os.path.join(self.config.model_path, directory or "")
-            paths = ", ".join(_vae_model_paths(base_dir, tag if tag is not None else "final"))
-            problem = (
-                "is missing or incomplete"
-                if missing
-                else (f"cannot be loaded: {_exception_detail(e)}")
-            )
+            model_paths = _vae_model_paths(base_dir, tag if tag is not None else "final")
+            paths = ", ".join(model_paths)
+            if missing:
+                detail = (
+                    f"Cannot load requested weights: The checkpoint pair ({paths}) "
+                    f"is missing or incomplete."
+                )
+            elif read_failed:
+                detail = str(e)
+            else:
+                detail = (
+                    f"Cannot load requested weights from the checkpoint pair ({paths}): "
+                    f"{_exception_detail(e)}"
+                )
             if directory == "checkpoints" and tag != checkpoint.load_tag and state.completed_rounds:
-                raise ResumeRefusedError(
+                manifest_detail = (
                     f"The manifest records round {state.resume_round - 1} as the last completed "
-                    f"round for run {state.tag!r}. The expected checkpoint pair ({paths}) "
-                    f"{problem}.\n{_SHARED_ROUND_CHECKPOINTS}\n"
-                    f"To resume this run, restore trusted copies of both files. To seed a new run "
+                    f"round for run {state.tag!r}."
+                )
+                if missing:
+                    detail = (
+                        f"{manifest_detail} The expected checkpoint pair ({paths}) "
+                        f"is missing or incomplete."
+                    )
+                else:
+                    detail += f"\n{manifest_detail}"
+                    if isinstance(e, _ModelReadError):
+                        other_path = model_paths[1] if e.path == model_paths[0] else model_paths[0]
+                        detail += f" The other checkpoint file is {other_path}."
+                restore = (
+                    "To resume this run, restore trusted copies of both files. "
+                    if missing or read_failed
+                    else ""
+                )
+                raise ResumeRefusedError(
+                    f"{detail}{retry}\n{_SHARED_ROUND_CHECKPOINTS}\n"
+                    f"{restore}To seed a new run "
                     f"from a trusted earlier checkpoint, use --load-dir checkpoints "
                     f"--load-tag round_XX."
                 ) from e
 
-            detail = (
-                f"Cannot load requested weights: The checkpoint pair ({paths}) {problem}."
-                if missing
-                else f"Cannot load requested weights: {_exception_detail(e)}"
-            )
             if not final_resume:
                 if self._checkpoint_reset_archive is not None:
                     detail += f"\nEarlier files were archived at {self._checkpoint_reset_archive}."
@@ -1616,19 +1646,32 @@ class TrainingPipeline:
                     and (round_seed := re.fullmatch(r"round_(\d+)", tag or ""))
                     and int(round_seed[1]) >= self._start_round
                 ):
-                    detail += "\nThe first attempt's start-up may have moved the checkpoint into checkpoints/archive/."
-                raise ResumeRefusedError(detail) from e
+                    detail += (
+                        "\nThe first attempt's start-up may have moved the checkpoint into "
+                        "checkpoints/archive/."
+                    )
+                raise ResumeRefusedError(f"{detail}{retry}") from e
 
             if state.is_stage_done(STAGE_FINAL_SAVE):
+                recovery = "Start a new run under a new --save-tag."
+                if read_failed:
+                    recovery = (
+                        "Restore the unreadable file from a copy you trust, or start a new run "
+                        "under a new --save-tag."
+                    )
+                elif missing:
+                    recovery = (
+                        "Restore trusted copies of the missing files, or start a new run "
+                        "under a new --save-tag."
+                    )
                 raise ResumeRefusedError(
-                    f"{detail}\nThe manifest records final_save as done. Restore the unreadable "
-                    f"file from a copy you trust, or start a new run under a new --save-tag.\n"
+                    f"{detail}{retry}\nThe manifest records final_save as done. {recovery}\n"
                     f"{_SHARED_ROUND_CHECKPOINTS}"
                 ) from e
 
             if not state.completed_rounds:
                 raise ResumeRefusedError(
-                    f"{detail}\nThis run has no completed round checkpoint. "
+                    f"{detail}{retry}\nThis run has no completed round checkpoint. "
                     f"Start a new run under a new --save-tag."
                 ) from e
 
@@ -1641,14 +1684,20 @@ class TrainingPipeline:
                 self.load_models(tag=round_tag, dir=round_dir)
             except Exception as fallback_error:
                 raise_if_shutdown_requested(fallback_error)
-                fallback_problem = (
-                    "is missing or incomplete"
-                    if isinstance(fallback_error, FileNotFoundError)
-                    else f"cannot be loaded: {_exception_detail(fallback_error)}"
-                )
+                if isinstance(fallback_error, FileNotFoundError):
+                    fallback_detail = (
+                        f"The fallback checkpoint pair ({round_paths}) is missing or incomplete."
+                    )
+                elif isinstance(fallback_error, _ModelReadError):
+                    fallback_detail = f"Fallback checkpoint: {fallback_error}"
+                    retry = _TEMPORARY_READ_RETRY
+                else:
+                    fallback_detail = (
+                        f"Cannot load weights from the fallback checkpoint pair "
+                        f"({round_paths}): {_exception_detail(fallback_error)}"
+                    )
                 raise ResumeRefusedError(
-                    f"{detail}\nThe fallback checkpoint pair ({round_paths}) "
-                    f"{fallback_problem}.\n{_SHARED_ROUND_CHECKPOINTS}"
+                    f"{detail}\n{fallback_detail}{retry}\n{_SHARED_ROUND_CHECKPOINTS}"
                 ) from fallback_error
             logger.warning(
                 f"{detail}\nResuming from the shared checkpoints/ directory using the pair "
@@ -1871,6 +1920,10 @@ class TrainingPipeline:
         if restarting:
             self._archive_run_models(tag, file_tag, archive, plan)
         elif manifest is not None and explicit_checkpoint:
+            # NOTE: this retry trims the rounds, clears the stages, archives the tag's outputs and
+            # writes the manifest before the seed is loaded, so a seed that then cannot be loaded
+            # is refused after the move (the refusal names the archive). Loading first belongs
+            # with the manifest's record of the seed (#596).
             archive = os.path.join(
                 self.config.model_path,
                 "archive",
@@ -8638,6 +8691,8 @@ class TrainingPipeline:
         ):
             self.vae.encoder.save(encoder_tmp)
             self.vae.decoder.save(decoder_tmp)
+            # NOTE: A stop between replacements can leave a new encoder beside an old decoder.
+            # Each file is complete, and a pending final_save writes both again.
             os.replace(encoder_tmp, encoder_path)
             logger.info(f"Saved VAE encoder to {encoder_path}")
             os.replace(decoder_tmp, decoder_path)
@@ -8679,18 +8734,21 @@ class TrainingPipeline:
 
         logger.info(f"Loading models from {base_dir} with tag '{tag}'")
         try:
-            path = encoder_path
-            checkpoint_encoder = tf.keras.models.load_model(path)
-            path = decoder_path
-            checkpoint_decoder = tf.keras.models.load_model(path)
-            path = encoder_path
-            self.vae.encoder.set_weights(checkpoint_encoder.get_weights())
-            path = decoder_path
-            self.vae.decoder.set_weights(checkpoint_decoder.get_weights())
+            checkpoint_encoder = tf.keras.models.load_model(encoder_path)
         except Exception as e:
             raise_if_shutdown_requested(e)
             logger.error(f"Failed to load models: {e}")
-            raise ValueError(f"Cannot load {path}: {_exception_detail(e)}") from e
+            raise _ModelReadError(encoder_path, e) from e
+
+        try:
+            checkpoint_decoder = tf.keras.models.load_model(decoder_path)
+        except Exception as e:
+            raise_if_shutdown_requested(e)
+            logger.error(f"Failed to load models: {e}")
+            raise _ModelReadError(decoder_path, e) from e
+
+        self.vae.encoder.set_weights(checkpoint_encoder.get_weights())
+        self.vae.decoder.set_weights(checkpoint_decoder.get_weights())
         logger.info("VAE loaded successfully")
 
         # Load Random Forest if it exists

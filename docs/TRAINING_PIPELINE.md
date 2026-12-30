@@ -917,10 +917,12 @@ after a refusal, start a new run under a new `--save-tag` without the old `--loa
 stops the relaunch before final save, RF plots, or Hub upload.
 
 `final_save` saves the encoder and decoder to owned `.tmp.keras` files in the destination
-directory. After both saves succeed, it atomically replaces each destination file and publishes
-the config atomically. Round checkpoints use the same model save and are recorded as complete
-only after it succeeds. The stage records `final_save` as complete after publishing its outputs.
-It skips the forest write when the file matches the remembered digest and publishes the forest
+directory. After both saves succeed, it replaces each file atomically. A stop between the
+replacements can leave a new encoder beside the previous decoder, with both files complete.
+A pending `final_save` writes both files again. The stage also publishes the config atomically
+and records completion after publishing its outputs. Round checkpoints use the same model
+save and are recorded as complete only after it succeeds.
+`final_save` skips the forest write when the file matches the remembered digest and publishes it
 atomically otherwise. Hub upload takes the calibrator when the saved config records active
 calibration.
 
@@ -940,8 +942,9 @@ retry on the attempt that cannot load it. The refusal names the requested checkp
 includes the archive location if the retry moved the tag's existing outputs. A missing round
 seed at or above the start round may have been moved into `checkpoints/archive/` during the
 first attempt's start-up.
-A failed load leaves the launch configuration as it was. Fresh launches and restarts that
-request no weights start with fresh weights.
+A failed load leaves the launch configuration as it was. If a file could not be read and the
+error was temporary, the same command can be repeated. Fresh launches and restarts that request
+no weights start with fresh weights.
 
 When the pair selected by the manifest is missing or unreadable, the refusal identifies
 the recorded round and both expected paths. Restore trusted copies of both files to resume
