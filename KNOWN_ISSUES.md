@@ -1499,9 +1499,10 @@ that group's `Frequency` becomes part of the stored label with default grouping.
 
 ### Impact
 
-**Moderate.** The September runs had 1,409 parse warnings and one candidate row with a
-NULL ID from this issue. In the catalog-order comparison, 51 of 332 cadences had different
-keys.
+**Moderate in the September runs.** There were 1,409 parse warnings and one candidate row
+with a NULL ID from this issue. In the catalog-order comparison, 51 of 332 cadences had
+different group labels, which is expected when the catalog presents a different listing
+first. Use `cadence_identity` as the stable key for these comparisons.
 
 ### Workaround
 
@@ -1517,12 +1518,12 @@ observation files.
 
 ### Status
 
-**Closed.** Fixed in schema v10. New candidate rows preserve the identifier in
-`catalog_cadence_id` and manifest rows record `cadence_identity` when paths are known.
-Historical rows retain their values. Multi-node grouping is tracked separately.
-[#470](https://github.com/zachtheyek/Aetherscan/issues/470)
-[#434](https://github.com/zachtheyek/Aetherscan/issues/434)
-[Audit section 3](docs/audits/2026-12-pre-roadmap-audit.md#3-data-geometry-and-provenance).
+**Closed.** Fixed by [#604](https://github.com/zachtheyek/Aetherscan/pull/604) in schema v10
+for [#470](https://github.com/zachtheyek/Aetherscan/issues/470). New candidate rows preserve
+the identifier in `catalog_cadence_id`, and manifest rows record `cadence_identity` when
+paths are known. Historical rows retain their values. Related multi-node grouping work is
+tracked in [#434](https://github.com/zachtheyek/Aetherscan/issues/434).
+The original findings are in [Audit section 3](docs/audits/2026-12-pre-roadmap-audit.md#3-data-geometry-and-provenance).
 
 ---
 

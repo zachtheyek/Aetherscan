@@ -921,6 +921,47 @@ def test_catalog_cadence_id_filter_falls_back_only_for_canonical_integer(db):
     ) == [{"npy_path": "/padded.npy", "catalog_cadence_id": "024777", "cadence_id": None}]
 
 
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_catalog_cadence_id_filter_rejects_blank(db, blank):
+    db.write_inference_result("/blank.npy", 0, 1, 0.99, cadence_id=blank)
+    assert db.flush(timeout=10)
+    assert db.query_inference_result(cadence_id=None, columns=["catalog_cadence_id"]) == [
+        {"catalog_cadence_id": None}
+    ]
+    with pytest.raises(ValueError, match="cadence_id filter is blank"):
+        db.query_inference_result(cadence_id=blank)
+
+
+def test_catalog_cadence_id_filter_accepts_canonical_negative_ids(db):
+    db.write_inference_result("/new.npy", 0, 1, 0.99, cadence_id="-5")
+    assert db.flush(timeout=10)
+    with db._get_connection() as conn:
+        conn.execute(
+            "INSERT INTO inference_results "
+            "(timestamp, npy_path, snippet_index, prediction, confidence, cadence_id) "
+            "VALUES (1, '/old.npy', 0, 1, 0.99, -5), (1, '/zero.npy', 0, 1, 0.99, 0), "
+            "(1, '/min.npy', 0, 1, 0.99, ?)",
+            (-(2**63),),
+        )
+        conn.commit()
+
+    for value in (-5, "-5"):
+        rows = db.query_inference_result(cadence_id=value)
+        assert {
+            row["npy_path"]: (row["catalog_cadence_id"], row["cadence_id"]) for row in rows
+        } == {"/old.npy": (None, -5), "/new.npy": ("-5", None)}
+    assert db.query_inference_result(cadence_id=0, columns=["npy_path"]) == [
+        {"npy_path": "/zero.npy"}
+    ]
+    # Master matched these spellings to the old zero and -5 rows via SQLite affinity.
+    assert db.query_inference_result(cadence_id="-0") == []
+    assert db.query_inference_result(cadence_id="-05") == []
+    assert db.query_inference_result(cadence_id=str(-(2**63)), columns=["npy_path"]) == [
+        {"npy_path": "/min.npy"}
+    ]
+    assert db.query_inference_result(cadence_id=str(-(2**63) - 1)) == []
+
+
 @pytest.mark.parametrize("value", [True, 24777.0, np.float64(24777.0), b"24777"])
 @pytest.mark.parametrize("operation", ["write", "query"])
 def test_catalog_cadence_id_rejects_unsupported_types(db, operation, value):
@@ -1279,7 +1320,7 @@ class TestSchemaMigration:
     def _column_names(self, db_path, table):
         conn = sqlite3.connect(db_path)
         try:
-            return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+            return [row[1] for row in conn.execute(f"PRAGMA table_info({table})")]
         finally:
             conn.close()
 
@@ -1457,7 +1498,15 @@ class TestSchemaMigration:
         finally:
             second.stop()
 
-    def test_v9_adds_cadence_identity_and_catalog_id_without_backfill(self):
+    def test_v9_adds_cadence_identity_and_catalog_id_without_backfill(self, tmp_path, monkeypatch):
+        with monkeypatch.context() as patch:
+            patch.setattr(get_config(), "output_path", str(tmp_path / "fresh"))
+            fresh = Database()
+            fresh_path = fresh.db_path
+            fresh.stop()
+            Database._reset()
+        assert self._user_version(fresh_path) == 10
+
         db_path = self._create_v0_db(get_config())
         conn = sqlite3.connect(db_path)
         with conn:
@@ -1493,6 +1542,10 @@ class TestSchemaMigration:
             database = Database()
             try:
                 assert self._user_version(db_path) == 10
+                for table in ("inference_results", "inference_cadences"):
+                    assert self._column_names(db_path, table) == self._column_names(
+                        fresh_path, table
+                    ), table
                 [manifest] = database.query_inference_cadences()
                 assert manifest["status"] == "inferred"
                 assert manifest["cadence_identity"] is None

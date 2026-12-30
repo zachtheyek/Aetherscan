@@ -376,15 +376,19 @@ by `status` for catalog accounting. Historical runs may have skipped cadences wi
 | Field | Meaning |
 | --- | --- |
 | `catalog_cadence_id` | Catalogue identifier as stripped text. |
-| `cadence_id` | Compatibility integer for canonical decimal identifiers such as `0` and `24777`. |
+| `cadence_id` | Compatibility integer for new canonical non-negative decimal identifiers such as `0` and `24777`. |
 | `cadence_key` | Catalogue group key as JSON. This label depends on the grouping columns and their values. |
 | `cadence_identity` | Full SHA-256 of the ordered h5 path list encoded with Python's default `json.dumps`. The first 12 hex characters name the stamp file. |
 
 SQLite's INTEGER affinity coerces numeric-looking text such as `007`, `5.0`, and `1e3`
 to integers. The TEXT column preserves their spelling. Leading zeros, signs, underscores,
-and other noncanonical forms leave the integer mirror NULL. The `cadence_id=` query strips
-surrounding whitespace and matches the catalogue text exactly. Canonical integers also
-match historical rows whose `catalog_cadence_id` is NULL.
+and other noncanonical forms leave the integer mirror NULL. The `cadence_id=` filter matches
+the identifier as written after trimming surrounding whitespace, and for pre-v10 rows it
+matches the canonical decimal form of their integer, so spellings that the old reader matched
+numerically, such as `024777`, `-0`, and `5.0`, now miss those historical rows.
+Blank filter values raise `ValueError`. An unsupported type raises `TypeError` in both
+the writer and the reader, including a float such as `24777.0` that previously matched
+integer rows.
 
 Rows from before v10 retain the old `int()` result, with underscores removed and leading
 zeros lost when parsing succeeded, or NULL otherwise. An old integer alone cannot tell

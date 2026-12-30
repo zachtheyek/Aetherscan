@@ -211,12 +211,13 @@ def _normalize_cadence_id(value: str | int | None) -> str | None:
     raise TypeError(f"cadence_id must be a string, an integer, or None, got {type(value).__name__}")
 
 
-def _canonical_integer_cadence_id(value: str | None) -> int | None:
-    """Return the integer mirror of a canonical decimal ID that fits in SQLite."""
-    if value is None or not re.fullmatch(r"0|[1-9][0-9]{0,18}", value):
+def _canonical_integer_cadence_id(value: str | None, *, allow_negative: bool = False) -> int | None:
+    """Parse a canonical decimal ID in SQLite's range, optionally allowing negatives."""
+    if value is None or not re.fullmatch(r"0|-?[1-9][0-9]{0,18}", value):
         return None
     number = int(value)
-    return number if number <= 2**63 - 1 else None
+    minimum = -(2**63) if allow_negative else 0
+    return number if minimum <= number <= 2**63 - 1 else None
 
 
 def preferred_cadence_id(row: dict[str, Any]) -> str | int | None:
@@ -1942,7 +1943,9 @@ class Database:
         provided, is a (6 * latent_dim,) array that gets serialized to JSON for later analysis.
         target, session, cadence_id, band, frequency_mhz, timestamp_observed, and h5_path carry
         the observational provenance (e.g. target='DDO210', session='AGBT18A_999_103', band='L').
-        The stripped ID goes in catalog_cadence_id. Canonical integers also populate cadence_id.
+        The stripped ID goes in catalog_cadence_id. Canonical non-negative integers that fit
+        in SQLite also populate cadence_id.
+        cadence_id accepts strings, non-boolean integers, and None. Other types raise TypeError.
         Timestamp defaults to current wall time (distinct from timestamp_observed, which is the
         original observation time). Candidate confidence is the selected decision probability.
         screening_proba is the deterministic probability. mc_mean and mc_std report optional
@@ -2836,12 +2839,16 @@ class Database:
         value (= filter) or a list (IN filter). prediction is exact-match (0=RFI, 1=candidate).
         cadence_id matches catalogue text after stripping whitespace, with canonical integers
         also matching the integer ID on rows whose catalogue text is NULL.
+        A blank cadence_id raises ValueError. None omits the filter.
+        cadence_id accepts strings, non-boolean integers, and None. Other types raise TypeError.
         start_*/end_*/min_*/max_* pairs bound the corresponding numeric column (inclusive).
         timestamp_observed is the original observation time (distinct from the write-time
         timestamp). include_superseded (default False) controls whether rows flagged stale by
         mark_superseded() are returned. columns is validated against _INFERENCE_RESULTS_COLUMNS.
         """
         catalog_id = _normalize_cadence_id(cadence_id)
+        if cadence_id is not None and catalog_id is None:
+            raise ValueError("cadence_id filter is blank")
         with self._get_connection() as conn:
             cursor = conn.cursor()
 
@@ -2885,8 +2892,8 @@ class Database:
             if session:
                 query = self._add_str_filter(query, params, "session", session)
 
-            if cadence_id is not None:
-                integer_id = _canonical_integer_cadence_id(catalog_id)
+            if catalog_id is not None:
+                integer_id = _canonical_integer_cadence_id(catalog_id, allow_negative=True)
                 query += (
                     " AND (catalog_cadence_id = ?"
                     " OR (catalog_cadence_id IS NULL AND cadence_id = ?))"
