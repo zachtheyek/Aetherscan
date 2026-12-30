@@ -321,13 +321,14 @@ class TestGroupNodeStreams:
                 )
                 for message in warnings
             )
-        elif shape in {"no_id", "blank_id"}:
-            assert any("a cadence identifier is needed" in message for message in warnings)
-        elif shape == "odd":
+        elif shape == "no_id":
             assert any(
-                "blc46: 6 rows, blc26: 5 rows, 0 file(s) without a node prefix" in message
-                for message in warnings
+                "the grouping columns have no Cadence ID column" in message for message in warnings
             )
+        elif shape == "blank_id":
+            assert any("the Cadence ID value is blank" in message for message in warnings)
+        elif shape == "odd":
+            assert any("(blc46: 6 rows, blc26: 5 rows)" in message for message in warnings)
         else:
             assert warnings == [ordinary_warning]
         assert "split 0 group(s) into 0 node stream(s)" in caplog.text
@@ -370,7 +371,7 @@ class TestGroupNodeStreams:
             derive_cadence_provenance(group.key, list(key), {})["cadence_id"] for group in groups
         ] == ["44740-blc46", "44740-blc26"]
 
-    @pytest.mark.parametrize("counts", [(7, 5), (12,), (6, 7)])
+    @pytest.mark.parametrize("counts", [(7, 5), (12,), (6, 7), (6, 1)])
     def test_group_warns_on_wrong_prefixed_node_counts(
         self, make_inference_csv, group_cols, h5_col, caplog, counts
     ):
@@ -390,8 +391,11 @@ class TestGroupNodeStreams:
         assert flagged == [
             preprocessing.CadenceGroup(tuple(key.values()), paths, csv_path, 6, False)
         ]
-        expected_counts = ", ".join(f"blc{node}: {count} rows" for node, count in enumerate(counts))
-        assert f"{expected_counts}, 0 file(s) without a node prefix" in caplog.text
+        expected_counts = ", ".join(
+            f"blc{node}: {count} row{'' if count == 1 else 's'}"
+            for node, count in enumerate(counts)
+        )
+        assert f"Could not split node streams ({expected_counts})" in caplog.text
 
     @pytest.mark.parametrize("node_group_case", ["node_major"], indirect=True)
     def test_group_keeps_single_complete_node_key(

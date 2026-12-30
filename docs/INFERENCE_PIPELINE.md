@@ -61,7 +61,9 @@ from `inference.cadence_h5_path_col` (default `".h5 path"`):
   exactly the expected observation count. Streams follow the order in which nodes first
   appear, and observations keep their source row order within each stream. The group key
   stores the qualified identifier `{Cadence ID}-{node}`, for example `44740-blc46`,
-  after stripping surrounding whitespace from the original identifier.
+  after stripping surrounding whitespace from the original identifier. Only a group that
+  is split gets qualified identifiers: one node's six files under a key of their own are
+  an ordinary cadence and keep the catalog's identifier.
 - Other wrong-count groups are **flagged and skipped** with a warning, including
   incomplete streams, groups with missing node prefixes, duplicated spliced cadences,
   and oversized groups with a missing or blank `Cadence ID` or a qualified key that

@@ -1242,7 +1242,7 @@ def group_observations_from_csv(
     flagged_groups rather than valid_groups. When split_node_streams is enabled, oversized
     groups can yield one cadence per backend node if every row has a node prefix and every
     node has exactly expected_obs rows. The stripped Cadence ID must be nonempty, and every
-    qualified stream key must be distinct from the catalog's keys with stripped identifiers
+    qualified stream key must be distinct from that CSV's keys with stripped identifiers
     and from previously issued stream keys.
 
     Raises FileNotFoundError if csv_path doesn't exist, and KeyError if any column in
@@ -1305,6 +1305,9 @@ def group_observations_from_csv(
             node_paths: dict[str, list[str]] = {}
             missing_prefix = 0
             for h5_path in h5_paths:
+                # NOTE: digits only. The first count for #434 used `blc[0-9o]+`; no node
+                # token of the production catalog (36,559 rows) has a letter, so the
+                # stricter form is deliberate.
                 match = re.match(r"^(blc[0-9]+)_", os.path.basename(h5_path))
                 if match:
                     node_paths.setdefault(match[1], []).append(h5_path)
@@ -1343,12 +1346,16 @@ def group_observations_from_csv(
                         continue
 
             if node_paths:
-                details = [f"{node}: {len(paths)} rows" for node, paths in node_paths.items()]
-                details.append(f"{missing_prefix} file(s) without a node prefix")
-                if not cadence_id:
-                    details.append(
-                        "a cadence identifier is needed (nonempty Cadence ID grouping value)"
-                    )
+                details = [
+                    f"{node}: {len(paths)} row{'' if len(paths) == 1 else 's'}"
+                    for node, paths in node_paths.items()
+                ]
+                if missing_prefix:
+                    details.append(f"{missing_prefix} file(s) without a node prefix")
+                if cadence_id_index is None:
+                    details.append("the grouping columns have no Cadence ID column")
+                elif not cadence_id:
+                    details.append("the Cadence ID value is blank")
                 if collision is not None:
                     details.append(
                         f"qualified key {collision} is already used by another cadence "

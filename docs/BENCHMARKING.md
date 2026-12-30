@@ -225,7 +225,8 @@ python utils/perband_report.py --save-tag test --catalog /path/to/catalog.csv \
 `N` to a band, so the cadence → band/frequency map is reconstructed from the catalog by mirroring
 `preprocessing.group_observations_from_csv` (group rows by the default
 `cadence_group_by_cols` = `["Target", "Session", "Band", "Cadence ID", "Frequency"]`, keep the
-6-obs valid groups in first-appearance order; the i-th is cadence `N=i`). This **assumes the run
+6-obs valid groups and, as the planner does, the per-node streams of unspliced multi-node
+groups, in first-appearance order; the i-th is cadence `N=i`). This **assumes the run
 used the default group-by columns / expected-obs**. A runtime guard compares the mapped catalog
 cadence count to the umbrella-span count and skips the plot (logged warning, never a crash) when
 they disagree — so a resumed run (fewer fresh preprocess spans than catalog cadences) or a

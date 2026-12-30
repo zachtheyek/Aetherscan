@@ -1357,8 +1357,11 @@ cadence.
 
 ### Status
 
-**Fixed** for inference in [#434](https://github.com/zachtheyek/Aetherscan/issues/434).
+**Closed** for inference: fixed by [#615](https://github.com/zachtheyek/Aetherscan/pull/615)
+(on master, unreleased), closing [#434](https://github.com/zachtheyek/Aetherscan/issues/434).
 Inference searches each complete unspliced node stream separately as `{Cadence ID}-{node}`.
+The training-background compiler still skips these groups
+([#616](https://github.com/zachtheyek/Aetherscan/issues/616)).
 Wrong-count groups still get skipped if they have incomplete streams, missing node prefixes,
 a missing `Cadence ID` grouping column, a blank identifier, or a qualified key already used
 by another cadence in the catalog. Related catalog-compiler work is tracked in
