@@ -8,6 +8,7 @@ re-running the same command with --load-tag {full-tag}:
 - run_start_time: wall clock of attempt 1. TrainingPipeline.__init__ seeds self.start_time
   from it, so every DB query/plot spans the whole run rather than just the current attempt.
 - completed_rounds: beta-VAE rounds whose checkpoint was saved; resume starts at max + 1.
+- checkpoint_digests: SHA-256 digests of this run's saved round and final encoder/decoder pairs.
 - stages_done / stages_failed: drive the stage machine in order: vae_rounds, vae_plots,
   rf_train, final_save, rf_plots, then optional hf_upload. Saving before RF plots keeps
   expensive diagnostics from delaying the models and config. Done stages are skipped, and
@@ -25,6 +26,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field
 
@@ -339,6 +341,7 @@ class TrainingRunState:
     stages_done: list[str] = field(default_factory=list)
     stages_failed: list[str] = field(default_factory=list)
     run_config: dict | None = None
+    checkpoint_digests: dict[str, dict[str, str]] = field(default_factory=dict)
 
     def is_stage_done(self, stage: str) -> bool:
         return stage in self.stages_done
@@ -364,6 +367,8 @@ class TrainingRunState:
         invalidated = [affected for affected in affected_stages if self.is_stage_done(affected)]
         if invalidated:
             self.stages_done[:] = [done for done in self.stages_done if done not in invalidated]
+        if STAGE_FINAL_SAVE in affected_stages:
+            self.checkpoint_digests.pop("final", None)
         return invalidated
 
     def record_stage_failure(self, stage: str) -> None:
@@ -426,6 +431,30 @@ def load_run_state(path: str) -> TrainingRunState | None:
                     f"Run state at {path} has a damaged run_config — using the fingerprint only"
                 )
             run_config = None
+        recorded_digests = payload.get("checkpoint_digests", {})
+        checkpoint_digests = {}
+        if isinstance(recorded_digests, dict):
+            checkpoint_digests = {
+                key: pair
+                for key, pair in recorded_digests.items()
+                if (key == "final" or re.fullmatch(r"round_[0-9]{2,}", key))
+                and isinstance(pair, dict)
+                and pair.keys() == {"encoder", "decoder"}
+                and all(
+                    isinstance(digest, str) and re.fullmatch(r"[0-9a-fA-F]{64}", digest)
+                    for digest in pair.values()
+                )
+            }
+            dropped = len(recorded_digests) - len(checkpoint_digests)
+            if dropped:
+                entries = "entry" if dropped == 1 else "entries"
+                logger.warning(
+                    f"Run state at {path} dropped {dropped} damaged checkpoint digest {entries}."
+                )
+        else:
+            logger.warning(
+                f"Run state at {path} has an invalid checkpoint_digests record — ignoring it."
+            )
         return TrainingRunState(
             tag=str(payload["tag"]),
             run_start_time=float(payload["run_start_time"]),
@@ -435,6 +464,7 @@ def load_run_state(path: str) -> TrainingRunState | None:
             stages_done=[str(s) for s in payload.get("stages_done", [])],
             stages_failed=[str(s) for s in payload.get("stages_failed", [])],
             run_config=run_config,
+            checkpoint_digests=checkpoint_digests,
         )
     except KeyError as e:
         logger.warning(

@@ -1795,6 +1795,48 @@ use [resident-memory counters](docs/RUNTIME_SERVICES.md#process-tree-memory-acco
 
 ---
 
+## 48. A Relaunch Can Load Another Run's Round Checkpoint
+
+### Symptom
+
+In released versions, a training run resumed under its full tag can continue from weights
+that another run wrote. Nothing in the log says so.
+
+### Cause
+
+Round checkpoints are named by round number alone (`vae_encoder_round_XX.keras`,
+`vae_decoder_round_XX.keras`) and written to `{model_path}/checkpoints/`, which every run
+under one model path shares. A fresh run's start-up moves the files it finds there into
+`checkpoints/archive/<timestamp>/` and then writes its own. A relaunch of the first run
+reads `round_XX` from `checkpoints/` by name.
+
+### Impact
+
+**High.** The resumed run trains on from the other run's weights, so its later rounds, its
+forest and its final models are not what its manifest describes. It takes two runs under
+one model path, with the second one started between the first one's last completed round
+and its relaunch.
+
+### Workaround
+
+In released versions, give each training run its own `AETHERSCAN_MODEL_PATH`, or do not
+start another run under a model path while a run there may still be resumed. If it has
+happened, the first run's own files are in one of the `checkpoints/archive/<timestamp>/`
+directories.
+
+### Status
+
+**Closed.** Fixed by #621 (on master, unreleased), closing
+[#613](https://github.com/zachtheyek/Aetherscan/issues/613). A relaunch now checks the pair
+against SHA-256 digests recorded in its manifest and loads its own copy from the archive when
+the live pair is another run's (see
+[the run-state manifest](docs/TRAINING_PIPELINE.md#the-run-state-manifest)). A manifest
+written before the fix has no digests; a relaunch from it warns that ownership could not
+be verified. Two start-ups in the same second still share one archive folder
+([#620](https://github.com/zachtheyek/Aetherscan/issues/620)).
+
+---
+
 ## Pre-#283 saved configs: `training.seed` / `training.tf_deterministic_ops` are silently skipped on restore
 
 PR #283 (issue #279) moved the root seed to `reproducibility.seed` (new default **11**) and

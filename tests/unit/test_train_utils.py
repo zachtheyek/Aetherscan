@@ -10,6 +10,7 @@ rf_plots overlap coordinator (plot_rf_diagnostics), and the training stage machi
 from __future__ import annotations
 
 import errno
+import hashlib
 import json
 import logging
 import math
@@ -56,8 +57,8 @@ from aetherscan.train import (
     ResumeRefusedError,
     TrainingPipeline,
     _execute_training_stages,
+    _file_digest,
     _resolve_load_tag,
-    _rf_artifact_digest,
     _shap_cache_consistent,
     _shap_content_fingerprint,
     _shap_input_fingerprint,
@@ -1205,6 +1206,815 @@ def _snapshot_tree(root):
     }
 
 
+def test_round_and_final_saves_record_checkpoint_digests(round_pipeline):
+    pipeline = round_pipeline()
+    manifest = Path(pipeline._run_state_path)
+    round_digests = {
+        part: hashlib.sha256(part.encode()).hexdigest() for part in ("encoder", "decoder")
+    }
+    mark_completed = pipeline._mark_round_completed
+
+    def check_before_completion(round_number):
+        payload = json.loads(manifest.read_text())
+        assert payload["checkpoint_digests"] == {"round_01": round_digests}
+        assert payload["completed_rounds"] == []
+        mark_completed(round_number)
+
+    pipeline._mark_round_completed = check_before_completion
+    pipeline.train_beta_vae()
+    pipeline.vae.encoder.save.side_effect = lambda path: Path(path).write_bytes(b"final encoder")
+    pipeline.final_save()
+    expected = {
+        "round_01": round_digests,
+        "final": {**round_digests, "encoder": hashlib.sha256(b"final encoder").hexdigest()},
+    }
+    assert json.loads(manifest.read_text())["checkpoint_digests"] == expected
+    assert load_run_state(str(manifest)).checkpoint_digests == expected
+    assert load_run_state(str(manifest)).completed_rounds == [1]
+
+
+def test_untracked_saves_leave_checkpoint_digests_unchanged(round_pipeline):
+    pipeline = round_pipeline()
+    pipeline.save_models()
+    pipeline.save_models(tag="round_01", dir="checkpoints")
+    manifest = Path(pipeline._run_state_path)
+    before = manifest.read_bytes()
+    pipeline.vae.encoder.save.side_effect = lambda path: Path(path).write_bytes(b"untracked")
+    pipeline.save_models(dir="other")
+    pipeline.save_models(tag="other")
+    pipeline.save_models(tag="round_01", dir="other")
+    assert manifest.read_bytes() == before
+    assert pipeline.run_state.checkpoint_digests == json.loads(before)["checkpoint_digests"]
+
+
+def test_round_digest_records_saved_bytes_even_if_live_file_is_replaced(
+    round_pipeline, monkeypatch
+):
+    pipeline = round_pipeline()
+    replace = os.replace
+
+    def replace_then_overwrite_encoder(source, target):
+        replace(source, target)
+        if Path(target).name == "vae_encoder_round_01.keras":
+            Path(target).write_bytes(b"another run's encoder")
+
+    monkeypatch.setattr(train.os, "replace", replace_then_overwrite_encoder)
+    pipeline.save_models(tag="round_01", dir="checkpoints")
+    assert load_run_state(pipeline._run_state_path).checkpoint_digests == {
+        "round_01": {
+            part: hashlib.sha256(part.encode()).hexdigest() for part in ("encoder", "decoder")
+        }
+    }
+
+
+@pytest.fixture
+def recorded_checkpoints(round_pipeline):
+    pipeline = round_pipeline()
+    manifest = Path(pipeline._run_state_path)
+    model_dir = Path(pipeline.config.model_path)
+    tag = pipeline.config.checkpoint.save_tag
+    file_tag = display_tag(tag, get_machine_name())
+    payload = json.loads(manifest.read_text())
+    payload.update(completed_rounds=[1], stages_done=[STAGE_VAE_ROUNDS], checkpoint_digests={})
+    paths = {}
+    for key, directory, suffix in (
+        ("round_01", model_dir / "checkpoints", "round_01"),
+        ("final", model_dir, file_tag),
+    ):
+        pair = [directory / f"vae_{part}_{suffix}.keras" for part in ("encoder", "decoder")]
+        entry = payload["checkpoint_digests"][key] = {}
+        for part, path in zip(("encoder", "decoder"), pair, strict=True):
+            contents = f"{key} {part}".encode()
+            path.write_bytes(contents)
+            entry[part] = hashlib.sha256(contents).hexdigest()
+        paths[key] = pair
+    manifest.write_text(json.dumps(payload))
+    pipeline.config.checkpoint.load_tag = tag
+    return pipeline, manifest, paths
+
+
+def _archive_round_pair(paths, timestamp):
+    directory = paths[0].parent / "archive" / timestamp
+    directory.mkdir(parents=True)
+    for path in paths:
+        (directory / path.name).write_bytes(path.read_bytes())
+    return directory
+
+
+@pytest.fixture
+def recorded_round_plan(recorded_checkpoints):
+    pipeline, _, paths = recorded_checkpoints
+    for path in paths["final"]:
+        path.unlink()
+    return pipeline, pipeline._init_run_state(), paths["round_01"]
+
+
+@pytest.mark.parametrize("hash_pass", [1, 2], ids=["before-load", "after-load"])
+@pytest.mark.parametrize("has_archive", [True, False], ids=["archived", "refused"])
+def test_live_checkpoint_hash_read_error(recorded_round_plan, monkeypatch, hash_pass, has_archive):
+    pipeline, plan, pair = recorded_round_plan
+    archive = _archive_round_pair(pair, "20260101_120000") if has_archive else None
+    real_digest = train._file_digest
+    encoder_reads = 0
+
+    def digest(path):
+        nonlocal encoder_reads
+        if Path(path) == pair[0]:
+            encoder_reads += 1
+            if encoder_reads == hash_pass:
+                raise OSError("temporary I/O error")
+        return real_digest(path)
+
+    monkeypatch.setattr(train, "_file_digest", digest)
+    loader = Mock()
+    monkeypatch.setattr(pipeline, "load_models", loader)
+
+    expected_dirs = ["checkpoints"] if hash_pass == 2 else []
+    if has_archive:
+        pipeline._load_planned_models(*plan)
+        expected_dirs.append(str(archive))
+    else:
+        with pytest.raises(ResumeRefusedError) as refused:
+            pipeline._load_planned_models(*plan)
+        assert str(refused.value).splitlines() == [
+            f"Cannot read {pair[0]} to check it against the manifest: OSError: temporary I/O error",
+            "If the error was temporary, the same command can be repeated.",
+            f"The expected checkpoint pair is ({pair[0]}, {pair[1]}).",
+            "The manifest records round 1 as the last completed round "
+            f"for run {pipeline.run_state.tag!r}.",
+            f"No copy with the recorded contents was found in {pair[0].parent / 'archive'}.",
+            "To resume this run, restore both files with the recorded contents into their own "
+            f"directory under {pair[0].parent / 'archive'}.",
+            "To seed a new run from a trusted earlier checkpoint, use --load-dir checkpoints "
+            "--load-tag round_XX. You can also start a new run (launch without --load-tag, "
+            "--load-dir, --start-round and --restart-tag).",
+        ]
+    assert [call.kwargs["dir"] for call in loader.call_args_list] == expected_dirs
+
+
+@pytest.mark.parametrize("error", ["read", "missing", "shape"])
+def test_verified_live_checkpoint_load_error_routing(recorded_round_plan, monkeypatch, error):
+    pipeline, plan, pair = recorded_round_plan
+    archive = _archive_round_pair(pair, "20260101_120000")
+    failures = {
+        "read": train._ModelReadError(str(pair[0]), OSError("temporary I/O error")),
+        "missing": FileNotFoundError(str(pair[0])),
+        "shape": ValueError("incompatible weight shapes"),
+    }
+    loader = Mock(side_effect=[failures[error], None])
+    monkeypatch.setattr(pipeline, "load_models", loader)
+    search = Mock(wraps=train._find_checkpoint_archive)
+    monkeypatch.setattr(train, "_find_checkpoint_archive", search)
+    digest = Mock(wraps=train._file_digest)
+    monkeypatch.setattr(train, "_file_digest", digest)
+
+    if error == "missing":
+        pipeline._load_planned_models(*plan)
+        assert [call.kwargs["dir"] for call in loader.call_args_list] == [
+            "checkpoints",
+            str(archive),
+        ]
+    else:
+        with pytest.raises(ResumeRefusedError) as refused:
+            pipeline._load_planned_models(*plan)
+        message = str(refused.value)
+        assert [call.args[0] for call in digest.call_args_list] == [str(path) for path in pair * 2]
+        if error == "read":
+            assert message.splitlines()[0] == str(failures[error])
+            assert (
+                message.count("If the error was temporary, the same command can be repeated.") == 1
+            )
+        else:
+            assert message.splitlines()[0] == (
+                f"Cannot load requested weights from the checkpoint pair ({pair[0]}, {pair[1]}): "
+                "ValueError: incompatible weight shapes"
+            )
+            assert train._SHARED_ROUND_CHECKPOINTS not in message
+        loader.assert_called_once_with(tag="round_01", dir="checkpoints")
+        search.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "error", ["shape", "read", "hash-read", "replaced", "missing", "vanished-before-read"]
+)
+def test_archived_checkpoint_load_error_routing(recorded_round_plan, monkeypatch, error):
+    pipeline, plan, pair = recorded_round_plan
+    archive = _archive_round_pair(pair, "20260101_120000")
+    encoder = archive / pair[0].name
+    pair[0].unlink()
+    real_digest = train._file_digest
+    loader = Mock()
+
+    def digest(path):
+        if Path(path) == encoder and loader.called and error == "hash-read":
+            raise OSError("temporary I/O error")
+        return real_digest(path)
+
+    def load_archive(**kwargs):
+        if error == "shape":
+            raise ValueError("incompatible weight shapes")
+        if error == "read":
+            raise train._ModelReadError(str(encoder), OSError("temporary I/O error"))
+        if error == "replaced":
+            replacement = encoder.with_suffix(".replacement")
+            replacement.write_bytes(b"another run's encoder")
+            replacement.replace(encoder)
+        if error == "missing":
+            encoder.unlink()
+        if error == "vanished-before-read":
+            encoder.unlink()
+            train._resolve_load_tag(kwargs["dir"], kwargs["tag"])
+
+    loader.side_effect = load_archive
+    monkeypatch.setattr(pipeline, "load_models", loader)
+    monkeypatch.setattr(train, "_file_digest", digest)
+
+    with pytest.raises(ResumeRefusedError) as refused:
+        pipeline._load_planned_models(*plan)
+
+    loader.assert_called_once_with(tag="round_01", dir=str(archive))
+    message = str(refused.value)
+    lines = message.splitlines()
+    if error == "shape":
+        assert lines[0] == (
+            f"Cannot load the matching checkpoint pair in {archive}: "
+            "ValueError: incompatible weight shapes"
+        )
+        assert all(str(path) not in message for path in pair)
+    elif error in {"read", "hash-read"}:
+        assert lines[:2] == [
+            f"Cannot load {encoder}: OSError: temporary I/O error"
+            if error == "read"
+            else f"Cannot read {encoder} to check it against the manifest: "
+            "OSError: temporary I/O error",
+            "If the error was temporary, the same command can be repeated.",
+        ]
+        assert "_ModelReadError" not in message and "_CheckpointReadError" not in message
+    else:
+        assert lines[0] == (
+            f"The checkpoint pair in {archive} changed while it was being read. "
+            "Repeating the command searches the archive again."
+        )
+        assert lines[1] == (
+            f"The manifest records round 1 as the last completed round for "
+            f"run {pipeline.run_state.tag!r}."
+        )
+    if error == "vanished-before-read":
+        for wrong_hint in (
+            "refusing to fall back",
+            "--encoder-path",
+            "pass --load-dir checkpoints",
+        ):
+            assert wrong_hint not in message
+    assert "--load-dir checkpoints --load-tag round_XX" in lines[-1]
+    assert "You can also start a new run" in lines[-1]
+
+
+def test_archive_search_skips_unreadable_encoder(recorded_round_plan, monkeypatch):
+    pipeline, plan, pair = recorded_round_plan
+    matching = _archive_round_pair(pair, "20260101_120000")
+    unreadable = _archive_round_pair(pair, "20260101_120100")
+    pair[0].unlink()
+    real_digest = train._file_digest
+
+    def digest(path):
+        if Path(path) == unreadable / pair[0].name:
+            raise OSError("temporary I/O error")
+        return real_digest(path)
+
+    hash_file = Mock(side_effect=digest)
+    loader = Mock()
+    monkeypatch.setattr(train, "_file_digest", hash_file)
+    monkeypatch.setattr(pipeline, "load_models", loader)
+
+    pipeline._load_planned_models(*plan)
+
+    loader.assert_called_once_with(tag="round_01", dir=str(matching))
+    hashed = [call.args[0] for call in hash_file.call_args_list]
+    assert str(unreadable / pair[0].name) in hashed
+    assert str(unreadable / pair[1].name) not in hashed
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can traverse a directory with mode 0")
+def test_archive_search_counts_untraversable_directory(recorded_round_plan):
+    pipeline, plan, pair = recorded_round_plan
+    inaccessible = _archive_round_pair(pair, "20260101_120000")
+    nonmatching = _archive_round_pair(pair, "20260101_120100")
+    (nonmatching / pair[0].name).write_bytes(b"another run's encoder")
+    pair[0].unlink()
+    mode = inaccessible.stat().st_mode & 0o7777
+
+    inaccessible.chmod(0)
+    try:
+        with pytest.raises(ResumeRefusedError) as refused:
+            pipeline._load_planned_models(*plan)
+    finally:
+        inaccessible.chmod(mode)
+
+    assert (
+        f"No copy with the recorded contents was found in {inaccessible.parent}; "
+        "1 of its directories could not be read."
+    ) in str(refused.value).splitlines()
+
+
+@pytest.mark.parametrize("entry_kind", ["loose-file", "encoder-only"])
+def test_archive_search_does_not_count_entries_missing_pair(
+    recorded_round_plan, monkeypatch, entry_kind
+):
+    pipeline, plan, pair = recorded_round_plan
+    archive_root = pair[0].parent / "archive"
+    archive_root.mkdir()
+    entry = archive_root / "20260101_120000"
+    encoder = entry / pair[0].name
+    decoder = entry / pair[1].name
+    if entry_kind == "loose-file":
+        entry.write_bytes(b"loose file")
+    else:
+        entry.mkdir()
+        encoder.write_bytes(pair[0].read_bytes())
+    pair[0].unlink()
+    digest = Mock(wraps=train._file_digest)
+    monkeypatch.setattr(train, "_file_digest", digest)
+
+    with pytest.raises(ResumeRefusedError) as refused:
+        pipeline._load_planned_models(*plan)
+
+    assert f"No copy with the recorded contents was found in {archive_root}." in (
+        str(refused.value).splitlines()
+    )
+    attempted = [pair[0], encoder] if entry_kind == "loose-file" else [pair[0], encoder, decoder]
+    assert [call.args[0] for call in digest.call_args_list] == [str(path) for path in attempted]
+
+
+@pytest.mark.parametrize(
+    ("skipped", "read_error"),
+    [(0, None), (1, None), (2, None), (None, None), (1, "live"), (None, "live"), (None, "final")],
+)
+def test_archive_search_refusal_reports_unreadable_paths(
+    recorded_checkpoints, monkeypatch, skipped, read_error
+):
+    pipeline, _, paths = recorded_checkpoints
+    pair = paths["round_01"]
+    archive_root = pair[0].parent / "archive"
+    unreadable = {
+        _archive_round_pair(pair, f"20260101_12000{index}") / pair[0].name
+        for index in range(skipped or 0)
+    }
+    if read_error == "final":
+        read_path = paths["final"][0]
+    else:
+        read_path = pair[0]
+        for path in paths["final"]:
+            path.unlink()
+    if read_error:
+        unreadable.add(read_path)
+    if read_error != "live":
+        pair[0].write_bytes(b"another run's encoder")
+    plan = pipeline._init_run_state()
+    real_digest = train._file_digest
+
+    def digest(path):
+        if Path(path) in unreadable:
+            raise OSError("temporary I/O error")
+        return real_digest(path)
+
+    monkeypatch.setattr(train, "_file_digest", digest)
+    if skipped is None:
+        archive_root.mkdir()
+        listdir = os.listdir
+
+        def list_archive(path):
+            if Path(path) == archive_root:
+                raise PermissionError("archive inaccessible")
+            return listdir(path)
+
+        monkeypatch.setattr(train.os, "listdir", list_archive)
+
+    with pytest.raises(ResumeRefusedError) as refused:
+        pipeline._load_planned_models(*plan)
+
+    message = str(refused.value)
+    lines = message.splitlines()
+    if skipped is None:
+        search_line = (
+            f"The archive {archive_root} could not be listed "
+            "(PermissionError: archive inaccessible), so it was not searched."
+        )
+        assert "No copy with the recorded contents was found" not in message
+    elif skipped:
+        search_line = (
+            f"No copy with the recorded contents was found in {archive_root}; "
+            f"{skipped} of its directories could not be read."
+        )
+    else:
+        search_line = f"No copy with the recorded contents was found in {archive_root}."
+    assert search_line in lines
+    assert message.count("If the error was temporary") == (0 if skipped == 0 else 1)
+    if skipped != 0:
+        retry_after = search_line
+        if read_error:
+            retry_after = (
+                f"Cannot read {read_path} to check it against the manifest: "
+                "OSError: temporary I/O error"
+            )
+        assert lines[lines.index(retry_after) + 1] == (
+            "If the error was temporary, the same command can be repeated."
+        )
+
+
+def test_finished_final_hash_read_error_keeps_read_refusal(recorded_checkpoints, monkeypatch):
+    pipeline, _, paths = recorded_checkpoints
+    plan = pipeline._init_run_state()
+    pipeline._mark_stage_done(STAGE_FINAL_SAVE)
+    monkeypatch.setattr(train, "_file_digest", Mock(side_effect=OSError("temporary I/O error")))
+    loader = Mock()
+    monkeypatch.setattr(pipeline, "load_models", loader)
+
+    with pytest.raises(ResumeRefusedError) as refused:
+        pipeline._load_planned_models(*plan)
+
+    loader.assert_not_called()
+    cause = refused.value.__cause__
+    copy = pickle.loads(pickle.dumps(cause))
+    assert type(copy) is train._CheckpointReadError
+    assert isinstance(copy, train._ModelReadError)
+    assert copy.path == str(paths["final"][0])
+    assert str(refused.value).splitlines()[:2] == [
+        f"Cannot read {copy.path} to check it against the manifest: OSError: temporary I/O error",
+        "If the error was temporary, the same command can be repeated.",
+    ]
+    assert "The manifest records final_save as done. Restore the unreadable file" in str(
+        refused.value
+    )
+
+
+@pytest.mark.parametrize("round_failure", ["live-read", "archive-read", "mismatch"])
+def test_fallback_refusal_places_temporary_retry_once(
+    recorded_checkpoints, monkeypatch, round_failure
+):
+    pipeline, _, paths = recorded_checkpoints
+    plan = pipeline._init_run_state()
+    final_encoder = paths["final"][0]
+    pair = paths["round_01"]
+    unreadable = {final_encoder}
+    retry_path = final_encoder
+    archive = None
+    if round_failure == "live-read":
+        retry_path = pair[0]
+        unreadable.add(retry_path)
+    elif round_failure == "archive-read":
+        archive = _archive_round_pair(pair, "20260101_120000")
+        retry_path = archive / pair[0].name
+        pair[0].unlink()
+    else:
+        pair[0].write_bytes(b"another run's encoder")
+
+    real_digest = train._file_digest
+    loader = Mock()
+
+    def digest(path):
+        if Path(path) in unreadable or (
+            archive is not None and Path(path) == retry_path and loader.called
+        ):
+            raise OSError("temporary I/O error")
+        return real_digest(path)
+
+    monkeypatch.setattr(train, "_file_digest", digest)
+    monkeypatch.setattr(pipeline, "load_models", loader)
+
+    with pytest.raises(ResumeRefusedError) as refused:
+        pipeline._load_planned_models(*plan)
+
+    message = str(refused.value)
+    assert message.count("If the error was temporary") == 1
+    lines = message.splitlines()
+    read_line = (
+        f"Cannot read {retry_path} to check it against the manifest: OSError: temporary I/O error"
+    )
+    assert (
+        lines[lines.index(read_line) + 1]
+        == "If the error was temporary, the same command can be repeated."
+    )
+    if archive is None:
+        loader.assert_not_called()
+    else:
+        loader.assert_called_once_with(tag="round_01", dir=str(archive))
+
+
+@pytest.mark.parametrize("has_archive", [True, False], ids=["archived", "refused"])
+@pytest.mark.parametrize(
+    "load_failure", [None, "read", "shape"], ids=["read-succeeds", "read-fails", "shape-error"]
+)
+def test_relaunch_detects_live_round_replacement_during_load(
+    recorded_checkpoints, monkeypatch, caplog, has_archive, load_failure
+):
+    pipeline, _, paths = recorded_checkpoints
+    pair = paths["round_01"]
+    archive = _archive_round_pair(pair, "20260101_120000") if has_archive else None
+    for path in paths["final"]:
+        path.unlink()
+    plan = pipeline._init_run_state()
+    replacement = pair[0].with_suffix(".replacement")
+    replacement.write_bytes(b"other run's encoder")
+
+    def replace_during_live_load(*, tag, dir):
+        if dir == "checkpoints":
+            replacement.replace(pair[0])
+            if load_failure == "read":
+                raise train._ModelReadError(str(pair[0]), OSError("unreadable replacement"))
+            if load_failure == "shape":
+                raise ValueError("incompatible weight shapes")
+
+    load_models = Mock(side_effect=replace_during_live_load)
+    monkeypatch.setattr(pipeline, "load_models", load_models)
+
+    if has_archive:
+        pipeline._load_planned_models(*plan)
+        assert [call.kwargs for call in load_models.call_args_list] == [
+            {"tag": "round_01", "dir": "checkpoints"},
+            {"tag": "round_01", "dir": str(archive)},
+        ]
+        (warning,) = [r.message for r in caplog.records if r.levelno == logging.WARNING]
+        assert f"Resuming from this run's round checkpoint in {archive}." in warning
+    else:
+        with pytest.raises(ResumeRefusedError, match="No copy with the recorded contents") as error:
+            pipeline._load_planned_models(*plan)
+        assert str(error.value).splitlines()[0] == (
+            f"The checkpoint pair ({pair[0]}, {pair[1]}) does not match the digests recorded "
+            f"in the manifest: SHA-256 differs for {pair[0]}."
+        )
+        load_models.assert_called_once_with(tag="round_01", dir="checkpoints")
+
+
+def test_relaunch_hashes_unchanged_live_round_twice(recorded_checkpoints, monkeypatch):
+    pipeline, _, paths = recorded_checkpoints
+    for path in paths["final"]:
+        path.unlink()
+    plan = pipeline._init_run_state()
+    digest = Mock(wraps=train._file_digest)
+    monkeypatch.setattr(train, "_file_digest", digest)
+
+    pipeline._load_planned_models(*plan)
+
+    assert [call.args[0] for call in digest.call_args_list] == [
+        str(path) for path in paths["round_01"] * 2
+    ]
+
+
+@pytest.mark.parametrize("route", ["mismatch", "missing", "fallback"])
+def test_relaunch_loads_newest_matching_archive_without_changing_tree(
+    recorded_checkpoints, monkeypatch, caplog, route
+):
+    pipeline, _, paths = recorded_checkpoints
+    pair = paths["round_01"]
+    root = Path(pipeline.config.model_path).parent
+    _archive_round_pair(pair, "20260101_120000")
+    newest_match = _archive_round_pair(pair, "20260101_120100")
+    newest = _archive_round_pair(pair, "20260101_120200")
+    (newest / pair[0].name).write_bytes(b"another encoder")
+    if route == "fallback":
+        paths["final"][0].write_bytes(b"different final encoder")
+    else:
+        for path in paths["final"]:
+            path.unlink()
+    if route == "missing":
+        pair[0].unlink()
+    pair[1].write_bytes(b"other run's decoder")
+    plan = pipeline._init_run_state()
+    before = _snapshot_tree(root)
+    load_models = Mock(wraps=pipeline.load_models)
+    digest = Mock(wraps=train._file_digest)
+    monkeypatch.setattr(pipeline, "load_models", load_models)
+    monkeypatch.setattr(train, "_file_digest", digest)
+
+    pipeline._load_planned_models(*plan)
+
+    load_models.assert_called_once_with(tag="round_01", dir=str(newest_match))
+    assert str(newest / pair[0].name) in [call.args[0] for call in digest.call_args_list]
+    assert str(newest / pair[1].name) not in [call.args[0] for call in digest.call_args_list]
+    assert _snapshot_tree(root) == before
+    assert pair[1].read_bytes() == b"other run's decoder"
+    (warning,) = [r.message for r in caplog.records if r.levelno == logging.WARNING]
+    assert f"Resuming from this run's round checkpoint in {newest_match}." in warning
+    assert "The pair in checkpoints/ could not be verified" in warning
+    assert train._SHARED_ROUND_CHECKPOINTS not in warning
+    if route == "fallback":
+        assert str(paths["final"][0]) in warning.splitlines()[0]
+
+
+def test_other_run_can_resume_after_archived_round_relaunch(round_pipeline, recorded_checkpoints):
+    pipeline, manifest, paths = recorded_checkpoints
+    pair = paths["round_01"]
+    archive_a = _archive_round_pair(pair, "20000101_000000")
+    for path in paths["final"]:
+        path.unlink()
+    manifest_b = json.loads(manifest.read_text())
+    tag_b = "train_20260101_120001"
+    manifest_b["tag"] = tag_b
+    for part, path in zip(("encoder", "decoder"), pair, strict=True):
+        contents = f"run B {part}".encode()
+        path.write_bytes(contents)
+        manifest_b["checkpoint_digests"]["round_01"][part] = hashlib.sha256(contents).hexdigest()
+    (manifest.parent / f"run_state_{display_tag(tag_b, get_machine_name())}.json").write_text(
+        json.dumps(manifest_b)
+    )
+
+    round_pipeline()
+
+    load_model = train.tf.keras.models.load_model
+    assert [Path(call.args[0]).parent for call in load_model.call_args_list] == [archive_a] * 2
+    assert pair[1].read_bytes() == b"run B decoder"
+    archive_b = next(
+        path.parent
+        for path in (pair[1].parent / "archive").glob(f"*/{pair[1].name}")
+        if path.read_bytes() == b"run B decoder"
+    )
+    for path in pair:
+        path.unlink()
+    load_model.reset_mock()
+    pipeline.config.checkpoint.load_tag = pipeline.config.checkpoint.save_tag = tag_b
+    round_pipeline()
+    assert [Path(call.args[0]) for call in load_model.call_args_list] == [
+        archive_b / path.name for path in pair
+    ]
+
+
+@pytest.mark.parametrize("final_done", [False, True])
+def test_final_invalidation_persists_checkpoint_digest_removal(recorded_checkpoints, final_done):
+    pipeline, manifest, _ = recorded_checkpoints
+    pipeline.run_state = load_run_state(str(manifest))
+    if final_done:
+        pipeline._mark_stage_done(STAGE_FINAL_SAVE)
+    pipeline._invalidate_stages_from(STAGE_FINAL_SAVE)
+    state = load_run_state(str(manifest))
+    assert state.stages_done == [STAGE_VAE_ROUNDS]
+    assert state.checkpoint_digests.keys() == {"round_01"}
+
+
+@pytest.mark.parametrize("archive", ["absent", "partial", "other"])
+def test_relaunch_refuses_foreign_round_and_checks_archive(
+    round_pipeline, recorded_checkpoints, archive
+):
+    pipeline, manifest, paths = recorded_checkpoints
+    encoder, decoder = paths["round_01"]
+    for path in paths["final"]:
+        path.unlink()
+    model_dir = Path(pipeline.config.model_path)
+    archive_root = encoder.parent / "archive"
+    saved_at = archive_root / "previous"
+    if archive != "absent":
+        saved_at.mkdir(parents=True)
+        (saved_at / encoder.name).write_bytes(encoder.read_bytes())
+        if archive != "partial":
+            (saved_at / decoder.name).write_bytes(
+                b"foreign decoder" if archive == "other" else decoder.read_bytes()
+            )
+    decoder.write_bytes(b"foreign decoder")
+    file_tag = display_tag(pipeline.run_state.tag, get_machine_name())
+    saved_config = Path(pipeline._saved_config_path(file_tag))
+    saved_config.write_text('{"previous": true}')
+    before = _snapshot_tree(model_dir)
+    options = pipeline.config.to_dict()
+
+    with pytest.raises(ResumeRefusedError) as refused:
+        round_pipeline()
+
+    message = str(refused.value)
+    first = message.splitlines()[0]
+    assert str(encoder) in first and str(decoder) in first
+    assert "does not match the digests recorded in the manifest" in first
+    assert f"SHA-256 differs for {decoder}." in first
+    assert f"No copy with the recorded contents was found in {archive_root}." in message
+    assert f"with the recorded contents into their own directory under {archive_root}." in message
+    assert "--load-dir checkpoints --load-tag round_XX" in message
+    assert "copy both back" not in message
+    assert "a round file found there now may be another run's" not in message
+    train.tf.keras.models.load_model.assert_not_called()
+    pipeline.vae.encoder.set_weights.assert_not_called()
+    pipeline.vae.decoder.set_weights.assert_not_called()
+    assert _snapshot_tree(model_dir) == before
+    assert saved_config.read_text() == '{"previous": true}'
+    assert pipeline.config.to_dict() == options
+    assert load_run_state(str(manifest)).attempt == 2
+
+
+@pytest.mark.parametrize("outcome", ["fallback", "finished", "wrong-fallback"])
+def test_relaunch_checks_torn_final_and_fallback(
+    round_pipeline, recorded_checkpoints, caplog, outcome
+):
+    pipeline, manifest, paths = recorded_checkpoints
+    final_encoder, final_decoder = paths["final"]
+    final_encoder.write_bytes(b"new encoder beside the previous decoder")
+    if outcome == "finished":
+        payload = json.loads(manifest.read_text())
+        payload["stages_done"].append(STAGE_FINAL_SAVE)
+        manifest.write_text(json.dumps(payload))
+    if outcome == "wrong-fallback":
+        paths["round_01"][1].write_bytes(b"foreign decoder")
+
+    if outcome == "fallback":
+        round_pipeline()
+        warnings = [r.message for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        message = warnings[0]
+        assert [call.args[0] for call in train.tf.keras.models.load_model.call_args_list] == [
+            str(path) for path in paths["round_01"]
+        ]
+    else:
+        with pytest.raises(ResumeRefusedError) as refused:
+            round_pipeline()
+        message = str(refused.value)
+        train.tf.keras.models.load_model.assert_not_called()
+        pipeline.vae.encoder.set_weights.assert_not_called()
+        pipeline.vae.decoder.set_weights.assert_not_called()
+        if outcome == "finished":
+            assert "The manifest records final_save as done." in message
+        else:
+            assert f"SHA-256 differs for {paths['round_01'][1]}." in message
+    first = message.splitlines()[0]
+    assert "does not match the digests recorded in the manifest" in first
+    assert f"SHA-256 differs for {final_encoder}." in first
+    assert str(final_decoder) in first
+    assert "a round file found there now may be another run's" not in message
+
+
+@pytest.mark.parametrize("recorded", [False, True])
+@pytest.mark.parametrize("key", ["round_01", "final"])
+def test_relaunch_loads_matching_or_legacy_checkpoint(
+    round_pipeline, recorded_checkpoints, caplog, key, recorded
+):
+    _, manifest, paths = recorded_checkpoints
+    if key == "round_01":
+        for path in paths["final"]:
+            path.unlink()
+    if not recorded:
+        payload = json.loads(manifest.read_text())
+        del payload["checkpoint_digests"]
+        manifest.write_text(json.dumps(payload))
+
+    resumed = round_pipeline()
+
+    assert [call.args[0] for call in train.tf.keras.models.load_model.call_args_list] == [
+        str(path) for path in paths[key]
+    ]
+    warnings = [r.message for r in caplog.records if r.levelno == logging.WARNING]
+    if recorded:
+        assert warnings == []
+        assert key in resumed.run_state.checkpoint_digests
+    elif key == "round_01":
+        encoder, decoder = paths[key]
+        assert len(warnings) == 1
+        assert f"Could not verify the checkpoint pair ({encoder}, {decoder})" in warnings[0]
+        assert "a round file found there now may be another run's" in warnings[0]
+    else:
+        assert warnings == []
+        messages = [
+            r.message
+            for r in caplog.records
+            if r.levelno == logging.INFO and "no digest record for the final pair" in r.message
+        ]
+        assert len(messages) == 1
+        assert "a round file found there now may be another run's" not in messages[0]
+
+
+def test_explicit_round_seed_ignores_manifest_checkpoint_digests(
+    round_pipeline, recorded_checkpoints, caplog
+):
+    pipeline, manifest, paths = recorded_checkpoints
+    payload = json.loads(manifest.read_text())
+    config = pipeline.config.checkpoint
+    config.load_tag, config.load_dir, config.start_round = "round_01", "checkpoints", 2
+    paths["round_01"][1].write_bytes(b"another run's decoder, explicitly requested")
+
+    resumed = round_pipeline()
+
+    assert [call.args[0] for call in train.tf.keras.models.load_model.call_args_list] == [
+        str(path) for path in paths["round_01"]
+    ]
+    assert resumed.run_state.checkpoint_digests == {
+        "round_01": payload["checkpoint_digests"]["round_01"]
+    }
+    assert not [r for r in caplog.records if r.levelno == logging.WARNING]
+
+
+@pytest.mark.parametrize("reset", ["restart", "seeded-retry"])
+def test_checkpoint_reset_discards_unclaimed_checkpoint_digests(recorded_checkpoints, reset):
+    pipeline, manifest, _ = recorded_checkpoints
+    config = pipeline.config.checkpoint
+    if reset == "restart":
+        config.restart_tag = True
+        pipeline.config.beta_vae.latent_dim += 1
+    else:
+        config.load_tag, config.load_dir, config.start_round = "round_01", "checkpoints", 1
+
+    pipeline._init_run_state()
+
+    state = load_run_state(str(manifest))
+    assert state.completed_rounds == []
+    assert state.stages_done == []
+    assert state.checkpoint_digests == {}
+
+
 @pytest.mark.parametrize("exists", [False, True], ids=["missing", "unreadable"])
 @pytest.mark.parametrize("entry", ["constructor", "command", "reset"])
 def test_unloadable_explicit_checkpoint(round_pipeline, monkeypatch, caplog, exists, entry):
@@ -1367,7 +2177,7 @@ def test_missing_manifest_round_checkpoint_has_resume_guidance(round_pipeline, b
     for model in ("encoder", "decoder"):
         assert str(checkpoint_dir / f"vae_{model}_round_02.keras") in message
     assert "missing or incomplete" in message and "checkpoints/archive/" in message
-    assert "restore trusted copies of both files" in message
+    assert "restore trusted copies of both files" not in message
     assert "To seed a new run from a trusted earlier checkpoint" in message
     assert "--load-dir checkpoints --load-tag round_XX" in message
     assert "--encoder-path" not in message
@@ -1453,7 +2263,7 @@ def test_unloadable_resume_weights(round_pipeline, outcome, caplog):
                 "If the error was temporary, the same command can be repeated."
             )
             assert message.splitlines()[-1] == (
-                "Restore a trusted copy of either pair to resume this run, or start a new run "
+                "Restore a trusted copy of the final pair to resume this run, or start a new run "
                 "(launch without --load-tag, --load-dir, --start-round and --restart-tag)."
             )
             assert message.splitlines()[-2].endswith(
@@ -1472,8 +2282,7 @@ def test_unloadable_resume_weights(round_pipeline, outcome, caplog):
                 "Restore the unreadable file from a copy you trust, or start a new run (launch "
                 "without --load-tag, --load-dir, --start-round and --restart-tag)." in message
             )
-            assert "checkpoints/archive/" in message
-            assert "so a round file found there now may be another run's." in message
+            assert "so a round file found there now may be another run's." not in message
             assert str(checkpoint_encoder) not in message
             load_model.assert_called_once_with(str(final_encoder))
         pipeline.vae.encoder.set_weights.assert_not_called()
@@ -1721,9 +2530,7 @@ def test_weight_shape_error_on_a_checkpoint_names_the_pair(round_pipeline, route
             f"(the other checkpoint file is {round_pair[1]})"
         )
         assert lines[2] == repeat
-        assert lines[-1] == (
-            f"Restore a trusted copy of the round checkpoint pair to resume this run, or {new_run}"
-        )
+        assert lines[-1] == f"To go on, {new_run}"
     else:
         assert (
             lines[0]
@@ -1822,6 +2629,8 @@ def test_stop_between_model_replacements_leaves_complete_files(round_pipeline, m
 
     assert encoder.read_bytes() == b"encoder"
     assert decoder.read_bytes() == b"previous decoder"
+    assert "final" not in pipeline.run_state.checkpoint_digests
+    assert "final" not in load_run_state(pipeline._run_state_path).checkpoint_digests
     assert not list(model_dir.glob("*.tmp.keras"))
 
     monkeypatch.setattr(train.os, "replace", replace)
@@ -2833,7 +3642,7 @@ class TestComputeOrLoadShapValuesCacheGuard:
             artifacts["train_features"],
             artifacts["val_features"],
             artifacts["val_binary_labels"],
-            _rf_artifact_digest(rf_path),
+            _file_digest(rf_path),
         )
 
     def _stub_compute(self, monkeypatch, calls):
@@ -2934,7 +3743,7 @@ class TestComputeOrLoadShapValuesCacheGuard:
         rf_path = Path(self._rf_path(pipeline.config))
         joblib.dump({"n_jobs": 2}, rf_path)
         before = rf_path.read_bytes()
-        pipeline._rf_forest_digest = _rf_artifact_digest(str(rf_path))
+        pipeline._rf_forest_digest = _file_digest(str(rf_path))
         self._stub_compute(monkeypatch, [])
 
         result = pipeline._compute_or_load_shap_values(artifacts)
@@ -2952,7 +3761,7 @@ class TestComputeOrLoadShapValuesCacheGuard:
         pipeline, artifacts = self._budget_inputs()
         pipeline.config.checkpoint.save_tag = artifacts["tag"]
         pipeline._rf_forest_digest = "remembered"
-        monkeypatch.setattr(train, "_rf_artifact_digest", Mock(side_effect=error))
+        monkeypatch.setattr(train, "_file_digest", Mock(side_effect=error))
 
         with pytest.raises(ValueError, match="changed since the evaluation set loaded") as raised:
             pipeline._compute_or_load_shap_values(artifacts)
@@ -3491,7 +4300,7 @@ class TestComputeOrLoadShapValuesCacheGuard:
             artifacts["train_features"],
             artifacts["val_features"],
             artifacts["val_binary_labels"],
-            _rf_artifact_digest(self._rf_path(pipeline.config)),
+            _file_digest(self._rf_path(pipeline.config)),
         )
 
     def test_different_val_contents_same_shapes_recomputed(self, monkeypatch, caplog):
@@ -4601,7 +5410,7 @@ class TestRFTrainingInvalidation:
         assert "RF plots require a readable eval file that matches the forest" in warnings[0]
         assert pipeline.run_state.stages_failed == [STAGE_RF_PLOTS]
         assert pipeline.rf_model.is_trained
-        assert pipeline._rf_forest_digest == _rf_artifact_digest(str(paths[0]))
+        assert pipeline._rf_forest_digest == _file_digest(str(paths[0]))
 
     def test_transient_eval_failure_preserves_finished_forest_through_rf_plots(
         self, make_pipeline, monkeypatch, caplog
@@ -4615,8 +5424,8 @@ class TestRFTrainingInvalidation:
             {
                 **self._artifacts(),
                 "tag": pipeline.run_state.tag,
-                "forest_sha256": _rf_artifact_digest(str(forest)),
-                "calibrator_sha256": _rf_artifact_digest(str(calibrator)),
+                "forest_sha256": _file_digest(str(forest)),
+                "calibrator_sha256": _file_digest(str(calibrator)),
                 "train_features": features,
                 "val_features": features,
                 "val_binary_labels": np.array([0, 0, 1, 1]),
@@ -4696,9 +5505,7 @@ class TestRFTrainingInvalidation:
         assert load.call_count == 2
 
         pipeline._save_trained_forest(pipeline.run_state.tag, self._artifacts(active=False), None)
-        assert pipeline._load_rf_eval_artifacts()["forest_sha256"] == _rf_artifact_digest(
-            str(forest)
-        )
+        assert pipeline._load_rf_eval_artifacts()["forest_sha256"] == _file_digest(str(forest))
         assert load.call_count == 3
 
     @pytest.mark.parametrize("problem", ["forest", "calibrator", "different-calibrator"])
@@ -4709,7 +5516,7 @@ class TestRFTrainingInvalidation:
         self._forest().save(str(forest))
         if problem == "different-calibrator":
             joblib.dump({"method": "different"}, calibrator)
-        digest = "old forest" if problem == "forest" else _rf_artifact_digest(str(forest))
+        digest = "old forest" if problem == "forest" else _file_digest(str(forest))
         joblib.dump(
             {**self._artifacts(), "forest_sha256": digest, "calibrator_sha256": "expected"},
             artifacts,
@@ -4775,7 +5582,7 @@ class TestRFTrainingInvalidation:
             digest = (
                 "old forest"
                 if problem in {"forest-digest", "torn-forest-mismatch"}
-                else _rf_artifact_digest(str(forest))
+                else _file_digest(str(forest))
             )
             calibrated = "calibrator" in problem
             if problem in {"calibrator-digest", "unreadable-calibrator"}:
@@ -4785,9 +5592,9 @@ class TestRFTrainingInvalidation:
                 def digest_with_unreadable_calibrator(path):
                     if path == str(calibrator):
                         raise PermissionError("calibrator cannot be read")
-                    return _rf_artifact_digest(path)
+                    return _file_digest(path)
 
-                monkeypatch.setattr(train, "_rf_artifact_digest", digest_with_unreadable_calibrator)
+                monkeypatch.setattr(train, "_file_digest", digest_with_unreadable_calibrator)
             joblib.dump({**self._artifacts(active=calibrated), "forest_sha256": digest}, artifacts)
         before = self._snapshot(paths)
         rf_settings = pipeline.config.to_dict()["rf"]
@@ -4824,8 +5631,10 @@ class TestRFTrainingInvalidation:
         assert pipeline._rf_forest_digest is None
         assert Path(pipeline._run_state_path).read_bytes() == manifest
         (error,) = [r.message for r in caplog.records if r.levelno == logging.ERROR]
-        assert "start a new run under a new --save-tag" in error
-        assert "--restart-tag" not in error
+        assert (
+            "start a new run (launch without --load-tag, --load-dir, --start-round and "
+            "--restart-tag)." in error
+        )
         reason, path, _ = pipeline._rf_resume_failure
         if problem == "forest-digest":
             assert (reason, path) == ("mismatch", str(forest))
@@ -4865,7 +5674,7 @@ class TestRFTrainingInvalidation:
         self._finished(pipeline, preload=preload)
         forest, _, artifacts, _ = self._paths(pipeline)
         joblib.dump(
-            {**self._artifacts(active=False), "forest_sha256": _rf_artifact_digest(str(forest))},
+            {**self._artifacts(active=False), "forest_sha256": _file_digest(str(forest))},
             artifacts,
         )
         forest.unlink()
@@ -4939,12 +5748,16 @@ class TestRFTrainingInvalidation:
         if prior_config is not None:
             config.write_text(prior_config)
 
-        def fail_dump(data, out, **kwargs):
-            out.write('{"rf": ')
-            raise OSError("disk full")
+        dump = json.dump
+
+        def fail_config_dump(data, out, **kwargs):
+            if Path(out.name).name.startswith(f"{config.name}."):
+                out.write('{"rf": ')
+                raise OSError("disk full")
+            dump(data, out, **kwargs)
 
         with monkeypatch.context() as patch:
-            patch.setattr(train.json, "dump", fail_dump)
+            patch.setattr(train.json, "dump", fail_config_dump)
             with pytest.raises(OSError, match="disk full"):
                 pipeline.final_save()
         assert joblib.load(forest).n_estimators == 2
@@ -4988,7 +5801,7 @@ class TestRFTrainingInvalidation:
         self._forest().save(str(forest))
         joblib.dump({"method": "earlier"}, calibrator)
         joblib.dump(
-            {**self._artifacts(active=False), "forest_sha256": _rf_artifact_digest(str(forest))},
+            {**self._artifacts(active=False), "forest_sha256": _file_digest(str(forest))},
             artifacts,
         )
         assert pipeline.try_load_rf_for_resume()
