@@ -317,6 +317,8 @@ deferred** — training applies it to each example *after* signal injection (inj
 must operate on linear intensities). Loading stops at `num_target_backgrounds` (45 000)
 cadences — about 9 GB at model resolution (45 000 × 6 × 16 × 512 × 4 B) — held in RAM for
 the whole run and shared with injection workers via shared memory.
+The legacy generator rejects plates at construction if their observation count or time
+bin count differs from `data.num_observations` or `data.time_bins`, respectively.
 
 **Inference snippets** (`load_inference_data`): same chunked SHM+pool pattern, branching on
 the stored width: files already at `width_bin // downsample_factor` (512 — written by

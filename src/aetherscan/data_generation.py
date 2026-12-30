@@ -1254,6 +1254,23 @@ class DataGenerator:
                 f"Expected {width_bin_downsampled} channels. Got {self._background_shape[3]} instead"
             )
 
+        num_observations, time_bins = self._background_shape[1:3]
+        expected_observations = self.config.data.num_observations
+        expected_time_bins = self.config.data.time_bins
+        shape_errors = []
+        if num_observations != expected_observations:
+            shape_errors.append(
+                f"Background plate observation count is {num_observations}, "
+                f"but data.num_observations is {expected_observations}."
+            )
+        if time_bins != expected_time_bins:
+            shape_errors.append(
+                f"Background plate has {time_bins} time bins, "
+                f"but data.time_bins is {expected_time_bins}."
+            )
+        if shape_errors:
+            raise ValueError(" ".join(shape_errors))
+
         self.width_bin = width_bin_downsampled
         self.freq_resolution = self.config.data.freq_resolution
         self.time_resolution = self.config.data.time_resolution

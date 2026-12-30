@@ -848,6 +848,7 @@ def test_producer_vae_round_matches_in_process_generation(
     config.training.signal_injection_chunk_size = 4
     config.training.data_gen_task_size = 1
     config.training.round_array_dtype = "float16"
+    # DataGenerator enforces this shape match at construction.
     assert plate.shape[1:3] == (config.data.num_observations, config.data.time_bins)
     monkeypatch.setattr("aetherscan.data_generation.get_db", _FakeDB)
     monkeypatch.setattr("aetherscan.data_generation.get_manager", object)

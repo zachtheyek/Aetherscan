@@ -8,14 +8,16 @@ from __future__ import annotations
 import itertools
 import math
 import random
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
 
 from aetherscan import data_generation
-from aetherscan.config import LEGACY_NORMALIZATION
+from aetherscan.config import LEGACY_NORMALIZATION, get_config
 from aetherscan.data_generation import (
     MAX_INTERSECTION_RETRIES,
+    DataGenerator,
     _compute_intensity_stats,
     check_valid_intersection,
     create_false,
@@ -70,6 +72,51 @@ def plate(make_background_npy):
     assert loaded.shape == (4, 6, 16, _WIDTH_BIN)
     assert loaded.dtype == np.float32
     return loaded
+
+
+@pytest.mark.parametrize(
+    ("num_observations", "time_bins", "message"),
+    [
+        pytest.param(
+            5,
+            16,
+            "Background plate observation count is 5, but data.num_observations is 6.",
+            id="observations",
+        ),
+        pytest.param(
+            6,
+            15,
+            "Background plate has 15 time bins, but data.time_bins is 16.",
+            id="time-bins",
+        ),
+        pytest.param(
+            5,
+            15,
+            "Background plate observation count is 5, but data.num_observations is 6. "
+            "Background plate has 15 time bins, but data.time_bins is 16.",
+            id="both",
+        ),
+    ],
+)
+def test_data_generator_rejects_mismatched_plate_axes(
+    plate, monkeypatch, num_observations, time_bins, message
+):
+    config = get_config()
+    config.data.width_bin = _WIDTH_BIN * config.data.downsample_factor
+    config.data.num_observations = 6
+    config.data.time_bins = 16
+    config.manager.n_processes = 2
+    manager = Mock()
+    manager.create_shared_memory.return_value.buf = bytearray(plate.nbytes)
+    monkeypatch.setattr(data_generation, "get_db", object)
+    monkeypatch.setattr(data_generation, "get_manager", lambda: manager)
+
+    with pytest.raises(ValueError) as error:
+        DataGenerator(plate[:, :num_observations, :time_bins, :])
+
+    assert str(error.value) == message
+    # The pool is created on first use, so only the shared memory can come too early.
+    manager.create_shared_memory.assert_not_called()
 
 
 class TestLogNorm:
