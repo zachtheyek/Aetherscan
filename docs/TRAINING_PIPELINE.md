@@ -743,8 +743,8 @@ the [CLI Reference](../README.md#cli-reference) for commands that print the flag
 | --- | --- | --- |
 | `vae_{encoder,decoder}_round_XX.keras` | End of every round | `{model_path}/checkpoints/` |
 | `random_forest_{tag}.joblib` (the winning variant) + `random_forest_{tag}_{variant}.joblib` (all 8 variants) + `rf_calibrator_{tag}.joblib` (only when calibration is kept) + `rf_eval_artifacts_{tag}.joblib` | End of `rf_train` | `{model_path}/` |
-| `vae_{encoder,decoder}_{tag}.keras`, `random_forest_{tag}.joblib` | `final_save`, after `rf_train` and before `rf_plots` | `{model_path}/` |
-| `config_{tag}.json` (resolved config snapshot) | `final_save`, before `rf_plots` | `{output_path}/` |
+| `vae_{encoder,decoder}_{tag}.keras` + `random_forest_{tag}.joblib` (if an in-memory forest needs to be saved) | `final_save`, after `rf_train` and before `rf_plots` | `{model_path}/` |
+| `config_{tag}.json` (resolved config snapshot) | Published atomically by `final_save`, before `rf_plots` | `{output_path}/` |
 | `run_state_{tag}.json` | Updated after every stage/round transition | `{output_path}/` |
 
 The RF forests are **self-describing** (#318): each is stamped at the fit site with
@@ -856,8 +856,10 @@ Repeat the recorded options to resume, use a new `--save-tag` without the old `-
 or pass `--restart-tag` with a full `--load-tag` to start over under the adopted tag.
 A matching configuration resumes even with `--restart-tag`. With a mismatch, the restart
 warns that it will overwrite the earlier attempt's outputs. It archives the tag's encoder,
-decoder, forests, RF evaluation artifacts, calibrator, and saved UMAP models in
-`{model_path}/archive/{display_tag}_{integer_run_start_time}/`. It then supersedes all prior
+decoder, forests, RF evaluation artifacts, calibrator, saved UMAP models, and saved config in
+`{model_path}/archive/{display_tag}_{integer_run_start_time}/`. It moves the RF evaluation
+artifacts first, then the config, then the models. This order breaks the verified set before
+removing the config and removes the config before moving the forest. It then supersedes all prior
 rows for the tag in the three training tables above and writes the new manifest at attempt 1.
 `--force-tag` overrides tag collision guards, including the Hub guard for `--hf-upload`. A
 restart that also uploads needs both options when the tag already exists on the Hub: the Hub
@@ -865,6 +867,12 @@ guard runs at start-up whatever else is given, and stops the launch before the p
 built.
 The constructor checks for a stale round-data producer after checking the configuration and
 before updating the run's state.
+
+An explicit checkpoint reset of an existing tag archives the same files before loading its
+checkpoint. Its archive name includes the manifest attempt number. A new manifest also archives any
+earlier files for its tag in `{model_path}/archive/{display_tag}_{integer_run_start_time}_earlier_run/`.
+The pipeline creates no archive for a tag with no earlier files. If the launch stops during
+archiving, repeat the same command to complete the archive.
 
 The local tag guard treats a run as unfinished when any of `vae_rounds`, `vae_plots`,
 `rf_train`, `final_save`, or `rf_plots` is incomplete, or any stage has a pending failure.
@@ -874,18 +882,37 @@ the old order with `rf_plots` done and `final_save` pending skips the plots and 
 final artifacts. A run can be complete without an upload. If a previous upload failed,
 relaunching with upload disabled clears that pending failure.
 
-A relaunch trains a new forest when the saved forest is missing, when it cannot be read (on an
-in-process retry; a relaunch by full tag loads the forest while the pipeline is built, so an
-unreadable forest file stops that launch instead,
-[#589](https://github.com/zachtheyek/Aetherscan/issues/589)), or when its eval artifacts are
-missing and no forest is in memory. Once the new forest has been saved, the manifest clears
-completion for `final_save`, `rf_plots`, and `hf_upload`. An existing `rf_train` completion
-mark stays in place because the new forest and its eval artifacts can be reloaded. A launch
-that stops before the forest is saved keeps the existing saved models and config. The new forest gets
-its own model and config save, RF plots, and an upload if enabled. When the forest is already
-in memory but its eval artifacts are missing or unreadable, the pipeline reuses the forest and
-keeps the existing completion marks and saved models and config. Any pending RF plots fail for
-lack of the eval artifacts.
+The RF set contains `random_forest_{tag}.joblib`, `rf_calibrator_{tag}.joblib` when
+calibration is active, and `rf_eval_artifacts_{tag}.joblib`. The eval file commits the set.
+Before replacing the set, training persists the invalidation of `final_save`, `rf_plots`, and
+`hf_upload` in the manifest, then removes the old config. It removes the old eval file,
+atomically publishes the forest, and atomically publishes the kept calibrator or removes an
+earlier one. It publishes the eval file atomically last, with SHA-256 digests of the forest
+and any kept calibrator. It keeps the `rf_train` completion mark so a relaunch can attempt
+reload. Per-variant forests are written during the sweep.
+
+An unfinished run can reuse the forest when the eval file loads and its digests match. The
+pipeline restores the recorded feature and calibration settings. Legacy eval files without a
+forest digest are accepted with a warning that also names a missing required calibrator.
+When reload fails on an unfinished run with no preloaded forest or with its own forest preloaded,
+the pipeline trains again. A missing forest also permits retraining. If a finished run's forest
+exists but cannot be loaded, the pipeline refuses to replace it.
+
+When a finished run's eval file is missing or unreadable, a relaunch loads the forest from disk
+if needed and keeps it with its on-disk digest. It restores the sweep outcome from the saved config.
+If a later read succeeds, RF plots can use an eval file whose recorded forest digest matches the
+kept forest. The plot loader checks the recorded digest against the retained digest and caches
+the refusal for later plots if they differ. SHAP uses the kept file. If a readable forest's
+SHA-256 digest differs from the eval file's record at reload, remove the eval file to keep the
+forest without its RF plots. If a required calibrator is missing, unreadable, or has a different
+digest, restore the calibrator that belongs to the forest. Restore an unreadable forest or a
+missing or unreadable saved config when the refusal names that file. To replace a finished model
+after a refusal, start a new run under a new `--save-tag` without the old `--load-tag`. A refusal
+stops the relaunch before final save, RF plots, or Hub upload.
+
+`final_save` writes the encoder and decoder and publishes the config atomically. It skips the
+forest write when the file matches the remembered digest and publishes the forest atomically
+otherwise. Hub upload takes the calibrator when the saved config records active calibration.
 
 While the VAE stage is still unfinished, a manifest with no completed rounds restarts training
 at round 1 with fresh weights under the same tag. In this case, `--start-round` has no effect
@@ -922,11 +949,8 @@ Non-critical plot stages (`vae_plots`, `rf_plots`) never trigger a retry: each p
 group is attempted even if a sibling fails (`_run_plot_group`), failures are recorded in
 `stages_failed`, and `train_command` exits **nonzero at the very end** if any recorded failure
 never recovered — artifacts can be lost loudly, but a broken plot can't cost a
-data-regeneration cycle. `rf_train` resumes cheaply too: if the tag's RF joblib + eval
-artifacts already exist from a previous attempt, they are loaded instead of regenerating
-~`num_samples_rf` cadences and retraining (`try_load_rf_for_resume`).
-During `rf_plots`, atomic publication protects the saved forest when SHAP re-dumps it.
-On resume, unreadable SHAP caches are rebuilt when their inputs are available.
+data-regeneration cycle. During `rf_plots`, SHAP workers use the verified forest's existing
+file. On resume, unreadable SHAP caches are rebuilt when their inputs are available.
 
 ## Training plots — what each one shows
 
@@ -1124,9 +1148,10 @@ the values cache passes shape/config checks *and* an `input_fingerprint` compari
 of the train + eval matrices, labels, and the persisted RF artifact's bytes — so a leftover
 cache from an older model or a changed val split recomputes with a warning instead of being
 served. Degraded cases key on whether a recompute is possible: with a model in memory, a
-pre-#414 cache or an unverifiable fingerprint (RF artifact unreadable) recomputes; with no
-model loaded, best-effort warn-and-reuse keeps plots-only reruns rendering; the clustering cache
-carries its own content fingerprint of the exact SHAP matrix it was fit on. Together the two
+pre-#414 cache or an unverifiable fingerprint triggers recomputation. When the pipeline has
+verified a forest for this tag, recomputation requires the same on-disk bytes for the workers.
+With no model loaded, best-effort warn-and-reuse keeps plots-only reruns rendering. The clustering
+cache carries its own content fingerprint of the exact SHAP matrix it was fit on. Together the two
 fingerprints close the coherently-stale-pair gap: a values+clustering pair that is internally
 consistent but belongs to a previous model can no longer slip through as a matched set.
 shap's TreeSHAP C extension is **single-threaded** (no OpenMP, no
@@ -1149,10 +1174,10 @@ sample, so a complete pass produces the same values in validation-row order for 
 
 `--shap-time-budget-minutes` defaults to 60 minutes for all three passes. Use 0 to disable the
 limit. The clock starts when the summary pass begins, before the first chunk is submitted. The
-forest's re-dump for the workers, the input fingerprint and the expected-value explainer run
-before it, and the pool's shutdown and the cache write come after the last pass: none of these
-is part of the budget. Pool workers start with the first submissions, so loading the forest in
-those workers and building their explainers count against the budget. In-process mode loads the
+forest file check or write, the input fingerprint, and the expected-value explainer run before
+the budget starts. The pool shuts down and the cache is written after the last pass. Pool workers
+start with the first submissions, so loading the forest in those workers and building their
+explainers count against the budget. In-process mode loads the
 forest when the shared session opens, then builds its explainers during the passes. Summary,
 interaction, and log-loss may submit work until one third, two thirds, and all of the budget has
 elapsed, respectively. Time saved by one pass is available to the next. Every pass submits its
@@ -1313,8 +1338,8 @@ winner empirically:
 5. **The winner becomes THE model** — canonical `random_forest_{tag}.joblib` filename, HF
    upload, and release tagging all pick it up unchanged — and the sweep outcome is recorded
    on the config (`rf.latent_variant`, `rf.active_dims`) so `config_{tag}.json` tells
-   inference exactly how to rebuild features (never hardcoded). A resumed attempt restores
-   these fields from the eval artifacts instead of re-sweeping.
+   inference exactly how to rebuild features. A relaunch that verifies the saved set restores
+   these fields from the eval artifacts.
 6. **ECE-gated calibration**: the winner's ECE is measured on the calibration split; only
    when it exceeds `rf.max_ece` is a calibrator fit (isotonic with ≥
    `rf.calibration_min_isotonic` rows, else sigmoid/Platt — isotonic overfits small sets),

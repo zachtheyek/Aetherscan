@@ -9,6 +9,7 @@ gradient accumulation, and model checkpointing
 from __future__ import annotations
 
 import contextlib
+import errno
 import gc
 import glob
 import hashlib
@@ -22,6 +23,7 @@ import threading
 import time
 from collections.abc import Callable
 from datetime import datetime
+from pathlib import Path
 from time import monotonic as _shap_monotonic
 
 import joblib
@@ -1385,19 +1387,7 @@ def _shap_content_fingerprint(shap_values: np.ndarray) -> str:
 
 
 def _rf_artifact_digest(rf_path: str) -> str:
-    """sha256 over the persisted RF joblib's bytes. Raises OSError when the file is
-    missing/unreadable — the caller decides what that means: fail (write side, where the
-    file was just dumped) or, on the read side, choose between recomputing and degrading to
-    unverified reuse depending on whether a model is in memory to recompute from.
-
-    NOTE: final_save re-dumps the forest before rf_plots checks or records this digest.
-    A cached digest stays valid when re-dumping the same forest produces identical bytes. A
-    resume that reloads the RF under a different rf.n_jobs (RandomForestModel.load mutates
-    the estimator) or a re-dump under a newer sklearn/joblib re-pickles differently, and the
-    next run pays one spurious SHAP recompute (fails safe; the mismatch warning names
-    re-pickling as a cause). A structural digest over the trees would be stable across
-    re-pickles at the cost of loading the joblib — revisit if spurious recomputes ever show
-    up in practice."""
+    """Return the SHA-256 digest of the persisted forest or calibrator bytes."""
     digest = hashlib.sha256()
     with open(rf_path, "rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
@@ -1534,6 +1524,8 @@ class TrainingPipeline:
         # Tag an already-trained RF was loaded from (set by load_models); lets
         # train_random_forest name the stale source when it skips retraining (issue #142)
         self._rf_loaded_from_tag: str | None = None
+        self._rf_forest_digest: str | None = None
+        self._rf_resume_failure: tuple[str, str, str] | None = None
 
         # Set when train_random_forest skips because a pre-loaded RF was already trained —
         # main.py annotates the terminal status instead of reporting unqualified success
@@ -1556,6 +1548,7 @@ class TrainingPipeline:
         # plot would deserialize the same large arrays from disk independently.
         # Cleared by _clear_rf_caches() at the end of run_training_pipeline().
         self._rf_artifacts_cache: dict[str, dict] = {}
+        self._rf_artifact_refusals: dict[str, str] = {}
         self._rf_shap_cache: dict[str, dict] = {}
 
         try:
@@ -1722,7 +1715,7 @@ class TrainingPipeline:
                 (
                     "--restart-tag starts a fresh run under this tag and the earlier attempt's "
                     "outputs will be overwritten.",
-                    f"Earlier model artifacts will be archived in {archive}.",
+                    f"Earlier model artifacts and saved config will be archived in {archive}.",
                     "All rows for this tag in training_stats, injection_stats, and "
                     "latent_snapshots will be superseded.",
                 )
@@ -1793,33 +1786,21 @@ class TrainingPipeline:
         self.run_state = state
 
         if restarting:
-            # Retire every tagged model artifact that resume or upload can pick up.
-            model_dir = self.config.model_path
-            artifacts = [
-                filename
-                for filename in (
-                    f"vae_encoder_{file_tag}.keras",
-                    f"vae_decoder_{file_tag}.keras",
-                    f"random_forest_{file_tag}.joblib",
-                    *(f"random_forest_{file_tag}_{variant}.joblib" for variant in VARIANT_ORDER),
-                    f"rf_eval_artifacts_{file_tag}.joblib",
-                    f"rf_calibrator_{file_tag}.joblib",
-                    # Latent GIFs save UMAP models with the plain tag.
-                    *(
-                        filename
-                        for mode in ("obs", "cadence")
-                        for filename in glob.iglob(
-                            f"umap_{mode}_nn*_md*_{glob.escape(tag)}.joblib", root_dir=model_dir
-                        )
-                    ),
-                )
-                if os.path.isfile(os.path.join(model_dir, filename))
-            ]
-            if artifacts:
-                os.makedirs(archive, exist_ok=True)
-                for filename in artifacts:
-                    os.replace(os.path.join(model_dir, filename), os.path.join(archive, filename))
-                logger.info(f"Archived the earlier attempt's model artifacts at {archive}")
+            self._archive_run_models(tag, file_tag, archive, plan)
+        elif manifest is not None and explicit_checkpoint:
+            archive = os.path.join(
+                self.config.model_path,
+                "archive",
+                f"{file_tag}_{int(state.run_start_time)}_attempt_{state.attempt}",
+            )
+            self._archive_run_models(tag, file_tag, archive, plan)
+        elif manifest is None:
+            archive = os.path.join(
+                self.config.model_path,
+                "archive",
+                f"{file_tag}_{int(state.run_start_time)}_earlier_run",
+            )
+            self._archive_run_models(tag, file_tag, archive, plan)
 
         # Flag the failed attempt's partial rows before this attempt re-writes them.
         # Rows from completed rounds (< _start_round) stay live — they're valid history
@@ -1839,6 +1820,74 @@ class TrainingPipeline:
 
         self._persist_run_state()
         return plan
+
+    def _saved_config_path(self, file_tag: str) -> str:
+        return os.path.join(self.config.output_path, f"config_{file_tag}.json")
+
+    def _archive_run_models(
+        self,
+        tag: str,
+        file_tag: str,
+        archive: str,
+        plan: tuple[str | None, str | None] | None,
+    ) -> None:
+        model_dir = self.config.model_path
+        model_names = (
+            f"vae_encoder_{file_tag}.keras",
+            f"vae_decoder_{file_tag}.keras",
+            f"random_forest_{file_tag}.joblib",
+            *(f"random_forest_{file_tag}_{variant}.joblib" for variant in VARIANT_ORDER),
+            f"rf_calibrator_{file_tag}.joblib",
+            *(
+                filename
+                for mode in ("obs", "cadence")
+                for filename in glob.iglob(
+                    f"umap_{mode}_nn*_md*_{glob.escape(tag)}.joblib", root_dir=model_dir
+                )
+            ),
+        )
+        # Break the verified set first, then move its config before moving the forest.
+        sources = [
+            source
+            for source in (
+                os.path.join(model_dir, f"rf_eval_artifacts_{file_tag}.joblib"),
+                self._saved_config_path(file_tag),
+                *(os.path.join(model_dir, name) for name in model_names),
+            )
+            if os.path.isfile(source)
+        ]
+        if plan is not None:
+            load_tag, load_dir = plan
+            load_file_tag = display_tag(load_tag or "final", get_machine_name())
+            planned = {
+                os.path.realpath(os.path.join(model_dir, load_dir or "", name))
+                for name in (
+                    f"vae_encoder_{load_file_tag}.keras",
+                    f"vae_decoder_{load_file_tag}.keras",
+                    f"random_forest_{load_file_tag}.joblib",
+                )
+            }
+            for source in sources:
+                if os.path.realpath(source) in planned:
+                    raise ResumeRefusedError(
+                        f"Cannot archive {source}: the checkpoint plan uses it"
+                    )
+
+        if not sources:
+            return
+        os.makedirs(archive, exist_ok=True)
+        for source in sources:
+            target = os.path.join(archive, os.path.basename(source))
+            try:
+                os.replace(source, target)
+            except OSError as e:
+                if e.errno != errno.EXDEV:
+                    raise
+                with owned_tmp_path(target) as temp:
+                    shutil.copy2(source, temp)
+                    os.replace(temp, target)
+                os.unlink(source)
+        logger.info(f"Archived the earlier attempt's model artifacts and saved config at {archive}")
 
     def _persist_run_state(self):
         """Persist the run manifest (atomic tmp -> replace)."""
@@ -3255,17 +3304,20 @@ class TrainingPipeline:
         """Train Random Forest"""
         logger.info("Training Random Forest classifier...")
 
-        # A previous attempt of this run may have already trained and persisted the RF.
-        # Load it on resume to avoid regenerating the data and retraining. An explicit restart
-        # archives the earlier run's RF artifacts and starts with self._resumed false.
-        if self._resumed and self.try_load_rf_for_resume():
-            # Nothing below will read the producer's pre-generated RF dataset — don't
-            # leave it (or the producer) alive through final_save and rf_plots
+        tag = self.config.checkpoint.save_tag
+        # The stage machine may already have tried to reload this attempt's RF.
+        if self._resumed and self._rf_resume_failure is None and self.try_load_rf_for_resume():
             self._shutdown_round_producer()
             logger.info(
                 "Loaded existing Random Forest model + eval artifacts for this tag — "
                 "skipping RF data generation and retraining"
             )
+            return
+
+        if (
+            self.rf_model is None or self._rf_loaded_from_tag == tag
+        ) and self._reuse_finished_forest(tag):
+            self._shutdown_round_producer()
             return
 
         # Re-seed TF for the RF stage, sub-keyed by the same num_training_rounds+1 sentinel
@@ -3278,6 +3330,11 @@ class TrainingPipeline:
         # Initialize RF model
         if self.rf_model is None:
             self.rf_model = RandomForestModel()
+
+        elif self.rf_model.is_trained and self._rf_loaded_from_tag == tag:
+            logger.warning(f"Cannot reuse the Random Forest for {tag!r} without a verified set")
+            self.rf_model = RandomForestModel()
+            self._rf_loaded_from_tag = None
 
         elif self.rf_model.is_trained:
             # A pre-loaded, already-trained RF short-circuits the whole stage — make the skip
@@ -3663,8 +3720,8 @@ class TrainingPipeline:
             self.config.rf.latent_variant = winner
             self.config.rf.active_dims = active_dims
             # (The winner is already #318-stamped at the fit site above — self.rf_model.model IS
-            # variant_models[winner] — so every dump of it, canonical RF / SHAP re-dump / final
-            # save, carries the variant + active-dims stamps the inference guard reads.)
+            # variant_models[winner] — so its saved bytes carry the variant and active-dims
+            # stamps that inference reads.)
 
             # Surface the selection visually (winner + the tie-break story) straight from the
             # in-memory sweep metrics. Best-effort: a plot failure must never fail the run.
@@ -3732,13 +3789,6 @@ class TrainingPipeline:
 
             self.config.rf.calibration_active = calibrator is not None
             self.config.rf.calibration_method = calibrator["method"] if calibrator else None
-            if calibrator is not None:
-                calibrator_path = os.path.join(
-                    self.config.model_path,
-                    f"rf_calibrator_{display_tag(tag, get_machine_name())}.joblib",
-                )
-                joblib.dump(calibrator, calibrator_path)
-                logger.info(f"Saved probability calibrator to {calibrator_path}")
 
             # Deployment-scored probabilities/predictions for artifacts + plots: calibrated
             # when a calibrator is active (inference applies it identically), raw otherwise
@@ -3824,13 +3874,6 @@ class TrainingPipeline:
                     "test_idx": test_idx,
                 },
             }
-            artifact_path = os.path.join(
-                self.config.model_path,
-                f"rf_eval_artifacts_{display_tag(tag, get_machine_name())}.joblib",
-            )
-            os.makedirs(os.path.dirname(artifact_path), exist_ok=True)
-            joblib.dump(artifacts, artifact_path)
-            logger.info(f"Saved RF eval artifacts to {artifact_path}")
 
             # Opt-in model-quality gate on the val ROC-AUC (issue #139 Gate 1) — a loud
             # WARNING when unmet, not a failure
@@ -3841,20 +3884,13 @@ class TrainingPipeline:
                 tag=tag,
             )
 
-            # Persist the trained RF immediately (final_save re-saves it later): a retry that
-            # resumes into final_save or rf_plots can then reload the model without regenerating
-            # data — see try_load_rf_for_resume()
-            rf_model_path = os.path.join(
-                self.config.model_path,
-                f"random_forest_{display_tag(tag, get_machine_name())}.joblib",
-            )
-            self._save_trained_forest(rf_model_path)
+            self._save_trained_forest(tag, artifacts, calibrator)
 
             rf_trained = True
 
             # Persist scalar eval metrics to training_stats (model_name='rf') so the RF is
-            # first-class on the live dashboard (issue #171). Written only after both
-            # joblibs above landed: any later retry then resumes via try_load_rf_for_resume()
+            # first-class on the live dashboard (issue #171). Written only after the
+            # RF set is published: any later retry then resumes via try_load_rf_for_resume()
             # and skips retraining, so these rows are never duplicated (a reused tag's stale
             # rows are handled by the dashboard's last-write-wins read). Best-effort:
             # metric persistence must never fail the training run.
@@ -3946,74 +3982,201 @@ class TrainingPipeline:
                 del val_latents
             gc.collect()
 
-    def _save_trained_forest(self, rf_model_path: str) -> None:
-        """Save the trained forest and invalidate work based on the previous forest."""
-        # The new pair is incomplete until the forest is saved. If the run stops earlier,
-        # final_save must stay done so the next launch keeps the existing config. Once the
-        # new pair is on disk, the prior save, plots, and upload describe the previous forest.
-        # Keep rf_train as recorded because a relaunch can reload the new pair.
-        # Issue #589 covers a mixed pair and the gap between saving the forest and the manifest.
-        self.rf_model.save(rf_model_path)
-        logger.info(f"Saved Random Forest to {rf_model_path}")
+    def _rf_set_paths(self, tag: str) -> tuple[str, str, str]:
+        file_tag = display_tag(tag, get_machine_name())
+        directory = self.config.model_path
+        return (
+            os.path.join(directory, f"random_forest_{file_tag}.joblib"),
+            os.path.join(directory, f"rf_calibrator_{file_tag}.joblib"),
+            os.path.join(directory, f"rf_eval_artifacts_{file_tag}.joblib"),
+        )
+
+    def _save_trained_forest(self, tag: str, artifacts: dict, calibrator: dict | None) -> None:
+        """Publish the evaluation record last so an interrupted write cannot commit a set."""
+        forest_path, calibrator_path, artifact_path = self._rf_set_paths(tag)
+        config_path = self._saved_config_path(display_tag(tag, get_machine_name()))
         invalidated = self._invalidate_stages_from(STAGE_FINAL_SAVE)
+        Path(config_path).unlink(missing_ok=True)
         if invalidated:
             message = (
-                "A new Random Forest has been trained and saved for a run whose manifest "
-                f"recorded {', '.join(invalidated)} as done: they described the previous "
-                "forest and no longer count as done"
+                f"Publishing a new Random Forest for a run whose manifest recorded "
+                f"{', '.join(invalidated)} as done: they described the previous forest and "
+                f"no longer count as done. The saved config {config_path} has been removed "
+                f"and final_save will write its replacement."
             )
             if STAGE_HF_UPLOAD in invalidated:
                 message += (
-                    f". The copy uploaded to the Hub in '{self.config.hf.repo_id}' under this "
+                    f" The copy uploaded to the Hub in '{self.config.hf.repo_id}' under this "
                     "tag is the previous forest; replacing it takes a launch with the upload "
                     "enabled and --force-tag."
                 )
             logger.warning(message)
 
+        Path(artifact_path).unlink(missing_ok=True)
+        os.makedirs(self.config.model_path, exist_ok=True)
+        _atomic_joblib_dump(self.rf_model.model, forest_path)
+        self._rf_forest_digest = _rf_artifact_digest(forest_path)
+        if calibrator is None:
+            Path(calibrator_path).unlink(missing_ok=True)
+            calibrator_digest = None
+        else:
+            _atomic_joblib_dump(calibrator, calibrator_path)
+            calibrator_digest = _rf_artifact_digest(calibrator_path)
+        _atomic_joblib_dump(
+            {
+                **artifacts,
+                "forest_sha256": self._rf_forest_digest,
+                "calibrator_sha256": calibrator_digest,
+            },
+            artifact_path,
+        )
+        self._rf_resume_failure = None
+        self._rf_artifacts_cache.pop(tag, None)
+        self._rf_artifact_refusals.pop(tag, None)
+        logger.info(f"Published Random Forest and eval artifacts for {tag!r} at {forest_path}")
+
+    def _refuse_rf_set(self, reason: str, path: str, detail: str) -> bool:
+        self._rf_resume_failure = (reason, path, detail)
+        logger.warning(f"Cannot reload Random Forest set: {path}: {detail}")
+        return False
+
     def try_load_rf_for_resume(self) -> bool:
-        """
-        Attempt to restore the trained Random Forest persisted by a previous attempt of this
-        run: both random_forest_{tag}.joblib and rf_eval_artifacts_{tag}.joblib must exist
-        under model_path (the artifacts joblib is what every RF plot consumes, so resuming
-        into rf_plots without it would be pointless — but it is loaded lazily by
-        _load_rf_eval_artifacts(), not here). Returns True when the model is loaded
-        and ready; False falls back to full RF training.
-        """
+        """Restore a complete RF set, or record why it could not be loaded."""
         tag = self.config.checkpoint.save_tag
-        rf_model_path = os.path.join(
-            self.config.model_path, f"random_forest_{display_tag(tag, get_machine_name())}.joblib"
-        )
-        artifact_path = os.path.join(
-            self.config.model_path,
-            f"rf_eval_artifacts_{display_tag(tag, get_machine_name())}.joblib",
-        )
-
-        if not (os.path.exists(rf_model_path) and os.path.exists(artifact_path)):
-            return False
-
+        forest_path, calibrator_path, artifact_path = self._rf_set_paths(tag)
+        path = artifact_path
         try:
-            if self.rf_model is None:
-                self.rf_model = RandomForestModel()
-            self.rf_model.load(rf_model_path)
-            # Restore the sweep outcome onto the config (#282): the resumed attempt skips
-            # train_random_forest's selection, but final_save still dumps the config, which
-            # must record the variant/calibration the persisted model was actually trained
-            # with — otherwise inference would rebuild the wrong features
             artifacts = joblib.load(artifact_path)
-            self.config.rf.latent_variant = artifacts.get("latent_variant", "z")
-            self.config.rf.active_dims = artifacts.get("active_dims")
             calibration = artifacts.get("calibration", {})
-            self.config.rf.calibration_active = bool(calibration.get("active", False))
-            self.config.rf.calibration_method = calibration.get("method")
-            logger.info(
-                f"Restored sweep outcome from artifacts: latent_variant="
-                f"'{self.config.rf.latent_variant}', calibration_active="
-                f"{self.config.rf.calibration_active}"
-            )
-            return True
+            variant = artifacts.get("latent_variant", "z")
+            active_dims = artifacts.get("active_dims")
+            calibration_active = bool(calibration.get("active", False))
+            calibration_method = calibration.get("method")
+            path = forest_path
+            digest = _rf_artifact_digest(forest_path)
+            bound = "forest_sha256" in artifacts
+            if bound and artifacts["forest_sha256"] != digest:
+                return self._refuse_rf_set(
+                    "mismatch", forest_path, f"SHA-256 does not match {artifact_path}"
+                )
+            if bound and calibration_active:
+                path = calibrator_path
+                if artifacts.get("calibrator_sha256") != _rf_artifact_digest(calibrator_path):
+                    return self._refuse_rf_set(
+                        "mismatch", calibrator_path, f"SHA-256 does not match {artifact_path}"
+                    )
+            path = forest_path
+            model = RandomForestModel()
+            model.load(forest_path)
         except Exception as e:
-            logger.warning(f"Failed to load persisted Random Forest from {rf_model_path}: {e}")
+            raise_if_shutdown_requested(e)
+            reason = "missing" if isinstance(e, FileNotFoundError) else "unreadable"
+            return self._refuse_rf_set(reason, path, _exception_detail(e))
+
+        stray = (
+            f"Calibrator {calibrator_path} does not belong to this forest"
+            if not calibration_active and os.path.exists(calibrator_path)
+            else None
+        )
+        if not bound:
+            warning = f"Cannot verify legacy Random Forest set recorded in {artifact_path}"
+            if calibration_active and not os.path.exists(calibrator_path):
+                warning += f". The eval file requires the missing calibrator {calibrator_path}."
+            elif stray:
+                warning += f". {stray}"
+            logger.warning(warning)
+        elif stray:
+            logger.warning(stray)
+
+        self.rf_model = model
+        self._rf_forest_digest = digest
+        self._rf_resume_failure = None
+        self.config.rf.latent_variant = variant
+        self.config.rf.active_dims = active_dims
+        self.config.rf.calibration_active = calibration_active
+        self.config.rf.calibration_method = calibration_method
+        logger.info(
+            f"Restored sweep outcome from {artifact_path}: latent_variant={variant!r}, "
+            f"calibration_active={calibration_active}"
+        )
+        return True
+
+    def _reuse_finished_forest(self, tag: str) -> bool:
+        """Keep or refuse a finished forest, or return False to proceed with training."""
+        if not self.run_state.is_stage_done(STAGE_FINAL_SAVE):
             return False
+
+        forest_path, calibrator_path, artifact_path = self._rf_set_paths(tag)
+        reason, path, detail = self._rf_resume_failure
+        new_run = "start a new run under a new --save-tag"
+        model = self.rf_model
+        try:
+            if path == artifact_path:
+                digest = _rf_artifact_digest(forest_path)
+            else:
+                os.stat(forest_path)
+            if model is None and (
+                path == artifact_path or (path == forest_path and reason == "mismatch")
+            ):
+                model = RandomForestModel()
+                # A torn forest can also have a different digest, but needs to be restored.
+                model.load(forest_path)
+        except FileNotFoundError:
+            self.rf_model = None
+            return False
+        except Exception as e:
+            raise_if_shutdown_requested(e)
+            raise ResumeRefusedError(
+                f"Cannot load the finished Random Forest at {forest_path}: "
+                f"{_exception_detail(e)}. Restore the file, or {new_run}."
+            ) from e
+
+        if path == calibrator_path:
+            raise ResumeRefusedError(
+                f"Cannot reuse the finished Random Forest for {tag!r}: {path}: {detail}. "
+                f"Restore the calibrator that belongs to this forest, or {new_run}."
+            )
+        if path == forest_path:
+            if reason != "mismatch":
+                raise ResumeRefusedError(
+                    f"Cannot load the finished Random Forest at {forest_path}: {detail}. "
+                    f"Restore the file, or {new_run}."
+                )
+            raise ResumeRefusedError(
+                f"Cannot reuse the finished Random Forest for {tag!r}: {path}: {detail}. "
+                f"Remove {artifact_path} to keep the forest without its RF plots, or {new_run}."
+            )
+
+        config_path = self._saved_config_path(display_tag(tag, get_machine_name()))
+        try:
+            with open(config_path) as f:
+                rf = json.load(f)["rf"]
+            variant = rf.get("latent_variant", "z")
+            active_dims = rf.get("active_dims")
+            calibration_active = bool(rf.get("calibration_active", False))
+            calibration_method = rf.get("calibration_method")
+        except Exception as e:
+            raise_if_shutdown_requested(e)
+            raise ResumeRefusedError(
+                f"Cannot read the saved config for the finished Random Forest at "
+                f"{config_path}: {_exception_detail(e)}. Restore the file, or {new_run}."
+            ) from e
+
+        self.rf_model = model
+        self._rf_forest_digest = digest
+        self.config.rf.latent_variant = variant
+        self.config.rf.active_dims = active_dims
+        self.config.rf.calibration_active = calibration_active
+        self.config.rf.calibration_method = calibration_method
+        message = (
+            f"Reusing the finished Random Forest without its eval artifacts ({path}: {detail}). "
+            f"RF plots require a readable eval file that matches the forest. "
+            f"The saved config {config_path} describes this forest."
+        )
+        if calibration_active and not os.path.exists(calibrator_path):
+            message += f" The config requires the missing calibrator {calibrator_path}."
+        logger.warning(message)
+        return True
 
     def _load_rf_eval_artifacts(self, tag: str | None = None) -> dict:
         """
@@ -4021,18 +4184,18 @@ class TrainingPipeline:
 
         Memoized on self by tag — a single pipeline run produces ten RF plots
         and we only want to deserialize the (large) features/probas/preds
-        arrays once. _clear_rf_caches() drops the cache after all plots run.
+        arrays once. Digest refusals are memoized too. _clear_rf_caches() drops both
+        after all plots run.
         """
         if tag is None:
             tag = self.config.checkpoint.save_tag
 
         if tag in self._rf_artifacts_cache:
             return self._rf_artifacts_cache[tag]
+        if tag in self._rf_artifact_refusals:
+            raise ValueError(self._rf_artifact_refusals[tag])
 
-        artifact_path = os.path.join(
-            self.config.model_path,
-            f"rf_eval_artifacts_{display_tag(tag, get_machine_name())}.joblib",
-        )
+        forest_path, _, artifact_path = self._rf_set_paths(tag)
         if not os.path.exists(artifact_path):
             raise FileNotFoundError(
                 f"RF eval artifacts not found at {artifact_path}. "
@@ -4040,6 +4203,16 @@ class TrainingPipeline:
             )
         logger.info(f"Loading RF eval artifacts from {artifact_path}")
         artifacts = joblib.load(artifact_path)
+
+        if (
+            tag == self.config.checkpoint.save_tag
+            and "forest_sha256" in artifacts
+            and artifacts["forest_sha256"] != self._rf_forest_digest
+        ):
+            refusal = f"RF eval artifacts at {artifact_path} do not match {forest_path}"
+            self._rf_artifact_refusals[tag] = refusal
+            raise ValueError(refusal)
+
         self._rf_artifacts_cache[tag] = artifacts
         return artifacts
 
@@ -4250,16 +4423,15 @@ class TrainingPipeline:
             f"({n_interact}), log-loss ({n_summary}). See docs/TRAINING_PIPELINE.md for the passes."
         )
 
-        # shap's TreeSHAP C extension is single-threaded, so we chunk the samples across processes
-        # (aetherscan.shap_parallel), each rebuilding a stock TreeExplainer — byte-identical to the
-        # serial result. Workers load the RF from its persisted joblib, so make sure it is on disk.
-        # Always (re)dump so the workers load exactly the in-process model — a stale on-disk RF under
-        # a reused tag would otherwise silently diverge from the expected_value computed below.
-        _atomic_joblib_dump(self.rf_model.model, rf_path)
-        # #414: fingerprint the inputs against the RF artifact JUST dumped — the same
-        # canonical bytes a later reuse (with or without a model in memory) will verify.
+        # Workers load the forest from disk. A set's recorded bytes must survive plotting.
+        bound_digest = self._rf_forest_digest if tag == self.config.checkpoint.save_tag else None
+        if bound_digest is None:
+            _atomic_joblib_dump(self.rf_model.model, rf_path)
+        rf_digest = _rf_artifact_digest(rf_path)
+        if bound_digest is not None and rf_digest != bound_digest:
+            raise ValueError(f"Random Forest at {rf_path} changed since the evaluation set loaded")
         input_fingerprint = _shap_input_fingerprint(
-            train_features, val_features, val_binary_labels, _rf_artifact_digest(rf_path)
+            train_features, val_features, val_binary_labels, rf_digest
         )
 
         # Expected value (positive-class base value): one lightweight in-process explainer.
@@ -4367,6 +4539,7 @@ class TrainingPipeline:
                 f"Clearing RF eval-artifact cache ({len(self._rf_artifacts_cache)} entries)"
             )
             self._rf_artifacts_cache.clear()
+        self._rf_artifact_refusals.clear()
         if self._rf_shap_cache:
             logger.info(f"Clearing RF SHAP cache ({len(self._rf_shap_cache)} entries)")
             self._rf_shap_cache.clear()
@@ -8385,7 +8558,20 @@ class TrainingPipeline:
 
         # Save Random Forest
         if self.rf_model is not None:
-            self.rf_model.save(rf_path)
+            digest = self._rf_forest_digest
+            own_file = tag == self.config.checkpoint.save_tag and os.path.realpath(
+                os.path.dirname(rf_path)
+            ) == os.path.realpath(self.config.model_path)
+            if own_file and digest is not None:
+                try:
+                    if _rf_artifact_digest(rf_path) == digest:
+                        logger.info(f"Random Forest is already on disk at {rf_path}")
+                        return
+                except OSError as e:
+                    raise_if_shutdown_requested(e)
+            if not self.rf_model.is_trained:
+                logger.warning("Saving untrained model")
+            _atomic_joblib_dump(self.rf_model.model, rf_path)
             logger.info(f"Saved Random Forest to {rf_path}")
 
     def load_models(self, tag: str | None = None, dir: str | None = None):
@@ -8429,13 +8615,20 @@ class TrainingPipeline:
 
             # Load Random Forest if it exists
             if os.path.exists(rf_path):
-                # Initialize RF model if it doesn't exist yet
-                if self.rf_model is None:
-                    self.rf_model = RandomForestModel()
-
-                self.rf_model.load(rf_path)
-                self._rf_loaded_from_tag = tag
-                logger.info("Random Forest loaded successfully")
+                try:
+                    model = RandomForestModel()
+                    model.load(rf_path)
+                except Exception as e:
+                    raise_if_shutdown_requested(e)
+                    logger.warning(
+                        f"Cannot load Random Forest at {rf_path}: {_exception_detail(e)}"
+                    )
+                else:
+                    self.rf_model = model
+                    self._rf_loaded_from_tag = tag
+                    self._rf_forest_digest = None
+                    self._rf_resume_failure = None
+                    logger.info("Random Forest loaded successfully")
             else:
                 logger.info(
                     f"Random Forest not found at {rf_path} - this is normal if RF hasn't been trained yet"
@@ -8579,13 +8772,14 @@ class TrainingPipeline:
         it here puts it under the stage machine's retry coverage."""
         self.save_models()
 
-        config_path = os.path.join(
-            self.config.output_path,
-            f"config_{display_tag(self.config.checkpoint.save_tag, get_machine_name())}.json",
+        config_path = self._saved_config_path(
+            display_tag(self.config.checkpoint.save_tag, get_machine_name())
         )
         os.makedirs(os.path.dirname(config_path), exist_ok=True)
-        with open(config_path, "w") as f:
-            json.dump(self.config.to_dict(), f, indent=2)
+        with owned_tmp_path(config_path) as tmp_path:
+            with open(tmp_path, "w") as f:
+                json.dump(self.config.to_dict(), f, indent=2)
+            os.replace(tmp_path, config_path)
         logger.info(f"Training configuration saved to {config_path}")
 
     def upload_to_hf(self) -> None:
@@ -8654,6 +8848,8 @@ def _execute_training_stages(pipeline) -> None:
             # sub-stages inside train_random_forest nest under it
             with stage_timer("train.rf"):
                 pipeline.train_random_forest()
+        except ResumeRefusedError:
+            raise
         except Exception as e:
             raise_if_shutdown_requested(e)
             logger.error(f"Error in train_random_forest(): {e}")

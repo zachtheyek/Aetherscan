@@ -9,6 +9,7 @@ rf_plots overlap coordinator (plot_rf_diagnostics), and the training stage machi
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import math
@@ -21,7 +22,7 @@ from concurrent.futures.process import BrokenProcessPool
 from contextlib import closing, contextmanager, nullcontext
 from functools import partial
 from pathlib import Path
-from unittest.mock import Mock, call
+from unittest.mock import Mock
 
 import joblib
 import numpy as np
@@ -750,7 +751,7 @@ def test_restart_tag_restarts_and_supersedes_all_prior_rows(prior_training_run, 
             "this launch 'observation_minmax_log'",
             "--restart-tag starts a fresh run under this tag and the earlier attempt's "
             "outputs will be overwritten.",
-            f"Earlier model artifacts will be archived in {archive}.",
+            f"Earlier model artifacts and saved config will be archived in {archive}.",
             "All rows for this tag in training_stats, injection_stats, and "
             "latent_snapshots will be superseded.",
             banner,
@@ -801,7 +802,8 @@ def restart_archive(prior_training_run):
     return pipeline, Path(path), archive, artifacts
 
 
-def test_restart_archives_the_tagged_model_artifacts(restart_archive):
+@pytest.mark.parametrize("cross_device", [False, True])
+def test_restart_archives_the_tagged_model_artifacts(restart_archive, monkeypatch, cross_device):
     pipeline, path, archive, artifacts = restart_archive
     model_dir = Path(pipeline.config.model_path)
     file_tag = display_tag(pipeline.config.checkpoint.save_tag, get_machine_name())
@@ -815,23 +817,134 @@ def test_restart_archives_the_tagged_model_artifacts(restart_archive):
     for file in other_files:
         file.touch()
 
+    config_path = Path(pipeline.config.output_path) / f"config_{file_tag}.json"
+    config_path.write_text("saved config")
+    if cross_device:
+        replace = os.replace
+
+        def replace_config_across_devices(src, dst):
+            if Path(src) == config_path:
+                raise OSError(errno.EXDEV, "cross-device link", src)
+            replace(src, dst)
+
+        monkeypatch.setattr(os, "replace", replace_config_across_devices)
+
     assert pipeline._init_run_state() is None
-    assert {file.name for file in archive.iterdir()} == artifacts
+    assert {file.name for file in archive.iterdir()} == artifacts | {config_path.name}
+    assert (archive / config_path.name).read_text() == "saved config"
+    assert not config_path.exists()
     assert all((archive / name).read_text() == name for name in artifacts)
     assert all(not (model_dir / name).exists() for name in artifacts)
     assert all(file.is_file() for file in other_files)
     assert load_run_state(str(path)).attempt == 1
 
 
+def test_checkpoint_reset_archives_the_old_lineage_and_relaunch_uses_round(restart_archive):
+    pipeline, path, _, artifacts = restart_archive
+    config = pipeline.config
+    tag = config.checkpoint.save_tag
+    file_tag = display_tag(tag, get_machine_name())
+    model_dir = Path(config.model_path)
+    config_path = Path(config.output_path) / f"config_{file_tag}.json"
+    config.checkpoint.restart_tag = False
+    config.checkpoint.load_tag = "round_01"
+    config.checkpoint.load_dir = "checkpoints"
+    config.checkpoint.start_round = 2
+    config.data.normalization = "observation_robust_log"
+    _touch_pair(model_dir / "checkpoints", "round_01")
+    archives = []
+
+    for attempt in (5, 6):
+        for name in artifacts:
+            (model_dir / name).write_text(f"{attempt}: {name}")
+        config_path.write_text(f"config {attempt}")
+        assert pipeline._init_run_state() == ("round_01", "checkpoints")
+        assert pipeline.run_state.stages_done == []
+        archive = model_dir / "archive" / f"{file_tag}_1_attempt_{attempt}"
+        archives.append(archive)
+        assert {file.name for file in archive.iterdir()} == artifacts | {config_path.name}
+        assert all(not (model_dir / name).exists() for name in artifacts)
+        assert not config_path.exists()
+
+    for attempt, archive in zip((5, 6), archives, strict=True):
+        assert (archive / config_path.name).read_text() == f"config {attempt}"
+        assert all((archive / name).read_text() == f"{attempt}: {name}" for name in artifacts)
+    state = load_run_state(str(path))
+    state.completed_rounds = [1, 2]
+    save_run_state(state, str(path))
+    _touch_pair(model_dir / "checkpoints", "round_02")
+    config.checkpoint.load_tag = tag
+    config.checkpoint.load_dir = None
+    assert pipeline._init_run_state() == ("round_02", "checkpoints")
+
+
+@pytest.mark.parametrize("earlier_files", [False, True])
+def test_fresh_manifest_archives_earlier_files_only_when_present(restart_archive, earlier_files):
+    pipeline, path, _, artifacts = restart_archive
+    config = pipeline.config
+    config.checkpoint.restart_tag = False
+    config.checkpoint.load_tag = None
+    model_dir = Path(config.model_path)
+    tag = config.checkpoint.save_tag
+    file_tag = display_tag(tag, get_machine_name())
+    config_path = Path(config.output_path) / f"config_{file_tag}.json"
+    path.unlink()
+    if earlier_files:
+        config_path.write_text("earlier config")
+    else:
+        for name in artifacts:
+            (model_dir / name).unlink()
+    assert pipeline._init_run_state() is None
+    assert not config_path.exists()
+    assert pipeline.run_state.attempt == 1 and not pipeline._resumed
+    archive_dir = model_dir / "archive"
+    if earlier_files:
+        (archive,) = archive_dir.iterdir()
+        assert archive.name == f"{file_tag}_{int(pipeline.run_state.run_start_time)}_earlier_run"
+        assert (archive / config_path.name).read_text() == "earlier config"
+        assert {file.name for file in archive.iterdir()} == artifacts | {config_path.name}
+        assert all(not (model_dir / name).exists() for name in artifacts)
+    else:
+        assert not archive_dir.exists()
+
+
+def test_checkpoint_reset_refuses_to_archive_a_planned_file_through_symlink(restart_archive):
+    pipeline, path, _, _ = restart_archive
+    config = pipeline.config
+    config.checkpoint.restart_tag = False
+    config.checkpoint.load_tag = "round_01"
+    config.checkpoint.load_dir = "checkpoints"
+    config.data.normalization = "observation_robust_log"
+    model_dir = Path(config.model_path)
+    checkpoints = model_dir / "checkpoints"
+    checkpoints.mkdir()
+    file_tag = display_tag(config.checkpoint.save_tag, get_machine_name())
+    encoder = model_dir / f"vae_encoder_{file_tag}.keras"
+    (checkpoints / "vae_encoder_round_01.keras").symlink_to(encoder)
+    before = path.read_bytes()
+
+    with pytest.raises(ResumeRefusedError, match="the checkpoint plan uses it"):
+        pipeline._init_run_state()
+
+    assert encoder.exists()
+    assert not (model_dir / "archive").exists()
+    assert path.read_bytes() == before
+
+
 def test_restart_reuses_the_archive_after_a_failed_move(restart_archive, monkeypatch):
     pipeline, path, archive, artifacts = restart_archive
     before = path.read_bytes()
+    file_tag = display_tag(pipeline.config.checkpoint.save_tag, get_machine_name())
+    config_path = Path(pipeline.config.output_path) / f"config_{file_tag}.json"
+    config_path.write_text("saved config")
+    moves = []
     replace = os.replace
 
     def fail_on_decoder(src, dst):
         if Path(src).name.startswith("vae_decoder_"):
             raise OSError("simulated move failure")
         replace(src, dst)
+        moves.append(Path(src).name)
 
     with monkeypatch.context() as patch:
         patch.setattr(os, "replace", fail_on_decoder)
@@ -840,11 +953,15 @@ def test_restart_reuses_the_archive_after_a_failed_move(restart_archive, monkeyp
 
     assert path.read_bytes() == before
     pipeline.db.mark_superseded.assert_not_called()
-    (moved,) = archive.iterdir()
-    assert moved.name.startswith("vae_encoder_")
+    assert moves == [
+        f"rf_eval_artifacts_{file_tag}.joblib",
+        config_path.name,
+        f"vae_encoder_{file_tag}.keras",
+    ]
+    assert {file.name for file in archive.iterdir()} == set(moves)
     assert pipeline._init_run_state() is None
     assert list(archive.parent.iterdir()) == [archive]
-    assert {file.name for file in archive.iterdir()} == artifacts
+    assert {file.name for file in archive.iterdir()} == artifacts | {config_path.name}
     assert load_run_state(str(path)).attempt == 1
 
 
@@ -1212,6 +1329,7 @@ class TestTrainRandomForestSkipIsLoud:
         pipeline = TrainingPipeline.__new__(TrainingPipeline)
         pipeline.config = get_config()
         pipeline._resumed = False
+        pipeline._rf_resume_failure = None
         pipeline.rf_model = types.SimpleNamespace(is_trained=True)
         pipeline._rf_loaded_from_tag = "test_v27"
         pipeline.rf_training_skipped_from_tag = None
@@ -2035,6 +2153,7 @@ class TestComputeOrLoadShapValuesCacheGuard:
         pipeline.config.training.shap_max_samples_interaction = n_interact
         pipeline.config.manager.n_processes = 1
         pipeline._rf_shap_cache = {}
+        pipeline._rf_forest_digest = None
         pipeline.rf_model = types.SimpleNamespace(model={"stub": "rf"})
         return pipeline
 
@@ -2151,6 +2270,26 @@ class TestComputeOrLoadShapValuesCacheGuard:
         for method in methods:
             getattr(pipeline, f"plot_rf_shap_{method}")(tag=artifacts["tag"])
         return titles
+
+    def test_shap_recompute_does_not_replace_a_verified_forest(self, monkeypatch):
+        pipeline, artifacts = self._budget_inputs()
+        pipeline.config.checkpoint.save_tag = artifacts["tag"]
+        pipeline.rf_model.model = {"n_jobs": 1}
+        rf_path = Path(self._rf_path(pipeline.config))
+        joblib.dump({"n_jobs": 2}, rf_path)
+        before = rf_path.read_bytes()
+        pipeline._rf_forest_digest = _rf_artifact_digest(str(rf_path))
+        self._stub_compute(monkeypatch, [])
+
+        result = pipeline._compute_or_load_shap_values(artifacts)
+
+        assert rf_path.read_bytes() == before
+        assert result["input_fingerprint"] == _shap_input_fingerprint(
+            artifacts["train_features"],
+            artifacts["val_features"],
+            artifacts["val_binary_labels"],
+            pipeline._rf_forest_digest,
+        )
 
     def test_shap_budget_uncut_pins_base_draws(self, monkeypatch):
         pipeline, artifacts = self._budget_inputs()
@@ -3543,12 +3682,21 @@ class TestExecuteTrainingStages:
 
 
 class TestRFTrainingInvalidation:
+    SWEEP = {
+        "latent_variant": "z_mean_logvar_active",
+        "active_dims": [0, 2],
+        "calibration_active": True,
+        "calibration_method": "isotonic",
+    }
+
     @pytest.fixture
     def make_pipeline(self, tmp_path, monkeypatch):
         monkeypatch.setattr(train, "seed_tensorflow", Mock())
+        monkeypatch.setattr(train.tf.keras.models, "load_model", Mock(return_value=Mock()))
         config = get_config()
         config.checkpoint.save_tag = "test_v1"
         config.hf.upload_after_training = False
+        config.rf.n_jobs = 1
         path = str(tmp_path / "run_state.json")
 
         def make():
@@ -3557,14 +3705,22 @@ class TestRFTrainingInvalidation:
             pipeline.db = None
             pipeline._resumed = True
             pipeline.rf_model = None
-            pipeline._rf_loaded_from_tag = "test_v1"
+            pipeline._rf_loaded_from_tag = None
+            pipeline._rf_forest_digest = None
+            pipeline._rf_resume_failure = None
+            pipeline.rf_training_skipped_from_tag = None
             pipeline._shutdown_round_producer = Mock()
+            pipeline._clear_latent_viz_data = Mock()
+            pipeline.data_generator = Mock()
             pipeline._run_state_path = path
             pipeline.run_state = load_run_state(path) or TrainingRunState(
                 tag="test_v1", run_start_time=1.0
             )
             pipeline._persist_run_state = Mock(wraps=pipeline._persist_run_state)
-            pipeline.vae = types.SimpleNamespace(encoder=object())
+            pipeline._rf_artifacts_cache = {}
+            pipeline._rf_artifact_refusals = {}
+            pipeline._rf_shap_cache = {}
+            pipeline.vae = types.SimpleNamespace(encoder=Mock(), decoder=Mock())
             return pipeline
 
         return make
@@ -3573,135 +3729,586 @@ class TestRFTrainingInvalidation:
     def pipeline(self, make_pipeline):
         return make_pipeline()
 
-    def test_resume_with_preloaded_forest_and_missing_eval_keeps_final_save(self, pipeline, caplog):
-        completed = list(TRAINING_STAGES[:4])
-        pipeline.run_state.stages_done = completed.copy()
-        save_run_state(pipeline.run_state, pipeline._run_state_path)
-        tag = display_tag(pipeline.run_state.tag, get_machine_name())
-        forest_path = str(Path(pipeline.config.model_path) / f"random_forest_{tag}.joblib")
-        joblib.dump(types.SimpleNamespace(n_jobs=1), forest_path)
-        pipeline.rf_model = train.RandomForestModel()
-        pipeline.rf_model.load(forest_path)
+    @staticmethod
+    def _paths(pipeline):
+        tag = pipeline.config.checkpoint.save_tag
+        file_tag = display_tag(tag, get_machine_name())
+        model_dir = Path(pipeline.config.model_path)
+        return (
+            model_dir / f"random_forest_{file_tag}.joblib",
+            model_dir / f"rf_calibrator_{file_tag}.joblib",
+            model_dir / f"rf_eval_artifacts_{file_tag}.joblib",
+            Path(pipeline.config.output_path) / f"config_{file_tag}.json",
+        )
+
+    @staticmethod
+    def _forest(variant="z"):
+        forest = train.RandomForestModel()
+        forest.model.set_params(n_estimators=2, n_jobs=1)
+        forest.model.fit([[0], [1], [2], [3]], [0, 0, 1, 1])
+        forest.model.aetherscan_latent_variant_ = variant
+        forest.is_trained = True
+        return forest
+
+    @classmethod
+    def _artifacts(cls, *, active=True):
+        return {
+            "latent_variant": cls.SWEEP["latent_variant"],
+            "active_dims": cls.SWEEP["active_dims"],
+            "calibration": {"active": active, "method": "isotonic" if active else None},
+        }
+
+    @staticmethod
+    def _snapshot(paths):
+        return [path.read_bytes() if path.exists() else None for path in paths]
+
+    def _completed(self, pipeline, *, finished=True):
+        pipeline.run_state.stages_done = list(TRAINING_STAGES[: 4 if finished else 3])
+        pipeline._persist_run_state()
+
+    def _finished(self, pipeline, *, eval_contents=None, preload=True):
+        self._completed(pipeline)
+        forest, _, artifacts, config = self._paths(pipeline)
+        self._forest(self.SWEEP["latent_variant"]).save(str(forest))
+        config.write_text(json.dumps({"rf": self.SWEEP}))
+        if isinstance(eval_contents, dict):
+            joblib.dump(eval_contents, artifacts)
+        elif eval_contents is not None:
+            artifacts.write_bytes(eval_contents)
+        if preload:
+            self._preload(pipeline)
+
+    @staticmethod
+    def _preload(pipeline):
+        tag = pipeline.config.checkpoint.save_tag
+        _touch_pair(pipeline.config.model_path, tag)
+        pipeline.load_models(tag=tag)
+
+    def _assert_sweep(self, pipeline):
+        assert {key: getattr(pipeline.config.rf, key) for key in self.SWEEP} == self.SWEEP
+
+    @pytest.mark.parametrize(
+        "boundary", ["manifest", "config", "artifacts", "forest", "cal", "set"]
+    )
+    def test_rf_publication_boundaries(self, make_pipeline, monkeypatch, boundary, caplog):
+        class InterruptedError(Exception):
+            pass
+
+        pipeline = make_pipeline()
+        self._completed(pipeline)
+        if boundary == "set":
+            pipeline._mark_stage_done(STAGE_HF_UPLOAD)
+        forest, calibrator, artifacts, config = self._paths(pipeline)
+        self._forest().save(str(forest))
+        joblib.dump({"method": "earlier"}, calibrator)
+        joblib.dump({**self._artifacts(), "forest_sha256": "stale digest"}, artifacts)
+        config.write_text(json.dumps({"rf": {"latent_variant": "z"}}))
+        paths = (forest, calibrator, artifacts, config)
+        old = self._snapshot(paths)
+        pipeline.rf_model = self._forest(self.SWEEP["latent_variant"])
+        original_unlink, original_dump = Path.unlink, train._atomic_joblib_dump
+
+        def unlink(path, *args, **kwargs):
+            if path == config:
+                persisted = load_run_state(pipeline._run_state_path)
+                assert persisted.stages_done == list(TRAINING_STAGES[:3])
+                assert self._snapshot(paths) == old
+                if boundary == "manifest":
+                    raise InterruptedError
+            original_unlink(path, *args, **kwargs)
+            if (path == config and boundary == "config") or (
+                path == artifacts and boundary == "artifacts"
+            ):
+                raise InterruptedError
+
+        def dump(payload, path):
+            assert not config.exists()
+            assert not artifacts.exists()
+            original_dump(payload, path)
+            if {forest: "forest", calibrator: "cal", artifacts: "set"}[Path(path)] == boundary:
+                raise InterruptedError
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "unlink", unlink)
+            patch.setattr(train, "_atomic_joblib_dump", dump)
+            with pytest.raises(InterruptedError):
+                pipeline._save_trained_forest(
+                    pipeline.run_state.tag, self._artifacts(), {"method": "isotonic"}
+                )
+
+        assert config.exists() == (boundary == "manifest")
+        assert artifacts.exists() == (boundary in {"manifest", "config", "set"})
+        if boundary in {"manifest", "config", "artifacts"}:
+            assert forest.read_bytes() == old[0]
+        if boundary == "manifest":
+            assert self._snapshot(paths) == old
+        second = make_pipeline()
+        assert second.try_load_rf_for_resume() == (boundary == "set")
+        if boundary == "set":
+            self._assert_sweep(second)
+            assert second.rf_model.model.aetherscan_latent_variant_ == self.SWEEP["latent_variant"]
+            assert "saved config" in caplog.text and "has been removed" in caplog.text
+            warnings = [r.message for r in caplog.records if r.levelno == logging.WARNING]
+            assert any(
+                f"The copy uploaded to the Hub in '{pipeline.config.hf.repo_id}' under this "
+                "tag is the previous forest; replacing it takes a launch with the upload "
+                "enabled and --force-tag." in message
+                for message in warnings
+            )
+
+    def test_fresh_publication_does_not_write_manifest_or_warn(self, pipeline, caplog):
+        pipeline.rf_model = self._forest()
+        pipeline._save_trained_forest(pipeline.run_state.tag, self._artifacts(active=False), None)
+
+        pipeline._persist_run_state.assert_not_called()
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+        assert self._paths(pipeline)[2].is_file()
+
+    @pytest.mark.parametrize("contents", [None, _TRUNCATED_JOBLIB], ids=["missing", "unreadable"])
+    def test_unfinished_resume_starts_training_with_fresh_forest(
+        self, pipeline, monkeypatch, caplog, contents
+    ):
+        self._completed(pipeline, finished=False)
+        forest, _, artifacts, config = self._paths(pipeline)
+        self._forest().save(str(forest))
+        if contents is not None:
+            artifacts.write_bytes(contents)
+        self._preload(pipeline)
+        old_model = pipeline.rf_model
+        paths = self._paths(pipeline)
+        before = self._snapshot(paths)
+
+        class EnteredTraining(BaseException):
+            pass
+
+        def enter_training(*args, **kwargs):
+            assert pipeline.rf_model is not old_model
+            assert not pipeline.rf_model.is_trained
+            raise EnteredTraining
+
+        monkeypatch.setattr(train, "check_encoder_trained", enter_training)
+        with pytest.raises(EnteredTraining):
+            _execute_training_stages(pipeline)
+        assert "RF training SKIPPED" not in caplog.text
+        assert not config.exists()
+        assert self._snapshot(paths) == before
+
+    @pytest.mark.parametrize("contents", [None, _TRUNCATED_JOBLIB], ids=["missing", "unreadable"])
+    @pytest.mark.parametrize("preload", [False, True], ids=["cold", "preloaded"])
+    def test_finished_resume_without_eval_preserves_the_saved_forest(
+        self, pipeline, monkeypatch, caplog, contents, preload
+    ):
+        self._finished(pipeline, eval_contents=contents, preload=preload)
+        assert (pipeline.rf_model is not None) == preload
+        paths = self._paths(pipeline)
+        before = self._snapshot(paths)
+        check_training = Mock()
+        monkeypatch.setattr(train, "check_encoder_trained", check_training)
         pipeline.final_save = Mock()
-        pipeline._rf_artifacts_cache = {}
+        pipeline.save_models = Mock()
         pipeline.plot_rf_diagnostics = pipeline._load_rf_eval_artifacts
-        pipeline._clear_rf_caches = Mock()
 
         _execute_training_stages(pipeline)
 
-        assert "RF training SKIPPED" in caplog.text
+        check_training.assert_not_called()
         pipeline.final_save.assert_not_called()
-        assert "A new Random Forest has been trained and saved" not in caplog.text
-        assert "no longer count as done" not in caplog.text
-        # The existing RF success mark and the failed plot stage are the only writes.
-        assert pipeline._persist_run_state.call_count == 2
-        persisted = load_run_state(pipeline._run_state_path)
-        assert persisted is not None
-        assert persisted.stages_done == completed
-        assert persisted.stages_failed == [STAGE_RF_PLOTS]
+        pipeline.save_models.assert_not_called()
+        assert pipeline.rf_training_skipped_from_tag is None
+        assert self._snapshot(paths) == before
+        self._assert_sweep(pipeline)
+        warnings = [r.message for r in caplog.records if "Reusing the finished" in r.message]
+        assert len(warnings) == 1
+        assert f"missing calibrator {paths[1]}" in warnings[0]
+        assert "RF plots require a readable eval file that matches the forest" in warnings[0]
+        assert pipeline.run_state.stages_failed == [STAGE_RF_PLOTS]
+        assert pipeline.rf_model.is_trained
+        assert pipeline._rf_forest_digest == _rf_artifact_digest(str(paths[0]))
 
-    def test_reload_exit_keeps_stage_completions(self, pipeline, monkeypatch, caplog):
-        completed = [STAGE_RF_TRAIN, STAGE_FINAL_SAVE]
-        pipeline.run_state.stages_done = completed.copy()
-        monkeypatch.setattr(pipeline, "try_load_rf_for_resume", Mock(return_value=True))
+    def test_transient_eval_failure_preserves_finished_forest_through_rf_plots(
+        self, make_pipeline, monkeypatch, caplog
+    ):
+        pipeline = make_pipeline()
+        self._finished(pipeline)
+        forest, calibrator, artifact_file, _ = self._paths(pipeline)
+        before = forest.read_bytes()
+        joblib.dump({"method": "isotonic"}, calibrator)
+        features = np.arange(4).reshape(-1, 1)
+        joblib.dump(
+            {
+                **self._artifacts(),
+                "tag": pipeline.run_state.tag,
+                "forest_sha256": _rf_artifact_digest(str(forest)),
+                "calibrator_sha256": _rf_artifact_digest(str(calibrator)),
+                "train_features": features,
+                "val_features": features,
+                "val_binary_labels": np.array([0, 0, 1, 1]),
+            },
+            artifact_file,
+        )
 
-        pipeline.train_random_forest()
+        load = joblib.load
+        reads = 0
 
-        pipeline.try_load_rf_for_resume.assert_called_once_with()
-        pipeline._shutdown_round_producer.assert_called_once_with()
-        assert pipeline.run_state.stages_done == completed
-        pipeline._persist_run_state.assert_not_called()
-        assert "A new Random Forest has been trained and saved" not in caplog.text
+        def fail_first_eval_read(path, *args, **kwargs):
+            nonlocal reads
+            if Path(path) == artifact_file:
+                reads += 1
+                if reads == 1:
+                    raise OSError("transient read failure")
+            return load(path, *args, **kwargs)
 
-    @pytest.mark.parametrize("point", ["p3", "p4", "p6"])
-    def test_relaunch_after_rf_training_interruption(self, make_pipeline, monkeypatch, point):
-        class StopTraining(BaseException):
+        @contextmanager
+        def compute_without_pool(rf_path, n_workers, background=None):
+            assert rf_path == str(forest)
+            assert forest.read_bytes() == before
+
+            def run_pass(kind, values, **kwargs):
+                shape = (*values.shape, values.shape[1]) if kind == "interaction" else values.shape
+                return np.arange(len(values)), np.zeros(shape), 0.0
+
+            yield run_pass
+
+        monkeypatch.setattr(train.joblib, "load", fail_first_eval_read)
+        monkeypatch.setattr(train, "shap_pool", compute_without_pool)
+        monkeypatch.setattr(
+            train,
+            "shap",
+            types.SimpleNamespace(TreeExplainer=Mock(return_value=Mock(expected_value=0.5))),
+        )
+        # Keep the stage, evaluator and SHAP computation real. Skip only figure rendering.
+        monkeypatch.setattr(pipeline, "_attempt_plots", Mock())
+        pipeline.final_save = Mock()
+        reload = Mock(wraps=pipeline.try_load_rf_for_resume)
+        monkeypatch.setattr(pipeline, "try_load_rf_for_resume", reload)
+
+        _execute_training_stages(pipeline)
+
+        reload.assert_called_once_with()
+        pipeline.final_save.assert_not_called()
+        assert reads == 2
+        assert "Reusing the finished Random Forest without its eval artifacts" in caplog.text
+        assert pipeline.run_state.is_stage_done(STAGE_RF_PLOTS)
+        assert forest.read_bytes() == before
+        assert make_pipeline().try_load_rf_for_resume()
+
+    @pytest.mark.parametrize("remembered", [False, True])
+    def test_rf_plot_loader_rejects_artifacts_without_a_matching_digest(
+        self, pipeline, monkeypatch, remembered
+    ):
+        self._finished(pipeline)
+        forest, _, artifact_file, _ = self._paths(pipeline)
+        if remembered:
+            pipeline.train_random_forest()
+        joblib.dump({**self._artifacts(), "forest_sha256": "different digest"}, artifact_file)
+        load = Mock(wraps=joblib.load)
+        monkeypatch.setattr(train.joblib, "load", load)
+        refusal = f"RF eval artifacts at {artifact_file} do not match {forest}"
+
+        for _ in range(10):
+            with pytest.raises(ValueError) as refused:
+                pipeline._load_rf_eval_artifacts()
+            assert str(refused.value) == refusal
+        load.assert_called_once_with(str(artifact_file))
+        assert not pipeline._rf_artifacts_cache
+
+        pipeline._clear_rf_caches()
+        with pytest.raises(ValueError) as refused:
+            pipeline._load_rf_eval_artifacts()
+        assert str(refused.value) == refusal
+        assert load.call_count == 2
+
+        pipeline._save_trained_forest(pipeline.run_state.tag, self._artifacts(active=False), None)
+        assert pipeline._load_rf_eval_artifacts()["forest_sha256"] == _rf_artifact_digest(
+            str(forest)
+        )
+        assert load.call_count == 3
+
+    @pytest.mark.parametrize("problem", ["forest", "calibrator", "different-calibrator"])
+    def test_mismatched_set_refuses_reload_without_changing_model_or_config(
+        self, pipeline, caplog, problem
+    ):
+        forest, calibrator, artifacts, _ = self._paths(pipeline)
+        self._forest().save(str(forest))
+        if problem == "different-calibrator":
+            joblib.dump({"method": "different"}, calibrator)
+        digest = "old forest" if problem == "forest" else _rf_artifact_digest(str(forest))
+        joblib.dump(
+            {**self._artifacts(), "forest_sha256": digest, "calibrator_sha256": "expected"},
+            artifacts,
+        )
+        self._preload(pipeline)
+        model = pipeline.rf_model
+        before = pipeline.config.to_dict()
+        assert not pipeline.try_load_rf_for_resume()
+        assert pipeline.rf_model is model
+        assert pipeline.config.to_dict() == before
+        assert pipeline._rf_forest_digest is None
+        warnings = [r.message for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        path = forest if problem == "forest" else calibrator
+        reason, failed_path, _ = pipeline._rf_resume_failure
+        assert failed_path == str(path)
+        assert reason == ("missing" if problem == "calibrator" else "mismatch")
+        assert str(path) in warnings[0]
+        if reason == "mismatch":
+            assert str(artifacts) in warnings[0]
+
+    @pytest.mark.parametrize(
+        "problem",
+        [
+            "forest-digest",
+            "torn-forest-mismatch",
+            "unreadable-forest",
+            "missing-calibrator",
+            "calibrator-digest",
+            "unreadable-calibrator",
+            "missing-config",
+            "unreadable-config",
+        ],
+    )
+    def test_finished_rf_stage_refusal_stops_train_command(
+        self, pipeline, monkeypatch, caplog, problem
+    ):
+        self._finished(pipeline, preload=False)
+        forest, calibrator, artifacts, config = paths = self._paths(pipeline)
+        if problem in {"unreadable-forest", "torn-forest-mismatch"}:
+            forest.write_bytes(_TRUNCATED_JOBLIB)
+        if problem != "torn-forest-mismatch":
+            self._preload(pipeline)
+
+        if problem == "missing-config":
+            config.unlink()
+        elif problem == "unreadable-config":
+            config.write_text("{")
+        else:
+            digest = (
+                "old forest"
+                if problem in {"forest-digest", "torn-forest-mismatch"}
+                else _rf_artifact_digest(str(forest))
+            )
+            calibrated = "calibrator" in problem
+            if problem in {"calibrator-digest", "unreadable-calibrator"}:
+                joblib.dump({"method": "earlier"}, calibrator)
+            if problem == "unreadable-calibrator":
+
+                def digest_with_unreadable_calibrator(path):
+                    if path == str(calibrator):
+                        raise PermissionError("calibrator cannot be read")
+                    return _rf_artifact_digest(path)
+
+                monkeypatch.setattr(train, "_rf_artifact_digest", digest_with_unreadable_calibrator)
+            joblib.dump({**self._artifacts(active=calibrated), "forest_sha256": digest}, artifacts)
+        before = self._snapshot(paths)
+        manifest = Path(pipeline._run_state_path).read_bytes()
+        pipeline.config.training.max_retries = 3
+        pipeline.config.hf.upload_after_training = True
+        pipeline.save_models = Mock()
+        pipeline.plot_rf_diagnostics = Mock()
+        pipeline.upload_to_hf = Mock()
+        check_training = Mock()
+        construct = Mock(return_value=pipeline)
+        sleep = Mock()
+        monkeypatch.setattr(train, "check_encoder_trained", check_training)
+        monkeypatch.setattr(train, "TrainingPipeline", construct)
+        monkeypatch.setattr(main, "time", types.SimpleNamespace(sleep=sleep))
+        monkeypatch.setattr(main, "setup_gpu_strategy", object)
+        monkeypatch.setattr(main, "stage_timer", lambda *args: nullcontext())
+        monkeypatch.setattr(
+            main,
+            "DataPreprocessor",
+            lambda: types.SimpleNamespace(load_train_data=lambda: np.empty(0)),
+        )
+        with pytest.raises(SystemExit) as refused:
+            main.train_command()
+        assert refused.value.code == 1
+        construct.assert_called_once()
+        sleep.assert_not_called()
+        check_training.assert_not_called()
+        pipeline.save_models.assert_not_called()
+        pipeline.plot_rf_diagnostics.assert_not_called()
+        pipeline.upload_to_hf.assert_not_called()
+        assert self._snapshot(paths) == before
+        assert Path(pipeline._run_state_path).read_bytes() == manifest
+        (error,) = [r.message for r in caplog.records if r.levelno == logging.ERROR]
+        assert "start a new run under a new --save-tag" in error
+        assert "--restart-tag" not in error
+        reason, path, _ = pipeline._rf_resume_failure
+        if problem == "forest-digest":
+            assert (reason, path) == ("mismatch", str(forest))
+            assert f"Remove {artifacts} to keep the forest without its RF plots" in error
+        elif problem == "torn-forest-mismatch":
+            assert (reason, path) == ("mismatch", str(forest))
+            assert "Restore the file" in error and str(forest) in error
+            assert f"Remove {artifacts}" not in error
+        elif "calibrator" in problem:
+            expected = {
+                "missing-calibrator": "missing",
+                "calibrator-digest": "mismatch",
+                "unreadable-calibrator": "unreadable",
+            }
+            assert (reason, path) == (expected[problem], str(calibrator))
+            assert str(calibrator) in error
+            assert "Restore the calibrator that belongs to this forest" in error
+            assert f"Remove {artifacts}" not in error
+        elif problem == "unreadable-forest":
+            assert (reason, path) == ("unreadable", str(forest))
+            assert "Restore the file" in error and str(forest) in error
+        else:
+            assert (reason, path) == ("missing", str(artifacts))
+            assert "Restore the file" in error and str(config) in error
+
+    @pytest.mark.parametrize("preload", [False, True])
+    def test_finished_run_can_replace_a_missing_forest(self, pipeline, monkeypatch, preload):
+        self._finished(pipeline, preload=preload)
+        forest, _, artifacts, _ = self._paths(pipeline)
+        joblib.dump(
+            {**self._artifacts(active=False), "forest_sha256": _rf_artifact_digest(str(forest))},
+            artifacts,
+        )
+        forest.unlink()
+        if not preload:
+            self._preload(pipeline)
+        paths = self._paths(pipeline)
+        before = self._snapshot(paths)
+
+        class EnteredTraining(BaseException):
             pass
 
-        encoder_checks = []
+        def enter_training(*args, **kwargs):
+            assert not pipeline.rf_model.is_trained
+            raise EnteredTraining
 
-        def stop_at_encoder_check(encoder, threshold):
-            encoder_checks.append(encoder)
-            raise StopTraining
+        monkeypatch.setattr(train, "check_encoder_trained", enter_training)
+        with pytest.raises(EnteredTraining):
+            _execute_training_stages(pipeline)
+        reason, path, _ = pipeline._rf_resume_failure
+        assert (reason, path) == ("missing", str(forest))
+        assert self._snapshot(paths) == before
 
-        monkeypatch.setattr(train, "check_encoder_trained", stop_at_encoder_check)
+    def test_publishing_uncalibrated_forest_removes_old_calibrator(self, pipeline):
+        _, calibrator, artifacts, _ = self._paths(pipeline)
+        joblib.dump({"method": "earlier"}, calibrator)
+        pipeline.rf_model = self._forest()
+        pipeline._save_trained_forest(pipeline.run_state.tag, self._artifacts(active=False), None)
+        assert not calibrator.exists()
+        assert joblib.load(artifacts)["calibrator_sha256"] is None
+        assert pipeline.try_load_rf_for_resume()
+
+    @pytest.mark.parametrize("stop", [False, True])
+    def test_load_models_with_torn_forest(self, pipeline, monkeypatch, caplog, stop):
+        forest, _, _, _ = self._paths(pipeline)
+        forest.write_bytes(_TRUNCATED_JOBLIB)
+        if stop:
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    ResourceManager, "_instance", types.SimpleNamespace(_signal_exit_status=143)
+                )
+                with pytest.raises(ShutdownRequested):
+                    self._preload(pipeline)
+        else:
+            self._preload(pipeline)
+            assert f"Cannot load Random Forest at {forest}" in caplog.text
+        assert pipeline.rf_model is None
+        assert pipeline._rf_loaded_from_tag is None
+
+    def test_final_save_leaves_verified_forest_bytes_untouched(self, make_pipeline, caplog):
         first = make_pipeline()
-        first.run_state.stages_done = list(TRAINING_STAGES[:4])
-        save_run_state(first.run_state, first._run_state_path)
-        tag = display_tag(first.run_state.tag, get_machine_name())
-        model_path = Path(first.config.model_path)
-        forest_path = model_path / f"random_forest_{tag}.joblib"
-        artifacts_path = model_path / f"rf_eval_artifacts_{tag}.joblib"
-        if point != "p6":
-            joblib.dump(
-                types.SimpleNamespace(n_jobs=1, aetherscan_latent_variant_="z"), forest_path
+        forest, _, _, config = self._paths(first)
+        first.rf_model = self._forest()
+        first.rf_model.model.n_jobs = None  # Derived sklearn default before the relaunch.
+        first._save_trained_forest(first.run_state.tag, self._artifacts(active=False), None)
+        before = forest.read_bytes()
+        resumed = make_pipeline()
+        assert resumed.try_load_rf_for_resume()
+        assert resumed.rf_model.model.n_jobs == 1
+        with caplog.at_level(logging.INFO, logger=train.logger.name):
+            resumed.final_save()
+        assert forest.read_bytes() == before
+        assert "already on disk" in caplog.text
+        assert json.loads(config.read_text())["rf"]["active_dims"] == [0, 2]
+
+    @pytest.mark.parametrize("prior_config", [None, '{"previous": true}'])
+    def test_final_save_publishes_missing_forest_and_keeps_config_atomic(
+        self, pipeline, monkeypatch, prior_config
+    ):
+        forest, _, _, config = self._paths(pipeline)
+        pipeline.rf_model = self._forest()
+        if prior_config is not None:
+            config.write_text(prior_config)
+
+        def fail_dump(data, out, **kwargs):
+            out.write('{"rf": ')
+            raise OSError("disk full")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(train.json, "dump", fail_dump)
+            with pytest.raises(OSError, match="disk full"):
+                pipeline.final_save()
+        assert joblib.load(forest).n_estimators == 2
+        assert (config.read_text() if config.exists() else None) == prior_config
+        assert not list(config.parent.glob(f"{config.name}.*.tmp"))
+        pipeline.final_save()
+        assert json.loads(config.read_text())["rf"]["n_jobs"] == 1
+
+    def test_legacy_artifacts_load_with_one_warning(self, pipeline, caplog):
+        forest, _, artifacts, _ = self._paths(pipeline)
+        self._forest().save(str(forest))
+        joblib.dump(self._artifacts(), artifacts)
+        assert pipeline.try_load_rf_for_resume()
+        self._assert_sweep(pipeline)
+        warnings = [r.message for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        assert "Cannot verify legacy" in warnings[0] and str(artifacts) in warnings[0]
+
+    def test_finished_legacy_resume_skips_training_and_final_save(self, pipeline, caplog):
+        self._finished(pipeline, eval_contents=self._artifacts(), preload=False)
+        paths = self._paths(pipeline)
+        before = self._snapshot(paths)
+        pipeline.train_random_forest = Mock()
+        pipeline.final_save = Mock()
+        pipeline.plot_rf_diagnostics = Mock()
+
+        _execute_training_stages(pipeline)
+
+        pipeline.train_random_forest.assert_not_called()
+        pipeline.final_save.assert_not_called()
+        pipeline.plot_rf_diagnostics.assert_called_once_with()
+        assert self._snapshot(paths) == before
+        self._assert_sweep(pipeline)
+        warnings = [r.message for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        assert "Cannot verify legacy" in warnings[0]
+        assert f"requires the missing calibrator {paths[1]}" in warnings[0]
+
+    def test_bound_inactive_set_warns_about_loose_calibrator(self, pipeline, caplog):
+        forest, calibrator, artifacts, _ = self._paths(pipeline)
+        self._forest().save(str(forest))
+        joblib.dump({"method": "earlier"}, calibrator)
+        joblib.dump(
+            {**self._artifacts(active=False), "forest_sha256": _rf_artifact_digest(str(forest))},
+            artifacts,
+        )
+        assert pipeline.try_load_rf_for_resume()
+        assert f"{calibrator} does not belong to this forest" in caplog.text
+        assert calibrator.is_file()
+
+    def test_reload_propagates_stop_from_artifact_load(self, pipeline, monkeypatch, caplog):
+        forest, _, artifacts, _ = self._paths(pipeline)
+        self._forest().save(str(forest))
+        artifacts.write_bytes(_TRUNCATED_JOBLIB)
+        caplog.clear()
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                ResourceManager, "_instance", types.SimpleNamespace(_signal_exit_status=143)
             )
-
-        with pytest.raises(StopTraining):
-            _execute_training_stages(first)
-
-        # Recreate the disk state at the interruption, without fitting a real forest.
-        variant = "z_mean_logvar_active"
-        if point == "p3":
-            artifacts_path.write_bytes(b"torn joblib")
-        else:
-            joblib.dump(
-                {
-                    "latent_variant": variant,
-                    "active_dims": [0, 2],
-                    "calibration": {"active": True, "method": "isotonic"},
-                },
-                artifacts_path,
-            )
-        if point == "p6":
-            first.rf_model.model = types.SimpleNamespace(
-                n_jobs=1, aetherscan_latent_variant_=variant
-            )
-            first.rf_model.is_trained = True
-            first._save_trained_forest(str(forest_path))
-            persisted = load_run_state(first._run_state_path)
-            assert persisted is not None
-            assert persisted.stages_done == [STAGE_VAE_ROUNDS, STAGE_VAE_PLOTS, STAGE_RF_TRAIN]
-
-        second = make_pipeline()
-        saved_rf_config = []
-
-        def record_final_save():
-            rf = second.config.rf
-            saved_rf_config.append(
-                (rf.latent_variant, rf.active_dims, rf.calibration_active, rf.calibration_method)
-            )
-
-        stage_calls = Mock()
-        stage_calls.try_load_rf_for_resume.side_effect = second.try_load_rf_for_resume
-        stage_calls.train_random_forest.side_effect = second.train_random_forest
-        stage_calls.final_save.side_effect = record_final_save
-        second.try_load_rf_for_resume = stage_calls.try_load_rf_for_resume
-        second.train_random_forest = stage_calls.train_random_forest
-        second.final_save = stage_calls.final_save
-        second.plot_rf_diagnostics = stage_calls.plot_rf_diagnostics
-        second._clear_rf_caches = Mock()
-        _execute_training_stages(second)
-
-        assert encoder_checks == [first.vae.encoder]
-        if point == "p6":
-            assert stage_calls.mock_calls == [
-                call.try_load_rf_for_resume(),
-                call.final_save(),
-                call.plot_rf_diagnostics(),
-            ]
-            assert saved_rf_config == [(variant, [0, 2], True, "isotonic")]
-            assert second.rf_model.model.aetherscan_latent_variant_ == variant
-        else:
-            second.final_save.assert_not_called()
-            assert second.rf_model.model.aetherscan_latent_variant_ == "z"
-        persisted = load_run_state(second._run_state_path)
-        assert persisted is not None
-        assert persisted.stages_done == list(TRAINING_STAGES[:-1])
+            with pytest.raises(ShutdownRequested):
+                pipeline.try_load_rf_for_resume()
+        assert pipeline.rf_model is None
+        assert not caplog.records
 
     def test_fresh_training_prelude_does_not_persist(self, pipeline, monkeypatch, caplog):
         class StopBeforeTraining(BaseException):
-            pass  # check_encoder_trained errors derived from Exception are recoverable
+            pass
 
         pipeline._resumed = False
         caplog.set_level(logging.WARNING, logger=train.logger.name)
@@ -3712,57 +4319,15 @@ class TestRFTrainingInvalidation:
         pipeline._persist_run_state.assert_not_called()
         assert caplog.record_tuples == []
 
-    @pytest.mark.parametrize("resumed", [True, False], ids=["retrain", "fresh"])
-    def test_save_trained_forest_persists_only_after_save(
-        self, pipeline, tmp_path, caplog, resumed
-    ):
-        caplog.set_level(logging.WARNING, logger=train.logger.name)
-        path = str(tmp_path / "forest.joblib")
-        pipeline.rf_model = types.SimpleNamespace(save=Mock(side_effect=lambda p: Path(p).touch()))
-        pipeline.run_state.stages_done = list(TRAINING_STAGES) if resumed else []
-        pipeline.config.hf.repo_id = "example/test-forest"
-        file_present_at_persist = []
-
-        def persist():
-            file_present_at_persist.append(os.path.exists(path))
-            save_run_state(pipeline.run_state, pipeline._run_state_path)
-
-        pipeline._persist_run_state = Mock(side_effect=persist)
-        pipeline._save_trained_forest(path)
-
-        pipeline.rf_model.save.assert_called_once_with(path)
-        assert Path(path).is_file()
-        if resumed:
-            pipeline._persist_run_state.assert_called_once_with()
-            assert file_present_at_persist == [True]
-            persisted = load_run_state(pipeline._run_state_path)
-            assert persisted is not None
-            assert persisted.stages_done == [STAGE_VAE_ROUNDS, STAGE_VAE_PLOTS, STAGE_RF_TRAIN]
-            assert caplog.record_tuples == [
-                (
-                    train.logger.name,
-                    logging.WARNING,
-                    "A new Random Forest has been trained and saved for a run whose manifest "
-                    "recorded final_save, rf_plots, hf_upload as done: they described "
-                    "the previous forest and no longer count as done. The copy uploaded to the "
-                    "Hub in 'example/test-forest' under this tag is the previous forest; "
-                    "replacing it takes a launch with the upload enabled and --force-tag.",
-                )
-            ]
-        else:
-            pipeline._persist_run_state.assert_not_called()
-            assert file_present_at_persist == []
-            assert caplog.record_tuples == []
-
-    def test_save_trained_forest_failure_preserves_stage_completions(self, pipeline, tmp_path):
-        pipeline.run_state.stages_done = list(TRAINING_STAGES)
-        pipeline.rf_model = types.SimpleNamespace(save=Mock(side_effect=OSError("disk full")))
-
-        with pytest.raises(OSError, match="disk full"):
-            pipeline._save_trained_forest(str(tmp_path / "forest.joblib"))
-
+    def test_reload_exit_keeps_stage_completions(self, pipeline, monkeypatch):
+        completed = [STAGE_RF_TRAIN, STAGE_FINAL_SAVE]
+        pipeline.run_state.stages_done = completed.copy()
+        monkeypatch.setattr(pipeline, "try_load_rf_for_resume", Mock(return_value=True))
+        pipeline.train_random_forest()
+        pipeline.try_load_rf_for_resume.assert_called_once_with()
+        pipeline._shutdown_round_producer.assert_called_once_with()
+        assert pipeline.run_state.stages_done == completed
         pipeline._persist_run_state.assert_not_called()
-        assert pipeline.run_state.stages_done == list(TRAINING_STAGES)
 
 
 class TestBuildEpochHistory:
