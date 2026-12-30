@@ -3151,6 +3151,19 @@ class TestArchiveDirectory:
         monkeypatch.setattr(train, "datetime", types.SimpleNamespace(now=lambda: fixed_time))
         return "20261231_123456"
 
+    @pytest.fixture
+    def directory_flock(self, tmp_path):
+        """Skip a test of the lock itself where a directory cannot be locked (NFS)."""
+        import fcntl  # noqa: PLC0415
+
+        probe_fd = os.open(tmp_path, os.O_RDONLY)
+        try:
+            fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as e:
+            pytest.skip(f"flock on a directory is unsupported here ({e})")
+        finally:
+            os.close(probe_fd)
+
     @staticmethod
     def _assert_directory_unlocked(base):
         import fcntl  # noqa: PLC0415
@@ -3158,6 +3171,11 @@ class TestArchiveDirectory:
         probe_fd = os.open(base, os.O_RDONLY)
         try:
             fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise
+        except OSError:
+            # This file system cannot lock a directory, and the function does not either.
+            pass
         finally:
             os.close(probe_fd)
 
@@ -3253,6 +3271,7 @@ class TestArchiveDirectory:
         for name, files in ((archive_timestamp, first), (f"{archive_timestamp}_01", second)):
             assert {path.name: path.read_bytes() for path in (archive / name).iterdir()} == files
 
+    @pytest.mark.usefixtures("directory_flock")
     @pytest.mark.parametrize(("operation", "round_num"), [("move", 1), ("copy2", 2)])
     @pytest.mark.parametrize("fails", [False, True], ids=["success", "error"])
     def test_locks_directory_during_work(self, tmp_path, monkeypatch, operation, round_num, fails):
@@ -3292,7 +3311,8 @@ class TestArchiveDirectory:
             archive_directory(str(tmp_path))
 
         assert {path.name for path in (tmp_path / "archive").iterdir()} == {archive_timestamp}
-        assert caplog.messages == [f"Directory {tmp_path} is empty, nothing to archive"]
+        # Where a directory cannot be locked the function also warns, so look for the line.
+        assert f"Directory {tmp_path} is empty, nothing to archive" in caplog.messages
 
     @pytest.mark.parametrize("round_num", [1, 2])
     def test_archive_names_exhausted(self, tmp_path, archive_timestamp, round_num):
@@ -3314,6 +3334,7 @@ class TestArchiveDirectory:
         assert {path.name for path in archive.iterdir()} == names
         assert not any(archive.glob("*/*"))
 
+    @pytest.mark.usefixtures("directory_flock")
     def test_waits_for_another_startup(self, tmp_path, monkeypatch, caplog):
         import fcntl  # noqa: PLC0415
         import time  # noqa: PLC0415

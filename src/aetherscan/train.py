@@ -159,6 +159,9 @@ def archive_directory(base_dir: str, target_dirs: list[str] | None = None, round
                 fcntl.flock(directory_fd, fcntl.LOCK_EX)
         except OSError as e:
             raise_if_shutdown_requested(e)
+            # Any OSError, not tag_guards' errno list: NFS refuses this lock with EBADF (a
+            # directory opened for reading cannot take an exclusive lock there), and archiving
+            # without the lock is what the function did before it had one.
             logger.warning(
                 f"Could not lock directory {base_dir} ({e}): "
                 f"two start-ups at the same moment could interleave"
