@@ -52,7 +52,6 @@ from aetherscan.logger import log_path_for_tag
 from aetherscan.manager.manager import raise_if_shutdown_requested
 from aetherscan.run_state import (
     STAGE_HF_UPLOAD,
-    TRAINING_STAGES,
     TrainingRunState,
     load_run_state,
     run_state_path,
@@ -249,9 +248,8 @@ def _exit_on_collisions(tag: str, collisions: list[str], resume_hint: str) -> No
 def _upload_pending_after_training(state: TrainingRunState | None) -> bool:
     return (
         state is not None
+        and not state.is_unfinished(upload_enabled=False)
         and not state.is_stage_done(STAGE_HF_UPLOAD)
-        and STAGE_HF_UPLOAD not in state.stages_failed
-        and all(state.is_stage_done(stage) for stage in TRAINING_STAGES if stage != STAGE_HF_UPLOAD)
     )
 
 
@@ -286,7 +284,7 @@ def _guard_hf_tag(tag: str, force: bool, state: TrainingRunState | None) -> None
     if _upload_pending_after_training(state):
         logger.error(
             "The Hub tag may be from this run's interrupted upload. "
-            "On relaunch, pass --force-tag to move it."
+            "Re-run this command with --force-tag to move it."
         )
     else:
         logger.error("Options: pick a new --save-tag, or pass --force-tag to move the HF tag.")

@@ -88,7 +88,11 @@ def interrupted_upload_tag():
     file_tag = display_tag(tag, get_machine_name())
     _touch(os.path.join(config.model_path, f"vae_encoder_{file_tag}.keras"))
     _touch(os.path.join(config.output_path, f"config_{file_tag}.json"))
-    state = TrainingRunState(tag=tag, run_start_time=1.0, stages_done=list(TRAINING_STAGES[:-1]))
+    state = TrainingRunState(
+        tag=tag,
+        run_start_time=1.0,
+        stages_done=[stage for stage in TRAINING_STAGES if stage != STAGE_HF_UPLOAD],
+    )
     save_run_state(state, run_state_path(config.output_path, file_tag))
     return tag
 
@@ -389,7 +393,7 @@ class TestEnforceTagGuardsTrain:
         file_tag = display_tag(tag, get_machine_name())
         _touch(os.path.join(config.model_path, f"vae_encoder_{file_tag}.keras"))
         with pytest.raises(SystemExit) as excinfo:
-            enforce_tag_guards(_args("train"))
+            enforce_tag_guards(_args("train", save_tag=tag))
         assert excinfo.value.code == 1
         assert (
             f"to resume an unfinished run, re-run its command with --load-tag {tag}" in caplog.text
@@ -426,37 +430,55 @@ class TestEnforceTagGuardsTrain:
                 enforce_tag_guards(_args("train"))
             assert excinfo.value.code == 1
 
-    @pytest.mark.parametrize("upload_enabled", [False, True], ids=["disabled", "enabled"])
-    @pytest.mark.parametrize("save_tag", [TAG, None], ids=["explicit", "omitted"])
-    def test_relaunch_after_interrupted_upload(
-        self, fake_db, interrupted_upload_tag, monkeypatch, caplog, upload_enabled, save_tag
+    @pytest.mark.parametrize(
+        ("save_tag", "upload_enabled"),
+        [
+            pytest.param(TAG, True, id="explicit-enabled"),
+            pytest.param(None, True, id="omitted-enabled"),
+            pytest.param(None, False, id="omitted-disabled"),
+        ],
+    )
+    def test_relaunch_after_interrupted_upload_is_let_through(
+        self, fake_db, interrupted_upload_tag, monkeypatch, upload_enabled, save_tag
     ):
         config = get_config()
         config.hf.upload_after_training = upload_enabled
         check_hub = Mock(return_value=False)
         monkeypatch.setattr(hf_hub, "hf_tag_exists", check_hub)
-        args = _args("train", save_tag=save_tag, load_tag=interrupted_upload_tag)
 
-        if save_tag is not None and not upload_enabled:
-            with pytest.raises(SystemExit) as excinfo:
-                enforce_tag_guards(args)
-            assert excinfo.value.code == 1
-            assert "pending Hub upload (interrupted or never enabled)" in caplog.text
-            assert (
-                f"Re-run with --load-tag {interrupted_upload_tag} and --hf-upload to finish it."
-                in caplog.text
-            )
-            assert (
-                "With upload disabled, the run is complete and the tag collides with its own files."
-                in caplog.text
-            )
-            config.checkpoint.force_tag = True
+        enforce_tag_guards(_args("train", save_tag=save_tag, load_tag=interrupted_upload_tag))
 
-        enforce_tag_guards(args)
         if upload_enabled:
             check_hub.assert_called_once_with(config.hf.repo_id, interrupted_upload_tag)
         else:
             check_hub.assert_not_called()
+
+    def test_relaunch_after_interrupted_upload_without_the_upload_is_refused(
+        self, fake_db, interrupted_upload_tag, monkeypatch, caplog
+    ):
+        # Without the upload the run is complete: its own files are a collision.
+        config = get_config()
+        config.hf.upload_after_training = False
+        check_hub = Mock(return_value=False)
+        monkeypatch.setattr(hf_hub, "hf_tag_exists", check_hub)
+        args = _args("train", save_tag=TAG, load_tag=interrupted_upload_tag)
+
+        with pytest.raises(SystemExit) as excinfo:
+            enforce_tag_guards(args)
+        assert excinfo.value.code == 1
+        assert "pending Hub upload (interrupted or never enabled)" in caplog.text
+        assert (
+            f"Re-run with --load-tag {interrupted_upload_tag} and --hf-upload to finish it."
+            in caplog.text
+        )
+        assert (
+            "With upload disabled, the run is complete and the tag collides with its own files."
+            in caplog.text
+        )
+
+        config.checkpoint.force_tag = True
+        enforce_tag_guards(args)
+        check_hub.assert_not_called()
 
     def test_manifest_with_pending_failure_stays_resumable(self, fake_db):
         # final_save done but a non-critical stage still failed -> resumable (the relaunch
@@ -508,7 +530,7 @@ class TestEnforceTagGuardsHf:
             enforce_tag_guards(args)
         assert excinfo.value.code == 1
         assert "may be from this run's interrupted upload" in caplog.text
-        assert "pass --force-tag to move it" in caplog.text
+        assert "Re-run this command with --force-tag to move it." in caplog.text
 
         config.checkpoint.force_tag = True
         enforce_tag_guards(args)
@@ -516,7 +538,16 @@ class TestEnforceTagGuardsHf:
     @pytest.mark.parametrize(
         ("stages_done", "stages_failed"),
         [
-            pytest.param(TRAINING_STAGES[:-1], [STAGE_HF_UPLOAD], id="upload-failed"),
+            pytest.param(
+                [stage for stage in TRAINING_STAGES if stage != STAGE_HF_UPLOAD],
+                [STAGE_HF_UPLOAD],
+                id="upload-failed",
+            ),
+            pytest.param(
+                [stage for stage in TRAINING_STAGES if stage != STAGE_HF_UPLOAD],
+                [STAGE_RF_PLOTS],
+                id="another-failure-pending",
+            ),
             pytest.param(TRAINING_STAGES, [], id="upload-done"),
             pytest.param(
                 [
