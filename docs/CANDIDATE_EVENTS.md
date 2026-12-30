@@ -43,23 +43,27 @@ to the directory cannot take part in the write-ahead log.
 
 ## Grouping and ranking
 
-- Within each cadence, overlapping or abutting native half-open channel ranges
-  connect. Each maximal chain is an event. Duplicate stamp starts share an event
-  and every source stamp stays in the membership list. The chain has no span cap.
+- Within each cadence and grid (`fch1`, `foff`, and stamp width), overlapping or
+  abutting native half-open channel ranges connect. Each maximal chain is an event.
+  Duplicate stamp starts on the same grid share an event and every source stamp
+  stays in the membership list. The chain has no span cap.
 - Supported sidecars have `stamp_starts`, `stamp_width`, `stamp_frequencies_mhz`,
-  `stamp_statistics`, `overlap_search`, `overlap_fraction`,
-  `merged_hit_frequencies_mhz`, and either `geometry` or `header` with `fch1`,
-  `foff`, and `nchans`. The report checks `geometry` first. If it is absent,
+  `stamp_statistics`, `overlap_search`, `overlap_fraction`, and either
+  `geometry` or `header` with `fch1`, `foff`, and `nchans`. The report
+  checks `geometry` first. If it is absent,
   incomplete, or disagrees with the sidecar's recorded stamp frequencies, the
   report checks `header`.
   The JSON counts distinct cadences that used each source. Sidecars written before
-  2026-07-12 lack the merged hit list, so each of their stamps is a singleton event.
+  2026-07-12 lack `merged_hit_frequencies_mhz` and their stamps still group without
+  hit attribution. The JSON counts these cadences in `cadences_without_hit_list`.
 - Cadence identity comes from the manifest, then the digest of the ordered sidecar
   `h5_paths`, then the stamp file's basename. These sources appear as
   `manifest`, `sidecar`, and `stamp_file_name`. An ID based on the basename survives
   a directory move. Renaming that file changes the ID. Singleton IDs cannot distinguish
   stamps at the same index when one tag scores the same cadence from two cache
-  directories with stamp files of the same name.
+  directories with stamp files of the same name. Stamps of one cadence on two
+  different grids (which one extraction cannot produce) are kept apart, and two such
+  events with the same channel bounds would share an ID.
 - The representative uses confidence descending, survey OOD distance descending,
   and MC spread ascending with missing spread last. Ties prefer the centre copy
   of its own hit, followed by start channel and snippet index. A report rank starts
@@ -74,12 +78,15 @@ to the directory cannot take part in the write-ahead log.
   recorded extraction settings and row order within a duplicate start. Ties
   between flanks of different hits use the lowest channel and the source
   `flank_hit_ambiguous`. Merged hit channels are recovered by rounding
-  `(frequency_mhz - fch1) / foff`.
+  `(frequency_mhz - fch1) / foff`, skipping non-finite frequencies. The
+  `n_ed_hits` field adds distinct attributed hit channels and distinct
+  statistics from stamps without attribution.
 - Missing or invalid sidecar data, a geometry mismatch, or a mismatch with the
   database frequency leaves the stamp in a singleton event. The database supplies
-  its frequency. Its ID uses cadence identity, stamp basename, and snippet index,
-  and its channel bounds are empty. The JSON and the command's INFO log count each
-  reason separately.
+  its frequency. For an event without geometry, `freq_lo_mhz` is the database
+  frequency and `freq_hi_mhz` is empty. Its ID uses cadence identity, stamp
+  basename, and snippet index, and its channel bounds are empty. The JSON and
+  the command's INFO log count each reason separately.
 
 ## Files
 

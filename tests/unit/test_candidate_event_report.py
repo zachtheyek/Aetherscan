@@ -195,6 +195,7 @@ def test_report_is_byte_identical_after_shuffling(tmp_path: Path) -> None:
         "sidecar_unusable": 2,
         "frequency_mismatch": 0,
         "geometry_mismatch": 0,
+        "cadences_without_hit_list": 0,
     }
     assert report["parameters"]["inputs"]["survey_ood_scores"]
     catalogue = report["events"]
@@ -601,7 +602,7 @@ def test_invalid_sidecar_value_isolates_only_its_stamp(
     assert singleton["members"][0]["k2"] is None
 
 
-def test_sidecar_without_hit_list_produces_singletons(tmp_path: Path) -> None:
+def test_sidecar_without_hit_list_groups_without_attribution(tmp_path: Path) -> None:
     starts = [12, 16, 20]
     npy = _sidecar(tmp_path, "old", starts)
     path = tmp_path / "old.json"
@@ -613,8 +614,13 @@ def test_sidecar_without_hit_list_produces_singletons(tmp_path: Path) -> None:
     paths = write_candidate_event_report(TAG, db_path=db, stamp_dir=tmp_path)
     assert paths is not None
     report = json.loads(paths[1].read_text(encoding="utf-8"))
-    assert report["counts"]["sidecar_unusable"] == len(starts)
-    assert [event["n_stamps"] for event in report["events"]] == [1] * len(starts)
+    assert report["counts"]["sidecar_unusable"] == 0
+    assert report["counts"]["cadences_without_hit_list"] == 1
+    (event,) = report["events"]
+    assert event["member_snippet_indices"] == [0, 1, 2]
+    assert event["n_center_stamps"] == 0
+    assert event["anchor_source"] == "stamp_center"
+    assert event["frequency_mhz"] == _frequency(starts[0])
 
 
 @pytest.mark.parametrize(
@@ -718,3 +724,36 @@ def test_json_replace_failure_is_reported_after_both_csvs(tmp_path: Path) -> Non
     assert all(path.read_text(encoding="utf-8").startswith("event_id,rank,") for path in csv_paths)
     assert json_target.is_dir()
     assert set(out.iterdir()) == {*csv_paths, json_target}
+
+
+@pytest.mark.parametrize("initialized", [True, False])
+def test_report_uses_configuration_and_machine_accessors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    initialized: bool,
+) -> None:
+    from aetherscan import config, db  # noqa: PLC0415
+
+    output = tmp_path / "accessors"
+    database = tmp_path / "report.db"
+    _db(database, [_row("/cluster/stamps/a.npy", 0, 12)], [])
+    configured = config.get_config()
+    monkeypatch.setattr(configured, "output_path", str(output))
+    calls = []
+
+    def get_config() -> config.Config | None:
+        calls.append("get_config")
+        return configured if initialized else None
+
+    def init_config() -> config.Config:
+        calls.append("init_config")
+        return configured
+
+    monkeypatch.setattr(config, "get_config", get_config)
+    monkeypatch.setattr(config, "init_config", init_config)
+    monkeypatch.setattr(db, "get_machine_name", lambda: "report-accessor")
+    paths = write_candidate_event_report(TAG, db_path=database)
+    assert calls == (["get_config"] if initialized else ["get_config", "init_config"])
+    assert paths is not None
+    name = display_tag(TAG, "report-accessor")
+    assert paths[1] == output / "plots" / "inference" / name / f"candidate_events_{name}.json"

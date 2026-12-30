@@ -8,7 +8,6 @@ import json
 import logging
 import math
 import os
-import socket
 import sqlite3
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Mapping
@@ -153,6 +152,10 @@ class _Stamp:
         assert self.grid is not None
         return self.start + self.grid.width
 
+    @property
+    def copy(self) -> tuple[int, bool] | None:
+        return self.grid.copies.get(self.member["snippet_index"]) if self.grid else None
+
 
 def _read_json(path: Path) -> _Row:
     with path.open(encoding="utf-8") as file:
@@ -226,13 +229,13 @@ def _read_grid(sidecar: _Row, source: str) -> _Grid | None:
             (overlap or fraction is not None) and not _finite_number(fraction)
         ):
             return None
-        frequencies = sidecar["merged_hit_frequencies_mhz"]
+        frequencies = sidecar.get("merged_hit_frequencies_mhz", [])
         if not isinstance(frequencies, list):
             return None
         placements: dict[int, list[tuple[int, bool]]] = defaultdict(list)
         for frequency in frequencies:
             if not _finite_number(frequency):
-                return None
+                continue
             hit = round((frequency - fch1) / foff)
             for start, is_center in _copy_starts(hit, width, overlap, fraction or 0, nchans):
                 placements[start].append((hit, is_center))
@@ -326,7 +329,7 @@ def _stamp(
             problem = "frequency_mismatch"
     if problem:
         grid = None
-    key = (row["npy_path"], row["snippet_index"])
+    key = (row["npy_path"], int(row["snippet_index"]))
     copy = grid.copies.get(key[1]) if grid else None
     s_dist, s_pct = survey.get(key, (None, None))
     t_dist, t_pct = training.get(key, (None, None))
@@ -392,7 +395,7 @@ def _anchor(stamps: Iterable[_Stamp]) -> tuple[int, str]:
         grid = stamp.grid
         assert grid is not None
         stamp_centers.append(stamp.start + grid.width // 2)
-        if (copy := grid.copies.get(stamp.member["snippet_index"])) is not None:
+        if (copy := stamp.copy) is not None:
             hit, is_center = copy
             if is_center:
                 centers.append(hit)
@@ -414,6 +417,13 @@ def _event(stamps: list[_Stamp]) -> _Row:
     anchor_source = "database"
     stats = {member["k2"] for member in members if member["k2"] is not None}
     ed_max = max(stats, default=None)
+    hits = set()
+    unattributed_stats = set()
+    for stamp in stamps:
+        if (copy := stamp.copy) is not None:
+            hits.add(copy[0])
+        elif (stat := stamp.member["k2"]) is not None:
+            unattributed_stats.add(stat)
     if rep.grid is None:
         extent = ["stamp", Path(scores["npy_path"]).name, scores["snippet_index"]]
     else:
@@ -449,7 +459,7 @@ def _event(stamps: list[_Stamp]) -> _Row:
         anchor_source=anchor_source,
         n_stamps=len(members),
         n_center_stamps=sum(bool(member["is_center_stamp"]) for member in members),
-        n_ed_hits=len(stats),
+        n_ed_hits=len(hits) + len(unattributed_stats),
         confidence_min=min(member["confidence"] for member in members),
         ed_statistic_max=ed_max,
         representative_snippet_index=scores["snippet_index"],
@@ -500,6 +510,7 @@ def build_candidate_events(
         "sidecar_unusable": 0,
         "frequency_mismatch": 0,
         "geometry_mismatch": 0,
+        "cadences_without_hit_list": 0,
     }
     by_path: dict[str, list[_Row]] = defaultdict(list)
     for row in rows:
@@ -516,8 +527,9 @@ def build_candidate_events(
             stamp_path = Path(stamp_dir) / original.name
         by_sidecar[stamp_path.with_suffix(".json").resolve()].extend(candidates)
 
-    buckets: dict[str, list[_Stamp]] = defaultdict(list)
+    buckets: dict[tuple[str, float, float, int], list[_Stamp]] = defaultdict(list)
     grid_cadences: dict[str, set[str]] = {"geometry": set(), "header": set()}
+    cadences_without_hit_list: set[str] = set()
     events = []
     for path, candidates in by_sidecar.items():
         sidecar = _load_sidecar(path) or {}
@@ -529,7 +541,7 @@ def build_candidate_events(
             and all(isinstance(item, str) and item for item in h5_paths)
             else None
         )
-        fields = [_sidecar_stamp(sidecar, row["snippet_index"]) for row in candidates]
+        fields = [_sidecar_stamp(sidecar, int(row["snippet_index"])) for row in candidates]
         grid, grid_problem = _select_grid(sidecar, fields)
         for row, stamp_fields in zip(candidates, fields, strict=True):
             if (identity := identities.get(row["npy_path"])) is not None:
@@ -545,15 +557,19 @@ def build_candidate_events(
                 counts[problem] += 1
                 events.append(_event([stamp]))
             else:
-                buckets[identity].append(stamp)
                 assert stamp.grid is not None
+                key = (identity, stamp.grid.fch1, stamp.grid.foff, stamp.grid.width)
+                buckets[key].append(stamp)
                 grid_cadences[stamp.grid.source].add(identity)
-    for stamps in buckets.values():
-        events.extend(_event(group) for group in _groups(stamps))
+                if "merged_hit_frequencies_mhz" not in sidecar:
+                    cadences_without_hit_list.add(identity)
+    for key in sorted(buckets):
+        events.extend(_event(group) for group in _groups(buckets[key]))
     events.sort(key=_rank_key)
     for rank, event in enumerate(events):
         event["rank"] = event["rank_triage"] = rank
     counts["events"] = len(events)
+    counts["cadences_without_hit_list"] = len(cadences_without_hit_list)
     counts.update({f"{source}_cadences": len(used) for source, used in grid_cadences.items()})
     logger.info(
         f"Candidate events: {len(events)} event(s), {len(rows)} stamp(s), "
@@ -569,6 +585,8 @@ def _load_candidates(path: Path, tag: str) -> tuple[list[_Row], dict[str, str]]:
     try:
         return _read_candidates(uri, tag)
     except sqlite3.OperationalError as exc:
+        # NOTE: Match SQLite's "attempt to write a readonly database" on Python 3.10.
+        # Use sqlite_errorcode once Python 3.10 is no longer supported.
         if str(exc) != "attempt to write a readonly database":
             raise
     logger.warning(
@@ -642,9 +660,9 @@ def write_candidate_event_report(
     display_tag: str | None = None,
 ) -> tuple[Path, Path, Path] | None:
     """Write the event CSV, event JSON and stamp CSV for one tag."""
-    from aetherscan.config import Config  # noqa: PLC0415
+    from aetherscan.config import get_config, init_config  # noqa: PLC0415
 
-    config = Config()
+    config = get_config() or init_config()
     output = Path(config.output_path)
     rows, identities = _load_candidates(
         Path(db_path) if db_path is not None else output / "db" / "aetherscan.db", save_tag
@@ -655,10 +673,11 @@ def write_candidate_event_report(
         for field in (*_ROW_NUMBERS, "timestamp_observed"):
             _check_number(row, field, row.get(field), required=field == "confidence")
 
-    # This is the hostname used by the pipeline's machine-name accessor.
-    name = (
-        display_tag if display_tag is not None else make_display_tag(save_tag, socket.gethostname())
-    )
+    name = display_tag
+    if name is None:
+        from aetherscan.db import get_machine_name  # noqa: PLC0415
+
+        name = make_display_tag(save_tag, get_machine_name())
     destination = Path(out_dir) if out_dir is not None else output / "plots" / "inference" / name
     cloud = (
         Path(reference_cloud)

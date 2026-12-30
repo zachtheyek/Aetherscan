@@ -247,6 +247,7 @@ def test_integrity_singletons_and_identity_sources(
         "sidecar_unusable": 3,
         "frequency_mismatch": 1,
         "geometry_mismatch": 0,
+        "cadences_without_hit_list": 0,
         "geometry_cadences": 1,
         "header_cadences": 0,
     }
@@ -352,9 +353,10 @@ def test_import_without_tensorflow() -> None:
         [
             sys.executable,
             "-c",
-            "import sys; sys.modules['tensorflow'] = None; "
+            "import sys; sys.modules['tensorflow'] = sys.modules['numpy'] = None; "
             "import aetherscan.candidate_events; "
-            "assert 'aetherscan.preprocessing' not in sys.modules",
+            "assert 'aetherscan.preprocessing' not in sys.modules; "
+            "assert 'aetherscan.db' not in sys.modules",
         ],
         env={**os.environ, "PYTHONPATH": "src"},
         capture_output=True,
@@ -419,7 +421,7 @@ def test_singleton_id_distinguishes_files_with_same_cadence(tmp_path: Path) -> N
     assert first == second
 
 
-def test_sweep_keeps_the_widest_running_stop(tmp_path: Path) -> None:
+def test_overlapping_stamps_of_different_widths_stay_separate(tmp_path: Path) -> None:
     rows = []
     for index, (start, width) in enumerate(((10, 24), (12, 4), (24, 8))):
         path = tmp_path / f"{index}.npy"
@@ -431,8 +433,12 @@ def test_sweep_keeps_the_widest_running_stop(tmp_path: Path) -> None:
         data["stamp_frequencies_mhz"] = [row["frequency_mhz"]]
         sidecar.write_text(json.dumps(data), encoding="utf-8")
         rows.append(row)
-    (event,), _ = events.build_candidate_events(rows, {row["npy_path"]: "same" for row in rows})
-    assert (event["first_channel"], event["last_channel"], event["n_stamps"]) == (10, 34, 3)
+    result, _ = events.build_candidate_events(rows, {row["npy_path"]: "same" for row in rows})
+    assert sorted((e["first_channel"], e["last_channel"], e["n_stamps"]) for e in result) == [
+        (10, 34, 1),
+        (12, 16, 1),
+        (24, 32, 1),
+    ]
 
 
 def test_anchor_uses_duplicate_start_occurrence(tmp_path: Path) -> None:
@@ -488,3 +494,70 @@ def test_sidecar_grid_with_overflowing_bounds_is_unusable(tmp_path: Path) -> Non
     assert event["anchor_source"] == "database"
     assert event["freq_hi_mhz"] is None
     assert event["frequency_mhz"] == frequency
+
+
+@pytest.mark.parametrize("component", ["fch1", "foff"])
+def test_overlapping_stamps_of_different_frequency_grids_stay_separate(
+    tmp_path: Path,
+    component: str,
+) -> None:
+    first, second = (tmp_path / name for name in ("first.npy", "second.npy"))
+    rows = _sidecar(first, starts=[12], hits=[16])
+    second_rows = _sidecar(second, starts=[16], hits=[20])
+    metadata = second.with_suffix(".json")
+    data = json.loads(metadata.read_text(encoding="utf-8"))
+    data["geometry"][component] *= 2
+    base, offset = (data["geometry"][field] for field in ("fch1", "foff"))
+    frequency = base + offset * 20
+    data["merged_hit_frequencies_mhz"] = data["stamp_frequencies_mhz"] = [frequency]
+    metadata.write_text(json.dumps(data), encoding="utf-8")
+    second_rows[0]["frequency_mhz"] = frequency
+    rows += second_rows
+
+    result, _ = events.build_candidate_events(rows, {str(first): "same", str(second): "same"})
+    assert {entry["cadence_identity"] for entry in result} == {"same"}
+    assert sorted((e["first_channel"], e["last_channel"], e["n_stamps"]) for e in result) == [
+        (12, 20, 1),
+        (16, 24, 1),
+    ]
+
+
+def test_nonfinite_hit_frequency_preserves_grouping_and_known_copies(tmp_path: Path) -> None:
+    path = tmp_path / "cadence.npy"
+    rows = _sidecar(path, starts=[12, 16, 20, 20, 24, 28, 32, 36, 40], hits=[20, 28, 40])
+    metadata = path.with_suffix(".json")
+    data = json.loads(metadata.read_text(encoding="utf-8"))
+    data["merged_hit_frequencies_mhz"][1] = math.nan
+    metadata.write_text(json.dumps(data), encoding="utf-8")
+
+    (event,), counts = events.build_candidate_events(rows, {})
+    assert counts["sidecar_unusable"] == counts["cadences_without_hit_list"] == 0
+    assert event["n_stamps"] == 9
+    assert [m["snippet_index"] for m in event["members"] if m["is_center_stamp"]] == [1, 7]
+    assert event["n_ed_hits"] == 3
+    assert (event["frequency_mhz"], event["anchor_source"]) == (_freq(20), "center_stamp")
+    # The missing hit shares this start. The remaining possible copy cannot identify either row.
+    (unattributed,), _ = events.build_candidate_events(rows[2:3], {})
+    assert (unattributed["frequency_mhz"], unattributed["anchor_source"]) == (
+        _freq(24),
+        "stamp_center",
+    )
+
+
+def test_distinct_hits_with_equal_statistics_are_counted(tmp_path: Path) -> None:
+    rows = _sidecar(tmp_path / "cadence.npy", starts=[12, 16, 20, 24, 28, 32], hits=[20, 32])
+    (event,), _ = events.build_candidate_events(rows, {})
+    assert event["n_ed_hits"] == 2
+    assert event["ed_statistic_max"] == 10.0
+
+
+def test_ood_lookup_uses_integer_snippet_index(tmp_path: Path) -> None:
+    path = tmp_path / "cadence.npy"
+    (row,) = _sidecar(path, starts=[12], hits=[16])
+    row["snippet_index"] = "0"
+    key = (str(path), 0)
+    (event,), _ = events.build_candidate_events(
+        [row], {}, survey={key: (2.0, 30.0)}, training={key: (4.0, 50.0)}
+    )
+    assert event["representative_snippet_index"] == 0
+    assert (event["survey_ood_distance"], event["training_ood_distance"]) == (2.0, 4.0)
