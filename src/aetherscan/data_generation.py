@@ -1237,26 +1237,12 @@ class DataGenerator:
 
     def _load_backgrounds(self, background_plates: np.ndarray):
         """Load background plates into shared memory"""
-        # Sanity check: verify no NaN or Inf values in background plates
-        if np.isnan(background_plates).any():
-            raise ValueError("background_plates contains NaN values")
-        if np.isinf(background_plates).any():
-            raise ValueError("background_plates contains Inf values")
-
-        self.n_backgrounds = len(background_plates)
-        self._background_shape = background_plates.shape
-        self._background_dtype = background_plates.dtype
-
-        # Sanity check: verify downsampling working as expected
-        width_bin_downsampled = self.config.data.width_bin // self.config.data.downsample_factor
-        if self._background_shape[3] != width_bin_downsampled:
-            raise ValueError(
-                f"Expected {width_bin_downsampled} channels. Got {self._background_shape[3]} instead"
-            )
-
-        num_observations, time_bins = self._background_shape[1:3]
+        # Check the background shape before scanning the plate for non-finite values.
+        num_observations, time_bins = background_plates.shape[1:3]
+        channels = background_plates.shape[3]
         expected_observations = self.config.data.num_observations
         expected_time_bins = self.config.data.time_bins
+        width_bin_downsampled = self.config.data.width_bin // self.config.data.downsample_factor
         shape_errors = []
         if num_observations != expected_observations:
             shape_errors.append(
@@ -1268,8 +1254,23 @@ class DataGenerator:
                 f"Background plate has {time_bins} time bins, "
                 f"but data.time_bins is {expected_time_bins}."
             )
+        if channels != width_bin_downsampled:
+            shape_errors.append(
+                f"Background plate has {channels} channels, "
+                f"but data.width_bin // data.downsample_factor is {width_bin_downsampled}."
+            )
         if shape_errors:
             raise ValueError(" ".join(shape_errors))
+
+        # Sanity check: verify no NaN or Inf values in background plates
+        if np.isnan(background_plates).any():
+            raise ValueError("background_plates contains NaN values")
+        if np.isinf(background_plates).any():
+            raise ValueError("background_plates contains Inf values")
+
+        self.n_backgrounds = len(background_plates)
+        self._background_shape = background_plates.shape
+        self._background_dtype = background_plates.dtype
 
         self.width_bin = width_bin_downsampled
         self.freq_resolution = self.config.data.freq_resolution

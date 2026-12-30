@@ -75,32 +75,46 @@ def plate(make_background_npy):
 
 
 @pytest.mark.parametrize(
-    ("num_observations", "time_bins", "message"),
+    ("shape", "has_nan", "message"),
     [
+        pytest.param((6, 16, _WIDTH_BIN), False, None, id="matching"),
         pytest.param(
-            5,
-            16,
+            (5, 16, _WIDTH_BIN),
+            False,
             "Background plate observation count is 5, but data.num_observations is 6.",
             id="observations",
         ),
         pytest.param(
-            6,
-            15,
+            (6, 15, _WIDTH_BIN),
+            False,
             "Background plate has 15 time bins, but data.time_bins is 16.",
             id="time-bins",
         ),
         pytest.param(
-            5,
-            15,
+            (5, 15, _WIDTH_BIN),
+            False,
             "Background plate observation count is 5, but data.num_observations is 6. "
             "Background plate has 15 time bins, but data.time_bins is 16.",
             id="both",
         ),
+        pytest.param(
+            (5, 15, 127),
+            False,
+            "Background plate observation count is 5, but data.num_observations is 6. "
+            "Background plate has 15 time bins, but data.time_bins is 16. "
+            "Background plate has 127 channels, "
+            "but data.width_bin // data.downsample_factor is 128.",
+            id="all-axes",
+        ),
+        pytest.param(
+            (5, 16, _WIDTH_BIN),
+            True,
+            "Background plate observation count is 5, but data.num_observations is 6.",
+            id="shape-before-nan",
+        ),
     ],
 )
-def test_data_generator_rejects_mismatched_plate_axes(
-    plate, monkeypatch, num_observations, time_bins, message
-):
+def test_data_generator_validates_plate_shape(plate, monkeypatch, shape, has_nan, message):
     config = get_config()
     config.data.width_bin = _WIDTH_BIN * config.data.downsample_factor
     config.data.num_observations = 6
@@ -111,12 +125,21 @@ def test_data_generator_rejects_mismatched_plate_axes(
     monkeypatch.setattr(data_generation, "get_db", object)
     monkeypatch.setattr(data_generation, "get_manager", lambda: manager)
 
-    with pytest.raises(ValueError) as error:
-        DataGenerator(plate[:, :num_observations, :time_bins, :])
+    num_observations, time_bins, channels = shape
+    plate = plate[:, :num_observations, :time_bins, :channels]
+    if has_nan:
+        plate[0, 0, 0, 0] = np.nan
 
-    assert str(error.value) == message
-    # The pool is created on first use, so only the shared memory can come too early.
-    manager.create_shared_memory.assert_not_called()
+    if message is None:
+        DataGenerator(plate)
+        manager.create_shared_memory.assert_called_once()
+    else:
+        with pytest.raises(ValueError) as error:
+            DataGenerator(plate)
+
+        assert str(error.value) == message
+        # The pool is created on first use, so only the shared memory can come too early.
+        manager.create_shared_memory.assert_not_called()
 
 
 class TestLogNorm:
