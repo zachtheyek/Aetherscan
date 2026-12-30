@@ -381,15 +381,14 @@ for processes started by spawn (the round-data producer and its workers, and the
 the injection-recovery tool) or by forkserver (the plot pool). The pools that
 `ResourceManager.create_pool` builds use `multiprocessing.Pool` with the default start
 method, which is fork on Linux through Python 3.13: the legacy generator's pool,
-in-process v2 generation and the preprocessing pools. A forked worker also counts
-inherited anonymous pages it has
-yet to write, so the sum is capped by `AnonPages` from `/proc/meminfo` when available. On a
-node used only by the run, that cap is approximately the tree's own anonymous memory (it
-also holds the node's services and the launching shell); a value below the largest single
-process's `RssAnon` cannot be the machine's and is ignored. In a cluster
-measurement, a parent with 1,042 MiB and eight idle forked children had a tree `RssAnon` sum
-of 9,378 MiB for a footprint of about 1,042 MiB, with each child reporting 1,042 MiB of
-`RssAnon` and 117 MiB of `Pss_Anon`.
+in-process v2 generation and the preprocessing pools. A forked worker also counts inherited
+anonymous pages it has yet to write, so the sum is capped by `AnonPages` from
+`/proc/meminfo` when available. On a node used only by the run, that cap is approximately
+the tree's own anonymous memory (it also holds the node's services and the launching
+shell); a value below the largest single process's `RssAnon` cannot be the machine's and is
+ignored. In a cluster measurement, a parent with 1,042 MiB and eight idle forked children
+had a tree `RssAnon` sum of 9,378 MiB for a footprint of about 1,042 MiB, with each child
+reporting 1,042 MiB of `RssAnon` and 117 MiB of `Pss_Anon`.
 
 The estimate adds the largest `RssFile` and largest `RssShmem`, which can come from different
 processes. Each kind of shared memory is counted once by its largest user, a lower bound for
@@ -400,6 +399,7 @@ arrays supply the largest `RssFile`, the workers' file-backed mappings add nothi
 If the counters are unavailable for a process, its RSS is added separately from the capped
 anonymous sum. On a platform without the counters, the resulting sum of RSS can count shared
 memory several times.
+
 The monitor records the estimate as a percentage of system RAM, and cleanup uses the same
 estimate in GB. CPU is normalized against the system core count, so 100 % means "all cores busy".
 See [`KNOWN_ISSUES.md`](../KNOWN_ISSUES.md) for the CPU undercount fix (#6) and the negative
@@ -411,8 +411,8 @@ mapped, one `smaps_rollup` reading took 1.7 to 2.7 s, and one `status` reading t
 With round data from the background producer, epochs took 141 to 148 s with PSS and 81 s
 with the counters described here (the median of epochs 5 to 8; 79 to 88 s over epochs 2
 to 8). A one-line stand-in that first confirmed the cause, with psutil's RSS reading,
-measured 64 to 76 s in an earlier launch, and one launch that generated its round data
-in-process took 182 s per epoch with PSS. [Issue #617](https://github.com/zachtheyek/Aetherscan/issues/617)
+measured 72 s (64 to 76 s) in an earlier launch, and one launch that generated its round
+data in-process took 182 s per epoch with PSS. [Issue #617](https://github.com/zachtheyek/Aetherscan/issues/617)
 
 ### The shutdown plot
 
