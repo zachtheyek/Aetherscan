@@ -1461,7 +1461,7 @@ def test_unloadable_resume_weights(round_pipeline, outcome, caplog):
             )
         if outcome == "bad-fallback":
             other = checkpoint_dir / "vae_decoder_round_01.keras"
-            assert f"The other checkpoint file is {other}." in message
+            assert f"(the other checkpoint file is {other})" in message
         if outcome == "no-round":
             assert message.splitlines()[-1] == (
                 "This run has no completed round checkpoint. To go on, start a new run (launch "
@@ -1588,6 +1588,33 @@ def test_a_vanished_round_checkpoint_is_refused_as_missing(round_pipeline):
     assert "If the error was temporary" not in message
 
 
+def test_a_vanished_final_file_of_a_finished_run_is_refused_as_missing(round_pipeline):
+    pipeline = round_pipeline()
+    tag = pipeline.config.checkpoint.save_tag
+    _touch_pair(pipeline.config.model_path, tag)
+    pipeline.config.checkpoint.load_tag = tag
+    pipeline.run_state.completed_rounds = [1]
+    pipeline.run_state.stages_done = [STAGE_VAE_ROUNDS, STAGE_FINAL_SAVE]
+    pipeline._persist_run_state()
+
+    def vanish(path):
+        os.remove(path)
+        raise OSError(f"No file or directory found at {path}")
+
+    train.tf.keras.models.load_model.side_effect = vanish
+    with pytest.raises(ResumeRefusedError) as refused:
+        round_pipeline()
+
+    message = str(refused.value)
+    assert "is missing or incomplete." in message.splitlines()[0]
+    assert (
+        "The manifest records final_save as done. Restore trusted copies of the missing files, "
+        "or start a new run (launch without --load-tag, --load-dir, --start-round and "
+        "--restart-tag)." in message
+    )
+    assert "If the error was temporary" not in message
+
+
 def test_load_models_keeps_the_read_error_when_the_path_cannot_be_examined(
     round_pipeline, monkeypatch
 ):
@@ -1691,7 +1718,7 @@ def test_weight_shape_error_on_a_checkpoint_names_the_pair(round_pipeline, route
         )
         assert lines[1] == (
             f"Fallback checkpoint: Cannot load {round_pair[0]}: ValueError: truncated archive "
-            f"The other checkpoint file is {round_pair[1]}."
+            f"(the other checkpoint file is {round_pair[1]})"
         )
         assert lines[2] == repeat
         assert lines[-1] == (

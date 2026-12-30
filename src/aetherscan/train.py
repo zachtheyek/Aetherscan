@@ -1701,8 +1701,8 @@ class TrainingPipeline:
                         else round_model_paths[0]
                     )
                     fallback_detail = (
-                        f"Fallback checkpoint: {fallback_error} The other checkpoint file "
-                        f"is {other_path}."
+                        f"Fallback checkpoint: {fallback_error} (the other checkpoint file "
+                        f"is {other_path})"
                     )
                     # One sentence about repeating, under the first read that failed.
                     if not read_failed:
