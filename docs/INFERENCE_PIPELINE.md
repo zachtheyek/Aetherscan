@@ -54,10 +54,19 @@ from `inference.cadence_h5_path_col` (default `".h5 path"`):
 
 - Rows are assumed **already ordered** within each group (ABACAD order in the source CSV).
 - Groups with exactly `inference.cadence_expected_obs` (6) rows become valid
-  `CadenceGroup`s; any other count is **flagged and skipped** with a warning — a cadence with
-  missing or extra observations can't be scored.
-- The function is column-agnostic beyond the configured names; a missing required column
-  raises `KeyError` for that CSV (logged, and the CSV is skipped).
+  `CadenceGroup`s.
+- In an unspliced multi-node cadence, each scan has a separate `.h5` file per backend
+  node, with basenames starting with a token such as `blc46_`. Inference searches each
+  node's stream as its own cadence when every row has a node prefix and every node has
+  exactly the expected observation count. Streams follow the order in which nodes first
+  appear, and observations keep their source row order within each stream. The group key
+  stores the qualified identifier `{Cadence ID}-{node}`, for example `44740-blc46`,
+  after stripping surrounding whitespace from the original identifier.
+- Other wrong-count groups are **flagged and skipped** with a warning, including
+  incomplete streams, groups with missing node prefixes, duplicated spliced cadences,
+  and oversized groups with a missing or blank `Cadence ID` or a qualified key that
+  collides with an existing catalog key.
+- A missing required CSV column raises `KeyError` (logged, and the CSV is skipped).
 
 `DataPreprocessor.plan_cadences()` turns the valid groups into `PendingCadence` work units,
 each paired with a deterministic, **content-addressed** output path (#298/#412):

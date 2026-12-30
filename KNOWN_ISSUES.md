@@ -1333,13 +1333,13 @@ model trained in a shared mode; the native-resolution generator planned in
 
 ### Symptom
 
-The run logs flag cadence groups with the wrong observation count and skip them. This can
-happen even when the catalog contains a complete set of observations for each node.
+Before the fix, the run logs flagged and skipped multi-node cadence groups even when the
+catalog contained a complete set of observations for each node.
 
 ### Cause
 
 The default grouping columns omit the observing node. Rows for multiple nodes can land in
-one group, which the pipeline rejects because it expects six observations.
+one group, which the pipeline used to reject because it expected six observations.
 
 ### Impact
 
@@ -1348,16 +1348,20 @@ representing 1,680 valid streams.
 
 ### Workaround
 
-Add a `Node` column to the catalog and populate it with the node for each observation. Add
-it to the existing `--cadence-group-by-cols` list. For the default grouping, pass
+On versions before the fix, add a `Node` column to the catalog and populate it with the
+node for each observation. Add it to the existing `--cadence-group-by-cols` list.
+For the default grouping, pass
 `--cadence-group-by-cols Target Session Band 'Cadence ID' Frequency Node`. Keep the
 observations in cadence order, and check that each node group is a complete six-observation
 cadence.
 
 ### Status
 
-**Open.** Tracked in [#434](https://github.com/zachtheyek/Aetherscan/issues/434), with related
-catalog-compiler work in [#484](https://github.com/zachtheyek/Aetherscan/issues/484).
+**Fixed** for inference in [#434](https://github.com/zachtheyek/Aetherscan/issues/434).
+Inference searches each complete unspliced node stream separately as `{Cadence ID}-{node}`.
+Groups with incomplete streams, missing node prefixes, or no `Cadence ID` grouping column
+still get skipped if they have the wrong observation count. Related catalog-compiler work
+is tracked in [#484](https://github.com/zachtheyek/Aetherscan/issues/484).
 [Audit section 3](docs/audits/2026-12-pre-roadmap-audit.md#3-data-geometry-and-provenance).
 
 ---
@@ -1511,10 +1515,11 @@ Its `cadence_key` is that run's group key as JSON text and preserves the origina
 when the grouping includes `Cadence ID`. The stamp sidecar is a fallback. Its group key
 comes from the catalog that first extracted the stamps into the shared cache.
 
-Keep any node label in its own grouping column, as in
-[entry 35](#35-catalog-inference-skips-multi-node-cadence-groups). Archive and reuse the same
-ordered catalog for reruns. When comparing historical runs, match cadences by their ordered
-observation files.
+Current inference qualifies the catalogue identifier as `{Cadence ID}-{node}` when it
+splits a multi-node group. See
+[entry 35](#35-catalog-inference-skips-multi-node-cadence-groups) for the workaround on older
+versions. Archive and reuse the same ordered catalog for reruns. When comparing historical
+runs, match cadences by their ordered observation files.
 
 ### Status
 

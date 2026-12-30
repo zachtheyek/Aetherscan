@@ -19,13 +19,14 @@ import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
 from scipy import stats
 from skimage.transform import downscale_local_mean
 
-from aetherscan import preprocessing
+from aetherscan import backgrounds, preprocessing
 from aetherscan.config import LEGACY_NORMALIZATION, get_config
 from aetherscan.db import get_machine_name
 from aetherscan.display_tag import display_tag
@@ -228,6 +229,251 @@ class TestGroupObservationsFromCsv:
             if r.levelno == logging.WARNING and "missing/empty" in r.getMessage()
         ]
         assert len(missing_warnings) == 2
+
+
+@pytest.fixture(
+    params=[
+        "node_major",
+        "interleaved",
+        "three_nodes",
+        "incomplete",
+        "spliced",
+        "no_id",
+        "blank_id",
+        "odd",
+    ]
+)
+def node_group_case(request, make_inference_csv):
+    shape = request.param
+    nodes = ["blc46", "blc26", "blc100"] if shape == "three_nodes" else ["blc46", "blc26"]
+    if shape == "incomplete":
+        nodes = ["blc26", "blc30"]
+    scans = [10, 2, 11, 3, 12, 4]
+    streams = {
+        node: [f"/data/{node}_guppi_58795_1234_T_{scan:04}.h5" for scan in scans] for node in nodes
+    }
+    paths = [path for stream in streams.values() for path in stream]
+    id_column = " cAdEnCe iD " if shape == "three_nodes" else "Cadence ID"
+    key = {
+        "Target": "T",
+        "Session": "S",
+        "Band": "C",
+        id_column: " 44740 " if shape == "node_major" else "44740",
+        "Frequency": "5063",
+    }
+    if shape == "interleaved":
+        paths = [path for scan in zip(*streams.values(), strict=True) for path in scan]
+    elif shape == "incomplete":
+        key.update({"Target": "NGC636", "Session": "AGBT21A_996_52", id_column: "360109"})
+        paths[-1] = "/data/guppi_58795_1234_HIP_0004.h5"
+    elif shape == "spliced":
+        paths = [f"/data/blc46/spliced_{Path(path).name}" for path in paths[:6]] * 2
+    elif shape == "no_id":
+        del key[id_column]
+    elif shape == "blank_id":
+        key[id_column] = "  "
+    elif shape == "odd":
+        paths.pop()
+
+    csv_path = make_inference_csv("nodes.csv", groups=[(key, paths)])
+    return shape, str(csv_path), key, paths, streams
+
+
+class TestGroupNodeStreams:
+    def test_group_splits_only_complete_node_streams(self, node_group_case, h5_col, caplog):
+        shape, csv_path, key, paths, streams = node_group_case
+        with caplog.at_level(logging.INFO, logger=preprocessing.__name__):
+            valid, flagged = group_observations_from_csv(
+                csv_path, list(key), h5_col, split_node_streams=True
+            )
+
+        if shape in {"node_major", "interleaved", "three_nodes"}:
+            assert flagged == []
+            assert valid == [
+                preprocessing.CadenceGroup(
+                    ("T", "S", "C", f"44740-{node}", "5063"), stream, csv_path, 6, True
+                )
+                for node, stream in streams.items()
+            ]
+            assert f"split 1 group(s) into {len(streams)} node stream(s)" in caplog.text
+            return
+
+        assert valid == []
+        assert flagged == [
+            preprocessing.CadenceGroup(tuple(key.values()), paths, csv_path, 6, False)
+        ]
+        warnings = [
+            message for _, level, message in caplog.record_tuples if level == logging.WARNING
+        ]
+        ordinary_warning = (
+            f"Found 1 cadence group(s) in {csv_path} with obs count != 6; flagged and skipped. "
+            f"First 1: {[(tuple(key.values()), len(paths))]}"
+        )
+        if shape == "incomplete":
+            assert any(
+                all(
+                    reason in message
+                    for reason in (
+                        "blc26: 6 rows",
+                        "blc30: 5 rows",
+                        "1 file(s) without a node prefix",
+                    )
+                )
+                for message in warnings
+            )
+        elif shape in {"no_id", "blank_id"}:
+            assert any("a cadence identifier is needed" in message for message in warnings)
+        elif shape == "odd":
+            assert any(
+                "blc46: 6 rows, blc26: 5 rows, 0 file(s) without a node prefix" in message
+                for message in warnings
+            )
+        else:
+            assert warnings == [ordinary_warning]
+        assert "split 0 group(s) into 0 node stream(s)" in caplog.text
+
+    def test_group_preserves_default_results_and_messages(self, node_group_case, h5_col, caplog):
+        _, csv_path, key, paths, _ = node_group_case
+        with caplog.at_level(logging.INFO, logger=preprocessing.__name__):
+            groups = group_observations_from_csv(csv_path, list(key), h5_col)
+            messages = caplog.messages
+            caplog.clear()
+            explicit_off = group_observations_from_csv(
+                csv_path, list(key), h5_col, split_node_streams=False
+            )
+
+        assert (
+            groups
+            == explicit_off
+            == (
+                [],
+                [preprocessing.CadenceGroup(tuple(key.values()), paths, csv_path, 6, False)],
+            )
+        )
+        assert (
+            messages
+            == caplog.messages
+            == [
+                f"Found 1 cadence group(s) in {csv_path} with obs count != 6; flagged and skipped. "
+                f"First 1: {[(tuple(key.values()), len(paths))]}",
+                f"Grouped {csv_path}: 0 valid cadence(s), 1 flagged (expected_obs=6)",
+            ]
+        )
+
+    @pytest.mark.parametrize("node_group_case", ["node_major"], indirect=True)
+    def test_group_stream_key_supplies_qualified_provenance(self, node_group_case, h5_col):
+        _, csv_path, key, _, _ = node_group_case
+        groups, _ = group_observations_from_csv(
+            csv_path, list(key), h5_col, split_node_streams=True
+        )
+        assert [
+            derive_cadence_provenance(group.key, list(key), {})["cadence_id"] for group in groups
+        ] == ["44740-blc46", "44740-blc26"]
+
+    @pytest.mark.parametrize("counts", [(7, 5), (12,), (6, 7)])
+    def test_group_warns_on_wrong_prefixed_node_counts(
+        self, make_inference_csv, group_cols, h5_col, caplog, counts
+    ):
+        key = dict(zip(group_cols, ("T", "S", "C", "44740", "5063"), strict=True))
+        paths = [
+            f"/data/blc{node}_guppi_{scan}.h5"
+            for node, count in enumerate(counts)
+            for scan in range(count)
+        ]
+        csv_path = str(make_inference_csv("nodes.csv", groups=[(key, paths)]))
+
+        valid, flagged = group_observations_from_csv(
+            csv_path, group_cols, h5_col, split_node_streams=True
+        )
+
+        assert valid == []
+        assert flagged == [
+            preprocessing.CadenceGroup(tuple(key.values()), paths, csv_path, 6, False)
+        ]
+        expected_counts = ", ".join(f"blc{node}: {count} rows" for node, count in enumerate(counts))
+        assert f"{expected_counts}, 0 file(s) without a node prefix" in caplog.text
+
+    @pytest.mark.parametrize("node_group_case", ["node_major"], indirect=True)
+    def test_group_keeps_single_complete_node_key(
+        self, node_group_case, make_inference_csv, h5_col
+    ):
+        _, _, key, _, streams = node_group_case
+        paths = streams["blc46"]
+        csv_path = str(make_inference_csv("single.csv", groups=[(key, paths)]))
+
+        valid, flagged = group_observations_from_csv(
+            csv_path, list(key), h5_col, split_node_streams=True
+        )
+
+        assert flagged == []
+        assert valid == [preprocessing.CadenceGroup(tuple(key.values()), paths, csv_path, 6, True)]
+
+    @pytest.mark.parametrize("node_group_case", ["node_major"], indirect=True)
+    def test_group_rejects_entire_split_when_later_catalog_key_collides(
+        self, node_group_case, make_inference_csv, h5_col, caplog
+    ):
+        _, _, key, paths, _ = node_group_case
+        existing_key = {**key, "Cadence ID": "44740-blc26"}
+        existing_paths = [f"/data/already_qualified_{scan}.h5" for scan in range(6)]
+        csv_path = str(
+            make_inference_csv(
+                "collision.csv", groups=[(key, paths), (existing_key, existing_paths)]
+            )
+        )
+
+        valid, flagged = group_observations_from_csv(
+            csv_path, list(key), h5_col, split_node_streams=True
+        )
+
+        existing = tuple(existing_key.values())
+        assert valid == [preprocessing.CadenceGroup(existing, existing_paths, csv_path, 6, True)]
+        assert flagged == [
+            preprocessing.CadenceGroup(tuple(key.values()), paths, csv_path, 6, False)
+        ]
+        assert f"qualified key {existing} collides" in caplog.text
+
+    @pytest.mark.parametrize("node_group_case", ["node_major"], indirect=True)
+    def test_group_plans_one_unit_per_node(self, initialized_runtime, node_group_case):
+        _, csv_path, _, _, streams = node_group_case
+        get_config().data.inference_files = [Path(csv_path).name]
+
+        units = DataPreprocessor().plan_cadences()
+
+        assert [unit.index for unit in units] == [1, 2]
+        assert [unit.group.key for unit in units] == [
+            ("T", "S", "C", "44740-blc46", "5063"),
+            ("T", "S", "C", "44740-blc26", "5063"),
+        ]
+        assert [unit.group.h5_paths for unit in units] == list(streams.values())
+
+    def test_only_inference_enables_group_splitting(self, initialized_runtime, monkeypatch):
+        config = get_config()
+        config.data.inference_files = ["nodes.csv"]
+        catalog = config.get_inference_file_path("nodes.csv")
+        columns = config.inference.cadence_group_by_cols
+        path_column = config.inference.cadence_h5_path_col
+        grouping = Mock(return_value=([], []))
+        monkeypatch.setattr(preprocessing, "group_observations_from_csv", grouping)
+        monkeypatch.setattr(backgrounds, "_catalog_attrs", lambda *args: ({}, set(), set()))
+
+        backgrounds._plan_catalog(
+            Path(catalog),
+            {"group_by_cols": columns, "h5_path_col": path_column},
+            {"excluded_targets": (), "excluded_groups": ()},
+            config.data_path,
+        )
+        grouping.assert_called_once_with(catalog, columns, path_column, expected_obs=6)
+        grouping.reset_mock()
+
+        DataPreprocessor().plan_cadences()
+
+        grouping.assert_called_once_with(
+            csv_path=catalog,
+            group_by_cols=columns,
+            h5_path_col=path_column,
+            expected_obs=config.inference.cadence_expected_obs,
+            split_node_streams=True,
+        )
 
 
 class TestCadenceNpyFilename:

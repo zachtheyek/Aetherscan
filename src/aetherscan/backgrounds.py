@@ -763,6 +763,7 @@ def _plan_catalog(catalog, settings, args, input_base):
 
     columns = settings["group_by_cols"]
     attrs, target_matches, group_matches = _catalog_attrs(catalog, settings, input_base, args)
+    # Keep node-stream splitting off so the compiler samples the same training cadences.
     valid, flagged = group_observations_from_csv(
         str(catalog), columns, settings["h5_path_col"], expected_obs=_CADENCE_OBSERVATIONS
     )
