@@ -316,7 +316,7 @@ class TestGroupNodeStreams:
                     for reason in (
                         "blc26: 6 rows",
                         "blc30: 5 rows",
-                        "1 file(s) without a node prefix",
+                        "1 file without a node prefix",
                     )
                 )
                 for message in warnings
@@ -370,6 +370,24 @@ class TestGroupNodeStreams:
         assert [
             derive_cadence_provenance(group.key, list(key), {})["cadence_id"] for group in groups
         ] == ["44740-blc46", "44740-blc26"]
+
+    def test_group_warning_counts_files_without_a_node_prefix(
+        self, make_inference_csv, group_cols, h5_col, caplog
+    ):
+        key = dict(zip(group_cols, ("T", "S", "C", "44740", "5063"), strict=True))
+        paths = [f"/data/blc46_guppi_{scan}.h5" for scan in range(6)]
+        paths += [f"/data/spliced_guppi_{scan}.h5" for scan in range(6)]
+        csv_path = str(make_inference_csv("mixed.csv", groups=[(key, paths)]))
+
+        valid, flagged = group_observations_from_csv(
+            csv_path, group_cols, h5_col, split_node_streams=True
+        )
+
+        assert valid == [] and len(flagged) == 1
+        assert (
+            "Could not split node streams (blc46: 6 rows, 6 files without a node prefix)"
+            in caplog.text
+        )
 
     @pytest.mark.parametrize("counts", [(7, 5), (12,), (6, 7), (6, 1)])
     def test_group_warns_on_wrong_prefixed_node_counts(

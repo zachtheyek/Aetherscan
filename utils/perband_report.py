@@ -217,7 +217,8 @@ def _group_catalog_csv(
 
         node_counts: dict[str, int] = {}
         for path in paths:
-            # The planner's node token (digits only; see the note at its copy).
+            # The planner's node token (digits only; see the NOTE in
+            # preprocessing.group_observations_from_csv).
             match = re.match(r"^(blc[0-9]+)_", os.path.basename(path))
             node = match[1] if match else ""
             node_counts[node] = node_counts.get(node, 0) + 1

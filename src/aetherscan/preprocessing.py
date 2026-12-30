@@ -1351,7 +1351,10 @@ def group_observations_from_csv(
                     for node, paths in node_paths.items()
                 ]
                 if missing_prefix:
-                    details.append(f"{missing_prefix} file(s) without a node prefix")
+                    details.append(
+                        f"{missing_prefix} file{'' if missing_prefix == 1 else 's'} "
+                        "without a node prefix"
+                    )
                 if cadence_id_index is None:
                     details.append("the grouping columns have no Cadence ID column")
                 elif not cadence_id:

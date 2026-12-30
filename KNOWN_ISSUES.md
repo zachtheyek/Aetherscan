@@ -1344,7 +1344,11 @@ one group, which the pipeline used to reject because it expected six observation
 ### Impact
 
 **High.** The audit found 704 unique multi-node groups skipped in the galaxy catalog,
-representing 1,680 valid streams.
+representing 1,680 valid streams. Both counts are of the same catalog: it lists some
+cadences under more than one `Frequency` value, so there are 837 oversized groups by key
+with 704 distinct file lists, and the 1,680 streams by key are 1,414 distinct cadences
+(C 750, X 640, S 24). The planner drops repeated file lists, so 1,414 is the number of
+cadences that were not searched.
 
 ### Workaround
 
@@ -1530,8 +1534,10 @@ runs, match cadences by their ordered observation files.
 **Closed.** Fixed by [#604](https://github.com/zachtheyek/Aetherscan/pull/604) in schema v10
 for [#470](https://github.com/zachtheyek/Aetherscan/issues/470). New candidate rows preserve
 the identifier in `catalog_cadence_id`, and manifest rows record `cadence_identity` when
-paths are known. Historical rows retain their values. Related multi-node grouping work is
-tracked in [#434](https://github.com/zachtheyek/Aetherscan/issues/434).
+paths are known. Historical rows retain their values. The multi-node grouping itself is
+entry 35 (closed for inference by
+[#615](https://github.com/zachtheyek/Aetherscan/pull/615); the training-background
+compiler's side is [#616](https://github.com/zachtheyek/Aetherscan/issues/616)).
 The original findings are in [Audit section 3](docs/audits/2026-12-pre-roadmap-audit.md#3-data-geometry-and-provenance).
 
 ---
