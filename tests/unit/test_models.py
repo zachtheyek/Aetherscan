@@ -183,7 +183,10 @@ class TestRandomForestModel:
         model = RandomForestModel()
         model.model.set_params(n_estimators=2, n_jobs=1)
         model.train(*_toy_latents(n_per_class=2))
-        path = tmp_path / "rf.joblib"
+        # A directory of its own: tmp_path also holds the isolated environment's folders.
+        directory = tmp_path / "forest"
+        directory.mkdir()
+        path = directory / "rf.joblib"
         model.save(str(path))
         before = path.read_bytes()
 
@@ -197,7 +200,7 @@ class TestRandomForestModel:
             model.save(str(path))
 
         assert path.read_bytes() == before
-        assert list(tmp_path.iterdir()) == [path]
+        assert list(directory.iterdir()) == [path]
 
     def test_load_repins_n_jobs_from_runtime_config(self, tmp_path):
         """#301: joblib.load replaces the estimator wholesale, so the training host's
