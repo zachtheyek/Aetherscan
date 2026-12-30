@@ -1177,7 +1177,14 @@ the GIL stays free for main-thread matplotlib) while the five non-SHAP figures r
 before the five SHAP figures — saving ~min(SHAP time, non-SHAP plot time) of wall clock. Failure
 semantics are unchanged: every figure is still attempted and recorded individually, and a failed
 SHAP computation marks exactly the five SHAP figures failed while the non-SHAP figures are
-unaffected.
+unaffected. The thread records whatever ends the computation, a stop request or an interrupt
+handed back by a pool worker included, and nothing is raised out of the thread itself: after
+the join the main thread raises the stop request if the run is stopping, and fails the five
+SHAP figures with the recorded error otherwise. A relaunch that reuses verified cached values
+whose log-loss pass is the zero fallback of a failed decomposition says so in the line that
+announces the reuse: the "Loading cached SHAP values" line, or the warning that a larger budget
+cannot be used without a loaded forest. A cache reused unverified, with nothing to check it
+against, logs its own warning instead.
 
 #### GPU is faster on interaction, but we don't use it — here's why, and how to switch
 

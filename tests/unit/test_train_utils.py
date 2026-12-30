@@ -1773,6 +1773,66 @@ class TestPlotRfDiagnosticsOverlap:
                 f"Failed to execute {name}: SHAP exploded" in r.message for r in caplog.records
             )
 
+    @pytest.mark.parametrize(
+        "error",
+        [ShutdownRequested(143), KeyboardInterrupt(), SystemExit(3)],
+        ids=["stop-request", "ctrl-c", "system-exit"],
+    )
+    def test_base_exception_in_the_shap_thread_with_a_stop_requested(self, monkeypatch, error):
+        # #601: ShutdownRequested and KeyboardInterrupt are BaseExceptions. Raised inside the
+        # SHAP thread (an unreadable cache while the run is stopping; a pool worker that took
+        # a terminal's Ctrl-C), they used to escape the wrapper, end the thread through
+        # threading.excepthook and leave no recorded error, so the SHAP plots were attempted
+        # as if the values existed.
+        log = []
+        hooked = []
+
+        def _shap_compute(artifacts):
+            raise error
+
+        pipeline = self._pipeline(log, shap_compute=_shap_compute)
+        monkeypatch.setattr(threading, "excepthook", hooked.append)
+        # Scoped: the isolation fixture's teardown needs the real manager back.
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                ResourceManager, "_instance", types.SimpleNamespace(_signal_exit_status=143)
+            )
+            with pytest.raises(ShutdownRequested) as interrupted:
+                pipeline.plot_rf_diagnostics()
+
+        assert interrupted.value.args == (143,)
+        assert interrupted.value.__cause__ is error
+        assert hooked == []
+        assert not any(entry in self.SHAP for entry in log)
+
+    def test_base_exception_in_the_shap_thread_without_a_stop_fails_the_shap_plots(
+        self, monkeypatch, caplog
+    ):
+        # No stop requested (only a worker was interrupted): the five SHAP plots fail with
+        # the recorded error, as for any other failure of the computation; nothing is
+        # recomputed on the main thread and the thread does not die unrecorded.
+        log = []
+        hooked = []
+
+        def _shap_compute(artifacts):
+            raise KeyboardInterrupt
+
+        pipeline = self._pipeline(log, shap_compute=_shap_compute)
+        monkeypatch.setattr(threading, "excepthook", hooked.append)
+        with (
+            caplog.at_level(logging.ERROR, logger="aetherscan.train"),
+            pytest.raises(RuntimeError) as excinfo,
+        ):
+            pipeline.plot_rf_diagnostics()
+
+        assert str(excinfo.value) == "5 plot(s) failed: " + ", ".join(self.SHAP)
+        assert hooked == []
+        assert not any(entry in self.SHAP for entry in log)
+        assert [entry for entry in log if entry in self.NON_SHAP] == self.NON_SHAP
+        assert [r.message for r in caplog.records] == [
+            f"Failed to execute {name}: KeyboardInterrupt" for name in self.SHAP
+        ]
+
     def test_non_shap_failure_is_isolated(self):
         log = []
         pipeline = self._pipeline(log)
@@ -2169,7 +2229,7 @@ class TestComputeOrLoadShapValuesCacheGuard:
         assert reloaded["shap_time_budget_minutes"] == 60.0
         assert "are inconsistent with the current" in caplog.text
 
-    def test_shap_budget_failed_logloss_uses_cut_summary_and_reloads(self, monkeypatch):
+    def test_shap_budget_failed_logloss_uses_cut_summary_and_reloads(self, monkeypatch, caplog):
         pipeline, artifacts = self._budget_inputs()
         self._budget_pool(
             monkeypatch, artifacts, {"summary": 4}, logloss_error=ValueError("decomposition failed")
@@ -2193,11 +2253,19 @@ class TestComputeOrLoadShapValuesCacheGuard:
         pipeline._rf_shap_cache.clear()
         calls = []
         self._stub_compute(monkeypatch, calls)
-        reloaded = pipeline._compute_or_load_shap_values(artifacts)
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="aetherscan.train"):
+            reloaded = pipeline._compute_or_load_shap_values(artifacts)
         assert calls == []
         assert reloaded["shap_passes"] == result["shap_passes"]
         for key in ("logloss_indices", "shap_values_logloss"):
             np.testing.assert_array_equal(reloaded[key], result[key])
+        # #601: the reuse line names the cut pass AND the fallback.
+        assert [m for m in caplog.messages if m.startswith("Loading cached SHAP")] == [
+            f"Loading cached SHAP values from {self._shap_path(pipeline.config)} "
+            "(cut passes: summary 4/8; recorded budget 60 min; "
+            "log-loss is the zero fallback of a failed decomposition)"
+        ]
 
     def test_shap_budget_uncut_small_validation_set_is_cached(self, monkeypatch):
         pipeline = self._pipeline()
@@ -2480,6 +2548,18 @@ class TestComputeOrLoadShapValuesCacheGuard:
             assert result["shap_passes"]["logloss"]["fallback"]
             assert not result["shap_passes"]["logloss"]["cut"]
             assert os.path.exists(shap_path)
+
+            # #601: a relaunch that reuses this result says that its log-loss pass is the
+            # zero fallback, as the figure's caption does.
+            pipeline._rf_shap_cache.clear()
+            caplog.clear()
+            with caplog.at_level("INFO", logger="aetherscan.train"):
+                reused = TrainingPipeline._compute_or_load_shap_values(pipeline, artifacts)
+            assert reused["shap_passes"] == result["shap_passes"]
+            assert [m for m in caplog.messages if m.startswith("Loading cached SHAP")] == [
+                f"Loading cached SHAP values from {shap_path} "
+                "(log-loss is the zero fallback of a failed decomposition)"
+            ]
 
     def test_consistent_cache_returned_without_recompute(self, monkeypatch):
         pipeline = self._pipeline(n_summary=8, n_interact=4)
