@@ -283,12 +283,23 @@ class ResumeRefusedError(FileNotFoundError):
 
 
 class _ModelReadError(ValueError):
-    def __init__(self, path: str, error: Exception):
-        super().__init__(f"Cannot load {path}: {_exception_detail(error)}")
+    """A model file is there and could not be read."""
+
+    def __init__(self, path: str, error: BaseException | str):
+        # The arguments are (path, cause), so the exception survives pickling.
+        super().__init__(path, error if isinstance(error, str) else _exception_detail(error))
         self.path = path
+
+    def __str__(self) -> str:
+        return f"Cannot load {self.args[0]}: {self.args[1]}"
 
 
 _TEMPORARY_READ_RETRY = "\nIf the error was temporary, the same command can be repeated."
+# A full --load-tag is adopted as the run's tag (a new --save-tag alone starts nothing new),
+# and the other checkpoint options seed or restart from files that are already there.
+_NEW_RUN = (
+    "start a new run (launch without --load-tag, --load-dir, --start-round and --restart-tag)"
+)
 _SHARED_ROUND_CHECKPOINTS = (
     "Round checkpoints are written to checkpoints/, which every run under this model path "
     "shares and archives into checkpoints/archive/, so a round file found there now may be "
@@ -1653,17 +1664,11 @@ class TrainingPipeline:
                 raise ResumeRefusedError(f"{detail}{retry}") from e
 
             if state.is_stage_done(STAGE_FINAL_SAVE):
-                recovery = "Start a new run under a new --save-tag."
+                recovery = f"To go on, {_NEW_RUN}."
                 if read_failed:
-                    recovery = (
-                        "Restore the unreadable file from a copy you trust, or start a new run "
-                        "under a new --save-tag."
-                    )
+                    recovery = f"Restore the unreadable file from a copy you trust, or {_NEW_RUN}."
                 elif missing:
-                    recovery = (
-                        "Restore trusted copies of the missing files, or start a new run "
-                        "under a new --save-tag."
-                    )
+                    recovery = f"Restore trusted copies of the missing files, or {_NEW_RUN}."
                 raise ResumeRefusedError(
                     f"{detail}{retry}\nThe manifest records final_save as done. {recovery}\n"
                     f"{_SHARED_ROUND_CHECKPOINTS}"
@@ -1672,14 +1677,15 @@ class TrainingPipeline:
             if not state.completed_rounds:
                 raise ResumeRefusedError(
                     f"{detail}{retry}\nThis run has no completed round checkpoint. "
-                    f"Start a new run under a new --save-tag."
+                    f"To go on, {_NEW_RUN}."
                 ) from e
 
             round_tag = f"round_{state.resume_round - 1:02d}"
             round_dir = "checkpoints"
-            round_paths = ", ".join(
-                _vae_model_paths(os.path.join(self.config.model_path, round_dir), round_tag)
+            round_model_paths = _vae_model_paths(
+                os.path.join(self.config.model_path, round_dir), round_tag
             )
+            round_paths = ", ".join(round_model_paths)
             try:
                 self.load_models(tag=round_tag, dir=round_dir)
             except Exception as fallback_error:
@@ -1689,15 +1695,43 @@ class TrainingPipeline:
                         f"The fallback checkpoint pair ({round_paths}) is missing or incomplete."
                     )
                 elif isinstance(fallback_error, _ModelReadError):
-                    fallback_detail = f"Fallback checkpoint: {fallback_error}"
-                    retry = _TEMPORARY_READ_RETRY
+                    other_path = (
+                        round_model_paths[1]
+                        if fallback_error.path == round_model_paths[0]
+                        else round_model_paths[0]
+                    )
+                    fallback_detail = (
+                        f"Fallback checkpoint: {fallback_error} The other checkpoint file "
+                        f"is {other_path}."
+                    )
+                    # One sentence about repeating, under the first read that failed.
+                    if not read_failed:
+                        fallback_detail += _TEMPORARY_READ_RETRY
                 else:
                     fallback_detail = (
                         f"Cannot load weights from the fallback checkpoint pair "
                         f"({round_paths}): {_exception_detail(fallback_error)}"
                     )
+                # Restoring helps only for a pair with a missing or unreadable file.
+                restorable = [
+                    name
+                    for name, at_fault in (
+                        ("the final pair", missing or read_failed),
+                        (
+                            "the round checkpoint pair",
+                            isinstance(fallback_error, (FileNotFoundError, _ModelReadError)),
+                        ),
+                    )
+                    if at_fault
+                ]
+                way_out = f"To go on, {_NEW_RUN}."
+                if restorable:
+                    target = "either pair" if len(restorable) == 2 else restorable[0]
+                    way_out = (
+                        f"Restore a trusted copy of {target} to resume this run, or {_NEW_RUN}."
+                    )
                 raise ResumeRefusedError(
-                    f"{detail}\n{fallback_detail}{retry}\n{_SHARED_ROUND_CHECKPOINTS}"
+                    f"{detail}{retry}\n{fallback_detail}\n{_SHARED_ROUND_CHECKPOINTS}\n{way_out}"
                 ) from fallback_error
             logger.warning(
                 f"{detail}\nResuming from the shared checkpoints/ directory using the pair "
@@ -8733,20 +8767,29 @@ class TrainingPipeline:
         )
 
         logger.info(f"Loading models from {base_dir} with tag '{tag}'")
-        try:
-            checkpoint_encoder = tf.keras.models.load_model(encoder_path)
-        except Exception as e:
-            raise_if_shutdown_requested(e)
-            logger.error(f"Failed to load models: {e}")
-            raise _ModelReadError(encoder_path, e) from e
 
-        try:
-            checkpoint_decoder = tf.keras.models.load_model(decoder_path)
-        except Exception as e:
-            raise_if_shutdown_requested(e)
-            logger.error(f"Failed to load models: {e}")
-            raise _ModelReadError(decoder_path, e) from e
+        def read(path: str):
+            try:
+                return tf.keras.models.load_model(path)
+            except Exception as e:
+                raise_if_shutdown_requested(e)
+                logger.error(f"Failed to load models: {e}")
+                # A file that vanished after the pair was found is missing, not unreadable.
+                # Only a clear "not there" counts: a path that cannot be examined stays a
+                # read error.
+                try:
+                    os.stat(path)
+                    gone = False
+                except FileNotFoundError:
+                    gone = True
+                except OSError:
+                    gone = False
+                if gone:
+                    raise FileNotFoundError(f"{path} is no longer there") from e
+                raise _ModelReadError(path, e) from e
 
+        checkpoint_encoder = read(encoder_path)
+        checkpoint_decoder = read(decoder_path)
         self.vae.encoder.set_weights(checkpoint_encoder.get_weights())
         self.vae.decoder.set_weights(checkpoint_decoder.get_weights())
         logger.info("VAE loaded successfully")

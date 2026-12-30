@@ -14,6 +14,7 @@ import json
 import logging
 import math
 import os
+import pickle
 import sqlite3
 import sys
 import threading
@@ -1446,9 +1447,32 @@ def test_unloadable_resume_weights(round_pipeline, outcome, caplog):
         if outcome == "missing-fallback":
             assert f"The fallback checkpoint pair ({checkpoint_encoder}, " in message
             assert "is missing or incomplete." in message
+        if outcome in {"bad-fallback", "missing-fallback"}:
+            # The sentence about repeating sits under the read it is about.
+            assert message.splitlines()[1] == (
+                "If the error was temporary, the same command can be repeated."
+            )
+            assert message.splitlines()[-1] == (
+                "Restore a trusted copy of either pair to resume this run, or start a new run "
+                "(launch without --load-tag, --load-dir, --start-round and --restart-tag)."
+            )
+            assert message.splitlines()[-2].endswith(
+                "so a round file found there now may be another run's."
+            )
+        if outcome == "bad-fallback":
+            other = checkpoint_dir / "vae_decoder_round_01.keras"
+            assert f"The other checkpoint file is {other}." in message
+        if outcome == "no-round":
+            assert message.splitlines()[-1] == (
+                "This run has no completed round checkpoint. To go on, start a new run (launch "
+                "without --load-tag, --load-dir, --start-round and --restart-tag)."
+            )
         if outcome == "finished":
-            assert "Restore the unreadable file from a copy you trust" in message
-            assert "--save-tag" in message and "checkpoints/archive/" in message
+            assert (
+                "Restore the unreadable file from a copy you trust, or start a new run (launch "
+                "without --load-tag, --load-dir, --start-round and --restart-tag)." in message
+            )
+            assert "checkpoints/archive/" in message
             assert "so a round file found there now may be another run's." in message
             assert str(checkpoint_encoder) not in message
             load_model.assert_called_once_with(str(final_encoder))
@@ -1476,6 +1500,32 @@ def test_load_models_names_unreadable_decoder(round_pipeline, caplog):
     pipeline.vae.decoder.set_weights.assert_not_called()
     errors = [r.message for r in caplog.records if r.levelno == logging.ERROR]
     assert errors == ["Failed to load models: truncated archive"]
+
+
+def test_load_models_reports_a_vanished_file_as_missing(round_pipeline):
+    pipeline = round_pipeline()
+    model_dir = Path(pipeline.config.model_path)
+    _touch_pair(model_dir, "final")
+
+    def vanish(path):
+        os.remove(path)
+        raise OSError(f"No file or directory found at {path}")
+
+    train.tf.keras.models.load_model.side_effect = vanish
+    with pytest.raises(FileNotFoundError) as missing:
+        pipeline.load_models()
+
+    assert str(model_dir / "vae_encoder_final.keras") in str(missing.value)
+    assert not isinstance(missing.value, train._ModelReadError)
+
+
+def test_model_read_error_survives_pickling():
+    error = train._ModelReadError("/models/vae_encoder_x.keras", OSError("disk"))
+    copy = pickle.loads(pickle.dumps(error))
+
+    assert type(copy) is train._ModelReadError
+    assert str(copy) == str(error) == "Cannot load /models/vae_encoder_x.keras: OSError: disk"
+    assert copy.path == error.path
 
 
 def test_load_models_preserves_weight_shape_error(round_pipeline):
@@ -1515,6 +1565,151 @@ def test_finished_resume_weight_shape_error_does_not_suggest_restoring_files(rou
         str(model_dir / f"vae_{part}_{final_tag}.keras") in first for part in ("encoder", "decoder")
     )
     assert "Restore" not in message and "If the error was temporary" not in message
+
+
+def test_a_vanished_round_checkpoint_is_refused_as_missing(round_pipeline):
+    pipeline = round_pipeline()
+    checkpoint_dir = Path(pipeline.config.model_path) / "checkpoints"
+    _touch_pair(checkpoint_dir, "round_01")
+    pipeline.run_state.completed_rounds = [1]
+    pipeline.run_state.stages_done = []
+    pipeline._persist_run_state()
+
+    def vanish(path):
+        os.remove(path)
+        raise OSError(f"No file or directory found at {path}")
+
+    train.tf.keras.models.load_model.side_effect = vanish
+    with pytest.raises(ResumeRefusedError) as refused:
+        round_pipeline()
+
+    message = str(refused.value)
+    assert "is missing or incomplete." in message
+    assert "If the error was temporary" not in message
+
+
+def test_load_models_keeps_the_read_error_when_the_path_cannot_be_examined(
+    round_pipeline, monkeypatch
+):
+    pipeline = round_pipeline()
+    model_dir = Path(pipeline.config.model_path)
+    _touch_pair(model_dir, "final")
+    encoder = str(model_dir / "vae_encoder_final.keras")
+    train.tf.keras.models.load_model.side_effect = PermissionError("search permission lost")
+    stat = os.stat
+
+    def no_access(path, *args, **kwargs):
+        if str(path) == encoder:
+            raise PermissionError("search permission lost")
+        return stat(path, *args, **kwargs)
+
+    # Armed after the pair was found, as a permission lost between the check and the read.
+    resolve = train._resolve_load_tag
+
+    def resolve_then_lose_access(base_dir, tag):
+        resolved = resolve(base_dir, tag)
+        monkeypatch.setattr(train.os, "stat", no_access)
+        return resolved
+
+    monkeypatch.setattr(train, "_resolve_load_tag", resolve_then_lose_access)
+    with pytest.raises(train._ModelReadError) as failed:
+        pipeline.load_models()
+
+    assert failed.value.path == encoder
+    assert str(failed.value) == f"Cannot load {encoder}: PermissionError: search permission lost"
+
+
+@pytest.mark.parametrize("route", ["round", "read-then-fit", "fit-then-read", "fit-then-fit"])
+def test_weight_shape_error_on_a_checkpoint_names_the_pair(round_pipeline, route):
+    """A pair that reads back and does not fit the model: the first route is the round chosen
+    from the manifest; the others are the planned final pair followed by the fallback round,
+    named by what fails at each (a read, or the fit)."""
+    pipeline = round_pipeline()
+    config = pipeline.config
+    tag = config.checkpoint.save_tag
+    file_tag = display_tag(tag, get_machine_name())
+    model_dir = Path(config.model_path)
+    checkpoint_dir = model_dir / "checkpoints"
+    round_pair = [checkpoint_dir / f"vae_{part}_round_01.keras" for part in ("encoder", "decoder")]
+    final_pair = [model_dir / f"vae_{part}_{file_tag}.keras" for part in ("encoder", "decoder")]
+    _touch_pair(checkpoint_dir, "round_01")
+    if route != "round":
+        _touch_pair(model_dir, tag)
+        config.checkpoint.load_tag = tag
+    if route == "read-then-fit":
+        final_pair[0].write_bytes(b"truncated archive")
+    if route == "fit-then-read":
+        round_pair[0].write_bytes(b"truncated archive")
+    pipeline.run_state.completed_rounds = [1]
+    pipeline.run_state.stages_done = [STAGE_VAE_ROUNDS]
+    pipeline._persist_run_state()
+
+    def read(path):
+        if Path(path).read_bytes() == b"truncated archive":
+            raise ValueError("truncated archive")
+        return Mock()
+
+    train.tf.keras.models.load_model.side_effect = read
+    mismatch = ValueError("incompatible weight shapes")
+    pipeline.vae.encoder.set_weights.side_effect = mismatch
+
+    with pytest.raises(ResumeRefusedError) as refused:
+        round_pipeline()
+
+    message = str(refused.value)
+    lines = message.splitlines()
+    repeat = "If the error was temporary, the same command can be repeated."
+    new_run = (
+        "start a new run (launch without --load-tag, --load-dir, --start-round and --restart-tag)."
+    )
+    shared = "so a round file found there now may be another run's."
+    fit = "ValueError: incompatible weight shapes"
+    round_text = f"({round_pair[0]}, {round_pair[1]})"
+    final_text = f"({final_pair[0]}, {final_pair[1]})"
+    if route == "round":
+        assert refused.value.__cause__ is mismatch
+        assert (
+            lines[0]
+            == f"Cannot load requested weights from the checkpoint pair {round_text}: {fit}"
+        )
+        assert "restore trusted copies" not in message
+        assert "To seed a new run from a trusted earlier checkpoint" in message
+        assert repeat not in message
+    elif route == "read-then-fit":
+        assert lines[0] == f"Cannot load {final_pair[0]}: ValueError: truncated archive"
+        assert lines[1] == repeat
+        assert (
+            lines[2] == f"Cannot load weights from the fallback checkpoint pair {round_text}: {fit}"
+        )
+        assert lines[-1] == (
+            f"Restore a trusted copy of the final pair to resume this run, or {new_run}"
+        )
+    elif route == "fit-then-read":
+        assert (
+            lines[0]
+            == f"Cannot load requested weights from the checkpoint pair {final_text}: {fit}"
+        )
+        assert lines[1] == (
+            f"Fallback checkpoint: Cannot load {round_pair[0]}: ValueError: truncated archive "
+            f"The other checkpoint file is {round_pair[1]}."
+        )
+        assert lines[2] == repeat
+        assert lines[-1] == (
+            f"Restore a trusted copy of the round checkpoint pair to resume this run, or {new_run}"
+        )
+    else:
+        assert (
+            lines[0]
+            == f"Cannot load requested weights from the checkpoint pair {final_text}: {fit}"
+        )
+        assert (
+            lines[1] == f"Cannot load weights from the fallback checkpoint pair {round_text}: {fit}"
+        )
+        assert lines[-1] == f"To go on, {new_run}"
+        assert "Restore" not in message and repeat not in message
+    assert message.count(repeat) == (0 if route in {"round", "fit-then-fit"} else 1)
+    if route != "round":
+        assert lines[-2].endswith(shared)
 
 
 @pytest.mark.parametrize("boundary", ["resolve_tag", "load_model"])

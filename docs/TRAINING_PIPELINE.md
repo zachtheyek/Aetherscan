@@ -955,7 +955,10 @@ If a full-tag relaunch cannot load the planned final pair in the model root and 
 is pending, it can try the round number recorded in the manifest. The warning names the
 unreadable file and the fallback pair in the shared `checkpoints/` directory. The pending
 `final_save` publishes the final weights again. The relaunch refuses if there is no completed
-round or the fallback pair cannot be loaded. Once `final_save` is recorded as done, an
+round or the fallback pair cannot be loaded. When neither pair can be loaded, the refusal
+names the pair that a trusted copy would repair (one with a missing or unreadable file),
+if there is one; the other way on is a new run, launched without `--load-tag`,
+`--load-dir`, `--start-round` and `--restart-tag`. Once `final_save` is recorded as done, an
 unreadable planned final file stops the relaunch without replacing the saved models or config.
 The attempt still counts in the manifest. Restore the unreadable file from a copy you trust,
 or start a new run under a new `--save-tag` without the old `--load-tag`.
