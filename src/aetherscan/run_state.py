@@ -2,8 +2,8 @@
 Persisted training-run state for fault-tolerant resume.
 
 A TrainingRunState manifest lives at {output_path}/run_state_{save_tag}.json and carries
-everything a retry (in-process or a full relaunch of the identical command) needs to resume
-where the previous attempt died:
+everything needed to resume where the previous attempt died, whether retrying in-process or
+re-running the same command with --load-tag {full-tag}:
 
 - run_start_time: wall clock of attempt 1. TrainingPipeline.__init__ seeds self.start_time
   from it, so every DB query/plot spans the whole run rather than just the current attempt.
@@ -343,14 +343,12 @@ class TrainingRunState:
     def is_stage_done(self, stage: str) -> bool:
         return stage in self.stages_done
 
-    def is_unfinished(self) -> bool:
-        """A required stage is incomplete or a stage failure is still pending."""
-        # NOTE: hf_upload is optional. If a shutdown stops the upload before it is done and
-        # no failure is recorded, the run counts as finished, as before. A relaunch that also
-        # passes --save-tag is then stopped by the collision guard unless --force-tag is set;
-        # a relaunch by --load-tag alone skips that guard and resumes into the upload (#591).
+    def is_unfinished(self, *, upload_enabled: bool) -> bool:
+        """A stage required by this launch is incomplete, or a recorded failure is pending."""
         return bool(self.stages_failed) or any(
-            not self.is_stage_done(stage) for stage in TRAINING_STAGES if stage != STAGE_HF_UPLOAD
+            not self.is_stage_done(stage)
+            for stage in TRAINING_STAGES
+            if upload_enabled or stage != STAGE_HF_UPLOAD
         )
 
     def mark_stage_done(self, stage: str) -> None:

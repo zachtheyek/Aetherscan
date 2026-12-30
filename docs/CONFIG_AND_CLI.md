@@ -320,6 +320,9 @@ adds the configuration record to it. To keep both runs, drop the old `--load-tag
 In training, `--restart-tag` requires a full `--load-tag` and starts over under that tag
 when the configuration differs. A matching configuration resumes.
 `--force-tag` overrides local tag collision guards and the Hub tag guard for uploads.
+To resume a run stopped during the Hub upload, add `--load-tag {full-tag}` to the same
+command and keep upload enabled. You can keep or omit `--save-tag`. If the tag already
+exists on the Hub, also pass `--force-tag` to move it.
 [The run-state manifest](TRAINING_PIPELINE.md#the-run-state-manifest).
 
 #### Pattern C — shared flag, divergent destination

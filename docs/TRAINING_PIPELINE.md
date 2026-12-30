@@ -875,12 +875,14 @@ The pipeline creates no archive for a tag with no earlier files. If the launch s
 archiving, repeat the same command to complete the archive.
 
 The local tag guard treats a run as unfinished when any of `vae_rounds`, `vae_plots`,
-`rf_train`, `final_save`, or `rf_plots` is incomplete, or any stage has a pending failure.
+`rf_train`, `final_save`, or `rf_plots` is incomplete, when upload is enabled for the
+relaunch and `hf_upload` is incomplete, or when any stage has a pending failure.
 An interrupted `rf_plots` stage can therefore resume with the models and config already
 saved. The relaunch runs the remaining diagnostics, then optional upload. A manifest from
 the old order with `rf_plots` done and `final_save` pending skips the plots and saves the
-final artifacts. A run can be complete without an upload. If a previous upload failed,
-relaunching with upload disabled clears that pending failure.
+final artifacts. With upload disabled, an interrupted upload alone leaves the run complete
+for the local tag guard. If a previous upload failed, relaunching with upload disabled
+clears that pending failure when the pipeline reaches the upload stage.
 
 The RF set contains `random_forest_{tag}.joblib`, `rf_calibrator_{tag}.joblib` when
 calibration is active, and `rf_eval_artifacts_{tag}.joblib`. The eval file commits the set.
@@ -945,6 +947,17 @@ bare relaunch mints a fresh datetime tag and starts a new run).
 SIGINT and SIGTERM unwind training to main-thread cleanup and exit with status 130 and 143,
 respectively. The watchdog separately bounds unwind and cleanup. See
 [`RUNTIME_SERVICES.md`](RUNTIME_SERVICES.md#signal-handling).
+
+If the launch stops during the Hub upload, resume with the same command plus
+`--load-tag {full-tag}`, keeping upload enabled. You can keep or omit the original
+`--save-tag`. The pipeline skips the stages marked done in the manifest and runs the upload.
+If the interrupted upload already created the tag on the Hub, also pass `--force-tag` to
+move the Hub tag. The Hub guard requires it even when you omit `--save-tag`.
+
+You can also publish a completed run for the first time by relaunching it with
+`--load-tag {full-tag}` and `--hf-upload`. The manifest uses the same pending stage for
+an interrupted upload and an upload that was never enabled. You can keep or omit
+`--save-tag` on this relaunch.
 
 Non-critical plot stages (`vae_plots`, `rf_plots`) never trigger a retry: each plot in the
 group is attempted even if a sibling fails (`_run_plot_group`), failures are recorded in

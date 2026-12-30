@@ -607,8 +607,8 @@ def upload_run_to_hf(
         # failing (delete errors are ignored — the tag may simply not exist yet).
         # NOTE: delete_tag -> create_tag is not atomic (the Hub has no tag-move primitive):
         # a crash between the two calls leaves the tag missing until the stage is retried —
-        # hf_upload stays un-done in the run manifest, so re-running the identical command
-        # recreates it. Acceptable for a consciously-forced override.
+        # hf_upload stays pending in the manifest. Re-run the same command with
+        # --load-tag {full-tag} and --force-tag to finish the upload and recreate the tag.
         with contextlib.suppress(Exception):
             api.delete_tag(repo_id, tag=tag)
     try:
@@ -620,9 +620,9 @@ def upload_run_to_hf(
             # are safely uploaded on the main branch; only the tag is missing.
             raise RuntimeError(
                 f"Tag '{tag}' already exists on {repo_id} (created after this run's "
-                f"startup check, e.g. by a concurrent run). The artifacts were uploaded "
-                f"but left untagged — re-run the identical command with --force-tag to "
-                f"move the tag to this run's upload."
+                f"startup check, e.g. by a concurrent run). The artifacts were uploaded to "
+                f"the main branch. Re-run the same command with --load-tag {tag} and "
+                f"--force-tag to move the tag to this run's upload."
             ) from e
         raise
     logger.info(f"Uploaded run '{tag}' to https://huggingface.co/{repo_id} and tagged the commit")

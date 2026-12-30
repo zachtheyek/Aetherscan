@@ -230,11 +230,15 @@ def _report_final_training_status(pipeline) -> None:
         logger.error("Training produced no pipeline — treating as failure")
         sys.exit(1)
 
+    config = get_config()
+    if config is None:
+        raise ValueError("get_config() returned None")
+
     # Plot stages are non-critical (a broken plot mustn't cost a retry cycle including data
     # regeneration), but their failures are recorded in the run manifest — surface them
     # loudly and exit nonzero so lost artifacts can't go unnoticed.
     state = pipeline.run_state
-    if state.is_unfinished():
+    if state.is_unfinished(upload_enabled=config.hf.upload_after_training):
         failed_stages = state.stages_failed
         logger.error("=" * 60)
         if failed_stages:
@@ -248,8 +252,8 @@ def _report_final_training_status(pipeline) -> None:
             # and the tag guard based on the same predicate.
             logger.error("Training stopped while required stages are incomplete")
         logger.error(
-            "Re-run the identical command to resume — completed stages are skipped "
-            "via the run manifest"
+            f"Re-run the same command with --load-tag {state.tag} to resume. "
+            "The pipeline skips stages marked done in the run manifest."
         )
         logger.error("=" * 60)
         sys.exit(1)

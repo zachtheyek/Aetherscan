@@ -797,6 +797,43 @@ class TestReportFinalTrainingStatus:
         assert exc.value.code == 1
         assert "required stages are incomplete" in caplog.text
 
+    def test_exits_nonzero_when_enabled_upload_is_unfinished_without_failure(self, caplog):
+        get_config().hf.upload_after_training = True
+        pipeline = _pipeline_with([])
+        pipeline.run_state.tag = "train_20261230_010203"
+        with pytest.raises(SystemExit) as exc:
+            main._report_final_training_status(pipeline)
+        assert exc.value.code == 1
+        assert "required stages are incomplete" in caplog.text
+        assert (
+            "Re-run the same command with --load-tag train_20261230_010203 to resume."
+            in caplog.text
+        )
+
+    def test_success_when_enabled_upload_is_done(self):
+        get_config().hf.upload_after_training = True
+        main._report_final_training_status(_pipeline_with([], TRAINING_STAGES))
+
+    def test_exits_nonzero_and_names_failed_upload(self, caplog):
+        get_config().hf.upload_after_training = True
+        with pytest.raises(SystemExit) as exc:
+            main._report_final_training_status(_pipeline_with([STAGE_HF_UPLOAD]))
+        assert exc.value.code == 1
+        assert STAGE_HF_UPLOAD in caplog.text
+
+    def test_success_when_stage_machine_clears_stale_disabled_upload_failure(self):
+        pipeline = _pipeline_with([STAGE_HF_UPLOAD])
+        pipeline.config = get_config()
+        pipeline.config.hf.upload_after_training = False
+        pipeline.try_load_rf_for_resume = lambda: True
+        pipeline._clear_stage_failure = pipeline.run_state.clear_stage_failure
+
+        _execute_training_stages(pipeline)
+
+        assert pipeline.run_state.stages_failed == []
+        assert not pipeline.run_state.is_stage_done(STAGE_HF_UPLOAD)
+        main._report_final_training_status(pipeline)
+
     @pytest.mark.parametrize(
         "failed", [[STAGE_VAE_PLOTS], [STAGE_RF_PLOTS], [STAGE_VAE_PLOTS, STAGE_RF_PLOTS]]
     )
