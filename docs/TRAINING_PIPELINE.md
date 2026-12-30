@@ -812,12 +812,19 @@ With a stored configuration, a relaunch logs and allows differences in the GPU m
 pack count, async allocator, GPU thread mode and count, round-data directory and retention,
 generation mode (`overlap_data_generation`), latent GIF frame duration
 (`latent_viz_gif_duration_ms`), SHAP summary and interaction sample caps, and SHAP dependence
-panel count. Byte-identity tests compare the legacy producer and in-process parameter mappings
-without a pool for a VAE round and the RF dataset, compare a spawned legacy producer with a
-worker pool against in-process generation, and check that v2 produces the same bytes across
-worker counts.
-A completed `vae_plots` stage is skipped. A pending stage uses the current duration for every
-GIF it renders, with fresh temporary frames. The duration does not enter the saved UMAP fits.
+panel count.
+
+The generation mode may change because both modes write the same bytes, and tests pin it. For
+the legacy generator, a round requested through the producer's own code is compared with the
+in-process call (a VAE round and the RF dataset, without a pool, the producer's arguments taken
+from the method the training loop itself uses), and a spawned producer with a worker pool is
+compared with in-process generation. For v2, a spawned producer is compared with a direct call
+of the generator (a VAE round and the RF dataset), and the bytes are the same across worker
+counts.
+
+The GIF frame duration is read only when a GIF is encoded. A completed `vae_plots` stage is
+skipped. A pending stage uses the current duration for every GIF it renders, with fresh
+temporary frames. The duration does not enter the saved UMAP fits.
 
 The replica count still has to match. Training also compares the following settings.
 
