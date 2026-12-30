@@ -324,14 +324,19 @@ def test_memory_measurement_uses_tree_stats_without_memory_full_info(manager, mo
         assert pid == root.pid
         return root
 
+    stats = {"ram_gb": 1.25, "ram_bytes": 1_342_177_280}
+
     def tree_stats(process):
         assert process is root
-        return {"ram_gb": 1.25}
+        return stats
 
     monkeypatch.setattr(manager, "_monitor", object())
     monkeypatch.setattr(manager_module.psutil, "Process", get_process)
     monkeypatch.setattr(monitor, "get_process_tree_stats", tree_stats)
     assert manager._get_memory_usage() == 1.25
+    # A reading that could not be made comes back as zeros: that is not a measurement.
+    stats.update(ram_gb=0.0, ram_bytes=0)
+    assert manager._get_memory_usage() is None
 
 
 class TestPoolTracking:

@@ -232,20 +232,22 @@ def _draw_stage_boundaries(
         )
 
 
+_RESIDENT_COUNTER_FIELDS = (b"RssAnon", b"RssFile", b"RssShmem")
+
+
 def _read_resident_counters(pid: int) -> tuple[int, int, int] | None:
     """Read RssAnon, RssFile, and RssShmem from Linux proc status in bytes."""
-    fields = (b"RssAnon", b"RssFile", b"RssShmem")
     counters = {}
     try:
         with open(f"/proc/{pid}/status", "rb") as status:
             for line in status:
                 field, _, value = line.partition(b":")
-                if field in fields:
+                if field in _RESIDENT_COUNTER_FIELDS:
                     amount, unit = value.split()
                     if unit != b"kB":
                         return None
                     counters[field] = int(amount) * 1024
-                    if len(counters) == len(fields):
+                    if len(counters) == len(_RESIDENT_COUNTER_FIELDS):
                         return counters[b"RssAnon"], counters[b"RssFile"], counters[b"RssShmem"]
     except (OSError, ValueError):
         return None

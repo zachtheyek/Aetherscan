@@ -377,7 +377,12 @@ table ([`DATABASE.md`](DATABASE.md)) via the normal write queue:
 
 On Linux 4.5 and later, `get_process_tree_stats()` reads three resident-memory counters
 from `/proc/<pid>/status`. Summing `RssAnon` across the tree counts anonymous memory exactly
-for processes started by spawn. A forked worker also counts inherited anonymous pages it has
+for processes started by spawn (the round-data producer and its workers, and the pool of
+the injection-recovery tool) or by forkserver (the plot pool). The pools that
+`ResourceManager.create_pool` builds use `multiprocessing.Pool` with the default start
+method, which is fork on Linux through Python 3.13: the legacy generator's pool,
+in-process v2 generation and the preprocessing pools. A forked worker also counts
+inherited anonymous pages it has
 yet to write, so the sum is capped by `AnonPages` from `/proc/meminfo` when available. On a
 node used only by the run, that cap is approximately the tree's own anonymous memory (it
 also holds the node's services and the launching shell); a value below the largest single
@@ -403,9 +408,11 @@ memory-freed reading (#11).
 Proportional Set Size (PSS) requires a page-table walk under the process's address-space lock.
 Reading the resident counters uses values the kernel already keeps. For a trainer with 145 GB
 mapped, one `smaps_rollup` reading took 1.7 to 2.7 s, and one `status` reading took 4 ms.
-With round data from the background producer, epochs took 141 to 148 s with PSS and 64 to
-76 s with an RSS counter. One launch that generated its round data in-process took 182 s
-per epoch with PSS. [Issue #617](https://github.com/zachtheyek/Aetherscan/issues/617)
+With round data from the background producer, epochs took 141 to 148 s with PSS and 81 s
+with the counters described here (the median of epochs 5 to 8; 79 to 88 s over epochs 2
+to 8). A one-line stand-in that first confirmed the cause, with psutil's RSS reading,
+measured 64 to 76 s in an earlier launch, and one launch that generated its round data
+in-process took 182 s per epoch with PSS. [Issue #617](https://github.com/zachtheyek/Aetherscan/issues/617)
 
 ### The shutdown plot
 

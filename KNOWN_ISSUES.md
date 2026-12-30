@@ -1778,8 +1778,9 @@ sample finishes.
 ### Impact
 
 **High.** With round data from the background producer, cluster epochs took 141 to 148 s
-with PSS sampling and 64 to 76 s with an RSS counter. One launch that generated its round
-data in-process took 182 s per epoch with PSS sampling.
+with PSS sampling and 81 s with the fix (the median of epochs 5 to 8; 79 to 88 s over
+epochs 2 to 8). One launch that generated its round data in-process took 182 s per epoch
+with PSS sampling.
 
 ### Workaround
 

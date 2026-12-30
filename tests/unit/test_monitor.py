@@ -668,6 +668,7 @@ class TestAggregation:
         (b"RssFile: 20 kB\nRssShmem: 3 kB\nRssAnon: unknown kB\n", None),
         (b"RssFile: 20 kB\nRssShmem: 3 kB\nRssAnon:\n", None),
         (b"RssFile: 20 kB\nRssShmem: 3 kB\nRssAnon: 12", None),
+        (b"RssFile: 20 kB\nRssShmem: 3 kB\nRssAnon: 12 MB\n", None),
     ],
     ids=[
         "complete",
@@ -677,6 +678,7 @@ class TestAggregation:
         "nonnumeric",
         "empty",
         "truncated",
+        "other-unit",
     ],
 )
 def test_read_resident_counters(monkeypatch, tmp_path, contents, expected):
@@ -694,8 +696,8 @@ def test_read_resident_counters(monkeypatch, tmp_path, contents, expected):
 
 @pytest.mark.parametrize(
     "line",
-    [b"AnonPages: unknown kB\n", b"AnonPages:\n", b"AnonPages: 4"],
-    ids=["nonnumeric", "empty", "truncated"],
+    [b"AnonPages: unknown kB\n", b"AnonPages:\n", b"AnonPages: 4", b"AnonPages: 4 MB\n"],
+    ids=["nonnumeric", "empty", "truncated", "other-unit"],
 )
 def test_read_system_anon_bytes_rejects_malformed_counter(monkeypatch, line):
     monkeypatch.setattr(monitor_module, "open", lambda path, mode: io.BytesIO(line), raising=False)
