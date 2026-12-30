@@ -1580,6 +1580,34 @@ def test_save_models_publishes_only_the_two_model_files(round_pipeline):
     }
 
 
+def test_stop_between_model_replacements_leaves_complete_files(round_pipeline, monkeypatch):
+    pipeline = round_pipeline()
+    model_dir = Path(pipeline.config.model_path)
+    tag = display_tag(pipeline.config.checkpoint.save_tag, get_machine_name())
+    encoder, decoder = (model_dir / f"vae_{name}_{tag}.keras" for name in ("encoder", "decoder"))
+    encoder.write_bytes(b"previous encoder")
+    decoder.write_bytes(b"previous decoder")
+    replace = os.replace
+
+    def stop_at_decoder(source, target):
+        if Path(target) == decoder:
+            raise OSError("stopped between the replacements")
+        replace(source, target)
+
+    monkeypatch.setattr(train.os, "replace", stop_at_decoder)
+    with pytest.raises(OSError, match="stopped between the replacements"):
+        pipeline.save_models()
+
+    assert encoder.read_bytes() == b"encoder"
+    assert decoder.read_bytes() == b"previous decoder"
+    assert not list(model_dir.glob("*.tmp.keras"))
+
+    monkeypatch.setattr(train.os, "replace", replace)
+    pipeline.save_models()
+    assert encoder.read_bytes() == b"encoder"
+    assert decoder.read_bytes() == b"decoder"
+
+
 @pytest.mark.parametrize("part", ["encoder", "decoder"])
 @pytest.mark.parametrize("previous", [False, True], ids=["absent", "existing"])
 def test_model_save_failure_leaves_destination_intact(round_pipeline, part, previous):
