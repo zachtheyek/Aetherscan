@@ -109,8 +109,15 @@ are shown at full depth; the leaf component is what the report tool and resource
 | `inference.infer_file_{i:03d}.load_lognorm` | `main.py` | Legacy `--test-files` load span, one per input file (recorded before the scoring span opens; distinct from the per-cadence `.load_lognorm` child below) |
 | `inference.preprocess_cadence_{i:03d}` (`.read_ed`, `.dedup`, `.extract`) | `preprocessing.py` | Per-cadence energy detection |
 | `inference.infer_cadence_{i:03d}` (`.load_lognorm`, `.encode`, `.rf`, `.db_write`) | `main.py` / `inference.py` | Per-cadence GPU inference + write |
+| `inference.infer_cadence_{i:03d}.reference_cloud_snapshot` / `inference.infer_file_{i:03d}.reference_cloud_snapshot` | `inference.py` | Reservoir update and snapshot write after scoring and before results reach the database writer |
+| `inference.reference_cloud_snapshot` | `main.py` | Snapshot write when recording known gaps during resume |
 | `inference.reference_cloud` | `main.py` | #282 MC reference-cloud finalization (best-effort, on a pass with no unresolved transient failures) |
 | `inference.viz` | `main.py` | Visualization suite |
+
+A pass with nothing pending and reject rows in the reference-cloud snapshot loads the
+models once in `inference.reference_cloud` if the cloud file is missing or older than the
+snapshot. On a laptop SSD, the reviewer measured about 4.6 MB and 25 ms per snapshot write at
+default capacity with 41,000 covered cadences.
 
 ## The `pipeline_stages` table (schema v4)
 

@@ -276,6 +276,8 @@ Three roots, set by `AETHERSCAN_{DATA,MODEL,OUTPUT}_PATH` (defaults under
 ├── config_{tag}.json                  # resolved config snapshot (written by final_save / inference)
 ├── run_state_{tag}.json               # training run manifest (stage machine + completed rounds)
 ├── inference_reference_cloud_{tag}.npz # MC-scored survey reference cloud (candidate uncertainty plot)
+├── inference_reference_cloud_state_{tag}.npz         # resumable reference-cloud snapshot
+├── inference_reference_cloud_state_{tag}.npz.refused # most recent snapshot refused on load
 ├── db/aetherscan.db                   # SQLite (WAL) — all stats/results tables
 ├── logs/aetherscan_{display_tag}.log  # this run's log (appends when the run adopts a tag)
 ├── logs/aetherscan_{display_tag}.lock # advisory lock file with the last holder's JSON record

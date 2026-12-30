@@ -468,6 +468,10 @@ second start can use the same tag.
 
 8. **Finalization.** On a pass with no unresolved transient failures, the reference cloud
    is MC-scored and persisted (`finalize_reference_cloud()`, best-effort — see below).
+   If nothing is pending and the snapshot contains reject rows, the pass loads the models
+   once to finalize the cloud only if the cloud file is missing or older than the snapshot.
+   On a laptop SSD, the reviewer measured about 4.6 MB and 25 ms per snapshot write at
+   default capacity with 41,000 covered cadences.
    With `inference.inference_viz_enabled`, `render_inference_visualizations()` then draws
    the whole suite, every figure individually exception-guarded.
 
@@ -481,8 +485,9 @@ separately bounds unwind and cleanup. Prefetch threads waiting on a terminated
 energy-detection pool cannot hold up interpreter exit. See
 [`RUNTIME_SERVICES.md`](RUNTIME_SERVICES.md#signal-handling).
 
-State-based resume (stamp `.npy` for preprocessing, manifest rows for inference) lets the
-in-process retry loop pick up where the last pass died. A full relaunch mints a fresh datetime
+State-based resume (stamp `.npy` for preprocessing, manifest rows and the reference-cloud
+snapshot for inference) lets the in-process retry loop pick up where the last pass died.
+A full relaunch mints a fresh datetime
 tag, opens a fresh log, and starts clean on the scoring side. Its preprocessing reuses the
 fingerprint-scoped stamp cache automatically (see the output-directory paragraph above).
 
@@ -591,10 +596,33 @@ the last cadence, `finalize_reference_cloud()` MC-scores the reservoir once and 
 reservoir rows' latent `z_mean` features (#397 — the survey-representative latent sample
 `candidate_triage` scores OOD against), plus subsample size, rejects seen, root seed, and
 draw count), so the candidate uncertainty figure and the OOD triage scores can be
-regenerated without re-running inference. Best-effort: a failure degrades the plot, never
-the science. For a seeded run completed in one pass, the cloud is independent of catalog
-order. After a resume or retry, it covers only cadences scored in the final pass (#493).
-`n_contributing_cadences` counts distinct cadences that offered screen rejects.
+regenerated without re-running inference. Finalization is best-effort, and a failure
+degrades the plot.
+
+Before submitting each cadence's results to the database, inference atomically saves the
+reservoir to `{output_path}/inference_reference_cloud_state_{tag}.npz` (#493). A snapshot
+write failure fails the cadence and is retryable. The snapshot covers cadences with zero
+screen rejects too. Complete all parts of a split cadence before offering another cadence.
+Only the final part records coverage and publishes a snapshot. After a crash before that
+part completes, or after a failure between two parts, replay the split cadence from its
+first part on a new pipeline: the reservoir of the old one stays open for that cadence and
+refuses every other. The next pass restores the snapshot and keeps the original rows for
+each covered cadence it scores again; such a cadence writes no new snapshot.
+With a root seed and deterministic scoring, the final cloud arrays are independent of
+cadence order and the number of resumes when cadences are offered whole or in back-to-back parts.
+Unseeded runs still sample across every covered cadence after a resume, but their arrays can
+differ because priority keys and final MC scores use fresh entropy.
+
+If the snapshot is absent or refused for its content, completed cadences under the current
+configuration are skipped and recorded as known gaps. Inference attempts to rename refused
+snapshots with the `.refused` suffix. If the rename fails, the next snapshot write overwrites
+the refused file. A read I/O error fails the pass, leaving the snapshot available for retry.
+A completed cadence missing from an otherwise usable snapshot is queued for rescoring if
+its stamp file exists. If the stamp file is gone, inference keeps the existing results and
+records a known gap to avoid rerunning energy detection. The historical field name
+`n_contributing_cadences` counts covered cadences, including those with zero screen rejects.
+Consumers compare that count with the inferred-cadence count to annotate a partial cloud.
+The snapshot remains available after finalization.
 
 ## Reproducibility
 
@@ -629,7 +657,7 @@ One row per (cadence, stage transition), superseding predecessors
 | `status` | Written when | Meaning on retry |
 | --- | --- | --- |
 | `preprocessed` | Stamp `.npy` + metadata land on disk | Preprocessing is done; skip to inference (the `.npy`'s existence is the actual resume key). |
-| `inferred` | Inference rows and their aggregates commit together | Cadence fully done; skipped entirely, aggregates reused. |
+| `inferred` | Inference rows and their aggregates commit together after any enabled reference-cloud snapshot is saved | Cadence fully done. Skip and reuse aggregates if covered or recorded as a known gap, or if the cloud is disabled. |
 | `failed` | Inference stage threw for this cadence | Transient failures are re-attempted. Permanent failures are skipped for the current invocation. |
 | `skipped_<reason>` | Preprocessing refused the cadence, failed, or yielded no stamps | Input refusals resume when the tag, config fingerprint, and recorded files match. Other skips are retried. |
 
@@ -655,7 +683,8 @@ A queue timeout withdraws a cadence request before it executes SQL, and the pass
 record a `failed` row. Once the writer starts, inference waits for the result through
 statements and commit. If the outcome remains unknown past the hard deadline, inference
 exits nonzero, keeps the stamps, and writes no `failed` row for that cadence. The next
-run skips a live, matching `inferred` row or reruns the cadence from the kept stamps.
+run checks the live `inferred` row and reference-cloud coverage, then reuses the results
+or reruns the cadence from the kept stamps.
 
 The `inferred` row's confidence summary records `n_load_rejected`, the number of stamp
 rows discarded by the load-time validity filter. Its confidence statistics cover the
@@ -671,6 +700,7 @@ number of rejected rows and the `failed` manifest row retains that count.
 | Candidate rows | `inference_results` table | Positives only, with latents + provenance + the two-pass scores (`screening_proba`/`mc_mean`/`mc_std`, schema v5). |
 | Run manifest | `inference_cadences` table | Per-cadence stages, aggregates, durations. |
 | Reference cloud | `{output_path}/inference_reference_cloud_{tag}.npz` | MC scores AND latent `z_mean` rows (#397) for the seeded uniform reservoir of pass-1 rejects — the survey background of the candidate uncertainty figure and the reference for survey-OOD triage scores (regenerable without re-running inference). |
+| Reference-cloud snapshot | `{output_path}/inference_reference_cloud_state_{tag}.npz` | Retained rejects with keys, latent parameters and screen scores, plus reject count, coverage, known gaps, and configuration identifiers. |
 | Config snapshot | `{output_path}/config_{tag}.json` | The resolved (saved-config + CLI) view this run actually used. |
 | Figures | `{output_path}/plots/inference/{tag}/` | The visualization suite below; also uploaded to the run's Slack thread. |
 | Resource plot | `{output_path}/plots/resource_utilization_{tag}.png` | Written by the monitor at shutdown. |

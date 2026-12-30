@@ -230,12 +230,12 @@ def _cloud_latents(cloud_path: str, mtime: float):
 
 
 def survey_cloud_cadence_count(cloud_path: str) -> int | None:
-    """The number of cadences that contributed rejects to the reference cloud
-    (n_contributing_cadences, persisted since #401), or None when unavailable. Consumers
-    compare it against the run's inferred-cadence count: a failed-then-retried pass
-    rebuilds the reservoir from only the final attempt's cadences (documented at the
-    finalize callsite), and OOD percentiles against such a cloud are survey-UNrepresentative
-    — worth a loud annotation, never a hard failure."""
+    """Return the number of cadences covered by the reference cloud, or None if unavailable.
+
+    Consumers compare n_contributing_cadences with the inferred-cadence count.
+    A partial cloud has known gaps from cadences completed before a usable snapshot
+    existed. Survey-OOD percentiles use the available background.
+    """
     import numpy as np  # noqa: PLC0415  # deferred: the module import must stay stdlib-only
 
     try:

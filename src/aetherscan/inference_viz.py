@@ -1447,20 +1447,18 @@ def write_candidate_triage_report() -> str | None:
     exclusion_ranges = report_exclusion_ranges(config)
     ordered = triage_sort_rows(rows, survey_ood)
 
-    # Representativeness guard (#401): after a failed-then-retried pass the reference
-    # cloud holds only the final attempt's cadences' rejects — flag loudly when the
-    # survey-OOD background is drawn from a small fraction of the run's cadences, so
-    # nobody reads percentiles against an unrepresentative cloud as survey-relative
+    # Representativeness guard (#401): known gaps are cadences completed before a
+    # usable snapshot existed. Flag survey-OOD percentiles based on a small fraction
+    # of the run's inferred cadences.
     if survey_ood:
         contributing = survey_cloud_cadence_count(cloud_path)
         n_inferred = len(db.query_inference_cadences(tag=tag, status="inferred"))
         if contributing is not None and n_inferred > 0 and contributing < 0.5 * n_inferred:
             logger.warning(
-                f"Candidate triage: the reference cloud was built from only {contributing} "
-                f"of the tag's {n_inferred} inferred cadence(s) — expected on a resumed or "
-                f"retried pass (only the current attempt's cadences feed the reservoir), "
-                f"not a failure; just read survey-OOD percentiles as drawn from that "
-                f"partial background rather than the whole tag"
+                f"Candidate triage: the reference cloud covers {contributing} of the tag's "
+                f"{n_inferred} inferred cadence(s). The partial cloud has known gaps from "
+                f"cadences completed before a usable snapshot existed. Survey-OOD percentiles "
+                f"use that partial background."
             )
 
     report_path = os.path.join(

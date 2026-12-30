@@ -30,7 +30,7 @@ import numpy as np
 import psutil
 import pytest
 
-from aetherscan import cli, data_generation_v2, main, owned_tmp, tag_guards
+from aetherscan import cli, data_generation_v2, inference, main, owned_tmp, tag_guards
 from aetherscan.backgrounds import TOOL_VERSION
 from aetherscan.benchmark import stage_timer
 from aetherscan.candidate_figures import (
@@ -72,7 +72,7 @@ from aetherscan.run_state import (
     save_run_state,
     training_config_snapshot,
 )
-from aetherscan.seeding import legacy_file_content_key
+from aetherscan.seeding import cadence_content_key, legacy_file_content_key
 from aetherscan.signal_model import InjectionSpec
 from aetherscan.train import ResumeRefusedError, TrainingPipeline, _execute_training_stages
 
@@ -1324,7 +1324,7 @@ class _StubPipeline:
 
     instances: list = []
 
-    def __init__(self, strategy=None):
+    def __init__(self, strategy=None, *, reference_reservoir=None):
         self.strategy = strategy
         self.inferred_paths: list[str] = []
         self.cadence_keys: list[int | None] = []
@@ -1391,6 +1391,271 @@ def stubbed_streaming(tmp_path, initialized_runtime, monkeypatch):
         return _StubPreprocessor(tmp_path, list(keys))
 
     return db, make_preprocessor
+
+
+@pytest.fixture
+def streaming_reference_snapshot(stubbed_streaming, monkeypatch):
+    config = get_config()
+    config.inference.mc_draws = 2
+    config.inference.reference_cloud_size = 5
+    config.beta_vae.latent_dim = 1
+
+    def models(pipeline, **kwargs):
+        pipeline.encoder = object()
+        pipeline.calibrator = None
+        pipeline.rf_model = types.SimpleNamespace(
+            model=types.SimpleNamespace(
+                predict_proba=lambda features: np.tile([0.95, 0.05], (len(features), 1))
+            )
+        )
+
+    def encode(pipeline, data):
+        means = np.zeros((len(data) * pipeline.num_observations, 1), dtype=np.float32)
+        return means, means
+
+    monkeypatch.setattr(inference, "seed_tensorflow", lambda *args: None)
+    monkeypatch.setattr(InferencePipeline, "init_models", models)
+    monkeypatch.setattr(InferencePipeline, "_distributed_encode", encode)
+    strategy = types.SimpleNamespace(num_replicas_in_sync=1)
+    db, make_preprocessor = stubbed_streaming
+    return db, make_preprocessor, strategy
+
+
+def test_reference_snapshot_precedes_manifest_commit(streaming_reference_snapshot, monkeypatch):
+    db, make_preprocessor, strategy = streaming_reference_snapshot
+    monkeypatch.setattr(main, "InferencePipeline", InferencePipeline)
+    preprocessor = make_preprocessor(keys=[("A", "1")])
+    [unit] = preprocessor.units
+    commit = db.commit_inference_cadence
+    commits = []
+
+    def check_snapshot(*args, **kwargs):
+        [snapshot] = Path(get_config().output_path).glob("inference_reference_cloud_state_*.npz")
+        with np.load(snapshot) as state:
+            assert set(state["covered"]) == {cadence_content_key(unit.group.h5_paths)}
+        commits.append(kwargs["npy_path"])
+        return commit(*args, **kwargs)
+
+    monkeypatch.setattr(db, "commit_inference_cadence", check_snapshot)
+    _run_streaming_csv_inference(preprocessor, strategy)
+    assert commits == [unit.npy_path]
+    assert db.flush()
+    stages = {row["stage"] for row in db.query_pipeline_stages(tag="test_v1")}
+    assert {stage for stage in stages if stage.endswith(".reference_cloud_snapshot")} == {
+        f"inference.infer_cadence_{unit.index:03d}.reference_cloud_snapshot"
+    }
+
+
+def test_reference_snapshot_legacy_file_coverage_precedes_result_write(
+    streaming_reference_snapshot, tmp_path, monkeypatch
+):
+    _, make_preprocessor, strategy = streaming_reference_snapshot
+    monkeypatch.setattr(main, "InferencePipeline", InferencePipeline)
+    preprocessor = make_preprocessor()
+    source = preprocessor.process_pending_cadence(preprocessor.units[0])
+    first = Path(source.npy_path)
+    second = tmp_path / "other" / first.name
+    second.parent.mkdir()
+    second.write_bytes(first.read_bytes())
+    alias = tmp_path / "alias.npy"
+    alias.symlink_to(first)
+    assert legacy_file_content_key(str(first)) == legacy_file_content_key(str(second))
+    assert legacy_file_content_key(str(first)) != legacy_file_content_key(str(alias))
+    config = get_config()
+    config.data.test_files = [str(first), str(first), str(alias), str(second)]
+    write = InferencePipeline._write_inference_results
+    writes = []
+
+    def check_snapshot(pipeline, **kwargs):
+        [snapshot] = Path(config.output_path).glob("inference_reference_cloud_state_*.npz")
+        with np.load(snapshot) as state:
+            writes.append((len(state["covered"]), int(state["rejects_seen"])))
+        return write(pipeline, **kwargs)
+
+    monkeypatch.setattr(InferencePipeline, "_write_inference_results", check_snapshot)
+    totals = main._run_legacy_test_files_inference(preprocessor, strategy)
+    n = preprocessor.n_stamps
+    assert totals["n_processed"] == 4 * n
+    assert writes == [(1, n), (1, n), (1, n), (2, 2 * n)]
+    restored = ReferenceCloudReservoir.load(config)
+    assert restored.cadences_offered == 2
+    assert set(restored.arrays()[3][:, 0]) == {legacy_file_content_key(str(first))}
+
+
+def test_reference_snapshot_legacy_coverage_offers_resized_file_again(
+    streaming_reference_snapshot, tmp_path, monkeypatch
+):
+    _, make_preprocessor, strategy = streaming_reference_snapshot
+    monkeypatch.setattr(main, "InferencePipeline", InferencePipeline)
+    config = get_config()
+    path = tmp_path / "resized.npy"
+    config.data.test_files = [str(path)]
+    preprocessor = make_preprocessor()
+    for n_rows in (2, 3):
+        np.save(path, np.zeros((n_rows, 6, 16, 8), dtype=np.float32))
+        assert (
+            main._run_legacy_test_files_inference(preprocessor, strategy)["n_processed"] == n_rows
+        )
+    reservoir = ReferenceCloudReservoir.load(config)
+    assert reservoir.cadences_offered == 2
+    assert reservoir.seen == 5
+
+
+def test_reference_snapshot_write_failure_fails_cadence(streaming_reference_snapshot, monkeypatch):
+    db, make_preprocessor, strategy = streaming_reference_snapshot
+    monkeypatch.setattr(main, "InferencePipeline", InferencePipeline)
+    replace = os.replace
+
+    def fail_snapshot(src, dst):
+        if Path(dst).name.startswith("inference_reference_cloud_state_"):
+            raise OSError("simulated snapshot write failure")
+        replace(src, dst)
+
+    preprocessor = make_preprocessor(keys=[("A", "1")])
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", fail_snapshot)
+        with pytest.raises(inference.InferencePassError, match="simulated snapshot write failure"):
+            _run_streaming_csv_inference(preprocessor, strategy)
+    assert db.flush(strict=True)
+    assert db.query_inference_cadences(status="inferred") == []
+    assert len(db.query_inference_cadences(status="failed")) == 1
+    assert list(Path(get_config().output_path).glob("inference_reference_cloud_state_*")) == []
+    assert _run_streaming_csv_inference(preprocessor, strategy)["n_cadences"] == 1
+    assert ReferenceCloudReservoir.load(get_config()).seen == preprocessor.n_stamps
+
+
+def test_reference_snapshot_legacy_completed_cadences_are_known_gaps(
+    streaming_reference_snapshot, monkeypatch, caplog
+):
+    _, make_preprocessor, strategy = streaming_reference_snapshot
+    old = make_preprocessor(keys=[("A", "1")])
+    _run_streaming_csv_inference(old, strategy)
+    monkeypatch.setattr(main, "InferencePipeline", InferencePipeline)
+    caplog.clear()
+    resumed = make_preprocessor()
+    assert _run_streaming_csv_inference(resumed, strategy)["n_skipped"] == 1
+    assert resumed.processed_keys == [("B", "2")]
+    warnings = [r.message for r in caplog.records if "known gaps" in r.message]
+    assert len(warnings) == 1 and "1 completed cadence(s)" in warnings[0]
+
+    reservoir = ReferenceCloudReservoir.load(get_config())
+    assert reservoir.known_gaps == {cadence_content_key(old.units[0].group.h5_paths)}
+    with np.load(reservoir.snapshot_path) as state:
+        assert state["known_gaps"].dtype == np.uint64
+    assert reservoir.covered == {cadence_content_key(resumed.units[1].group.h5_paths)}
+    [cloud] = Path(get_config().output_path).glob("inference_reference_cloud_test_v1*.npz")
+    cloud.unlink()  # Simulate interruption after all cadence commits, before finalization.
+    caplog.clear()
+    assert _run_streaming_csv_inference(make_preprocessor(), strategy)["n_skipped"] == 2
+    assert not any("known gaps" in r.message for r in caplog.records)
+    with np.load(cloud) as result:
+        assert int(result["n_contributing_cadences"]) == 1
+
+
+@pytest.mark.parametrize("stamps_present", [True, False])
+def test_reference_snapshot_older_copy_repairs_only_uncovered_cadences(
+    streaming_reference_snapshot, monkeypatch, caplog, stamps_present
+):
+    db, make_preprocessor, strategy = streaming_reference_snapshot
+    monkeypatch.setattr(main, "InferencePipeline", InferencePipeline)
+    _run_streaming_csv_inference(make_preprocessor(keys=[("A", "1")]), strategy)
+    [snapshot] = Path(get_config().output_path).glob("inference_reference_cloud_state_*.npz")
+    old_snapshot = snapshot.read_bytes()
+    _run_streaming_csv_inference(make_preprocessor(), strategy)
+    snapshot.write_bytes(old_snapshot)
+
+    resumed = make_preprocessor()
+    missing = resumed.units[1]
+    if not stamps_present:
+        Path(missing.npy_path).unlink()
+    caplog.clear()
+    assert _run_streaming_csv_inference(resumed, strategy)["n_skipped"] == (
+        1 if stamps_present else 2
+    )
+    warnings = [
+        r.message for r in caplog.records if "missing from the reference-cloud" in r.message
+    ]
+    assert len(warnings) == 1 and "('B', '2')" in warnings[0]
+    reservoir = ReferenceCloudReservoir.load(get_config())
+    if stamps_present:
+        assert resumed.processed_keys == [("B", "2")]
+        assert reservoir.cadences_offered == 2
+        assert not reservoir.known_gaps
+    else:
+        assert "Recording a known gap" in warnings[0]
+        assert resumed.processed_keys == []
+        assert reservoir.cadences_offered == 1
+        assert reservoir.known_gaps == {cadence_content_key(missing.group.h5_paths)}
+        assert len(db.query_inference_cadences(tag="test_v1", status="inferred")) == 2
+        [cloud] = snapshot.parent.glob("inference_reference_cloud_test_v1*.npz")
+        with np.load(cloud) as result:
+            assert int(result["n_contributing_cadences"]) == 1
+
+
+@pytest.mark.parametrize("cloud_state", ["current", "missing", "older"])
+def test_reference_snapshot_all_skipped_only_finalizes_stale_cloud(
+    streaming_reference_snapshot, monkeypatch, caplog, cloud_state
+):
+    _, make_preprocessor, strategy = streaming_reference_snapshot
+    monkeypatch.setattr(main, "InferencePipeline", InferencePipeline)
+    _run_streaming_csv_inference(make_preprocessor(), strategy)
+    output = Path(get_config().output_path)
+    [cloud] = output.glob("inference_reference_cloud_test_v1*.npz")
+    [snapshot] = output.glob("inference_reference_cloud_state_*.npz")
+    snapshot_mtime = snapshot.stat().st_mtime_ns
+    if cloud_state == "missing":
+        cloud.unlink()
+    else:
+        cloud_mtime = snapshot_mtime if cloud_state == "current" else snapshot_mtime - 10**9
+        os.utime(cloud, ns=(cloud_mtime, cloud_mtime))
+
+    build = Mock(wraps=InferencePipeline)
+    monkeypatch.setattr(main, "InferencePipeline", build)
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="aetherscan.main"):
+        assert _run_streaming_csv_inference(make_preprocessor(), strategy)["n_skipped"] == 2
+    assert build.call_count == (0 if cloud_state == "current" else 1)
+    infos = [r for r in caplog.records if "nothing pending; loading the models" in r.message]
+    assert len(infos) == build.call_count
+    assert cloud.stat().st_mtime_ns >= snapshot_mtime
+
+
+def test_reference_snapshot_records_completed_gap_outside_catalog(
+    streaming_reference_snapshot, monkeypatch
+):
+    _, make_preprocessor, strategy = streaming_reference_snapshot
+    previous = make_preprocessor(keys=[("A", "1")])
+    _run_streaming_csv_inference(previous, strategy)
+    monkeypatch.setattr(main, "InferencePipeline", InferencePipeline)
+    current = make_preprocessor(keys=[("B", "2")])
+    _run_streaming_csv_inference(current, strategy)
+
+    reservoir = ReferenceCloudReservoir.load(get_config())
+    assert reservoir.known_gaps == {cadence_content_key(previous.units[0].group.h5_paths)}
+    assert reservoir.covered == {cadence_content_key(current.units[0].group.h5_paths)}
+
+
+def test_reference_snapshot_stale_manifest_rows_are_not_known_gaps(
+    streaming_reference_snapshot, monkeypatch, caplog
+):
+    _, make_preprocessor, strategy = streaming_reference_snapshot
+    monkeypatch.setattr(main, "InferencePipeline", InferencePipeline)
+    _run_streaming_csv_inference(make_preprocessor(), strategy)
+    config = get_config()
+    config.inference.screening_threshold = 0.2
+    caplog.clear()
+
+    resumed = make_preprocessor()
+    assert _run_streaming_csv_inference(resumed, strategy)["n_skipped"] == 0
+    assert set(resumed.processed_keys) == {("A", "1"), ("B", "2")}
+    warnings = [
+        r.message for r in caplog.records if "Refused reference-cloud snapshot" in r.message
+    ]
+    assert len(warnings) == 1 and "config_fingerprint" in warnings[0]
+    reservoir = ReferenceCloudReservoir.load(config)
+    assert reservoir.known_gaps == set()
+    assert reservoir.covered == {cadence_content_key(unit.group.h5_paths) for unit in resumed.units}
+    assert reservoir.seen == 2 * resumed.n_stamps
 
 
 class TestShutdown:

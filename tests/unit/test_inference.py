@@ -5,11 +5,14 @@ order preservation, tail padding/truncation, bounded trace shapes), the batched 
 from __future__ import annotations
 
 import types
+from pathlib import Path
 
 import numpy as np
 import pytest
 import tensorflow as tf
 
+from aetherscan import inference
+from aetherscan.benchmark import current_stage
 from aetherscan.config import get_config
 from aetherscan.inference import (
     InferencePipeline,
@@ -23,6 +26,7 @@ from aetherscan.latent_variants import (
     build_variant_features,
     fit_probability_calibrator,
 )
+from aetherscan.seeding import reference_cloud_priorities
 
 
 def _make_data(n: int) -> np.ndarray:
@@ -367,7 +371,7 @@ class TestReferenceCloudReservoir:
     membership is a pure function of the offered (key, row) content, never arrival order."""
 
     def _batch(self, n, offset=0, key_seed=0):
-        keys = np.random.default_rng(key_seed).random(n)
+        keys = np.random.default_rng(key_seed).integers(0, 2**53, size=n, dtype=np.uint64)
         mean = np.arange(n * 4, dtype=np.float32).reshape(n, 4) + offset
         log_var = np.full((n, 4), -2.0, dtype=np.float32)
         screening = np.linspace(0, 0.4, n).astype(np.float32)
@@ -383,13 +387,13 @@ class TestReferenceCloudReservoir:
 
     def test_keeps_exactly_the_smallest_keys(self):
         reservoir = ReferenceCloudReservoir(capacity=3)
-        keys = np.array([0.9, 0.1, 0.5, 0.3, 0.7])
+        keys = np.array([9, 1, 5, 3, 7], dtype=np.uint64)
         mean = np.arange(5, dtype=np.float32).reshape(5, 1)
         log_var = np.zeros((5, 1), dtype=np.float32)
         screening = np.arange(5, dtype=np.float32) / 10
         reservoir.offer(keys, mean, log_var, screening, _reservoir_ids(0, len(keys)))
         mean_rows, _, screening_vals, _ = reservoir.arrays()
-        # Bottom-3 keys are 0.1, 0.3, 0.5 -> rows 1, 3, 2, returned key-ascending
+        # Bottom-3 keys are 1, 3, 5 -> rows 1, 3, 2, returned key-ascending
         np.testing.assert_array_equal(mean_rows[:, 0], [1.0, 3.0, 2.0])
         np.testing.assert_allclose(screening_vals, [0.1, 0.3, 0.2], atol=1e-6)
 
@@ -426,7 +430,7 @@ class TestReferenceCloudReservoir:
         # (the #401 rework that replaced the sequential algorithm-R goldens was one).
         reservoir = ReferenceCloudReservoir(capacity=3)
         for chunk in range(4):
-            keys = np.random.default_rng(100 + chunk).random(5)
+            keys = np.random.default_rng(100 + chunk).integers(0, 2**53, size=5, dtype=np.uint64)
             mean = (np.arange(5, dtype=np.float32) + 10 * chunk).reshape(5, 1)
             log_var = np.full((5, 1), -2.0, dtype=np.float32)
             screening = (np.arange(5, dtype=np.float32) + 10 * chunk) / 100.0
@@ -540,18 +544,323 @@ class TestRfFeatureLayoutGuard:
 
 
 class TestReservoirCadenceCount:
-    def test_cadences_offered_counts_offer_calls(self):
+    def test_reference_snapshot_duplicate_offer_is_a_noop(self):
         reservoir = ReferenceCloudReservoir(capacity=5)
-        keys = np.random.default_rng(0).random(4)
         mean = np.zeros((4, 2), dtype=np.float32)
         log_var = np.zeros((4, 2), dtype=np.float32)
         screening = np.zeros(4, dtype=np.float32)
-        for cadence in (2, 0, 1, 2):
-            reservoir.offer(keys, mean, log_var, screening, _reservoir_ids(cadence, len(keys)))
-        # One offer() per cadence-with-rejects: the persisted n_contributing_cadences
-        # signal downstream OOD consumers use to detect an unrepresentative cloud
+        for cadence in (2, 0, 1):
+            ids = _reservoir_ids(cadence, len(mean))
+            keys = reference_cloud_priorities(11, cadence, ids[:, 1])
+            reservoir.offer(keys, mean, log_var, screening, ids)
+        before = reservoir.arrays()
+        ids = _reservoir_ids(2, len(mean))
+        keys = reference_cloud_priorities(11, 2, ids[:, 1])
+        reservoir.offer(keys, mean + 1, log_var, screening, ids)
+        for actual, expected in zip(reservoir.arrays(), before, strict=True):
+            np.testing.assert_array_equal(actual, expected)
         assert reservoir.cadences_offered == 3
-        assert reservoir.seen == 16
+        assert reservoir.seen == 12
+
+
+@pytest.fixture
+def snapshot_pipeline(monkeypatch):
+    config = get_config()
+    config.checkpoint.save_tag = "reference_test"
+    config.inference.reference_cloud_size = 5
+    config.inference.mc_draws = 3
+    config.beta_vae.latent_dim = 1
+
+    def models(pipeline, **kwargs):
+        pipeline.encoder = object()
+        pipeline.calibrator = None
+        model = types.SimpleNamespace(
+            predict_proba=lambda features: np.column_stack(
+                (1 - np.abs(np.sin(features[:, 0])), np.abs(np.sin(features[:, 0])))
+            )
+        )
+        pipeline.rf_model = types.SimpleNamespace(model=model)
+
+    def scores(config, model, calibrator, mean, logvar, identities):
+        screening = np.zeros(len(mean), dtype=np.float32)
+        screened = np.full(len(mean), identities[0, 0] == 4)
+        return inference.StampScores(
+            screening, screening, screened, screening, screening, screening, screened
+        )
+
+    def encode(self, data):
+        mean = data[:, 0, 0, 0].repeat(self.num_observations).reshape(-1, 1)
+        return mean, np.full_like(mean, -1)
+
+    monkeypatch.setattr(inference, "get_db", object)
+    monkeypatch.setattr(inference, "seed_tensorflow", lambda *args: None)
+    monkeypatch.setattr(InferencePipeline, "init_models", models)
+    monkeypatch.setattr(InferencePipeline, "_distributed_encode", encode)
+    monkeypatch.setattr(InferencePipeline, "_write_inference_results", lambda *args, **kwargs: 0)
+    monkeypatch.setattr(inference, "score_stamps", scores)
+    return lambda: InferencePipeline(strategy=types.SimpleNamespace(num_replicas_in_sync=1))
+
+
+def _score_snapshot_cadence(pipeline, key):
+    return pipeline.run_inference(_make_data(4) + key, f"cadence-{key}.npy", cadence_key=key)
+
+
+def test_reference_snapshot_round_trip(snapshot_pipeline):
+    reservoir = snapshot_pipeline()._reference_reservoir
+    means = np.arange(10, dtype=np.float32).reshape(5, 2)
+    tied_ids = np.tile(np.array([1, 2], dtype=np.uint64), (5, 1))
+    reservoir.offer(
+        np.full(5, 2**63 + 7, dtype=np.uint64), means, -means, means[:, 0] / 10, tied_ids
+    )
+    reservoir.offer(
+        np.array([1], dtype=np.uint64), means[:1], -means[:1], np.zeros(1), _reservoir_ids(9, 1)
+    )
+    reservoir.save()
+    loaded = ReferenceCloudReservoir.load(get_config())
+    for actual, expected in zip(loaded.arrays(), reservoir.arrays(), strict=True):
+        np.testing.assert_array_equal(actual, expected)
+    assert loaded.seen == reservoir.seen == 6
+    assert loaded.covered == reservoir.covered == {1, 9}
+
+    # The next two evictions distinguish the original insertion order of exact ties
+    # from the order those tied rows occupy in the saved heap.
+    for sample in (reservoir, loaded):
+        sample.offer(
+            np.array([2, 3], dtype=np.uint64),
+            means[:2],
+            -means[:2],
+            np.zeros(2),
+            _reservoir_ids(3, 2),
+        )
+    for actual, expected in zip(loaded.arrays(), reservoir.arrays(), strict=True):
+        np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.parametrize("split", [0, 1, 3])
+def test_reference_snapshot_seeded_cloud_arrays_match(snapshot_pipeline, split):
+    config = get_config()
+    config.checkpoint.save_tag = "one_pass"
+    one_pass = snapshot_pipeline()
+    for key in (1, 2, 3, 4):
+        _score_snapshot_cadence(one_pass, key)
+    expected = one_pass.finalize_reference_cloud()
+
+    config.checkpoint.save_tag = "resumed"
+    resumed = snapshot_pipeline()
+    order = (3, 4, 2, 1)
+    for key in order[:split]:
+        _score_snapshot_cadence(resumed, key)
+    resumed = snapshot_pipeline()
+    for key in order[split:]:
+        _score_snapshot_cadence(resumed, key)
+    assert snapshot_pipeline()._reference_reservoir.cadences_offered == 4
+    with np.load(resumed.finalize_reference_cloud()) as actual, np.load(expected) as baseline:
+        assert set(actual.files) == set(baseline.files)
+        for field in baseline.files:
+            np.testing.assert_array_equal(actual[field], baseline[field], err_msg=field)
+
+
+def test_reference_snapshot_unseeded_keeps_coverage(snapshot_pipeline):
+    get_config().reproducibility.seed = None
+    first = snapshot_pipeline()
+    _score_snapshot_cadence(first, 1)
+    _score_snapshot_cadence(first, 4)
+    resumed = snapshot_pipeline()
+    _score_snapshot_cadence(resumed, 2)
+    assert resumed._reference_reservoir.covered == {1, 2, 4}
+    with np.load(resumed.finalize_reference_cloud()) as cloud:
+        assert int(cloud["n_contributing_cadences"]) == 3
+
+
+def test_reference_snapshot_waits_for_cadence_completion(snapshot_pipeline):
+    pipeline = snapshot_pipeline()
+    reservoir = pipeline._reference_reservoir
+    data = _make_data(4)
+    pipeline.run_inference(
+        data[:2], "split.npy", cadence_key=1, n_file_rows=4, completes_cadence=False
+    )
+    assert reservoir.seen == 2
+    assert reservoir.covered == set()
+    assert not list(Path(get_config().output_path).glob("inference_reference_cloud_state_*"))
+    pipeline.run_inference(
+        data[2:], "split.npy", cadence_key=1, n_file_rows=4, snippet_indices=np.arange(2, 4)
+    )
+    restored = ReferenceCloudReservoir.load(get_config())
+    assert restored.seen == 4
+    assert restored.covered == {1}
+    with np.load(pipeline.finalize_reference_cloud()) as saved:
+        split_cloud = dict(saved)
+    get_config().checkpoint.save_tag = "reference_unsplit"
+    unsplit = snapshot_pipeline()
+    unsplit.run_inference(data, "split.npy", cadence_key=1)
+    with np.load(unsplit.finalize_reference_cloud()) as saved:
+        assert set(saved.files) == set(split_cloud)
+        for field in saved.files:
+            np.testing.assert_array_equal(saved[field], split_cloud[field], err_msg=field)
+
+
+def test_reference_snapshot_save_refuses_open_split(snapshot_pipeline):
+    pipeline = snapshot_pipeline()
+    _score_snapshot_cadence(pipeline, 2)
+    reservoir = pipeline._reference_reservoir
+    snapshot = Path(reservoir.snapshot_path)
+    previous = snapshot.read_bytes()
+    pipeline.run_inference(_make_data(2), "split.npy", cadence_key=1, completes_cadence=False)
+
+    with pytest.raises(ValueError, match="cadence 1 is still open"):
+        reservoir.save()
+    assert snapshot.read_bytes() == previous
+
+
+def test_reference_snapshot_offers_covered_cadence_to_reservoir(snapshot_pipeline, monkeypatch):
+    pipeline = snapshot_pipeline()
+    _score_snapshot_cadence(pipeline, 1)
+    reservoir = pipeline._reference_reservoir
+    offer = reservoir.offer
+    offered = []
+
+    def record(*args, **kwargs):
+        offered.append((kwargs["cadence_key"], current_stage()))
+        return offer(*args, **kwargs)
+
+    monkeypatch.setattr(reservoir, "offer", record)
+    saves = []
+    monkeypatch.setattr(reservoir, "save", lambda: saves.append(1))
+    _score_snapshot_cadence(pipeline, 1)
+    # The reservoir update is timed in the same leaf as the snapshot write.
+    [(cadence_key, stage)] = offered
+    assert cadence_key == 1
+    assert stage.endswith("reference_cloud_snapshot")
+    assert reservoir.seen == 4
+    # The reservoir declined a cadence it already covers, so nothing is written again.
+    assert saves == []
+
+
+def test_reference_reservoir_offer_says_whether_it_took_the_rows():
+    reservoir = ReferenceCloudReservoir(4)
+    keys = np.array([5, 6], dtype=np.uint64)
+    rows = np.zeros((2, 3), dtype=np.float32)
+    probas = np.zeros(2, dtype=np.float32)
+    identities = np.array([[7, 0], [7, 1]], dtype=np.uint64)
+    assert reservoir.offer(keys, rows, rows, probas, identities) is True
+    assert reservoir.offer(keys, rows, rows, probas, identities) is False
+    assert reservoir.seen == 2
+    with pytest.raises(TypeError, match="unsigned integers, got float64"):
+        reservoir.offer(keys.astype(np.float64), rows, rows, probas, identities + 1)
+    assert reservoir.covered == {7}
+    assert ReferenceCloudReservoir(0).offer(keys, rows, rows, probas, identities) is False
+
+
+@pytest.mark.parametrize(("pending", "other"), [(1, 3), (4, 2)])
+def test_reference_snapshot_rejects_interleaved_cadences(snapshot_pipeline, pending, other):
+    pipeline = snapshot_pipeline()
+    _score_snapshot_cadence(pipeline, 2)
+    reservoir = pipeline._reference_reservoir
+    snapshot = Path(reservoir.snapshot_path)
+    original = snapshot.read_bytes()
+    pipeline.run_inference(_make_data(2), "split.npy", cadence_key=pending, completes_cadence=False)
+    seen = reservoir.seen
+
+    with pytest.raises(
+        ValueError,
+        match=rf"Cadence {pending} is still open\. A split cadence must be completed "
+        rf"before another one is offered\.",
+    ):
+        _score_snapshot_cadence(pipeline, other)
+    assert snapshot.read_bytes() == original
+    assert reservoir.covered == {2}
+    assert reservoir.seen == seen
+
+
+def test_reference_snapshot_read_error_preserves_file(snapshot_pipeline, monkeypatch):
+    _score_snapshot_cadence(snapshot_pipeline(), 1)
+    [path] = Path(get_config().output_path).glob("inference_reference_cloud_state_*.npz")
+    original = path.read_bytes()
+
+    def fail_read(*args, **kwargs):
+        raise OSError("transient snapshot read error")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(np, "load", fail_read)
+        with pytest.raises(OSError, match="transient snapshot read error"):
+            snapshot_pipeline()
+    assert path.read_bytes() == original
+    assert not path.with_suffix(".npz.refused").exists()
+    assert snapshot_pipeline()._reference_reservoir.covered == {1}
+
+
+def test_reference_snapshot_refusal_rename_failure_is_recoverable(
+    snapshot_pipeline, monkeypatch, caplog
+):
+    _score_snapshot_cadence(snapshot_pipeline(), 1)
+    [path] = Path(get_config().output_path).glob("inference_reference_cloud_state_*.npz")
+    path.write_bytes(b"not an npz")
+    replace = inference.os.replace
+
+    def fail_refusal(src, dst):
+        if str(dst).endswith(".refused"):
+            raise OSError("refusal rename denied")
+        return replace(src, dst)
+
+    monkeypatch.setattr(inference.os, "replace", fail_refusal)
+    caplog.clear()
+    resumed = snapshot_pipeline()
+    assert not resumed._reference_reservoir.covered
+    assert path.read_bytes() == b"not an npz"
+    [warning] = [r.message for r in caplog.records if r.levelname == "WARNING"]
+    assert "refusal rename denied" in warning and "will be overwritten" in warning
+    _score_snapshot_cadence(resumed, 2)
+    assert snapshot_pipeline()._reference_reservoir.covered == {2}
+
+
+def test_reference_snapshot_large_seed_round_trips(snapshot_pipeline):
+    get_config().reproducibility.seed = 2**64
+    _score_snapshot_cadence(snapshot_pipeline(), 1)
+    reservoir = snapshot_pipeline()._reference_reservoir
+    assert reservoir.covered == {1}
+    assert reservoir.seen == 4
+    with np.load(reservoir.snapshot_path, allow_pickle=False) as snapshot:
+        assert snapshot["root_seed"].item() == str(2**64)
+
+
+@pytest.mark.parametrize("refusal", ["unreadable", "truncated", "capacity", "seed", "fingerprint"])
+def test_reference_snapshot_refuses_unusable_state(snapshot_pipeline, caplog, refusal):
+    pipeline = snapshot_pipeline()
+    _score_snapshot_cadence(pipeline, 1)
+    [path] = Path(get_config().output_path).glob("inference_reference_cloud_state_*.npz")
+    if refusal == "unreadable":
+        path.write_bytes(b"not an npz")
+    elif refusal == "truncated":
+        path.write_bytes(path.read_bytes()[:-22])
+    else:
+        with np.load(path) as snapshot:
+            fields = dict(snapshot)
+        field = {"capacity": "capacity", "seed": "root_seed", "fingerprint": "config_fingerprint"}
+        fields[field[refusal]] = "abcdef" if refusal == "fingerprint" else 999
+        np.savez(path, **fields)
+
+    rejected = path.read_bytes()
+    refused = path.with_suffix(".npz.refused")
+    refused.write_bytes(b"previous refusal")
+    caplog.clear()
+    resumed = snapshot_pipeline()
+    assert resumed._reference_reservoir.seen == 0
+    assert not path.exists()
+    assert refused.read_bytes() == rejected
+    warnings = [r.message for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1
+    assert "Refused reference-cloud snapshot" in warnings[0]
+    assert str(refused) in warnings[0]
+    if refusal == "unreadable":
+        assert "Cannot load" in warnings[0]
+    elif refusal == "truncated":
+        assert "File is not a zip file" in warnings[0]
+    else:
+        assert field[refusal] in warnings[0]
+    _score_snapshot_cadence(resumed, 2)
+    assert resumed._reference_reservoir.covered == {2}
+    assert path.is_file()
+    assert refused.read_bytes() == rejected
 
 
 def test_forest_parallel_prediction_is_exact_across_workers_and_blockings(monkeypatch):
@@ -604,7 +913,9 @@ def test_forest_scorer_rejects_sparse_features():
 def test_empty_reference_cloud_offer_is_a_noop():
     reservoir = ReferenceCloudReservoir(capacity=4)
     empty = np.empty((0, 2))
-    reservoir.offer(np.empty(0), empty, empty, np.empty(0), empty.astype(np.uint64))
+    reservoir.offer(
+        np.empty(0, dtype=np.uint64), empty, empty, np.empty(0), empty.astype(np.uint64)
+    )
     assert reservoir.seen == reservoir.cadences_offered == 0
     assert all(len(values) == 0 for values in reservoir.arrays())
 
