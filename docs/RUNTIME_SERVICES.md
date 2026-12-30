@@ -137,7 +137,7 @@ listener's handler list; otherwise Slack quietly disables itself.
   `Logger.upload_image_to_slack()` → `SlackHandler.upload_file()`: the file lands in the run
   thread, with a link-back message broadcast to the main channel by default.
 - **Failure hygiene.** Send failures retry (`slack_retry_attempts`) and repeated failures
-  put the handler in a cooldown so a dead webhook can't stall the run. The handler's own
+  put the handler in a cooldown so an unreachable Slack can't stall the run. The handler's own
   diagnostics print to the *real* stderr (`sys.__stderr__`) — logging them would recurse.
 
 > [!WARNING]

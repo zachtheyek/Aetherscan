@@ -50,12 +50,35 @@ def test_slack_token_check_uses_requests_the_client_has():
     assert not missing, f"not on the pinned WebClient: {missing}"
 
 
-def test_scopes_named_in_the_check_come_from_the_reinstall_step():
-    """Step 7's text names scopes; step 5 is the list they come from. Keep the two in step."""
+def _granted_scopes() -> set[str]:
+    """The scope list of step 5: what follows "scopes:" up to the end of that sentence."""
     text = _SECURITY.read_text(encoding="utf-8")
     reinstall = next(line for line in text.splitlines() if line.startswith("5. Reinstall the "))
-    granted = set(re.findall(r"`([a-z:.-]+)`", reinstall))
+    return set(re.findall(r"`([a-z:.-]+)`", reinstall.split("scopes:", 1)[1].split(". ", 1)[0]))
+
+
+def test_scopes_named_in_the_check_come_from_the_reinstall_step():
+    """Step 7's text names scopes; step 5 is the list they come from. Keep the two in step.
+
+    Step 5 also grants nothing the pipeline's Slack code does not use (least privilege).
+    """
+    text = _SECURITY.read_text(encoding="utf-8")
+    granted = _granted_scopes()
     start = text.index("7. Verify the new token by asking Slack")
-    scope = r"`((?:channels|chat|files|groups):[a-z.]+|incoming-webhook)`"
+    scope = r"`((?:channels|chat|files|groups):[a-z.]+)`"
     named = set(re.findall(scope, text[start : text.index("\n---\n", start)]))
     assert {"channels:read", "chat:write", "groups:read"} <= named <= granted
+    # Every scope of the reinstall step is one the pipeline's Slack code uses: listing
+    # channels (public and private), posting, and uploading plots. Nothing else is granted.
+    assert granted == {"channels:read", "chat:write", "files:write", "groups:read"}
+
+
+def test_the_repo_context_skill_lists_the_same_scopes():
+    skill = _SECURITY.parent / ".claude" / "skills" / "aetherscan-repo-context" / "SKILL.md"
+    line = next(
+        line
+        for line in skill.read_text(encoding="utf-8").splitlines()
+        if "reinstall with scopes" in line
+    )
+    listed = re.search(r"reinstall with scopes `([^`]+)`", line).group(1)
+    assert {scope.strip() for scope in listed.split(",")} == _granted_scopes()
