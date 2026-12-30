@@ -59,7 +59,7 @@ def cadence_content_key(h5_paths: list[str]) -> int:
     """Use the same ordered-path digest as the stamp cache."""
     from aetherscan.preprocessing import DataPreprocessor  # noqa: PLC0415
 
-    return int(os.path.splitext(DataPreprocessor._cadence_npy_filename(h5_paths))[0], 16)
+    return int(DataPreprocessor.cadence_identity(h5_paths)[:12], 16)
 
 
 def legacy_file_content_key(path: str) -> int:

@@ -376,8 +376,9 @@ second start can use the same tag.
    a permanent prefetch failure directly, using the per-cadence handling below.
 5. **Per-cadence inference** (`main.py:_infer_cadence`):
    - provenance derived from the group key + metadata JSON
-     (`preprocessing.derive_cadence_provenance`): target, session, band, cadence id, header
-     `tstart`, first `.h5` path, and the per-stamp center frequencies;
+     (`preprocessing.derive_cadence_provenance`): target, session, band, stripped catalogue
+     identifier (`catalog_cadence_id` in SQLite), header `tstart`, first `.h5` path, and
+     the per-stamp center frequencies;
    - the prefetched snippet array is consumed directly (see step 4). The [model's
      normalisation](PREPROCESSING.md#normalisation) enters the scoring fingerprint for
      non-legacy modes. The stamp cache stores linear power and can be reused across modes;
@@ -619,6 +620,11 @@ One row per (cadence, stage transition), superseding predecessors
 | `inferred` | Inference rows and their aggregates commit together | Cadence fully done; skipped entirely, aggregates reused. |
 | `failed` | Inference stage threw for this cadence | Transient failures are re-attempted. Permanent failures are skipped for the current invocation. |
 | `skipped_<reason>` | Preprocessing refused the cadence, failed, or yielded no stamps | Input refusals resume when the tag, config fingerprint, and recorded files match. Other skips are retried. |
+
+Each new manifest row with known observation paths carries `cadence_identity`, the full
+SHA-256 digest of the ordered h5 path list used to name the stamp file. The catalogue's
+`cadence_key` is a group label based on the selected columns and values. Inference resume
+uses `(tag, npy_path)`.
 
 Input refusals use `grid_mismatch`, `unresolved_channelisation`, `short_observation`,
 or `invalid_observation`. These four are final on resume only if the inference fingerprint

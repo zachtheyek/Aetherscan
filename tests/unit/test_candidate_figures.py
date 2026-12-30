@@ -13,6 +13,7 @@ from matplotlib.figure import Figure
 
 from aetherscan import candidate_figures
 from aetherscan.candidate_figures import (
+    candidate_annotation,
     candidate_frequency_range_mhz,
     candidate_sidecar_path,
     draw_cadence_strip,
@@ -24,6 +25,12 @@ from aetherscan.candidate_figures import (
 )
 from aetherscan.config import LEGACY_NORMALIZATION
 from aetherscan.normalization import normalize
+
+
+def test_candidate_annotation_prefers_catalog_id_and_falls_back_to_legacy():
+    assert "cadence_id: 007" in candidate_annotation({"catalog_cadence_id": "007", "cadence_id": 7})
+    assert "cadence_id: 0" in candidate_annotation({"catalog_cadence_id": None, "cadence_id": 0})
+    assert "cadence_id:" not in candidate_annotation({"cadence_id": None})
 
 
 @pytest.fixture

@@ -1558,6 +1558,7 @@ class TestStreamingResumeStateMachine:
     def test_fresh_run_infers_all_and_writes_manifest(self, stubbed_streaming):
         db, make_preprocessor = stubbed_streaming
         preprocessor = make_preprocessor()
+        preprocessor.units[0].group.h5_paths.reverse()
 
         totals = _run_streaming_csv_inference(preprocessor, strategy=None)
 
@@ -1572,6 +1573,11 @@ class TestStreamingResumeStateMachine:
         assert len(rows) == 2
         assert all(r["n_stamps"] == 4 for r in rows)
         assert all(json.loads(r["confidence_summary"])["n"] == 4 for r in rows)
+        identities = {row["npy_path"]: row["cadence_identity"] for row in rows}
+        assert identities == {
+            unit.npy_path: DataPreprocessor.cadence_identity(unit.group.h5_paths)
+            for unit in preprocessor.units
+        }
 
     @pytest.mark.parametrize("unrelated_row_rejection", [False, True])
     def test_inferred_cadence_skipped_on_retry(
@@ -1738,6 +1744,9 @@ class TestStreamingResumeStateMachine:
         ] == [first.units[0].npy_path]
         [failed] = db.query_inference_cadences(tag="test_v1", status="failed")
         assert failed["npy_path"] == fail_path
+        assert failed["cadence_identity"] == DataPreprocessor.cadence_identity(
+            first.units[1].group.h5_paths
+        )
         assert json.loads(failed["confidence_summary"])["failure_reason"] == "ValueError"
 
         # Retry pass: A skipped via manifest, B re-attempted and now succeeds

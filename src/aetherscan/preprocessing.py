@@ -1142,6 +1142,10 @@ class CadenceResult:
     # resumed over a handed-over cache can never destroy it.
     freshly_extracted: bool = False
 
+    @property
+    def cadence_identity(self) -> str:
+        return DataPreprocessor.cadence_identity(self.h5_paths)
+
 
 # NOTE: come back to this later
 @dataclass
@@ -1187,7 +1191,7 @@ def derive_cadence_provenance(key: tuple, group_by_cols: list[str], metadata: di
     key and group_by_cols come from the CadenceGroup (values zipped positionally onto column
     names, matched case-insensitively so 'Target'/'target' both resolve); metadata is the
     per-cadence JSON written by _process_cadence. Returns a dict with keys target, session,
-    band, cadence_id (int when parseable, else None), timestamp_observed (the header's tstart,
+    band, cadence_id (stripped catalogue text or None), timestamp_observed (the header's tstart,
     when present), h5_path (first observation of the cadence), and stamp_frequencies_mhz (the
     per-stamp center frequencies, one per snippet row in the .npy).
     """
@@ -1195,13 +1199,8 @@ def derive_cadence_provenance(key: tuple, group_by_cols: list[str], metadata: di
     # aborting the cadence
     key_map = {str(col).strip().lower(): val for col, val in zip(group_by_cols, key, strict=False)}
 
-    cadence_id: int | None = None
     raw_cadence_id = key_map.get("cadence id")
-    if raw_cadence_id is not None:
-        try:
-            cadence_id = int(raw_cadence_id)
-        except (TypeError, ValueError):
-            logger.warning(f"Could not parse cadence id {raw_cadence_id!r} as int; storing None")
+    cadence_id = (str(raw_cadence_id).strip() or None) if raw_cadence_id is not None else None
 
     header = metadata.get("header") or {}
     timestamp_observed: float | None = None
@@ -2087,6 +2086,7 @@ class DataPreprocessor:
             tag=tag,
             csv_path=group.csv_path,
             cadence_key=group.key,
+            cadence_identity=self.cadence_identity(group.h5_paths),
             confidence_summary=(
                 {"h5_paths": group.h5_paths, "h5_file_stats": h5_file_stats}
                 if h5_file_stats is not None
@@ -2236,17 +2236,22 @@ class DataPreprocessor:
         return results
 
     @staticmethod
+    def cadence_identity(h5_paths: list[str]) -> str:
+        """
+        Full SHA-256 hex digest of the JSON-encoded, ordered h5 path list (#412).
+
+        Order is part of the identity — ABACAD order is scientifically meaningful, so the
+        same files listed in a different order are a different cadence and must miss.
+        The catalog's name and the group key appear nowhere (the sidecar keeps them as
+        human-readable provenance), so renamed/subset catalogs over the same files
+        resolve to the same entry.
+        """
+        return hashlib.sha256(json.dumps(list(h5_paths)).encode()).hexdigest()
+
+    @staticmethod
     def _cadence_npy_filename(h5_paths: list[str]) -> str:
-        """
-        Content-addressed filename for a cadence's stamp .npy (#412): the first 12 hex chars
-        of the sha256 over the ORDERED h5 path list. Order is part of the identity — ABACAD
-        order is scientifically meaningful, so the same files listed in a different order
-        are a different cadence and must miss. The catalog's name and the group key appear
-        nowhere (the sidecar keeps them as human-readable provenance), so renamed/subset
-        catalogs over the same files resolve to the same entry.
-        """
-        digest = hashlib.sha256(json.dumps(list(h5_paths)).encode()).hexdigest()
-        return f"{digest[:12]}.npy"
+        """Content-addressed stamp filename using the first 12 hex digits of the identity."""
+        return f"{DataPreprocessor.cadence_identity(h5_paths)[:12]}.npy"
 
     @staticmethod
     def cadence_metadata_path(npy_path: str) -> str:
@@ -2651,6 +2656,7 @@ class DataPreprocessor:
             tag=self.config.checkpoint.save_tag,
             csv_path=group.csv_path,
             cadence_key=group.key,
+            cadence_identity=self.cadence_identity(group.h5_paths),
             n_stamps=n_stamps,
             duration_s=time.time() - cadence_start_time,
         )

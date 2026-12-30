@@ -840,6 +840,7 @@ def _infer_cadence(
             tag=tag,
             csv_path=unit.group.csv_path,
             cadence_key=cadence_result.key,
+            cadence_identity=cadence_result.cadence_identity,
             n_stamps=results["n_cadence_snippets"],
             n_candidates=results["n_candidates"],
             confidence_summary=confidence_summary,
@@ -1185,6 +1186,7 @@ def _run_streaming_csv_inference(
                             tag=tag,
                             csv_path=unit.group.csv_path,
                             cadence_key=cadence_result.key,
+                            cadence_identity=cadence_result.cadence_identity,
                             # Despite its name, n_hits is the original stamp file's row
                             # count, the same count on the preprocessed manifest row.
                             n_stamps=cadence_result.n_hits,

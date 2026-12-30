@@ -14,7 +14,7 @@ high-volume injection-stat chunks (#277) — drained by **one background writer 
 batches rows and commits with `executemany()`; reads open short-lived connections directly.
 Failed-attempt rows are never deleted — they're flagged `superseded = 1`, and every query
 filters them out by default. Schema evolution is a minimal `PRAGMA user_version` gate
-(currently version 9).
+(currently version 10).
 
 > [!IMPORTANT]
 > The write queue is a **thread** queue, not process-safe. Worker *processes* must never call
@@ -194,8 +194,8 @@ span bounds instead.
 | `injection_stats` | per generated cadence | yes | v0 (+ column v1) |
 | `training_stats` | per training epoch | yes | v0 (+ column v1, + column v6) |
 | `latent_snapshots` | per viz cadence per capture | yes | v0 (+ column v1) |
-| `inference_results` | positives only | yes | v0 (+ column v1, + columns v5) |
-| `inference_cadences` | per-cadence run manifest | yes | v2 (+ column v3) |
+| `inference_results` | positives only | yes | v0 (+ column v1, + columns v5, + column v10) |
+| `inference_cadences` | per-cadence run manifest | yes | v2 (+ column v3, + column v10) |
 | `pipeline_stages` | per timed stage span | no (attempt-agnostic history) | v4 |
 
 The `superseded` column and its default-filtering are what make same-tag retries safe; see
@@ -326,7 +326,9 @@ per-cadence aggregates that summaries need live in the manifest table instead.
 | `npy_path`, `snippet_index` | TEXT, INTEGER | The stamp file and original zero-based row in that file and its metadata sidecar, before load-time validity filtering |
 | `prediction`, `confidence` | INTEGER, REAL | 1; the decision score the verdict was taken from: the deterministic probability by default, the Monte-Carlo mean under `inference.decision_score = "mc_mean"` (#447; see [`MODELS.md`](MODELS.md)) |
 | `latent_vector` | TEXT | JSON, flattened `(6 · latent_dim,)` |
-| `target`, `session`, `cadence_id`, `band` | TEXT/INTEGER | From the CSV group key |
+| `target`, `session`, `band` | TEXT | From the CSV group key |
+| `catalog_cadence_id` | TEXT | Stripped catalogue identifier (v10), NULL if missing or blank |
+| `cadence_id` | INTEGER | Integer mirror for canonical non-negative ASCII decimal IDs in SQLite's signed 64-bit range |
 | `frequency_mhz` | REAL | The snippet's stamp center frequency |
 | `timestamp_observed` | REAL | The `.h5` header's `tstart` (MJD) |
 | `h5_path` | TEXT | First observation of the cadence |
@@ -350,6 +352,7 @@ resume ([`INFERENCE_PIPELINE.md`](INFERENCE_PIPELINE.md)).
 | Column | Type | Notes |
 | --- | --- | --- |
 | `csv_path`, `cadence_key` | TEXT | Source catalog; the group key as JSON |
+| `cadence_identity` | TEXT | Full ordered-path digest (v10), populated when paths are known |
 | `npy_path` | TEXT | The cadence's stamp file (the resume key, with `tag`) |
 | `status` | TEXT | `preprocessed`, `inferred`, `failed`, or `skipped_<reason>` |
 | `n_stamps`, `n_candidates` | INTEGER | `n_stamps` counts scored snippets on `inferred` rows and original stamp-file rows on `preprocessed` and inference-stage `failed` rows. `n_candidates` is populated on `inferred` rows. |
@@ -367,6 +370,40 @@ the existing TEXT column. The input refusal statuses are `skipped_grid_mismatch`
 provenance. Other skips use `skipped_no_hits`, `skipped_no_in_bounds_stamps`, or
 `skipped_preprocessing_error`. Count the newest live row per `(tag, npy_path)` grouped
 by `status` for catalog accounting. Historical runs may have skipped cadences with no row.
+
+#### Cadence identifiers and identity
+
+| Field | Meaning |
+| --- | --- |
+| `catalog_cadence_id` | Catalogue identifier as stripped text. |
+| `cadence_id` | Compatibility integer for new canonical non-negative decimal identifiers such as `0` and `24777`. |
+| `cadence_key` | Catalogue group key as JSON. This label depends on the grouping columns and their values. |
+| `cadence_identity` | Full SHA-256 of the ordered h5 path list encoded with Python's default `json.dumps`. The first 12 hex characters name the stamp file. |
+
+SQLite's INTEGER affinity coerces numeric-looking text such as `007`, `5.0`, and `1e3`
+to integers. The TEXT column preserves their spelling. Leading zeros, signs, underscores,
+and other noncanonical forms leave the integer mirror NULL. The `cadence_id=` filter matches
+the identifier as written after trimming surrounding whitespace, and for pre-v10 rows it
+matches the canonical decimal form of their integer, so spellings that the old reader matched
+numerically, such as `024777`, `-0`, and `5.0`, now miss those historical rows.
+Blank filter values raise `ValueError`. An unsupported type raises `TypeError` in both
+the writer and the reader, including a float such as `24777.0` that previously matched
+integer rows.
+
+Rows from before v10 retain the old `int()` result, with underscores removed and leading
+zeros lost when parsing succeeded, or NULL otherwise. An old integer alone cannot tell
+whether the original identifier was a genuine integer spelling. Both new columns start
+NULL on existing rows. Older code writing into a v10 file still uses the old `int()`
+conversion and leaves both new columns NULL.
+
+To recover the original identifier, start with the manifest row for the same `(tag, npy_path)`,
+also the inference resume lookup. Its `cadence_key` is that run's group key as JSON text and
+preserves the catalogue's spelling when the grouping includes `Cadence ID`. The stamp
+sidecar is a fallback. Its group key comes from whichever catalogue first extracted the stamps
+into the shared cache.
+
+Injection recovery uses a separate digest for its seeds and checkpoints. It hashes the
+ordered paths as compact JSON followed by a newline.
 
 ### `pipeline_stages` (stage timers, schema v4)
 
@@ -391,7 +428,7 @@ attempt, each with its own span.
 ## Schema migration
 
 `_migrate_schema()` runs on every startup, gated on `PRAGMA user_version`
-(`_SCHEMA_VERSION = 8`). The stamp maps to schema features as:
+(`_SCHEMA_VERSION = 10`). The stamp maps to schema features as:
 
 | `user_version` | What it added | Migration work |
 | --- | --- | --- |
@@ -405,6 +442,7 @@ attempt, each with its own span.
 | v7 | the index sweep: the `idx_injection_stats_by_stat` secondary index on `injection_stats`; `latent_snapshots`' index reshaped to `idx_latent_snapshots_by_key` | `DROP INDEX IF EXISTS idx_latent_snapshots_filter` in the migration block; the CREATEs run in `_init_database()` and are re-executed there |
 | v8 | the `idx_inference_results_supersede` partial index on `inference_results` (`(tag, npy_path) WHERE superseded = 0`, #301) | the `if version < 8` block creates it — deliberately NOT `_init_database()`: the partial predicate needs the `superseded` column the v1 ALTER adds, so an init-time CREATE would fail on a pre-v1 file. Fresh databases reach the block too (version 0 → current) |
 | v9 | the #375 index audit: `idx_injection_stats_by_round` (`(tag, round_number, timestamp)`) + the `idx_latent_snapshots_keys` covering partial index; `+round_number` planner guards in the two injection query builders | `by_round`'s CREATE runs in `_init_database()` and is re-executed in the block (v7 convention); the latent partial lives only in the block (v8 convention — its predicate needs the v1 `superseded` column). **Upgrading an existing catalog-scale DB builds both indexes in one stall — `by_round` over ~190 M `injection_stats` rows and the latent partial over the live subset of ~100 M `latent_snapshots` rows, each a one-time full-table scan + sort — expect the first launch to stall for minutes to tens of minutes, and budget transient WAL disk headroom well beyond the final index sizes (the builds' pages accumulate in the `-wal` file until checkpoint)** |
+| v10 | `inference_results.catalog_cadence_id` and `inference_cadences.cadence_identity` (#470) | additive `ALTER TABLE ... ADD COLUMN ... TEXT` for each table |
 
 - **v0 → v1**: `ALTER TABLE ... ADD COLUMN superseded INTEGER DEFAULT 0` on the four tables
   above — the only in-place change SQLite supports is additive `ADD COLUMN`, which is exactly
@@ -468,6 +506,8 @@ attempt, each with its own span.
   existing catalog-scale DB is a one-time full-table scan + sort per index — the first
   launch after upgrading stalls in `_migrate_schema` for minutes to tens of minutes; later
   launches are unaffected.
+- **v9 → v10**: each new nullable TEXT column is added only if `PRAGMA table_info`
+  shows it is missing. The migration changes schema metadata without backfilling rows.
 
 Fresh databases get the full current schema from the CREATE statements and are just stamped
 (the block-only partial indexes — v8's supersede index and v9's latent-keys index — land via

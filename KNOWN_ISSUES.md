@@ -882,8 +882,8 @@ database in another.
 Archive the ordered input catalog, configuration and weights, and reuse them for a rerun. When
 comparing runs, check which candidates appear in each and compare the stored screening scores
 for candidates present in both. The database has no corresponding score for a rejected snippet.
-See also [entry 39](#39-cadence-identifiers-can-be-missing-or-change-with-catalog-order)
-for the effect of catalog order on cadence identifiers.
+See also [entry 39](#39-historical-cadence-ids-can-be-altered-or-missing)
+for the effect of catalog order on cadence group labels.
 
 ### Status
 
@@ -1481,39 +1481,49 @@ The measured decision-rule change is tracked in
 
 ---
 
-## 39. Cadence Identifiers Can Be Missing or Change With Catalog Order
+## 39. Historical Cadence IDs Can Be Altered or Missing
 
 ### Symptom
 
-A candidate's `cadence_id` can be NULL in the database. The manifest's `cadence_key` can
-also change when the same ordered observation files are listed under multiple `Frequency`
-values and a different listing appears first.
+Before schema v10, a candidate's `cadence_id` could be silently altered or stored as NULL.
+By design, the manifest's `cadence_key` is a catalog group label. It can change when the same
+ordered observation files are listed under multiple `Frequency` values and a different
+listing appears first.
 
 ### Cause
 
-Candidate provenance converts the catalog `Cadence ID` to an integer and stores NULL
-with a warning when parsing fails. If the grouping columns omit `Cadence ID`, it stores
-NULL without a warning. Catalog planning keeps the first group for each ordered file list,
-so that group's `Frequency` value becomes part of the stored key with default grouping.
+Candidate provenance used `int()` on the catalog identifier. It silently turned
+`57899_3577` into `578993577` and stored NULL with a warning for IDs such as
+`52305_blc03`. Catalog planning keeps the first group for each ordered file list, so
+that group's `Frequency` becomes part of the stored label with default grouping.
 
 ### Impact
 
-**Moderate.** The September runs had 1,409 parse warnings and one candidate row with a
-NULL ID from this issue. In the catalog-order comparison, 51 of 332 cadences had different
-keys.
+**Moderate in the September runs.** There were 1,409 parse warnings and one candidate row
+with a NULL ID from this issue. In the catalog-order comparison, 51 of 332 cadences had
+different group labels, which is expected when the catalog presents a different listing
+first. Use `cadence_identity` as the stable key for these comparisons.
 
 ### Workaround
 
-Use consistent integer values in `Cadence ID` and keep any node label in its own grouping
-column, as in [entry 35](#35-catalog-inference-skips-multi-node-cadence-groups). Archive
-and reuse the same ordered catalog for reruns. When comparing reordered catalogs, match
-cadences by their ordered observation files.
+For a historical candidate, first look up the manifest row with the same tag and `npy_path`.
+Its `cadence_key` is that run's group key as JSON text and preserves the original spelling
+when the grouping includes `Cadence ID`. The stamp sidecar is a fallback. Its group key
+comes from the catalog that first extracted the stamps into the shared cache.
+
+Keep any node label in its own grouping column, as in
+[entry 35](#35-catalog-inference-skips-multi-node-cadence-groups). Archive and reuse the same
+ordered catalog for reruns. When comparing historical runs, match cadences by their ordered
+observation files.
 
 ### Status
 
-**Open.** Tracked in [#470](https://github.com/zachtheyek/Aetherscan/issues/470), with related
-multi-node grouping work in [#434](https://github.com/zachtheyek/Aetherscan/issues/434).
-[Audit section 3](docs/audits/2026-12-pre-roadmap-audit.md#3-data-geometry-and-provenance).
+**Closed.** Fixed by [#604](https://github.com/zachtheyek/Aetherscan/pull/604) in schema v10
+for [#470](https://github.com/zachtheyek/Aetherscan/issues/470). New candidate rows preserve
+the identifier in `catalog_cadence_id`, and manifest rows record `cadence_identity` when
+paths are known. Historical rows retain their values. Related multi-node grouping work is
+tracked in [#434](https://github.com/zachtheyek/Aetherscan/issues/434).
+The original findings are in [Audit section 3](docs/audits/2026-12-pre-roadmap-audit.md#3-data-geometry-and-provenance).
 
 ---
 

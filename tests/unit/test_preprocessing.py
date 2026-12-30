@@ -268,6 +268,49 @@ class TestCadenceNpyFilename:
         paths = [f"/data/obs_{i}.h5" for i in range(6)]
         assert DataPreprocessor._cadence_npy_filename(paths) == "a182acea8ce3.npy"
 
+    @pytest.mark.parametrize(
+        ("paths", "filename", "seed"),
+        [
+            (["/data/a.h5", "/data/b.h5"], "dcf6ce3ec609.npy", 242952580285961),
+            (["/data/b.h5", "/data/a.h5"], "f8db8d79ea1e.npy", 273621855103518),
+        ],
+    )
+    def test_identity_preserves_stamp_filename_and_seed(self, paths, filename, seed):
+        from aetherscan.seeding import cadence_content_key  # noqa: PLC0415
+
+        assert DataPreprocessor._cadence_npy_filename(paths) == filename
+        assert cadence_content_key(paths) == seed
+        identity = DataPreprocessor.cadence_identity(paths)
+        assert re.fullmatch(r"[0-9a-f]{64}", identity)
+        assert f"{identity[:12]}.npy" == filename
+
+    def test_identity_depends_only_on_ordered_paths(self, make_inference_csv, group_cols, h5_col):
+        key = dict(zip(group_cols, ("T", "S", "L", "57899_3577", "1400"), strict=True))
+        paths = [f"/data/node1_{i}.h5" for i in range(6)]
+        node2 = {**key, "Cadence ID": "57899_3578"}
+        path_a = make_inference_csv(
+            "a.csv", [(key, paths), (node2, [p.replace("node1", "node2") for p in paths])]
+        )
+        path_b = make_inference_csv("b.csv", [(key, paths)])
+        path_c = make_inference_csv("c.csv", [({**key, "Frequency": "1450"}, paths)])
+        path_d = make_inference_csv("d.csv", [(key, paths[::-1])])
+
+        (original, other_node), _ = group_observations_from_csv(str(path_a), group_cols, h5_col)
+        (same_label,), _ = group_observations_from_csv(str(path_b), group_cols, h5_col)
+        (other_frequency,), _ = group_observations_from_csv(str(path_c), group_cols, h5_col)
+        (other_columns,), _ = group_observations_from_csv(str(path_b), group_cols[:-1], h5_col)
+        (reversed_order,), _ = group_observations_from_csv(str(path_d), group_cols, h5_col)
+
+        identity = DataPreprocessor.cadence_identity(original.h5_paths)
+        assert same_label.csv_path != original.csv_path
+        assert same_label.key == original.key
+        assert other_frequency.key != original.key
+        assert other_columns.key != original.key
+        for group in (same_label, other_frequency, other_columns):
+            assert DataPreprocessor.cadence_identity(group.h5_paths) == identity
+        for group in (other_node, reversed_order):
+            assert DataPreprocessor.cadence_identity(group.h5_paths) != identity
+
 
 class TestToJsonSafe:
     def test_bytes_decode(self):
@@ -349,7 +392,7 @@ class TestDeriveCadenceProvenance:
         assert prov["target"] == "DDO210"
         assert prov["session"] == "AGBT18A_999_103"
         assert prov["band"] == "L"
-        assert prov["cadence_id"] == 24777
+        assert prov["cadence_id"] == "24777"
         assert prov["timestamp_observed"] == pytest.approx(58306.36766203704)
         assert prov["h5_path"] == "/data/obs_0.h5"
         assert prov["stamp_frequencies_mhz"] == [2250.0, 2249.5, 2249.0]
@@ -361,12 +404,24 @@ class TestDeriveCadenceProvenance:
         assert prov["target"] == "T1"
         assert prov["session"] == "S1"
         assert prov["band"] == "X"
-        assert prov["cadence_id"] == 3
+        assert prov["cadence_id"] == "3"
 
-    def test_unparseable_cadence_id_becomes_none(self):
-        key = ("T", "S", "L", "not-a-number", "1400")
-        prov = derive_cadence_provenance(key, self.GROUP_COLS, self._metadata())
-        assert prov["cadence_id"] is None
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("57899_3577", "57899_3577"),  # The base silently returned integer 578993577.
+            ("52305_blc03", "52305_blc03"),  # The base returned None with a warning.
+            (" 24777 ", "24777"),
+            ("", None),
+            ("  ", None),
+        ],
+    )
+    def test_catalog_cadence_id_is_stripped_text_without_warnings(self, caplog, raw, expected):
+        key = ("T", "S", "L", raw, "1400")
+        with caplog.at_level(logging.WARNING, logger=preprocessing.__name__):
+            prov = derive_cadence_provenance(key, self.GROUP_COLS, self._metadata())
+        assert prov["cadence_id"] == expected
+        assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
 
     def test_missing_metadata_degrades_to_sparse(self):
         key = ("T", "S", "L", "1", "1400")
@@ -376,12 +431,14 @@ class TestDeriveCadenceProvenance:
         assert prov["h5_path"] is None
         assert prov["stamp_frequencies_mhz"] is None
 
-    def test_unknown_columns_yield_none_fields(self):
-        prov = derive_cadence_provenance(("a", "b"), ["ColX", "ColY"], self._metadata())
+    def test_unknown_columns_yield_none_fields(self, caplog):
+        with caplog.at_level(logging.WARNING, logger=preprocessing.__name__):
+            prov = derive_cadence_provenance(("a", "b"), ["ColX", "ColY"], self._metadata())
         assert prov["target"] is None
         assert prov["session"] is None
         assert prov["band"] is None
         assert prov["cadence_id"] is None
+        assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
 
 
 class TestLogNormChunkVectorized:
@@ -805,6 +862,7 @@ class TestProcessCadenceEndToEnd:
         assert manifest[0]["n_stamps"] == result.n_hits
         assert manifest[0]["csv_path"] == "unused.csv"
         assert json.loads(manifest[0]["cadence_key"]) == ["T1", "S1", "L", "7", "2251"]
+        assert manifest[0]["cadence_identity"] == DataPreprocessor.cadence_identity(h5_paths)
         assert manifest[0]["duration_s"] > 0
 
         # Fresh extraction is flagged prunable (#302)
@@ -828,6 +886,19 @@ class TestProcessCadenceEndToEnd:
         assert db.flush(timeout=10) is True
         manifest = db.query_inference_cadences(tag=config.checkpoint.save_tag, npy_path=npy_path)
         assert len(manifest) == 1
+
+    def test_skipped_cadence_records_identity(self, extraction, monkeypatch):
+        preprocessor, group, npy_path = extraction
+
+        def refuse(*args, **kwargs):
+            raise preprocessing.CadenceSkipError("no_hits", "no hits")
+
+        monkeypatch.setattr(preprocessor, "_process_cadence", refuse)
+        assert preprocessor.process_pending_cadence(PendingCadence(group, str(npy_path))) is None
+        assert preprocessor.db.flush(timeout=10)
+        [row] = preprocessor.db.query_inference_cadences(npy_path=str(npy_path))
+        assert row["status"] == "skipped_no_hits"
+        assert row["cadence_identity"] == DataPreprocessor.cadence_identity(group.h5_paths)
 
     def test_full_width_stamps_when_disabled(self, tmp_path, initialized_runtime):
         from aetherscan.preprocessing import CadenceGroup  # noqa: PLC0415
