@@ -348,7 +348,8 @@ _NEW_RUN = (
     "start a new run (launch without --load-tag, --load-dir, --start-round and --restart-tag)"
 )
 _INVALID_CALIBRATOR = (
-    "not a probability calibrator (expected a dictionary with 'method' and 'model')"
+    "not a probability calibrator (expected a dictionary with 'method' and 'model' keys "
+    "and a known method)"
 )
 _SHARED_ROUND_CHECKPOINTS = (
     "Round checkpoints are written to checkpoints/, which every run under this model path "
@@ -1337,6 +1338,12 @@ def _exception_detail(error: BaseException) -> str:
     name = type(error).__name__
     message = str(error).strip()
     return f"{name}: {message}" if message else name
+
+
+def _calibrator_method_mismatch(loaded: str, recorded: str | None) -> str | None:
+    if recorded is not None and loaded != recorded:
+        return f"calibrator method '{loaded}' does not match the recorded '{recorded}'"
+    return None
 
 
 def _ndarray_rows(cached: object, key: str) -> int | str:
@@ -4482,6 +4489,9 @@ class TrainingPipeline:
                     calibrator = joblib.load(calibrator_path)
                     if not is_probability_calibrator(calibrator):
                         return self._refuse_rf_set("unreadable", path, _INVALID_CALIBRATOR)
+                    mismatch = _calibrator_method_mismatch(calibrator["method"], calibration_method)
+                    if mismatch is not None:
+                        return self._refuse_rf_set("mismatch", path, mismatch)
                 elif artifacts.get("calibrator_sha256") != _file_digest(calibrator_path):
                     return self._refuse_rf_set(
                         "mismatch", calibrator_path, f"SHA-256 does not match {artifact_path}"
@@ -4590,14 +4600,17 @@ class TrainingPipeline:
                 calibrator = joblib.load(calibrator_path)
             except Exception as e:
                 raise_if_shutdown_requested(e)
-                detail = (
+                cause = (
                     "Calibrator is missing"
                     if isinstance(e, FileNotFoundError)
                     else _exception_detail(e)
                 )
-                raise ResumeRefusedError(f"{refusal}{detail}. {restore_calibrator}") from e
+                raise ResumeRefusedError(f"{refusal}{cause}. {restore_calibrator}") from e
             if not is_probability_calibrator(calibrator):
                 raise ResumeRefusedError(f"{refusal}{_INVALID_CALIBRATOR}. {restore_calibrator}")
+            mismatch = _calibrator_method_mismatch(calibrator["method"], calibration_method)
+            if mismatch is not None:
+                raise ResumeRefusedError(f"{refusal}{mismatch}. {restore_calibrator}")
 
         self.rf_model = model
         self._rf_forest_digest = digest

@@ -190,9 +190,10 @@ class TestCalibrator:
             ({"method": "isotonic"}, False),
             ({"model": None}, False),
             (None, False),
-            ({"method": "unknown", "model": None}, True),
+            ({"method": "unknown", "model": None}, False),
+            ({"method": "sigmoid", "model": None}, True),
         ],
-        ids=["list", "missing-model", "missing-method", "none", "keys-only"],
+        ids=["list", "missing-model", "missing-method", "none", "unknown-method", "sigmoid"],
     )
     def test_calibrator_shape(self, obj, expected):
         assert is_probability_calibrator(obj) is expected

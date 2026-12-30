@@ -319,6 +319,8 @@ def select_winner(
 
 # ------------------------------------------------------------------ probability calibration
 
+_CALIBRATOR_METHODS = ("isotonic", "sigmoid")
+
 
 def fit_probability_calibrator(probas: np.ndarray, labels: np.ndarray, min_isotonic: int) -> dict:
     """
@@ -330,20 +332,24 @@ def fit_probability_calibrator(probas: np.ndarray, labels: np.ndarray, min_isoto
     """
     probas = np.asarray(probas, dtype=np.float64)
     labels = np.asarray(labels, dtype=np.int64)
+    isotonic, sigmoid = _CALIBRATOR_METHODS
     if len(probas) >= min_isotonic:
         model = IsotonicRegression(y_min=0.0, y_max=1.0, out_of_bounds="clip")
         model.fit(probas, labels)
-        method = "isotonic"
+        method = isotonic
     else:
         model = LogisticRegression(solver="lbfgs")
         model.fit(probas.reshape(-1, 1), labels)
-        method = "sigmoid"
+        method = sigmoid
     return {"method": method, "model": model}
 
 
 def is_probability_calibrator(obj: object) -> bool:
-    """Check the shape of a persisted probability calibrator."""
-    return isinstance(obj, dict) and "method" in obj and "model" in obj
+    """Check the required keys and method of a persisted probability calibrator."""
+    if not isinstance(obj, dict) or "model" not in obj:
+        return False
+    method = obj.get("method")
+    return isinstance(method, str) and method in _CALIBRATOR_METHODS
 
 
 def apply_probability_calibrator(calibrator: dict | None, probas: np.ndarray) -> np.ndarray:

@@ -6092,7 +6092,11 @@ class TestRFTrainingInvalidation:
         assert pipeline._rf_forest_digest == _file_digest(str(forest))
         assert not pipeline.config.rf.calibration_active
 
-    @pytest.mark.parametrize("payload", [[], {"method": "isotonic"}], ids=["list", "missing-model"])
+    @pytest.mark.parametrize(
+        "payload",
+        [[], {"method": "isotonic"}, {"method": "unknown", "model": None}],
+        ids=["list", "missing-model", "unknown-method"],
+    )
     @pytest.mark.parametrize("with_eval", [True, False], ids=["legacy-eval", "saved-config"])
     def test_wrong_calibrator_shape_refuses_finished_relaunch(self, pipeline, payload, with_eval):
         self._finished(
@@ -6103,11 +6107,53 @@ class TestRFTrainingInvalidation:
         )
         _, calibrator, _, _ = self._paths(pipeline)
         joblib.dump(payload, calibrator)
-        detail = "not a probability calibrator (expected a dictionary with 'method' and 'model')"
+        detail = (
+            "not a probability calibrator (expected a dictionary with 'method' and 'model' keys "
+            "and a known method)"
+        )
 
         assert not pipeline.try_load_rf_for_resume()
         if with_eval:
             assert pipeline._rf_resume_failure == ("unreadable", str(calibrator), detail)
+        with pytest.raises(
+            ResumeRefusedError, match="Restore the calibrator that belongs to this forest"
+        ) as refused:
+            pipeline.train_random_forest()
+        assert f"{calibrator}: {detail}." in str(refused.value)
+
+    @pytest.mark.parametrize(
+        "recorded", ["isotonic", "sigmoid", None], ids=["matching", "mismatch", "unrecorded"]
+    )
+    @pytest.mark.parametrize("with_eval", [True, False], ids=["legacy-eval", "saved-config"])
+    def test_recorded_calibrator_method(self, pipeline, recorded, with_eval):
+        artifacts = self._artifacts()
+        settings = self.SWEEP.copy()
+        if recorded is None:
+            artifacts["calibration"].pop("method")
+            settings.pop("calibration_method")
+        else:
+            artifacts["calibration"]["method"] = recorded
+            settings["calibration_method"] = recorded
+        self._finished(pipeline, eval_contents=artifacts if with_eval else None, preload=False)
+        _, calibrator, _, config = self._paths(pipeline)
+        if not with_eval:
+            config.write_text(json.dumps({"rf": settings}))
+
+        loaded = pipeline.try_load_rf_for_resume()
+        if recorded != "sigmoid":
+            if with_eval:
+                assert loaded
+            else:
+                assert not loaded
+                assert pipeline._reuse_finished_forest(pipeline.run_state.tag)
+            assert pipeline.rf_model.is_trained
+            assert pipeline.config.rf.calibration_method == recorded
+            return
+
+        detail = "calibrator method 'isotonic' does not match the recorded 'sigmoid'"
+        assert not loaded
+        if with_eval:
+            assert pipeline._rf_resume_failure == ("mismatch", str(calibrator), detail)
         with pytest.raises(
             ResumeRefusedError, match="Restore the calibrator that belongs to this forest"
         ) as refused:
