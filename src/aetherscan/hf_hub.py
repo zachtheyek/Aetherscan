@@ -564,14 +564,17 @@ def upload_run_to_hf(
             f"Cannot upload run '{tag}' to HF: missing artifact(s): {', '.join(missing)}"
         )
 
-    # Optional fifth artifact (#282): the probability calibrator, present only when training
-    # fitted-and-kept one (config.json's rf.calibration_active records which)
-    calibrator_source = os.path.join(model_path, f"rf_calibrator_{local_tag}.joblib")
-    if os.path.exists(calibrator_source):
-        sources[HF_CALIBRATOR_FILENAME] = calibrator_source
-
     with open(sources[HF_CONFIG_FILENAME]) as f:
         config_dict = json.load(f)
+    calibrator_source = os.path.join(model_path, f"rf_calibrator_{local_tag}.joblib")
+    if config_dict.get("rf", {}).get("calibration_active", False):
+        if not os.path.exists(calibrator_source):
+            raise FileNotFoundError(
+                f"Cannot upload run '{tag}' to HF: missing artifact(s): {calibrator_source}"
+            )
+        sources[HF_CALIBRATOR_FILENAME] = calibrator_source
+    elif os.path.exists(calibrator_source):
+        logger.info(f"Omitting calibrator {calibrator_source}: saved config has calibration off")
     # The repo is PUBLIC, so strip environment-specific fields before publishing config.json:
     # absolute host paths (username + internal layout) and real observation filenames, none of
     # which are reproducible off-host (HFSEC-1). The model card renders only hyperparameters, so

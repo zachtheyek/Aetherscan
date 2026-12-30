@@ -622,6 +622,33 @@ class TestUploadRunToHf:
         assert upload["commit_message"] == "test_v1"  # commit message = save_tag
         assert dict(fake_api.calls[2][1]) == {"repo_id": "ns/repo", "tag": "test_v1"}
 
+    @pytest.mark.parametrize(("active", "present"), [(True, True), (True, False), (False, True)])
+    def test_calibrator_upload_follows_saved_config(self, fake_api, caplog, active, present):
+        config = get_config()
+        config.rf.calibration_active = active
+        _write_run_artifacts(config, "test_v1")
+        config.rf.calibration_active = not active
+        path = os.path.join(config.model_path, "rf_calibrator_test_v1.joblib")
+        if present:
+            with open(path, "w") as f:
+                f.write("calibrator")
+        kwargs = {
+            "repo_id": "ns/repo",
+            "tag": "test_v1",
+            "model_path": config.model_path,
+            "output_path": config.output_path,
+        }
+        if not present:
+            with pytest.raises(FileNotFoundError, match="rf_calibrator_test_v1.joblib"):
+                upload_run_to_hf(**kwargs)
+            assert fake_api.calls == []
+        else:
+            with caplog.at_level("INFO", logger=hf_hub.logger.name):
+                upload_run_to_hf(**kwargs)
+            assert (HF_CALIBRATOR_FILENAME in fake_api.uploaded_files) == active
+            if not active:
+                assert f"Omitting calibrator {path}" in caplog.text
+
     def test_force_moves_existing_tag(self, fake_api):
         config = get_config()
         _write_run_artifacts(config, "test_v1")

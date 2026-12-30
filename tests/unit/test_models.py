@@ -179,6 +179,29 @@ class TestRandomForestModel:
         assert restored.is_trained is True
         np.testing.assert_array_equal(restored.predict_proba(latents), model.predict_proba(latents))
 
+    def test_failed_save_preserves_earlier_forest(self, tmp_path, monkeypatch):
+        model = RandomForestModel()
+        model.model.set_params(n_estimators=2, n_jobs=1)
+        model.train(*_toy_latents(n_per_class=2))
+        # A directory of its own: tmp_path also holds the isolated environment's folders.
+        directory = tmp_path / "forest"
+        directory.mkdir()
+        path = directory / "rf.joblib"
+        model.save(str(path))
+        before = path.read_bytes()
+
+        def fail_dump(payload, filepath):
+            with open(filepath, "wb") as f:
+                f.write(b"partial forest")
+            raise OSError("disk full")
+
+        monkeypatch.setattr("aetherscan.models.random_forest.joblib.dump", fail_dump)
+        with pytest.raises(OSError, match="disk full"):
+            model.save(str(path))
+
+        assert path.read_bytes() == before
+        assert list(directory.iterdir()) == [path]
+
     def test_load_repins_n_jobs_from_runtime_config(self, tmp_path):
         """#301: joblib.load replaces the estimator wholesale, so the training host's
         pickled n_jobs silently overrode the runtime config on every loaded model. load()
