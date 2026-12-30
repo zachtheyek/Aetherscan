@@ -580,7 +580,8 @@ class TestEnforceTagGuardsHf:
             enforce_tag_guards(_args("train", save_tag=None, load_tag=tag))
         assert excinfo.value.code == 1
         assert (
-            "Options: pick a new --save-tag, or pass --force-tag to move the HF tag." in caplog.text
+            "Options: drop --load-tag and pick a new --save-tag, or pass --force-tag to move the "
+            "HF tag." in caplog.text
         )
         assert "interrupted upload" not in caplog.text
 

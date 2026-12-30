@@ -232,7 +232,11 @@ def find_inference_tag_collisions(tag: str) -> list[str]:
 
 
 def _exit_on_collisions(
-    tag: str, collisions: list[str], resume_hint: str, new_tag_hint: str = "pick a new --save-tag"
+    tag: str,
+    collisions: list[str],
+    resume_hint: str,
+    *,
+    new_tag_hint: str = "pick a new --save-tag",
 ) -> None:
     """Log the collision list plus the user's options, then hard-exit."""
     logger.error("=" * 60)
@@ -289,7 +293,10 @@ def _guard_hf_tag(tag: str, force: bool, state: TrainingRunState | None) -> None
             "Re-run this command with --force-tag to move it."
         )
     else:
-        logger.error("Options: pick a new --save-tag, or pass --force-tag to move the HF tag.")
+        logger.error(
+            "Options: drop --load-tag and pick a new --save-tag, or pass --force-tag to move "
+            "the HF tag."
+        )
     logger.error("=" * 60)
     sys.exit(1)
 
@@ -344,7 +351,10 @@ def enforce_tag_guards(args: argparse.Namespace) -> None:
                     # A colliding training tag is always an adopted --load-tag (a bare
                     # --save-tag mints a new one), and an adopted tag ignores --save-tag.
                     _exit_on_collisions(
-                        tag, collisions, resume_hint, "drop --load-tag and pick a new --save-tag"
+                        tag,
+                        collisions,
+                        resume_hint,
+                        new_tag_hint="drop --load-tag and pick a new --save-tag",
                     )
         if config.hf.upload_after_training:
             _guard_hf_tag(tag, force, state)
