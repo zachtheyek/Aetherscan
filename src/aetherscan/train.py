@@ -23,7 +23,6 @@ import threading
 import time
 from collections.abc import Callable
 from datetime import datetime
-from pathlib import Path
 from time import monotonic as _shap_monotonic
 
 import joblib
@@ -3305,20 +3304,21 @@ class TrainingPipeline:
         logger.info("Training Random Forest classifier...")
 
         tag = self.config.checkpoint.save_tag
-        # The stage machine may already have tried to reload this attempt's RF.
-        if self._resumed and self._rf_resume_failure is None and self.try_load_rf_for_resume():
-            self._shutdown_round_producer()
-            logger.info(
-                "Loaded existing Random Forest model + eval artifacts for this tag — "
-                "skipping RF data generation and retraining"
-            )
-            return
+        if self._resumed:
+            # The stage machine may already have tried to reload this attempt's RF.
+            if self._rf_resume_failure is None and self.try_load_rf_for_resume():
+                self._shutdown_round_producer()
+                logger.info(
+                    "Loaded existing Random Forest model + eval artifacts for this tag — "
+                    "skipping RF data generation and retraining"
+                )
+                return
 
-        if (
-            self.rf_model is None or self._rf_loaded_from_tag == tag
-        ) and self._reuse_finished_forest(tag):
-            self._shutdown_round_producer()
-            return
+            if (
+                self.rf_model is None or self._rf_loaded_from_tag == tag
+            ) and self._reuse_finished_forest(tag):
+                self._shutdown_round_producer()
+                return
 
         # Re-seed TF for the RF stage, sub-keyed by the same num_training_rounds+1 sentinel
         # as its data generation (#279): the sampled-z encodes below then reproduce whether
@@ -3996,7 +3996,8 @@ class TrainingPipeline:
         forest_path, calibrator_path, artifact_path = self._rf_set_paths(tag)
         config_path = self._saved_config_path(display_tag(tag, get_machine_name()))
         invalidated = self._invalidate_stages_from(STAGE_FINAL_SAVE)
-        Path(config_path).unlink(missing_ok=True)
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(config_path)
         if invalidated:
             message = (
                 f"Publishing a new Random Forest for a run whose manifest recorded "
@@ -4012,12 +4013,14 @@ class TrainingPipeline:
                 )
             logger.warning(message)
 
-        Path(artifact_path).unlink(missing_ok=True)
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(artifact_path)
         os.makedirs(self.config.model_path, exist_ok=True)
-        _atomic_joblib_dump(self.rf_model.model, forest_path)
+        self.rf_model.save(forest_path)
         self._rf_forest_digest = _rf_artifact_digest(forest_path)
         if calibrator is None:
-            Path(calibrator_path).unlink(missing_ok=True)
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(calibrator_path)
             calibrator_digest = None
         else:
             _atomic_joblib_dump(calibrator, calibrator_path)
@@ -4059,9 +4062,13 @@ class TrainingPipeline:
                 return self._refuse_rf_set(
                     "mismatch", forest_path, f"SHA-256 does not match {artifact_path}"
                 )
-            if bound and calibration_active:
+            if calibration_active:
                 path = calibrator_path
-                if artifacts.get("calibrator_sha256") != _rf_artifact_digest(calibrator_path):
+                if not bound and not os.path.exists(calibrator_path):
+                    return self._refuse_rf_set("missing", calibrator_path, "Calibrator is missing")
+                if bound and artifacts.get("calibrator_sha256") != _rf_artifact_digest(
+                    calibrator_path
+                ):
                     return self._refuse_rf_set(
                         "mismatch", calibrator_path, f"SHA-256 does not match {artifact_path}"
                     )
@@ -4080,9 +4087,7 @@ class TrainingPipeline:
         )
         if not bound:
             warning = f"Cannot verify legacy Random Forest set recorded in {artifact_path}"
-            if calibration_active and not os.path.exists(calibrator_path):
-                warning += f". The eval file requires the missing calibrator {calibrator_path}."
-            elif stray:
+            if stray:
                 warning += f". {stray}"
             logger.warning(warning)
         elif stray:
@@ -4109,21 +4114,24 @@ class TrainingPipeline:
         forest_path, calibrator_path, artifact_path = self._rf_set_paths(tag)
         reason, path, detail = self._rf_resume_failure
         new_run = "start a new run under a new --save-tag"
+        restore_calibrator = f"Restore the calibrator that belongs to this forest, or {new_run}."
         model = self.rf_model
         try:
-            if path == artifact_path:
-                digest = _rf_artifact_digest(forest_path)
-            else:
-                os.stat(forest_path)
+            try:
+                if path == artifact_path:
+                    digest = _rf_artifact_digest(forest_path)
+                else:
+                    os.stat(forest_path)
+            except FileNotFoundError as e:
+                raise_if_shutdown_requested(e)
+                self.rf_model = None
+                return False
             if model is None and (
                 path == artifact_path or (path == forest_path and reason == "mismatch")
             ):
                 model = RandomForestModel()
                 # A torn forest can also have a different digest, but needs to be restored.
                 model.load(forest_path)
-        except FileNotFoundError:
-            self.rf_model = None
-            return False
         except Exception as e:
             raise_if_shutdown_requested(e)
             raise ResumeRefusedError(
@@ -4134,7 +4142,7 @@ class TrainingPipeline:
         if path == calibrator_path:
             raise ResumeRefusedError(
                 f"Cannot reuse the finished Random Forest for {tag!r}: {path}: {detail}. "
-                f"Restore the calibrator that belongs to this forest, or {new_run}."
+                f"{restore_calibrator}"
             )
         if path == forest_path:
             if reason != "mismatch":
@@ -4162,6 +4170,12 @@ class TrainingPipeline:
                 f"{config_path}: {_exception_detail(e)}. Restore the file, or {new_run}."
             ) from e
 
+        if calibration_active and not os.path.exists(calibrator_path):
+            raise ResumeRefusedError(
+                f"Cannot reuse the finished Random Forest for {tag!r}: {calibrator_path}: "
+                f"Calibrator is missing. {restore_calibrator}"
+            )
+
         self.rf_model = model
         self._rf_forest_digest = digest
         self.config.rf.latent_variant = variant
@@ -4173,8 +4187,6 @@ class TrainingPipeline:
             f"RF plots require a readable eval file that matches the forest. "
             f"The saved config {config_path} describes this forest."
         )
-        if calibration_active and not os.path.exists(calibrator_path):
-            message += f" The config requires the missing calibrator {calibrator_path}."
         logger.warning(message)
         return True
 
@@ -4427,9 +4439,16 @@ class TrainingPipeline:
         bound_digest = self._rf_forest_digest if tag == self.config.checkpoint.save_tag else None
         if bound_digest is None:
             _atomic_joblib_dump(self.rf_model.model, rf_path)
-        rf_digest = _rf_artifact_digest(rf_path)
+        changed = f"Random Forest at {rf_path} changed since the evaluation set loaded"
+        try:
+            rf_digest = _rf_artifact_digest(rf_path)
+        except OSError as e:
+            raise_if_shutdown_requested(e)
+            if bound_digest is None:
+                raise
+            raise ValueError(changed) from e
         if bound_digest is not None and rf_digest != bound_digest:
-            raise ValueError(f"Random Forest at {rf_path} changed since the evaluation set loaded")
+            raise ValueError(changed)
         input_fingerprint = _shap_input_fingerprint(
             train_features, val_features, val_binary_labels, rf_digest
         )
@@ -8569,10 +8588,7 @@ class TrainingPipeline:
                         return
                 except OSError as e:
                     raise_if_shutdown_requested(e)
-            if not self.rf_model.is_trained:
-                logger.warning("Saving untrained model")
-            _atomic_joblib_dump(self.rf_model.model, rf_path)
-            logger.info(f"Saved Random Forest to {rf_path}")
+            self.rf_model.save(rf_path)
 
     def load_models(self, tag: str | None = None, dir: str | None = None):
         """Load model weights.

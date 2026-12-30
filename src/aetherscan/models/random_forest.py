@@ -7,6 +7,7 @@ Receives concatenated latents grouped by their original 6-observation cadence pa
 from __future__ import annotations
 
 import logging
+import os
 
 import joblib
 import numpy as np
@@ -15,6 +16,7 @@ from sklearn.ensemble import RandomForestClassifier
 from sklearn.utils import shuffle
 
 from aetherscan.config import get_config
+from aetherscan.owned_tmp import owned_tmp_path, sweep_abandoned_tmps
 
 logger = logging.getLogger(__name__)
 
@@ -147,11 +149,15 @@ class RandomForestModel:
         return predictions, confidences
 
     def save(self, filepath: str):
-        """Save RF model weights"""
+        """Publish RF model weights atomically."""
         if not self.is_trained:
             logger.warning("Saving untrained model")
 
-        joblib.dump(self.model, filepath)
+        directory, filename = os.path.split(filepath)
+        sweep_abandoned_tmps(directory, stem=filename, context=f"{filename}: ")
+        with owned_tmp_path(filepath) as tmp_path:
+            joblib.dump(self.model, tmp_path)
+            os.replace(tmp_path, filepath)
         logger.info(f"Saved Random Forest model to {filepath}")
 
     def load(self, filepath: str):

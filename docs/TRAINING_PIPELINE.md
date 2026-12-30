@@ -893,16 +893,17 @@ reload. Per-variant forests are written during the sweep.
 
 An unfinished run can reuse the forest when the eval file loads and its digests match. The
 pipeline restores the recorded feature and calibration settings. Legacy eval files without a
-forest digest are accepted with a warning that also names a missing required calibrator.
+forest digest are accepted with a warning if calibration is inactive or the calibrator file exists.
 When reload fails on an unfinished run with no preloaded forest or with its own forest preloaded,
 the pipeline trains again. A missing forest also permits retraining. If a finished run's forest
 exists but cannot be loaded, the pipeline refuses to replace it.
 
 When a finished run's eval file is missing or unreadable, a relaunch loads the forest from disk
-if needed and keeps it with its on-disk digest. It restores the sweep outcome from the saved config.
-If a later read succeeds, RF plots can use an eval file whose recorded forest digest matches the
-kept forest. The plot loader checks the recorded digest against the retained digest and caches
-the refusal for later plots if they differ. SHAP uses the kept file. If a readable forest's
+if needed and keeps it with its on-disk digest. It checks that the calibrator file exists when
+the saved config requires it, then restores the sweep outcome. If a later read succeeds, RF
+plots can use an eval file whose recorded forest digest matches the kept forest. The plot loader
+checks the recorded digest against the retained digest and caches the refusal for later plots
+if they differ. SHAP uses the kept file. If a readable forest's
 SHA-256 digest differs from the eval file's record at reload, remove the eval file to keep the
 forest without its RF plots. If a required calibrator is missing, unreadable, or has a different
 digest, restore the calibrator that belongs to the forest. Restore an unreadable forest or a

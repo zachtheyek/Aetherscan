@@ -2291,6 +2291,19 @@ class TestComputeOrLoadShapValuesCacheGuard:
             pipeline._rf_forest_digest,
         )
 
+    @pytest.mark.parametrize("error", [FileNotFoundError("gone"), PermissionError("denied")])
+    def test_shap_recompute_reports_unavailable_verified_forest(self, monkeypatch, error):
+        pipeline, artifacts = self._budget_inputs()
+        pipeline.config.checkpoint.save_tag = artifacts["tag"]
+        pipeline._rf_forest_digest = "remembered"
+        monkeypatch.setattr(train, "_rf_artifact_digest", Mock(side_effect=error))
+
+        with pytest.raises(ValueError, match="changed since the evaluation set loaded") as raised:
+            pipeline._compute_or_load_shap_values(artifacts)
+
+        assert self._rf_path(pipeline.config) in str(raised.value)
+        assert raised.value.__cause__ is error
+
     def test_shap_budget_uncut_pins_base_draws(self, monkeypatch):
         pipeline, artifacts = self._budget_inputs()
         _, submitted, background_rows = self._budget_pool(monkeypatch, artifacts, {})
@@ -3766,11 +3779,13 @@ class TestRFTrainingInvalidation:
         pipeline.run_state.stages_done = list(TRAINING_STAGES[: 4 if finished else 3])
         pipeline._persist_run_state()
 
-    def _finished(self, pipeline, *, eval_contents=None, preload=True):
+    def _finished(self, pipeline, *, eval_contents=None, preload=True, with_calibrator=True):
         self._completed(pipeline)
-        forest, _, artifacts, config = self._paths(pipeline)
+        forest, calibrator, artifacts, config = self._paths(pipeline)
         self._forest(self.SWEEP["latent_variant"]).save(str(forest))
         config.write_text(json.dumps({"rf": self.SWEEP}))
+        if with_calibrator:
+            joblib.dump({"method": "isotonic"}, calibrator)
         if isinstance(eval_contents, dict):
             joblib.dump(eval_contents, artifacts)
         elif eval_contents is not None:
@@ -3806,31 +3821,34 @@ class TestRFTrainingInvalidation:
         paths = (forest, calibrator, artifacts, config)
         old = self._snapshot(paths)
         pipeline.rf_model = self._forest(self.SWEEP["latent_variant"])
-        original_unlink, original_dump = Path.unlink, train._atomic_joblib_dump
+        original_remove, original_replace = os.remove, os.replace
 
-        def unlink(path, *args, **kwargs):
+        def remove(path, *args, **kwargs):
+            path = Path(path)
             if path == config:
                 persisted = load_run_state(pipeline._run_state_path)
                 assert persisted.stages_done == list(TRAINING_STAGES[:3])
                 assert self._snapshot(paths) == old
                 if boundary == "manifest":
                     raise InterruptedError
-            original_unlink(path, *args, **kwargs)
+            original_remove(path, *args, **kwargs)
             if (path == config and boundary == "config") or (
                 path == artifacts and boundary == "artifacts"
             ):
                 raise InterruptedError
 
-        def dump(payload, path):
-            assert not config.exists()
-            assert not artifacts.exists()
-            original_dump(payload, path)
-            if {forest: "forest", calibrator: "cal", artifacts: "set"}[Path(path)] == boundary:
+        def replace(src, dst):
+            step = {forest: "forest", calibrator: "cal", artifacts: "set"}.get(Path(dst))
+            if step is not None:
+                assert not config.exists()
+                assert not artifacts.exists()
+            original_replace(src, dst)
+            if step == boundary:
                 raise InterruptedError
 
         with monkeypatch.context() as patch:
-            patch.setattr(Path, "unlink", unlink)
-            patch.setattr(train, "_atomic_joblib_dump", dump)
+            patch.setattr(os, "remove", remove)
+            patch.setattr(os, "replace", replace)
             with pytest.raises(InterruptedError):
                 pipeline._save_trained_forest(
                     pipeline.run_state.tag, self._artifacts(), {"method": "isotonic"}
@@ -3864,14 +3882,18 @@ class TestRFTrainingInvalidation:
         assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
         assert self._paths(pipeline)[2].is_file()
 
-    @pytest.mark.parametrize("contents", [None, _TRUNCATED_JOBLIB], ids=["missing", "unreadable"])
+    @pytest.mark.parametrize(
+        "contents", [None, _TRUNCATED_JOBLIB, "legacy"], ids=["missing", "unreadable", "legacy"]
+    )
     def test_unfinished_resume_starts_training_with_fresh_forest(
         self, pipeline, monkeypatch, caplog, contents
     ):
         self._completed(pipeline, finished=False)
         forest, _, artifacts, config = self._paths(pipeline)
         self._forest().save(str(forest))
-        if contents is not None:
+        if contents == "legacy":
+            joblib.dump(self._artifacts(), artifacts)
+        elif contents is not None:
             artifacts.write_bytes(contents)
         self._preload(pipeline)
         old_model = pipeline.rf_model
@@ -3918,7 +3940,6 @@ class TestRFTrainingInvalidation:
         self._assert_sweep(pipeline)
         warnings = [r.message for r in caplog.records if "Reusing the finished" in r.message]
         assert len(warnings) == 1
-        assert f"missing calibrator {paths[1]}" in warnings[0]
         assert "RF plots require a readable eval file that matches the forest" in warnings[0]
         assert pipeline.run_state.stages_failed == [STAGE_RF_PLOTS]
         assert pipeline.rf_model.is_trained
@@ -3931,7 +3952,6 @@ class TestRFTrainingInvalidation:
         self._finished(pipeline)
         forest, calibrator, artifact_file, _ = self._paths(pipeline)
         before = forest.read_bytes()
-        joblib.dump({"method": "isotonic"}, calibrator)
         features = np.arange(4).reshape(-1, 1)
         joblib.dump(
             {
@@ -4060,6 +4080,9 @@ class TestRFTrainingInvalidation:
             "torn-forest-mismatch",
             "unreadable-forest",
             "missing-calibrator",
+            "legacy-missing-calibrator",
+            "keep-missing-calibrator",
+            "load-file-not-found",
             "calibrator-digest",
             "unreadable-calibrator",
             "missing-config",
@@ -4069,18 +4092,28 @@ class TestRFTrainingInvalidation:
     def test_finished_rf_stage_refusal_stops_train_command(
         self, pipeline, monkeypatch, caplog, problem
     ):
-        self._finished(pipeline, preload=False)
+        self._finished(pipeline, preload=False, with_calibrator="missing-calibrator" not in problem)
         forest, calibrator, artifacts, config = paths = self._paths(pipeline)
         if problem in {"unreadable-forest", "torn-forest-mismatch"}:
             forest.write_bytes(_TRUNCATED_JOBLIB)
-        if problem != "torn-forest-mismatch":
+        if problem not in {
+            "torn-forest-mismatch",
+            "keep-missing-calibrator",
+            "load-file-not-found",
+        }:
             self._preload(pipeline)
 
-        if problem == "missing-config":
+        if problem == "load-file-not-found":
+            monkeypatch.setattr(
+                train.RandomForestModel, "load", Mock(side_effect=FileNotFoundError("forest part"))
+            )
+        elif problem == "legacy-missing-calibrator":
+            joblib.dump(self._artifacts(), artifacts)
+        elif problem == "missing-config":
             config.unlink()
         elif problem == "unreadable-config":
             config.write_text("{")
-        else:
+        elif problem != "keep-missing-calibrator":
             digest = (
                 "old forest"
                 if problem in {"forest-digest", "torn-forest-mismatch"}
@@ -4099,6 +4132,7 @@ class TestRFTrainingInvalidation:
                 monkeypatch.setattr(train, "_rf_artifact_digest", digest_with_unreadable_calibrator)
             joblib.dump({**self._artifacts(active=calibrated), "forest_sha256": digest}, artifacts)
         before = self._snapshot(paths)
+        rf_settings = pipeline.config.to_dict()["rf"]
         manifest = Path(pipeline._run_state_path).read_bytes()
         pipeline.config.training.max_retries = 3
         pipeline.config.hf.upload_after_training = True
@@ -4128,6 +4162,8 @@ class TestRFTrainingInvalidation:
         pipeline.plot_rf_diagnostics.assert_not_called()
         pipeline.upload_to_hf.assert_not_called()
         assert self._snapshot(paths) == before
+        assert pipeline.config.to_dict()["rf"] == rf_settings
+        assert pipeline._rf_forest_digest is None
         assert Path(pipeline._run_state_path).read_bytes() == manifest
         (error,) = [r.message for r in caplog.records if r.levelno == logging.ERROR]
         assert "start a new run under a new --save-tag" in error
@@ -4141,15 +4177,24 @@ class TestRFTrainingInvalidation:
             assert "Restore the file" in error and str(forest) in error
             assert f"Remove {artifacts}" not in error
         elif "calibrator" in problem:
-            expected = {
-                "missing-calibrator": "missing",
-                "calibrator-digest": "mismatch",
-                "unreadable-calibrator": "unreadable",
-            }
-            assert (reason, path) == (expected[problem], str(calibrator))
+            if problem == "keep-missing-calibrator":
+                assert (reason, path) == ("missing", str(artifacts))
+                assert pipeline.rf_model is None
+            else:
+                expected = {
+                    "missing-calibrator": "missing",
+                    "legacy-missing-calibrator": "missing",
+                    "calibrator-digest": "mismatch",
+                    "unreadable-calibrator": "unreadable",
+                }
+                assert (reason, path) == (expected[problem], str(calibrator))
             assert str(calibrator) in error
             assert "Restore the calibrator that belongs to this forest" in error
             assert f"Remove {artifacts}" not in error
+        elif problem == "load-file-not-found":
+            assert (reason, path) == ("missing", str(artifacts))
+            assert "forest part" in error
+            assert "Restore the file" in error and str(forest) in error
         elif problem == "unreadable-forest":
             assert (reason, path) == ("unreadable", str(forest))
             assert "Restore the file" in error and str(forest) in error
@@ -4251,8 +4296,9 @@ class TestRFTrainingInvalidation:
         assert json.loads(config.read_text())["rf"]["n_jobs"] == 1
 
     def test_legacy_artifacts_load_with_one_warning(self, pipeline, caplog):
-        forest, _, artifacts, _ = self._paths(pipeline)
+        forest, calibrator, artifacts, _ = self._paths(pipeline)
         self._forest().save(str(forest))
+        joblib.dump({"method": "isotonic"}, calibrator)
         joblib.dump(self._artifacts(), artifacts)
         assert pipeline.try_load_rf_for_resume()
         self._assert_sweep(pipeline)
@@ -4278,7 +4324,6 @@ class TestRFTrainingInvalidation:
         warnings = [r.message for r in caplog.records if r.levelno == logging.WARNING]
         assert len(warnings) == 1
         assert "Cannot verify legacy" in warnings[0]
-        assert f"requires the missing calibrator {paths[1]}" in warnings[0]
 
     def test_bound_inactive_set_warns_about_loose_calibrator(self, pipeline, caplog):
         forest, calibrator, artifacts, _ = self._paths(pipeline)
