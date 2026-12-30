@@ -14,14 +14,16 @@ import sys
 import threading
 import time
 from multiprocessing.shared_memory import SharedMemory
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import psutil
 import pytest
 
-from aetherscan.config import LEGACY_NORMALIZATION
+from aetherscan.config import LEGACY_NORMALIZATION, get_config
 from aetherscan.data_generation import (
+    DataGenerator,
     build_chunk_segments,
     build_segment_tasks,
     generate_round_to_memmap,
@@ -826,6 +828,111 @@ class TestProducerRfByteIdentity:
         assert stats
         assert all(m[2]["round_number"] == sentinel for m in stats)
         assert all(s["round_number"] == sentinel for s in inproc_stats)
+
+
+@pytest.mark.parametrize("normalization", ["legacy_split", "observation_robust_log"])
+def test_producer_vae_round_matches_in_process_generation(
+    tmp_path, monkeypatch, make_background_npy, normalization
+):
+    from aetherscan.train import TrainingPipeline  # noqa: PLC0415
+
+    width_bin = 16
+    plate = np.load(make_background_npy("plate.npy", n_cadences=2, width_bin=width_bin))
+    config = get_config()
+    config.data.width_bin = width_bin * config.data.downsample_factor
+    config.data.normalization = normalization
+    config.manager.n_processes = 1
+    config.reproducibility.seed = 123
+    config.training.num_training_rounds = 1
+    config.training.num_samples_beta_vae = 8
+    config.training.signal_injection_chunk_size = 4
+    config.training.data_gen_task_size = 1
+    config.training.round_array_dtype = "float16"
+    assert plate.shape[1:3] == (config.data.num_observations, config.data.time_bins)
+    monkeypatch.setattr("aetherscan.data_generation.get_db", _FakeDB)
+    monkeypatch.setattr("aetherscan.data_generation.get_manager", object)
+    generator = DataGenerator(plate)
+    pipeline = TrainingPipeline.__new__(TrainingPipeline)
+    pipeline.config = config
+    pipeline.data_generator = generator
+    pipeline.db = generator.db
+    pipeline._round_data_base_dir = str(tmp_path / "producer")
+
+    inproc_stats = []
+    monkeypatch.setattr(
+        "aetherscan.data_generation.write_segment_stats",
+        lambda _db, _tag, segment: inproc_stats.append(segment),
+    )
+    snr_base, snr_range = pipeline._calculate_curriculum_snr(0)
+    inproc_paths = RoundDataPaths.for_round(str(tmp_path / "inproc"), 1)
+    generator.generate_round(
+        inproc_paths, config.training.num_samples_beta_vae, snr_base, snr_range, 1
+    )
+
+    # Use the real default generator in the request loop, with the plates supplied
+    # directly because the test thread has no shared-memory worker pool.
+    def _sequential(*args, **kwargs):
+        kwargs.setdefault("backgrounds", plate)
+        return generate_round_to_memmap(*args, **kwargs)
+
+    monkeypatch.setattr("aetherscan.data_generation.generate_round_to_memmap", _sequential)
+    with monkeypatch.context() as patch:
+        patch.setattr(generator, "shm", SimpleNamespace(name="unused"))
+        patch.setattr(generator, "n_processes", 2)
+        # Spawn-context queues can start Python's resource tracker even without start().
+        # The constructor takes its queues from the module's context and nothing else.
+        patch.setattr("aetherscan.round_data._MP_CONTEXT", SimpleNamespace(Queue=queue.Queue))
+        producer = RoundDataProducer(**pipeline._round_producer_kwargs(None))
+    producer.request_generation(1, snr_base, snr_range)
+    producer._request_queue.put(("shutdown",))
+    thread = threading.Thread(
+        target=_producer_main,
+        args=(producer._request_queue, producer._result_queue, producer._params),
+        kwargs={"generate_fn": _default_generate},
+        daemon=True,
+    )
+    thread.start()
+    thread.join(timeout=120)
+    assert not thread.is_alive()
+    messages = []
+    while not producer._result_queue.empty():
+        messages.append(producer._result_queue.get_nowait())
+    assert [message[:2] for message in messages if message[0] == "done"] == [("done", 1)], messages
+
+    producer_paths = RoundDataPaths.for_round(pipeline._round_data_base_dir, 1)
+    _assert_round_data_equal(inproc_paths, producer_paths)
+
+    producer_stats = [message[2] for message in messages if message[0] == "stats"]
+    assert inproc_stats and all(segment["round_number"] == 1 for segment in inproc_stats)
+    # Timestamps and elapsed times are specific to each generation attempt.
+    for segment in (*producer_stats, *inproc_stats):
+        del segment["timestamp"], segment["inject_duration"]
+    np.testing.assert_equal(producer_stats, inproc_stats)
+
+
+def _assert_round_data_equal(inproc_paths: RoundDataPaths, producer_paths: RoundDataPaths):
+    inproc_files = sorted(Path(inproc_paths.round_dir).glob("*.npy"))
+    producer_files = sorted(Path(producer_paths.round_dir).glob("*.npy"))
+    assert inproc_files, inproc_paths.round_dir
+    assert [path.name for path in producer_files] == [path.name for path in inproc_files]
+    for expected, produced in zip(inproc_files, producer_files, strict=True):
+        assert expected.read_bytes() == produced.read_bytes(), produced.name
+
+    inproc_manifest = json.loads(Path(inproc_paths.done_path).read_text())
+    producer_manifest = json.loads(Path(producer_paths.done_path).read_text())
+    for key in (
+        "round_idx",
+        "n_samples",
+        "shapes",
+        "dtypes",
+        "array_dtype",
+        "normalization",
+        "snr_base",
+        "snr_range",
+        "checksums",
+        "chunk_count",
+    ):
+        assert producer_manifest[key] == inproc_manifest[key], key
 
 
 class TestProducerParentDeathWatch:
@@ -2640,6 +2747,29 @@ class TestRoundDataProducerSpawnEndToEnd:
     def test_spawned_producer_generates_round(self, tmp_path):
         rng = np.random.default_rng(11)
         plate = rng.chisquare(df=4, size=(4, 6, 16, _WIDTH_BIN)).astype(np.float32)
+        snr_base, snr_range = 10, 5
+        generation_kwargs = {
+            "n_samples": 8,
+            "width_bin": _WIDTH_BIN,
+            "num_observations": 6,
+            "time_bins": 16,
+            "chunk_size": 4,
+            "task_size": 3,
+            "freq_resolution": _FREQ_RES,
+            "time_resolution": _TIME_RES,
+            "normalization": LEGACY_NORMALIZATION,
+            "seed": 123,
+        }
+        inproc_paths = RoundDataPaths.for_round(str(tmp_path / "inproc"), 1)
+        generate_round_to_memmap(
+            inproc_paths,
+            snr_base=snr_base,
+            snr_range=snr_range,
+            round_num=1,
+            pool=None,
+            backgrounds=plate,
+            **generation_kwargs,
+        )
 
         shm = SharedMemory(create=True, size=plate.nbytes)
         producer = None
@@ -2650,24 +2780,16 @@ class TestRoundDataProducerSpawnEndToEnd:
             db = _FakeDB()
             producer = RoundDataProducer(
                 base_dir=str(tmp_path),
-                n_samples=8,
                 shm_name=shm.name,
                 background_shape=plate.shape,
                 background_dtype=str(plate.dtype),
                 n_processes=2,
-                width_bin=_WIDTH_BIN,
-                num_observations=6,
-                time_bins=16,
-                chunk_size=4,
-                task_size=3,
-                freq_resolution=_FREQ_RES,
-                time_resolution=_TIME_RES,
                 db=db,
                 tag="test_v1",
-                normalization=LEGACY_NORMALIZATION,
+                **generation_kwargs,
             )
             producer.start()
-            producer.request_generation(1, 10, 5)
+            producer.request_generation(1, snr_base, snr_range)
             manifest = producer.await_round(1)
             assert manifest["n_samples"] == 8
 
@@ -2678,6 +2800,7 @@ class TestRoundDataProducerSpawnEndToEnd:
                 )
                 is not None
             )
+            _assert_round_data_equal(inproc_paths, paths)
 
             # Streamed stats land in the main-process drainer (DB writes stay in main)
             deadline = time.time() + 30
@@ -2686,7 +2809,7 @@ class TestRoundDataProducerSpawnEndToEnd:
             assert db.writes
 
             # A second request for the already-generated round short-circuits via the manifest
-            producer.request_generation(1, 10, 5)
+            producer.request_generation(1, snr_base, snr_range)
             assert producer.await_round(1)["n_samples"] == 8
         finally:
             if producer is not None:

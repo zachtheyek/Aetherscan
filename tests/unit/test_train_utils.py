@@ -486,41 +486,74 @@ class TestResumeLoadPlan:
             "shap_max_samples_summary",
             "shap_max_samples_interaction",
             "shap_top_k_features_dependence",
+            "overlap_data_generation",
+            "latent_viz_gif_duration_ms",
         ],
     )
-    def test_relaunch_ignores_shap_plot_setting(self, tmp_path, caplog, key):
+    def test_relaunch_ignores_training_runtime_setting(self, tmp_path, caplog, key):
         caplog.set_level(logging.INFO, logger="aetherscan.train")
         pipeline = self._pipeline(tmp_path, load_tag=None)
         pipeline._init_run_state()
         recorded = pipeline.run_state
         pipeline.config.checkpoint.load_tag = recorded.tag
         old = getattr(pipeline.config.training, key)
-        setattr(pipeline.config.training, key, old + 1)
+        new = not old if isinstance(old, bool) else old + 1
+        setattr(pipeline.config.training, key, new)
 
         assert pipeline._init_run_state() is None
         assert pipeline.run_state.attempt == 2
         assert pipeline.run_state.config_fingerprint == recorded.config_fingerprint
         assert [line for line in caplog.messages if "runtime settings" in line] == [
             f"Resuming with changed runtime settings: training.{key}: "
-            f"recorded {old}, this launch {old + 1}"
+            f"recorded {old!r}, this launch {new!r}"
         ]
 
-    def test_relaunch_still_compares_the_generation_mode(self, tmp_path):
-        # Overlapped and sequential generation are meant to give the same round data, but
-        # no test pins that for the legacy generator's VAE rounds: the setting is compared.
+    @pytest.mark.parametrize(
+        ("key", "new"),
+        [
+            ("plot_injection_subsampling_count", 50_000),
+            ("plot_injection_outlier_percentile", 98.0),
+            ("latent_viz_gif_max_frames", 250),
+            ("latent_viz_umap_fit_max_samples", 50_000),
+            ("latent_traversal_num_steps", 9),
+            ("latent_traversal_max_sigma", 4.0),
+            ("latent_viz_num_cadences_per_type", 480),
+            ("latent_viz_step_interval", 20),
+            ("latent_traversal_every_round", True),
+            ("latent_viz_umap_n_neighbors", [5, 15, 30]),
+            ("latent_viz_umap_min_dist", [0.0, 0.1, 0.25]),
+        ],
+    )
+    def test_relaunch_compares_vae_plot_setting(self, tmp_path, key, new):
         pipeline = self._pipeline(tmp_path, load_tag=None)
         pipeline._init_run_state()
-        config = pipeline.config
-        config.checkpoint.load_tag = pipeline.run_state.tag
-        old = config.training.overlap_data_generation
-        config.training.overlap_data_generation = not old
+        pipeline.config.checkpoint.load_tag = pipeline.run_state.tag
+        setattr(pipeline.config.training, key, new)
 
-        with pytest.raises(ResumeRefusedError) as refused:
+        with pytest.raises(ResumeRefusedError, match=rf"  training\.{key}(?:\[|:)"):
             pipeline._init_run_state()
 
-        assert str(refused.value).splitlines()[1:-1] == [
-            f"  training.overlap_data_generation: recorded {old!r}, this launch {not old!r}"
-        ]
+        # List differences name an index, so the refusal alone cannot catch an unused
+        # allowlist entry for the whole list.
+        assert f"training.{key}" not in train._RESUME_RUNTIME_KEYS
+
+    def test_the_runtime_only_settings_are_these_twelve(self):
+        # Both guides list them by name and by count: a setting that joins or leaves the
+        # set has to be added or removed there too.
+        assert {
+            "gpu.per_gpu_memory_limit_mb",
+            "gpu.nccl_num_packs",
+            "gpu.use_async_allocator",
+            "gpu.gpu_thread_mode",
+            "gpu.gpu_thread_count",
+            "training.round_data_dir",
+            "training.keep_round_data",
+            "training.overlap_data_generation",
+            "training.latent_viz_gif_duration_ms",
+            "training.shap_max_samples_summary",
+            "training.shap_max_samples_interaction",
+            "training.shap_top_k_features_dependence",
+        } == train._RESUME_RUNTIME_KEYS
 
     def test_restart_tag_with_equal_configuration_resumes(self, tmp_path, caplog):
         pipeline = self._pipeline(tmp_path, load_tag=None)
