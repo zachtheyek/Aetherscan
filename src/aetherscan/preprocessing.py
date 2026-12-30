@@ -2495,7 +2495,7 @@ class DataPreprocessor:
         sweep_abandoned_tmps(
             directory, stem=os.path.splitext(filename)[0], context=f"Cadence {group.key}: "
         )
-        with owned_tmp_path(npy_path, npy_suffix=True) as tmp_npy_path:
+        with owned_tmp_path(npy_path, suffix=".npy") as tmp_npy_path:
             # NOTE: np.lib.format.open_memmap is a semi-public numpy API (stable across 1.x and
             # documented via np.lib.format); revisit if a future numpy bump moves it
             memmap = np.lib.format.open_memmap(

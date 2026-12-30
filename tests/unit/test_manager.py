@@ -263,7 +263,7 @@ def test_cleanup_removes_open_temp_after_closing_pools(manager, monkeypatch, tmp
     close_pool = manager._close_managed_pool
     remove_tmps = owned_tmp.remove_live_tmps
 
-    with owned_tmp.owned_tmp_path(str(tmp_path / "cadence.npy"), npy_suffix=True) as path:
+    with owned_tmp.owned_tmp_path(str(tmp_path / "cadence.npy"), suffix=".npy") as path:
         temporary = Path(path)
         temporary.write_bytes(b"stamps")
 

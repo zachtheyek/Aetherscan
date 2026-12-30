@@ -1045,7 +1045,7 @@ def round_pipeline(tmp_path, monkeypatch):
         Mock(return_value=({**losses, "kl_per_dim": [1.0]}, [1.0], 1.0)),
     )
     monkeypatch.setattr(TrainingPipeline, "_validate_epoch", Mock(return_value=(losses, 1.0)))
-    monkeypatch.setattr(TrainingPipeline, "load_models", Mock())
+    monkeypatch.setattr(train.tf.keras.models, "load_model", Mock())
     monkeypatch.setattr(TrainingPipeline, "plot_beta_vae_loss_curves", Mock())
     monkeypatch.setattr(TrainingPipeline, "plot_beta_vae_training_stability", Mock())
     monkeypatch.setattr(TrainingPipeline, "plot_injection_stats", Mock())
@@ -1159,7 +1159,7 @@ def test_relaunch_after_interruption_in_first_round_epochs(round_pipeline):
     second = round_pipeline()
     second.train_beta_vae()
 
-    second.load_models.assert_not_called()
+    train.tf.keras.models.load_model.assert_not_called()
     assert second._start_round == 1
     assert second._train_epoch.call_args.args[:2] == (0, 0)
     assert second.run_state.attempt == 2
@@ -1202,6 +1202,331 @@ def _snapshot_tree(root):
         path.relative_to(root): None if path.is_dir() else path.read_bytes()
         for path in root.rglob("*")
     }
+
+
+@pytest.mark.parametrize("exists", [False, True], ids=["missing", "unreadable"])
+@pytest.mark.parametrize("entry", ["constructor", "command", "reset"])
+def test_unloadable_explicit_checkpoint(round_pipeline, monkeypatch, caplog, exists, entry):
+    config = get_config()
+    tag = config.checkpoint.save_tag
+    model_dir = Path(config.model_path)
+    if entry == "reset":
+        original = round_pipeline().run_state
+        _touch_pair(model_dir, tag)
+    config.checkpoint.load_tag = "round_05"
+    config.checkpoint.load_dir = "checkpoints"
+    config.checkpoint.start_round = 6
+    config.training.retry_delay = 0
+    config.training.max_retries = 2
+    config.training.generator = "legacy"
+    checkpoint_dir = model_dir / "checkpoints"
+    if exists:
+        _touch_pair(checkpoint_dir, "round_05")
+        train.tf.keras.models.load_model.side_effect = ValueError("truncated archive")
+    before = config.to_dict()
+
+    if entry == "command":
+        attempts = Mock(wraps=train.run_training_pipeline)
+        stages = Mock()
+        monkeypatch.setattr(main, "run_training_pipeline", attempts)
+        monkeypatch.setattr(train, "_execute_training_stages", stages)
+        monkeypatch.setattr(main, "_post_benchmark_report", Mock())
+        monkeypatch.setattr(
+            main, "setup_gpu_strategy", lambda: types.SimpleNamespace(scope=nullcontext)
+        )
+        monkeypatch.setattr(main, "stage_timer", lambda *args: nullcontext())
+        monkeypatch.setattr(main, "DataPreprocessor", Mock())
+        main.DataPreprocessor.return_value.load_train_data.return_value = np.empty(0)
+        with pytest.raises(SystemExit) as stopped:
+            main.train_command()
+        assert stopped.value.code == 1
+        attempts.assert_called_once()
+        stages.assert_not_called()
+        message = caplog.text
+    else:
+        with pytest.raises(ResumeRefusedError) as refused:
+            round_pipeline()
+        message = str(refused.value)
+
+    assert str(checkpoint_dir / "vae_encoder_round_05.keras") in message
+    assert ("truncated archive" if exists else "missing or incomplete") in message
+    assert config.to_dict() == before
+    if entry == "reset":
+        file_tag = display_tag(tag, get_machine_name())
+        archive = model_dir / "archive" / f"{file_tag}_{int(original.run_start_time)}_attempt_2"
+        assert str(archive) in message
+        assert (archive / f"vae_encoder_{file_tag}.keras").read_text() == "stub"
+        assert not (model_dir / f"vae_encoder_{file_tag}.keras").exists()
+    assert "first attempt's start-up may have moved" not in message
+
+
+@pytest.mark.parametrize(
+    ("seed_tag", "start_round", "archived"),
+    [
+        ("round_05", 1, True),
+        ("round_01", 2, False),
+    ],
+)
+def test_warm_start_retry_archive_hint_matches_seed_round(
+    round_pipeline, seed_tag, start_round, archived
+):
+    config = get_config()
+    config.checkpoint.load_dir = "checkpoints"
+    config.checkpoint.load_tag = seed_tag
+    config.checkpoint.start_round = start_round
+    checkpoint_dir = Path(config.model_path) / "checkpoints"
+    _touch_pair(checkpoint_dir, seed_tag)
+    first = round_pipeline()
+    encoder = checkpoint_dir / f"vae_encoder_{seed_tag}.keras"
+    assert encoder.exists() is not archived
+    assert len(list((checkpoint_dir / "archive").glob(f"*/{encoder.name}"))) == 1
+    if not archived:
+        encoder.unlink()
+
+    with pytest.raises(ResumeRefusedError) as refused:
+        round_pipeline()
+
+    hint = "The first attempt's start-up may have moved the checkpoint into checkpoints/archive/."
+    assert (hint in str(refused.value)) is archived
+    assert "pass --load-dir" not in str(refused.value)
+    assert load_run_state(first._run_state_path).attempt == 2
+
+
+@pytest.mark.parametrize("load_dir", ["other", "checkpoints"])
+def test_full_tag_with_explicit_directory_refuses_missing_pair(round_pipeline, load_dir, caplog):
+    pipeline = round_pipeline()
+    config = pipeline.config
+    tag = config.checkpoint.save_tag
+    config.checkpoint.load_tag = tag
+    config.checkpoint.load_dir = load_dir
+    model_dir = Path(config.model_path)
+    pipeline.run_state.completed_rounds = [1]
+    pipeline._persist_run_state()
+    _touch_pair(model_dir / "checkpoints", "round_01")
+    _touch_pair(model_dir, tag)
+
+    with pytest.raises(ResumeRefusedError, match="missing or incomplete") as refused:
+        round_pipeline()
+
+    file_tag = display_tag(tag, get_machine_name())
+    message = str(refused.value)
+    assert str(model_dir / load_dir / f"vae_encoder_{file_tag}.keras") in message
+    assert f"The pair was looked for under --load-dir {load_dir}." in message
+    assert "found this run's final pair in the model root" in message
+    assert "Drop --load-dir to resume from it." in message
+    assert "first attempt's start-up may have moved" not in message
+    train.tf.keras.models.load_model.assert_not_called()
+    assert not [r for r in caplog.records if r.levelno == logging.WARNING]
+
+
+def test_full_tag_with_directory_and_no_root_pair_loads_manifest_round(round_pipeline):
+    pipeline = round_pipeline()
+    config = pipeline.config
+    config.checkpoint.load_tag = config.checkpoint.save_tag
+    config.checkpoint.load_dir = "checkpoints"
+    checkpoint_dir = Path(config.model_path) / "checkpoints"
+    _touch_pair(checkpoint_dir, "round_01")
+    pipeline.run_state.completed_rounds = [1]
+    pipeline._persist_run_state()
+
+    resumed = round_pipeline()
+
+    assert resumed._start_round == 2
+    assert [call.args[0] for call in train.tf.keras.models.load_model.call_args_list] == [
+        str(checkpoint_dir / f"vae_{part}_round_01.keras") for part in ("encoder", "decoder")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("by_tag", "load_dir"), [(False, None), (True, None), (True, "checkpoints")]
+)
+def test_missing_manifest_round_checkpoint_has_resume_guidance(round_pipeline, by_tag, load_dir):
+    pipeline = round_pipeline()
+    if by_tag:
+        pipeline.config.checkpoint.load_tag = pipeline.config.checkpoint.save_tag
+    pipeline.config.checkpoint.load_dir = load_dir
+    pipeline.run_state.completed_rounds = [2]
+    pipeline._persist_run_state()
+
+    with pytest.raises(ResumeRefusedError, match="The manifest records round 2") as refused:
+        round_pipeline()
+
+    message = str(refused.value)
+    checkpoint_dir = Path(pipeline.config.model_path) / "checkpoints"
+    for model in ("encoder", "decoder"):
+        assert str(checkpoint_dir / f"vae_{model}_round_02.keras") in message
+    assert "missing or incomplete" in message and "checkpoints/archive/" in message
+    assert "restore trusted copies of both files" in message
+    assert "To seed a new run from a trusted earlier checkpoint" in message
+    assert "--load-dir checkpoints --load-tag round_XX" in message
+    assert "--encoder-path" not in message
+
+
+@pytest.mark.parametrize("outcome", ["fallback", "finished", "no-round", "bad-fallback", "round"])
+def test_unloadable_resume_weights(round_pipeline, outcome, caplog):
+    pipeline = round_pipeline()
+    config = pipeline.config
+    tag = config.checkpoint.save_tag
+    final_tag = display_tag(tag, get_machine_name())
+    model_dir = Path(config.model_path)
+    checkpoint_dir = model_dir / "checkpoints"
+    final_encoder = model_dir / f"vae_encoder_{final_tag}.keras"
+    checkpoint_encoder = checkpoint_dir / "vae_encoder_round_01.keras"
+    saved_config = Path(pipeline._saved_config_path(final_tag))
+    saved_config.write_text('{"previous": true}')
+    _touch_pair(model_dir, tag)
+    _touch_pair(checkpoint_dir, "round_01")
+    _touch_pair(checkpoint_dir, "round_02")
+    if outcome != "round":
+        config.checkpoint.load_tag = tag
+    pipeline.run_state.completed_rounds = [] if outcome == "no-round" else [1]
+    pipeline.run_state.stages_done = [STAGE_VAE_ROUNDS]
+    if outcome == "finished":
+        pipeline.run_state.mark_stage_done(STAGE_FINAL_SAVE)
+    pipeline._persist_run_state()
+
+    broken = set()
+    if outcome != "round":
+        broken.add(final_encoder)
+    if outcome in {"bad-fallback", "round"}:
+        broken.add(checkpoint_encoder)
+    for path in broken:
+        path.write_bytes(b"truncated archive")
+
+    def read(path):
+        weights = Path(path).read_bytes()
+        if weights == b"truncated archive":
+            raise ValueError("truncated archive")
+        return Mock(get_weights=Mock(return_value=Path(path).name))
+
+    load_model = train.tf.keras.models.load_model
+    load_model.side_effect = read
+    before = _snapshot_tree(model_dir)
+    options = config.to_dict()
+    if outcome == "fallback":
+        resumed = round_pipeline()
+        assert resumed._start_round == 2
+        resumed.vae.encoder.set_weights.assert_called_once_with(checkpoint_encoder.name)
+        resumed.vae.decoder.set_weights.assert_called_once_with("vae_decoder_round_01.keras")
+        warnings = [r.message for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        assert str(final_encoder) in warnings[0] and str(checkpoint_encoder) in warnings[0]
+        assert "from the shared checkpoints/ directory" in warnings[0]
+        assert "so a round file found there now may be another run's." in warnings[0]
+    else:
+        with pytest.raises(ResumeRefusedError) as refused:
+            round_pipeline()
+        message = str(refused.value)
+        assert "truncated archive" in message
+        assert all(str(path) in message for path in broken)
+        if outcome == "finished":
+            assert "Restore the unreadable file from a copy you trust" in message
+            assert "--save-tag" in message and "checkpoints/archive/" in message
+            assert "so a round file found there now may be another run's." in message
+            assert str(checkpoint_encoder) not in message
+            load_model.assert_called_once_with(str(final_encoder))
+        pipeline.vae.encoder.set_weights.assert_not_called()
+        pipeline.vae.decoder.set_weights.assert_not_called()
+        assert _snapshot_tree(model_dir) == before
+        assert saved_config.read_text() == '{"previous": true}'
+        state = load_run_state(pipeline._run_state_path)
+        assert state.attempt == pipeline.run_state.attempt + 1
+        assert state.stages_done == pipeline.run_state.stages_done
+    assert config.to_dict() == options
+
+
+def test_load_models_names_unreadable_decoder(round_pipeline, caplog):
+    pipeline = round_pipeline()
+    model_dir = Path(pipeline.config.model_path)
+    _touch_pair(model_dir, "final")
+    train.tf.keras.models.load_model.side_effect = [Mock(), ValueError("truncated archive")]
+
+    with pytest.raises(ValueError, match="truncated archive") as refused:
+        pipeline.load_models()
+
+    assert str(model_dir / "vae_decoder_final.keras") in str(refused.value)
+    errors = [r.message for r in caplog.records if r.levelno == logging.ERROR]
+    assert errors == ["Failed to load models: truncated archive"]
+
+
+@pytest.mark.parametrize("boundary", ["resolve_tag", "load_model"])
+def test_shutdown_during_planned_load_keeps_original_cause(round_pipeline, monkeypatch, boundary):
+    config = get_config()
+    config.checkpoint.load_tag = "round_05"
+    config.checkpoint.load_dir = "checkpoints"
+    _touch_pair(Path(config.model_path) / "checkpoints", "round_05")
+    error = OSError("interrupted while loading")
+
+    with monkeypatch.context() as patch:
+
+        def fail(*args):
+            patch.setattr(
+                ResourceManager, "_instance", types.SimpleNamespace(_signal_exit_status=143)
+            )
+            raise error
+
+        if boundary == "resolve_tag":
+            patch.setattr(train, "_resolve_load_tag", fail)
+        else:
+            patch.setattr(train.tf.keras.models, "load_model", fail)
+        with pytest.raises(ShutdownRequested) as stopped:
+            round_pipeline()
+
+    assert stopped.value.args == (143,)
+    assert stopped.value.__cause__ is error
+
+
+def test_save_models_sweeps_both_abandoned_temporaries_before_writing(round_pipeline, monkeypatch):
+    pipeline = round_pipeline()
+    model_dir = Path(pipeline.config.model_path)
+    tag = display_tag(pipeline.config.checkpoint.save_tag, get_machine_name())
+    monkeypatch.setattr(owned_tmp, "process_table_is_ours", lambda: True)
+    monkeypatch.setattr(owned_tmp, "_process_start", lambda pid: 100)
+    abandoned = [
+        Path(owned_tmp.build_tmp_path(str(model_dir / f"vae_{model}_{tag}.keras"), suffix=".keras"))
+        for model in ("encoder", "decoder")
+    ]
+    for path in abandoned:
+        path.write_bytes(b"abandoned")
+    monkeypatch.setattr(owned_tmp, "_process_start", lambda pid: None)
+
+    def save(path):
+        assert not any(tmp.exists() for tmp in abandoned)
+        Path(path).write_bytes(b"model")
+
+    pipeline.vae.encoder.save.side_effect = save
+    pipeline.vae.decoder.save.side_effect = save
+    pipeline.save_models()
+
+
+@pytest.mark.parametrize("part", ["encoder", "decoder"])
+@pytest.mark.parametrize("previous", [False, True], ids=["absent", "existing"])
+def test_model_save_failure_leaves_destination_intact(round_pipeline, part, previous):
+    pipeline = round_pipeline()
+    model_dir = Path(pipeline.config.model_path)
+    tag = display_tag(pipeline.config.checkpoint.save_tag, get_machine_name())
+    targets = [model_dir / f"vae_{name}_{tag}.keras" for name in ("encoder", "decoder")]
+    if previous:
+        for target in targets:
+            target.write_bytes(b"previous weights")
+    attempted = []
+
+    def fail(path):
+        attempted.append(Path(path))
+        Path(path).write_bytes(b"truncated archive")
+        raise OSError("disk full")
+
+    getattr(pipeline.vae, part).save.side_effect = fail
+    with pytest.raises(OSError, match="disk full"):
+        pipeline.save_models()
+
+    assert [target.read_bytes() if target.exists() else None for target in targets] == [
+        b"previous weights" if previous else None
+    ] * 2
+    assert attempted[0].parent == model_dir
+    assert attempted[0].name.endswith(".tmp.keras")
+    assert not attempted[0].exists()
+    assert not list(model_dir.glob("*.tmp.keras"))
 
 
 @pytest.mark.parametrize("misfiled_manifest", [False, True])
@@ -3734,6 +4059,8 @@ class TestRFTrainingInvalidation:
             pipeline._rf_artifact_refusals = {}
             pipeline._rf_shap_cache = {}
             pipeline.vae = types.SimpleNamespace(encoder=Mock(), decoder=Mock())
+            pipeline.vae.encoder.save.side_effect = lambda path: Path(path).write_bytes(b"encoder")
+            pipeline.vae.decoder.save.side_effect = lambda path: Path(path).write_bytes(b"decoder")
             return pipeline
 
         return make

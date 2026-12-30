@@ -1721,7 +1721,7 @@ class TestResumeProvenanceGuard:
         # The sweep is to judge owners here: the process table is taken to be ours, wherever
         # the tests run (under a /proc that is not, no owner is written or looked up, #539).
         monkeypatch.setattr("aetherscan.owned_tmp.process_table_is_ours", lambda: True)
-        live = Path(build_tmp_path(unit.npy_path, npy_suffix=True))
+        live = Path(build_tmp_path(unit.npy_path, suffix=".npy"))
         host, _, _ = parse_tmp_owner(str(live))
         live.touch()
         os.utime(live, (time.time() - 2 * 86400,) * 2)

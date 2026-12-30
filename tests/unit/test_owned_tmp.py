@@ -30,22 +30,52 @@ def _the_process_table_is_ours(monkeypatch):
     monkeypatch.setattr(owned_tmp, "process_table_is_ours", lambda: True)
 
 
-@pytest.mark.parametrize("npy_suffix", [True, False])
-def test_name_round_trip(tmp_path, monkeypatch, npy_suffix):
+@pytest.mark.parametrize(
+    ("filename", "suffix", "prefix"),
+    [
+        ("cadence.candidates.npz", "", "cadence.candidates.npz"),
+        ("cadence.npy", ".npy", "cadence"),
+        ("vae_encoder_final.keras", ".keras", "vae_encoder_final"),
+    ],
+)
+def test_name_round_trip(tmp_path, monkeypatch, filename, suffix, prefix):
     monkeypatch.setattr(owned_tmp.socket, "gethostname", lambda: "bl.pc_3")
     scope = owned_tmp.owner_scope()
     assert re.fullmatch(r"bl-pc-3(?:-ns[0-9]+)?(?:-b[0-9a-f]{8})?", scope)
-    target = tmp_path / ("cadence.npy" if npy_suffix else "cadence.candidates.npz")
-    path = Path(owned_tmp.build_tmp_path(str(target), npy_suffix=npy_suffix))
+    path = Path(owned_tmp.build_tmp_path(str(tmp_path / filename), suffix=suffix))
     start = owned_tmp._process_start(os.getpid())
-    prefix = target.stem if npy_suffix else target.name
-    suffix = ".tmp.npy" if npy_suffix else ".tmp"
     assert path.parent == tmp_path
     assert re.fullmatch(
-        rf"{re.escape(prefix)}\.{scope}\.{os.getpid()}\.{start}\.[0-9a-f]{{32}}{re.escape(suffix)}",
+        rf"{re.escape(prefix)}\.{scope}\.{os.getpid()}\.{start}\.[0-9a-f]{{32}}\.tmp{re.escape(suffix)}",
         path.name,
     )
     assert owned_tmp.parse_tmp_owner(str(path)) == (scope, os.getpid(), start)
+
+
+def test_keras_temporary_name_and_sweep(tmp_path, monkeypatch):
+    target = tmp_path / "vae_encoder_final.keras"
+    target.write_bytes(b"published model")
+    monkeypatch.setattr(owned_tmp, "_process_start", lambda pid: 100)
+    with owned_tmp.owned_tmp_path(str(target), suffix=".keras") as tmp:
+        path = Path(tmp)
+        assert path.parent == target.parent
+        assert path.name.startswith(f"{target.stem}.") and path.name.endswith(".tmp.keras")
+        assert owned_tmp.parse_tmp_owner(tmp) == (owned_tmp.owner_scope(), os.getpid(), 100)
+        path.write_bytes(b"partial model")
+        owned_tmp.sweep_abandoned_tmps(str(tmp_path), stem=target.stem)
+        assert path.exists()
+        monkeypatch.setattr(owned_tmp, "_process_start", lambda pid: None)
+        owned_tmp.sweep_abandoned_tmps(str(tmp_path), stem=target.stem)
+        assert not path.exists()
+
+    unowned = owned_tmp.build_tmp_path(str(target), suffix=".keras")
+    assert owned_tmp.parse_tmp_owner(unowned) is None
+    Path(unowned).touch()
+    old = time.time() - 2 * 86400
+    os.utime(unowned, (old, old))
+    owned_tmp.sweep_abandoned_tmps(str(tmp_path), stem=target.stem)
+    assert not Path(unowned).exists()
+    assert target.read_bytes() == b"published model"
 
 
 @pytest.mark.parametrize("failure", [None, PermissionError("hidden"), ValueError("unparsable")])
@@ -57,7 +87,7 @@ def test_unreadable_own_start_falls_back_to_a_name_without_owner(tmp_path, monke
             raise failure
 
     monkeypatch.setattr(owned_tmp, "_process_start", unreadable)
-    path = Path(owned_tmp.build_tmp_path(str(tmp_path / "cadence.npy"), npy_suffix=True))
+    path = Path(owned_tmp.build_tmp_path(str(tmp_path / "cadence.npy"), suffix=".npy"))
 
     assert re.fullmatch(rf"cadence\.unowned\.{os.getpid()}\.[0-9a-f]{{32}}\.tmp\.npy", path.name)
     assert owned_tmp.parse_tmp_owner(str(path)) is None
@@ -99,7 +129,7 @@ def test_proc_stat_parses_parentheses_and_matches_ticks_exactly(tmp_path, monkey
     monkeypatch.setattr(
         owned_tmp.psutil, "Process", lambda *args: pytest.fail("used wall-clock start time")
     )
-    live = Path(owned_tmp.build_tmp_path(str(tmp_path / "cadence.npy"), npy_suffix=True))
+    live = Path(owned_tmp.build_tmp_path(str(tmp_path / "cadence.npy"), suffix=".npy"))
     scope, pid, start = owned_tmp.parse_tmp_owner(str(live))
     assert start == 12345
     stale = tmp_path / f"cadence.{scope}.{pid}.{start - 1}.{_HEX}.tmp.npy"
@@ -117,7 +147,7 @@ def test_proc_stat_parses_parentheses_and_matches_ticks_exactly(tmp_path, monkey
 def test_linux_owner_survives_changed_psutil_boot_time(tmp_path, monkeypatch):
     real_create_time = psutil.Process.create_time
     pid = os.getpid()
-    live = Path(owned_tmp.build_tmp_path(str(tmp_path / "cadence.npy"), npy_suffix=True))
+    live = Path(owned_tmp.build_tmp_path(str(tmp_path / "cadence.npy"), suffix=".npy"))
     ticks = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()[19]
     assert owned_tmp.parse_tmp_owner(str(live)) == (owned_tmp.owner_scope(), pid, int(ticks))
     live.touch()
@@ -136,7 +166,7 @@ def test_remove_live_temps_unlinks_under_blocked_writer(tmp_path, caplog):
     paths = []
 
     def write():
-        with owned_tmp.owned_tmp_path(str(target), npy_suffix=True) as path:
+        with owned_tmp.owned_tmp_path(str(target), suffix=".npy") as path:
             paths.append(Path(path))
             with open(path, "wb") as file:
                 file.write(b"stamps")
@@ -177,7 +207,7 @@ def test_registry_is_empty_after_write(tmp_path, fail):
     target = tmp_path / "cadence.npy"
 
     def write():
-        with owned_tmp.owned_tmp_path(str(target), npy_suffix=True) as path:
+        with owned_tmp.owned_tmp_path(str(target), suffix=".npy") as path:
             assert path in owned_tmp._live_tmps
             Path(path).write_bytes(b"stamps")
             if fail:
@@ -227,7 +257,7 @@ except ChildUnwind:
 
 @pytest.fixture
 def live_tmp(tmp_path):
-    return Path(owned_tmp.build_tmp_path(str(tmp_path / "cadence.npy"), npy_suffix=True))
+    return Path(owned_tmp.build_tmp_path(str(tmp_path / "cadence.npy"), suffix=".npy"))
 
 
 @pytest.mark.parametrize("old", [False, True])
@@ -273,12 +303,12 @@ def test_no_owner_is_written_under_a_process_table_that_is_not_ours(tmp_path, mo
 
     monkeypatch.setattr(owned_tmp, "_process_start", strangers_start)
     monkeypatch.setattr(owned_tmp, "process_table_is_ours", lambda: True)
-    scope, pid, start = owned_tmp.parse_tmp_owner(owned_tmp.build_tmp_path(target, npy_suffix=True))
+    scope, pid, start = owned_tmp.parse_tmp_owner(owned_tmp.build_tmp_path(target, suffix=".npy"))
     assert (pid, start) == (os.getpid(), 4242)
 
     looked_up.clear()
     monkeypatch.setattr(owned_tmp, "process_table_is_ours", lambda: False)
-    name = owned_tmp.build_tmp_path(target, npy_suffix=True)
+    name = owned_tmp.build_tmp_path(target, suffix=".npy")
     assert owned_tmp.parse_tmp_owner(name) is None
     assert owned_tmp._LEGACY_NAME.search(name)
     assert looked_up == []
@@ -293,8 +323,8 @@ def test_a_name_without_an_owner_is_never_read_as_one_with_an_owner(tmp_path, mo
     "x.<a scope>.1" read as scope and PID, and the writer's PID as a start time: a sweep with
     a matching scope then judged a live writer's temporary by PID 1 and removed it."""
     monkeypatch.setattr(owned_tmp, "process_table_is_ours", lambda: False)
-    for npy_suffix in (True, False):
-        name = owned_tmp.build_tmp_path(str(tmp_path / target), npy_suffix=npy_suffix)
+    for suffix in (".npy", ""):
+        name = owned_tmp.build_tmp_path(str(tmp_path / target), suffix=suffix)
         assert owned_tmp.parse_tmp_owner(name) is None, name
         assert owned_tmp._LEGACY_NAME.search(Path(name).name), name
 
@@ -335,7 +365,7 @@ def test_a_writer_that_could_not_name_itself_is_judged_by_age_where_the_table_is
     own and wrote no owner; the sweeper sees its own. The fresh file of the live writer
     stays, because nothing in its name can be looked up."""
     monkeypatch.setattr(owned_tmp, "process_table_is_ours", lambda: False)
-    path = Path(owned_tmp.build_tmp_path(str(tmp_path / "cadence.npy"), npy_suffix=True))
+    path = Path(owned_tmp.build_tmp_path(str(tmp_path / "cadence.npy"), suffix=".npy"))
     path.write_bytes(b"1234")
     monkeypatch.setattr(owned_tmp, "process_table_is_ours", lambda: True)
     monkeypatch.setattr(owned_tmp, "_process_start", lambda pid: pytest.fail(f"looked up {pid}"))
