@@ -373,18 +373,39 @@ table ([`DATABASE.md`](DATABASE.md)) via the normal write queue:
 | `cpu / process_tree`, `ram / process_tree` | `get_process_tree_stats()` over the main process + all descendants |
 | `gpu / {name}_utilization`, `gpu / {name}_memory` | `nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total` per device |
 
-### Why PSS, not RSS
+### Process-tree memory accounting
 
-`get_process_tree_stats()` sums memory across the whole process tree using **PSS**
-(Proportional Set Size, `psutil.Process.memory_full_info().pss`) rather than RSS. RSS counts
-shared pages once *per process*: with the multi-GB background plates mapped into dozens of
-injection workers, summing RSS across the tree would multiply that memory by the worker count
-and happily report more than the machine has. PSS divides each shared page by the number of
-processes sharing it, making the per-process values **additive** — the tree sum is the tree's
-actual footprint. (PSS is Linux-specific; the corresponding tests self-skip elsewhere, and
-known accounting quirks are tracked in
-[`KNOWN_ISSUES.md`](../KNOWN_ISSUES.md) (#6, now resolved; #11).) CPU is normalized against the system
-core count, so 100 % means "all cores busy".
+On Linux 4.5 and later, `get_process_tree_stats()` reads three resident-memory counters
+from `/proc/<pid>/status`. Summing `RssAnon` across the tree counts anonymous memory exactly
+for processes started by spawn. A forked worker also counts inherited anonymous pages it has
+yet to write, so the sum is capped by `AnonPages` from `/proc/meminfo` when available. On a
+node used only by the run, that cap is approximately the tree's own anonymous memory (it
+also holds the node's services and the launching shell); a value below the largest single
+process's `RssAnon` cannot be the machine's and is ignored. In a cluster
+measurement, a parent with 1,042 MiB and eight idle forked children had a tree `RssAnon` sum
+of 9,378 MiB for a footprint of about 1,042 MiB, with each child reporting 1,042 MiB of
+`RssAnon` and 117 MiB of `Pss_Anon`.
+
+The estimate adds the largest `RssFile` and largest `RssShmem`, which can come from different
+processes. Each kind of shared memory is counted once by its largest user, a lower bound for
+that part. Legacy generation workers use shared-memory background plates, while generator v2
+workers map file-backed shards with `np.load(..., mmap_mode="r")`. When the trainer's round
+arrays supply the largest `RssFile`, the workers' file-backed mappings add nothing to that part.
+
+If the counters are unavailable for a process, its RSS is added separately from the capped
+anonymous sum. On a platform without the counters, the resulting sum of RSS can count shared
+memory several times.
+The monitor records the estimate as a percentage of system RAM, and cleanup uses the same
+estimate in GB. CPU is normalized against the system core count, so 100 % means "all cores busy".
+See [`KNOWN_ISSUES.md`](../KNOWN_ISSUES.md) for the CPU undercount fix (#6) and the negative
+memory-freed reading (#11).
+
+Proportional Set Size (PSS) requires a page-table walk under the process's address-space lock.
+Reading the resident counters uses values the kernel already keeps. For a trainer with 145 GB
+mapped, one `smaps_rollup` reading took 1.7 to 2.7 s, and one `status` reading took 4 ms.
+With round data from the background producer, epochs took 141 to 148 s with PSS and 64 to
+76 s with an RSS counter. One launch that generated its round data in-process took 182 s
+per epoch with PSS. [Issue #617](https://github.com/zachtheyek/Aetherscan/issues/617)
 
 ### The shutdown plot
 

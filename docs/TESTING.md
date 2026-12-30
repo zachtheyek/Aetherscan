@@ -82,7 +82,7 @@ tests/
 │   ├── test_kill_pipeline.py        # utils/kill_pipeline.sh against small real process trees:
 │   │                                #   selection, orphans, escalation (scoped; see Isolation)
 │   ├── test_report_refused_actions.py # weekly workflow wiring and reporter tests (script cases use jq and fake gh)
-│   ├── test_monitor.py              # get_process_tree_stats cache: reuse/eviction/PSS, RAM-only path, outer guard
+│   ├── test_monitor.py              # Process cache, resident counters and RSS fallback, RAM-only path, outer guard
 │   ├── test_benchmark.py            # stage_timer nesting/failures, report tree math + suggestions
 │   ├── test_bench_common.py         # benchmarks/_common.py default_bench_data_dir: env-var + fallback parity with config.data_path
 │   ├── test_bench_track_vetting.py  # the vetting benchmark's class map and table arithmetic
@@ -120,8 +120,9 @@ tests/
 A couple of modules are unit-tested lightly or not at all, by design rather than oversight:
 
 - **`monitor`** now has a dedicated unit-test module (`tests/unit/test_monitor.py`) covering
-  the `get_process_tree_stats()` cache logic — process-object reuse, warm-up, eviction,
-  access-denied retention, PSS aggregation, the no-cache RAM-only path, and the outer guard.
+  `get_process_tree_stats()` process-object reuse, warm-up, eviction, access-denied retention,
+  resident-counter parsing and aggregation, RSS fallback, the no-cache RAM-only path, and the
+  outer guard.
   The 1 Hz background sampling thread and the matplotlib rendering of the resource plot remain
   exercised only by the integration smokes (real runs) and verified by manual inspection of
   the resource-utilization plot uploaded to Slack. (The pure helper `select_annotation_spans`
@@ -329,7 +330,8 @@ ruff version of the pre-commit hook and the `dev` extra's ruff floor together: b
 suite exercises the same backend the pipeline runs on), and a plain install would drag the 601 MB
 GPU `tensorflow` wheel in on top of `tensorflow-cpu` (its `tensorflow>=2.17` edge isn't satisfied
 by the `-cpu` distribution name). A few tests assert Linux-only
-behavior (PSS memory accounting) and self-skip elsewhere — the suite is green on macOS
+behavior (such as comparing `/proc/<pid>/status` resident counters with RSS) and self-skip
+elsewhere — the suite is green on macOS
 locally, with skips. See [`GITHUB_AUTOMATION.md`](GITHUB_AUTOMATION.md) for how the test
 workflow feeds the weekly flaky-test tracker.
 

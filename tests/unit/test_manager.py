@@ -12,7 +12,6 @@ from __future__ import annotations
 import atexit
 import multiprocessing
 import signal
-import sys
 import threading
 import time
 from multiprocessing.shared_memory import SharedMemory
@@ -302,7 +301,7 @@ def test_memory_measurement_propagates_unrelated_attribute_errors(manager, monke
     monkeypatch.setattr(
         manager_module.psutil,
         "Process",
-        lambda pid: SimpleNamespace(memory_full_info=lambda: SimpleNamespace(pss=1)),
+        lambda pid: SimpleNamespace(pid=pid),
     )
 
     def fail(process):
@@ -311,6 +310,28 @@ def test_memory_measurement_propagates_unrelated_attribute_errors(manager, monke
     monkeypatch.setattr(monitor, "get_process_tree_stats", fail)
     with pytest.raises(AttributeError, match="unrelated process-tree bug"):
         manager._get_memory_usage()
+
+
+def test_memory_measurement_uses_tree_stats_without_memory_full_info(manager, monkeypatch):
+    from aetherscan import monitor  # noqa: PLC0415
+
+    def fail():
+        raise AssertionError("cleanup must use the same measurement as the monitor")
+
+    root = SimpleNamespace(pid=manager._main_process_pid, memory_full_info=fail)
+
+    def get_process(pid):
+        assert pid == root.pid
+        return root
+
+    def tree_stats(process):
+        assert process is root
+        return {"ram_gb": 1.25}
+
+    monkeypatch.setattr(manager, "_monitor", object())
+    monkeypatch.setattr(manager_module.psutil, "Process", get_process)
+    monkeypatch.setattr(monitor, "get_process_tree_stats", tree_stats)
+    assert manager._get_memory_usage() == 1.25
 
 
 class TestPoolTracking:
@@ -381,10 +402,6 @@ class TestSharedMemoryTracking:
         assert manager.stats.shared_memories_cleaned == 1
 
 
-@pytest.mark.skipif(
-    sys.platform != "linux",
-    reason="cleanup_all reports process-tree memory via PSS, which psutil only exposes on Linux",
-)
 class TestCleanupAll:
     def test_cleanup_all_closes_everything(self, manager):
         manager.create_pool(n_processes=1, name="pool")

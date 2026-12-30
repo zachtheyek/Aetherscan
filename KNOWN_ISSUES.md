@@ -1762,6 +1762,38 @@ skips, such as cadences with no stamps, can also leave no manifest row.
 
 ---
 
+## 47. The Resource Monitor Stalls Training on Large Rounds
+
+### Symptom
+
+In released versions, the GPUs periodically idle together during training on large rounds.
+One trainer thread spends that time in system time.
+
+### Cause
+
+Each PSS sample reads `/proc/<pid>/smaps_rollup`. The kernel walks the trainer's mapped
+pages while holding its address-space lock. Threads that need the lock wait until the
+sample finishes.
+
+### Impact
+
+**High.** With round data from the background producer, cluster epochs took 141 to 148 s
+with PSS sampling and 64 to 76 s with an RSS counter. One launch that generated its round
+data in-process took 182 s per epoch with PSS sampling.
+
+### Workaround
+
+There is no workaround in released versions because `monitor_interval` has no command-line
+option.
+
+### Status
+
+**Closed.** Fixed by #619 (on master, unreleased), closing
+[#617](https://github.com/zachtheyek/Aetherscan/issues/617). The monitor and cleanup now
+use [resident-memory counters](docs/RUNTIME_SERVICES.md#process-tree-memory-accounting).
+
+---
+
 ## Pre-#283 saved configs: `training.seed` / `training.tf_deterministic_ops` are silently skipped on restore
 
 PR #283 (issue #279) moved the root seed to `reproducibility.seed` (new default **11**) and
