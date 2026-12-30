@@ -1243,7 +1243,7 @@ def _atomic_joblib_dump(payload: object, path: str) -> None:
         os.replace(tmp_path, path)
 
 
-def _exception_detail(error: Exception) -> str:
+def _exception_detail(error: BaseException) -> str:
     """The exception's type, and its message when it has one."""
     name = type(error).__name__
     message = str(error).strip()
@@ -4177,17 +4177,22 @@ class TrainingPipeline:
                                     cut_passes.append(
                                         f"{kind} {stats['held']}/{stats['requested']}"
                                     )
-                            details = ""
+                            notes = []
                             more_time = False
                             if cut_passes:
                                 recorded_minutes = cached["shap_time_budget_minutes"]
-                                details = (
-                                    f" (cut passes: {', '.join(cut_passes)}; "
-                                    f"recorded budget {recorded_minutes:g} min)"
+                                notes.append(
+                                    f"cut passes: {', '.join(cut_passes)}; "
+                                    f"recorded budget {recorded_minutes:g} min"
                                 )
                                 more_time = recorded_minutes > 0 and (
                                     minutes == 0 or minutes > recorded_minutes
                                 )
+                            if pass_stats.get("logloss", {}).get("fallback"):
+                                notes.append(
+                                    "log-loss is the zero fallback of a failed decomposition"
+                                )
+                            details = f" ({'; '.join(notes)})" if notes else ""
                             if more_time:
                                 launch_budget = f"{minutes:g} min" if minutes else "no limit (0)"
                                 action = (
@@ -8512,15 +8517,22 @@ class TrainingPipeline:
             self._run_plot_group(non_shap_plots[:2] + shap_plots + non_shap_plots[2:])
             return
 
-        shap_errors: list[Exception] = []
+        shap_errors: list[BaseException] = []
 
         def _shap_worker() -> None:
             # _compute_or_load_shap_values is compute + file IO (worker pool, joblib cache)
             # plus thread-safe logging — no DB, Slack, or matplotlib — so it is safe off the
             # main thread; its exception is recorded per SHAP plot after the join.
+            # BaseException, not Exception: the function raises ShutdownRequested when the
+            # run is stopping, and a pool worker that takes a terminal's Ctrl-C hands its
+            # KeyboardInterrupt back through the future. Left to escape, either would end
+            # this thread through threading.excepthook (a traceback while the run is
+            # stopping) and leave shap_errors empty, so the SHAP plots would be attempted as
+            # if the values existed. Recorded, it is the main thread's to act on after the
+            # join: a stop request is raised there, anything else fails the five plots (#601).
             try:
                 self._compute_or_load_shap_values(artifacts)
-            except Exception as e:
+            except BaseException as e:
                 shap_errors.append(e)
 
         failures: list[str] = []
@@ -8533,9 +8545,13 @@ class TrainingPipeline:
         if shap_errors:
             raise_if_shutdown_requested(shap_errors[0])
             # The shared computation failed, so every SHAP plot would have raised this same
-            # error — record each one exactly as _attempt_plots would have.
+            # error — record each one exactly as _attempt_plots would have. What is not an
+            # Exception (an interrupt, an exit) is named by its type: its text alone, where it
+            # has any, is not a message.
+            error = shap_errors[0]
+            reason = str(error) if isinstance(error, Exception) else _exception_detail(error)
             for _func, name in shap_plots:
-                logger.error(f"Failed to execute {name}: {shap_errors[0]}")
+                logger.error(f"Failed to execute {name}: {reason}")
                 failures.append(name)
         else:
             # join() above is the happens-before edge: the SHAP plots read the populated

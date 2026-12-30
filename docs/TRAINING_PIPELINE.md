@@ -1167,9 +1167,12 @@ A full-tag relaunch repeats pending RF plots. When a cache matches the inputs, s
 requested counts, a cut result is recomputed if the new budget allows more time and an RF is
 loaded. A budget of 0 allows unlimited time. Otherwise the cache is reused, and the log names
 the cut passes, their held and requested counts, and their recorded budget. A plots-only rerun
-warns if a larger budget would call for recomputation. Delete `rf_shap_values_{tag}.joblib`
-from the model directory to force recomputation with the same budget. A completed RF plot
-stage is skipped.
+warns if a larger budget would call for recomputation. Whichever of these lines is logged for a
+verified cache (the reuse, the warning that a larger budget cannot be used without a loaded
+forest, or the warning that announces a recompute) also says when the cached log-loss pass is
+the zero fallback of a failed decomposition; a cache reused unverified, with nothing to check
+it against, logs its own warning instead. Delete `rf_shap_values_{tag}.joblib` from the model
+directory to force recomputation with the same budget. A completed RF plot stage is skipped.
 
 The whole computation also **overlaps the non-SHAP diagnostics**: `plot_rf_diagnostics` runs
 `_compute_or_load_shap_values` on a background thread (which mostly blocks on the worker pool, so
@@ -1177,7 +1180,10 @@ the GIL stays free for main-thread matplotlib) while the five non-SHAP figures r
 before the five SHAP figures — saving ~min(SHAP time, non-SHAP plot time) of wall clock. Failure
 semantics are unchanged: every figure is still attempted and recorded individually, and a failed
 SHAP computation marks exactly the five SHAP figures failed while the non-SHAP figures are
-unaffected.
+unaffected. The thread records whatever ends the computation, a stop request or an interrupt
+handed back by a pool worker included, and nothing is raised out of the thread itself: after
+the join the main thread raises the stop request if the run is stopping, and fails the five
+SHAP figures with the recorded error otherwise.
 
 #### GPU is faster on interaction, but we don't use it — here's why, and how to switch
 
