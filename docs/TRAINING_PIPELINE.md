@@ -826,10 +826,10 @@ The GIF frame duration is read only when a GIF is encoded. A completed `vae_plot
 skipped. A pending stage uses the current duration for every GIF it renders, with fresh
 temporary frames. The duration does not enter the saved UMAP fits.
 
-The replica count still has to match. Training also compares the following settings.
 A manifest that holds only the hash of its configuration (it predates the record, or the
 record is damaged) requires an exact match of every setting, the runtime-only ones included,
-and cannot name the one that differs.
+and cannot name the one that differs. The replica count still has to match. Training also
+compares the following settings.
 
 | Training settings | Why they must match |
 | --- | --- |

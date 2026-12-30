@@ -577,7 +577,9 @@ def test_spawned_producer_generates_encoder_and_forest(prepared, tmp_path, monke
     db = Mock()
     # The producer's arguments come from the method the round loop calls, so the v2 side
     # of that mapping is what runs here. The v2 path reads the settings object, the sample
-    # count, the directory, the database and the tag from it.
+    # count, the directory, the database and the tag from it, plus the array dtype and the
+    # normalization — the request loop's validate_done_manifest checks those two on both
+    # branches, so the repeat request below (the reuse short-circuit) pins them.
     pipeline = TrainingPipeline.__new__(TrainingPipeline)
     pipeline.config = config
     pipeline.db = db
