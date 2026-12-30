@@ -2261,10 +2261,26 @@ class TestComputeOrLoadShapValuesCacheGuard:
         for key in ("logloss_indices", "shap_values_logloss"):
             np.testing.assert_array_equal(reloaded[key], result[key])
         # #601: the reuse line names the cut pass AND the fallback.
-        assert [m for m in caplog.messages if m.startswith("Loading cached SHAP")] == [
-            f"Loading cached SHAP values from {self._shap_path(pipeline.config)} "
+        notes = (
             "(cut passes: summary 4/8; recorded budget 60 min; "
             "log-loss is the zero fallback of a failed decomposition)"
+        )
+        assert [m for m in caplog.messages if m.startswith("Loading cached SHAP")] == [
+            f"Loading cached SHAP values from {self._shap_path(pipeline.config)} {notes}"
+        ]
+
+        # The other line that announces a reuse carries the same notes: a launch that allows
+        # more time but has no forest to recompute with.
+        pipeline._rf_shap_cache.clear()
+        pipeline.config.training.shap_time_budget_minutes = 0
+        pipeline.rf_model = None
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="aetherscan.train"):
+            pipeline._compute_or_load_shap_values(artifacts)
+        assert calls == []
+        assert caplog.messages == [
+            f"Cached SHAP values at {self._shap_path(pipeline.config)} {notes}; "
+            "launch budget no limit (0) — cannot recompute without a loaded RF; reusing the cache"
         ]
 
     def test_shap_budget_uncut_small_validation_set_is_cached(self, monkeypatch):

@@ -1243,7 +1243,7 @@ def _atomic_joblib_dump(payload: object, path: str) -> None:
         os.replace(tmp_path, path)
 
 
-def _exception_detail(error: Exception) -> str:
+def _exception_detail(error: BaseException) -> str:
     """The exception's type, and its message when it has one."""
     name = type(error).__name__
     message = str(error).strip()
@@ -8545,9 +8545,11 @@ class TrainingPipeline:
         if shap_errors:
             raise_if_shutdown_requested(shap_errors[0])
             # The shared computation failed, so every SHAP plot would have raised this same
-            # error — record each one exactly as _attempt_plots would have. An interrupt has
-            # no message of its own: its type says what happened.
-            reason = str(shap_errors[0]) or type(shap_errors[0]).__name__
+            # error — record each one exactly as _attempt_plots would have. What is not an
+            # Exception (an interrupt, an exit) is named by its type: its text alone, where it
+            # has any, is not a message.
+            error = shap_errors[0]
+            reason = str(error) if isinstance(error, Exception) else _exception_detail(error)
             for _func, name in shap_plots:
                 logger.error(f"Failed to execute {name}: {reason}")
                 failures.append(name)
