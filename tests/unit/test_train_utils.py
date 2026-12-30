@@ -3819,7 +3819,10 @@ class TestComputeOrLoadShapValuesCacheGuard:
         pipeline.config.manager.n_processes = 1
         pipeline._rf_shap_cache = {}
         pipeline._rf_forest_digest = None
-        pipeline.rf_model = types.SimpleNamespace(model={"stub": "rf"})
+        pipeline.rf_model = types.SimpleNamespace(model={"stub": "rf"}, is_trained=True)
+        pipeline.rf_model.save = Mock(
+            wraps=partial(train.RandomForestModel.save, pipeline.rf_model)
+        )
         return pipeline
 
     def _shap_path(self, config, tag="test_v1"):
@@ -3955,6 +3958,16 @@ class TestComputeOrLoadShapValuesCacheGuard:
             artifacts["val_binary_labels"],
             pipeline._rf_forest_digest,
         )
+
+    def test_shap_recompute_publishes_unbound_forest_via_model_save(self, monkeypatch):
+        pipeline, artifacts = self._budget_inputs()
+        self._stub_compute(monkeypatch, [])
+
+        pipeline._compute_or_load_shap_values(artifacts)
+
+        rf_path = self._rf_path(pipeline.config)
+        pipeline.rf_model.save.assert_called_once_with(rf_path)
+        assert joblib.load(rf_path) == pipeline.rf_model.model
 
     @pytest.mark.parametrize("error", [FileNotFoundError("gone"), PermissionError("denied")])
     def test_shap_recompute_reports_unavailable_verified_forest(self, monkeypatch, error):
@@ -5430,6 +5443,12 @@ class TestRFTrainingInvalidation:
         forest.is_trained = True
         return forest
 
+    @staticmethod
+    def _calibrator():
+        return train.fit_probability_calibrator(
+            np.array([0.1, 0.9]), np.array([0, 1]), min_isotonic=2
+        )
+
     @classmethod
     def _artifacts(cls, *, active=True):
         return {
@@ -5452,7 +5471,7 @@ class TestRFTrainingInvalidation:
         self._forest(self.SWEEP["latent_variant"]).save(str(forest))
         config.write_text(json.dumps({"rf": self.SWEEP}))
         if with_calibrator:
-            joblib.dump({"method": "isotonic"}, calibrator)
+            joblib.dump(self._calibrator(), calibrator)
         if isinstance(eval_contents, dict):
             joblib.dump(eval_contents, artifacts)
         elif eval_contents is not None:
@@ -5969,13 +5988,131 @@ class TestRFTrainingInvalidation:
     def test_legacy_artifacts_load_with_one_warning(self, pipeline, caplog):
         forest, calibrator, artifacts, _ = self._paths(pipeline)
         self._forest().save(str(forest))
-        joblib.dump({"method": "isotonic"}, calibrator)
+        joblib.dump(self._calibrator(), calibrator)
         joblib.dump(self._artifacts(), artifacts)
         assert pipeline.try_load_rf_for_resume()
         self._assert_sweep(pipeline)
         warnings = [r.message for r in caplog.records if r.levelno == logging.WARNING]
         assert len(warnings) == 1
         assert "Cannot verify legacy" in warnings[0] and str(artifacts) in warnings[0]
+
+    def test_unreadable_legacy_calibrator_refuses_finished_relaunch(self, pipeline):
+        self._finished(pipeline, eval_contents=self._artifacts(), preload=False)
+        _, calibrator, _, _ = self._paths(pipeline)
+        calibrator.write_bytes(_TRUNCATED_JOBLIB)
+
+        assert not pipeline.try_load_rf_for_resume()
+        reason, path, detail = pipeline._rf_resume_failure
+        assert (reason, path) == ("unreadable", str(calibrator))
+        assert detail
+        with pytest.raises(
+            ResumeRefusedError, match="Restore the calibrator that belongs to this forest"
+        ) as refused:
+            pipeline.train_random_forest()
+        assert f"{calibrator}: {detail}." in str(refused.value)
+
+    def test_unreadable_saved_config_calibrator_refuses_reuse(self, pipeline):
+        self._finished(pipeline, preload=False)
+        forest, calibrator, _, config = self._paths(pipeline)
+        calibrator.write_bytes(_TRUNCATED_JOBLIB)
+        before = self._snapshot((forest, config))
+        assert not pipeline.try_load_rf_for_resume()
+
+        with pytest.raises(
+            ResumeRefusedError, match="Restore the calibrator that belongs to this forest"
+        ) as refused:
+            pipeline._reuse_finished_forest(pipeline.run_state.tag)
+
+        assert str(calibrator) in str(refused.value)
+        assert self._snapshot((forest, config)) == before
+
+    @pytest.mark.parametrize(
+        ("error", "detail"),
+        [
+            (FileNotFoundError("missing at load"), "Calibrator is missing"),
+            (OSError("unreadable at load"), "OSError: unreadable at load"),
+        ],
+        ids=["missing", "unreadable"],
+    )
+    def test_saved_config_calibrator_refusal_preserves_load_cause(
+        self, pipeline, monkeypatch, error, detail
+    ):
+        self._finished(pipeline, with_calibrator=False)
+        _, calibrator, _, _ = self._paths(pipeline)
+        assert not pipeline.try_load_rf_for_resume()
+        load = Mock(side_effect=error)
+        monkeypatch.setattr(train.joblib, "load", load)
+
+        with pytest.raises(
+            ResumeRefusedError, match="Restore the calibrator that belongs to this forest"
+        ) as refused:
+            pipeline._reuse_finished_forest(pipeline.run_state.tag)
+
+        load.assert_called_once_with(str(calibrator))
+        assert f"{calibrator}: {detail}." in str(refused.value)
+        assert refused.value.__cause__ is error
+
+    def test_saved_config_calibrator_load_propagates_stop(self, pipeline, monkeypatch, caplog):
+        self._finished(pipeline)
+        _, calibrator, _, _ = self._paths(pipeline)
+        assert not pipeline.try_load_rf_for_resume()
+        error = OSError("calibrator read interrupted")
+        caplog.clear()
+        with monkeypatch.context() as patch:
+
+            def stop_during_load(path):
+                assert path == str(calibrator)
+                patch.setattr(
+                    ResourceManager, "_instance", types.SimpleNamespace(_signal_exit_status=143)
+                )
+                raise error
+
+            patch.setattr(train.joblib, "load", stop_during_load)
+            with pytest.raises(ShutdownRequested) as stopped:
+                pipeline._reuse_finished_forest(pipeline.run_state.tag)
+
+        assert stopped.value.args == (143,)
+        assert stopped.value.__cause__ is error
+        assert not caplog.records
+
+    def test_saved_config_uncalibrated_forest_skips_calibrator_load(self, pipeline, monkeypatch):
+        self._finished(pipeline, preload=False, with_calibrator=False)
+        forest, calibrator, _, config = self._paths(pipeline)
+        settings = {**self.SWEEP, "calibration_active": False, "calibration_method": None}
+        config.write_text(json.dumps({"rf": settings}))
+        assert not pipeline.try_load_rf_for_resume()
+        load = Mock(wraps=joblib.load)
+        monkeypatch.setattr(train.joblib, "load", load)
+
+        assert pipeline._reuse_finished_forest(pipeline.run_state.tag)
+
+        assert not calibrator.exists()
+        assert all(Path(call.args[0]) != calibrator for call in load.call_args_list)
+        assert pipeline.rf_model.is_trained
+        assert pipeline._rf_forest_digest == _file_digest(str(forest))
+        assert not pipeline.config.rf.calibration_active
+
+    @pytest.mark.parametrize("payload", [[], {"method": "isotonic"}], ids=["list", "missing-model"])
+    @pytest.mark.parametrize("with_eval", [True, False], ids=["legacy-eval", "saved-config"])
+    def test_wrong_calibrator_shape_refuses_finished_relaunch(self, pipeline, payload, with_eval):
+        self._finished(
+            pipeline,
+            eval_contents=self._artifacts() if with_eval else None,
+            preload=False,
+            with_calibrator=False,
+        )
+        _, calibrator, _, _ = self._paths(pipeline)
+        joblib.dump(payload, calibrator)
+        detail = "not a probability calibrator (expected a dictionary with 'method' and 'model')"
+
+        assert not pipeline.try_load_rf_for_resume()
+        if with_eval:
+            assert pipeline._rf_resume_failure == ("unreadable", str(calibrator), detail)
+        with pytest.raises(
+            ResumeRefusedError, match="Restore the calibrator that belongs to this forest"
+        ) as refused:
+            pipeline.train_random_forest()
+        assert f"{calibrator}: {detail}." in str(refused.value)
 
     def test_finished_legacy_resume_skips_training_and_final_save(self, pipeline, caplog):
         self._finished(pipeline, eval_contents=self._artifacts(), preload=False)
@@ -6034,6 +6171,76 @@ class TestRFTrainingInvalidation:
 
         pipeline._persist_run_state.assert_not_called()
         assert caplog.record_tuples == []
+
+    @pytest.mark.parametrize("prior_variant", [False, True], ids=["absent", "existing"])
+    def test_variant_dump_failure_does_not_publish_partial_forest(
+        self, pipeline, monkeypatch, tmp_path, prior_variant
+    ):
+        pipeline._resumed = False
+        pipeline._round_data_base_dir = str(tmp_path)
+        pipeline._obtain_rf_dataset = Mock()
+        pipeline.strategy = types.SimpleNamespace(num_replicas_in_sync=1)
+        pipeline.config.rf.n_estimators = 2
+        n_observations = pipeline.config.data.num_observations
+        latent_dim = pipeline.config.beta_vae.latent_dim
+        latents = np.zeros((8 * n_observations, latent_dim), dtype=np.float32)
+        pipeline._distributed_encode = Mock(return_value=(latents, latents, latents))
+        monkeypatch.setattr(train, "check_encoder_trained", Mock(return_value=True))
+        monkeypatch.setattr(
+            train,
+            "load_round_arrays",
+            Mock(
+                return_value={
+                    "labels": np.array(["false_no_signal", "true_only_eti"] * 8),
+                }
+            ),
+        )
+        monkeypatch.setattr(
+            train,
+            "prepare_distributed_train_dataset",
+            Mock(
+                return_value={
+                    "train_dataset": None,
+                    "val_dataset": None,
+                    "n_train_trimmed": 8,
+                    "n_val_trimmed": 8,
+                    "train_steps": 1,
+                    "accumulation_steps": 1,
+                    "val_steps": 1,
+                    "_train_holder": Mock(),
+                    "train_indices": np.arange(8),
+                    "val_indices": np.arange(8, 16),
+                }
+            ),
+        )
+        monkeypatch.setattr(
+            train,
+            "_rf_evaluation_indices",
+            Mock(return_value=(np.arange(4), np.arange(4, 6), np.arange(6, 8), "row_shuffle")),
+        )
+        forest, _, _, _ = self._paths(pipeline)
+        first, second = train.VARIANT_ORDER[:2]
+        first_path, second_path = (
+            forest.with_name(f"{forest.stem}_{variant}.joblib") for variant in (first, second)
+        )
+        if prior_variant:
+            self._forest(second).save(str(second_path))
+        before = self._snapshot((second_path,))
+        dump = joblib.dump
+
+        def fail_second_dump(model, path):
+            if model.aetherscan_latent_variant_ == second:
+                Path(path).write_bytes(_TRUNCATED_JOBLIB)
+                raise OSError("disk full")
+            return dump(model, path)
+
+        monkeypatch.setattr(train.joblib, "dump", fail_second_dump)
+        with pytest.raises(OSError, match="disk full"):
+            pipeline.train_random_forest()
+
+        assert joblib.load(first_path).aetherscan_latent_variant_ == first
+        assert self._snapshot((second_path,)) == before
+        assert not list(forest.parent.glob("*.tmp"))
 
     def test_reload_exit_keeps_stage_completions(self, pipeline, monkeypatch):
         completed = [STAGE_RF_TRAIN, STAGE_FINAL_SAVE]

@@ -341,6 +341,11 @@ def fit_probability_calibrator(probas: np.ndarray, labels: np.ndarray, min_isoto
     return {"method": method, "model": model}
 
 
+def is_probability_calibrator(obj: object) -> bool:
+    """Check the shape of a persisted probability calibrator."""
+    return isinstance(obj, dict) and "method" in obj and "model" in obj
+
+
 def apply_probability_calibrator(calibrator: dict | None, probas: np.ndarray) -> np.ndarray:
     """Map raw RF probabilities through the calibrator (identity when None). Monotonic, so
     rank metrics (AUC, recall@FPR) are unchanged — only probability VALUES move."""
