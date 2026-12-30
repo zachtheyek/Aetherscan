@@ -880,7 +880,8 @@ def test_producer_vae_round_matches_in_process_generation(
         patch.setattr(generator, "shm", SimpleNamespace(name="unused"))
         patch.setattr(generator, "n_processes", 2)
         # Spawn-context queues can start Python's resource tracker even without start().
-        patch.setattr("aetherscan.round_data._MP_CONTEXT.Queue", queue.Queue)
+        # The constructor takes its queues from the module's context and nothing else.
+        patch.setattr("aetherscan.round_data._MP_CONTEXT", SimpleNamespace(Queue=queue.Queue))
         producer = RoundDataProducer(**pipeline._round_producer_kwargs(None))
     producer.request_generation(1, snr_base, snr_range)
     producer._request_queue.put(("shutdown",))
@@ -912,6 +913,7 @@ def test_producer_vae_round_matches_in_process_generation(
 def _assert_round_data_equal(inproc_paths: RoundDataPaths, producer_paths: RoundDataPaths):
     inproc_files = sorted(Path(inproc_paths.round_dir).glob("*.npy"))
     producer_files = sorted(Path(producer_paths.round_dir).glob("*.npy"))
+    assert inproc_files, inproc_paths.round_dir
     assert [path.name for path in producer_files] == [path.name for path in inproc_files]
     for expected, produced in zip(inproc_files, producer_files, strict=True):
         assert expected.read_bytes() == produced.read_bytes(), produced.name

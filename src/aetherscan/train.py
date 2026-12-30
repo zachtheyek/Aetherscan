@@ -293,10 +293,12 @@ _RESUME_RUNTIME_KEYS = frozenset(
         "training.shap_top_k_features_dependence",
     }
 )
-# Latent viz cadence count and step interval control snapshot capture during training.
-# Injection subsampling/outlier settings and traversal frequency, steps, and sigma affect
-# per-round plots. GIF frame count and the UMAP fit sample cap change the saved UMAP fits.
-# UMAP neighbor counts and minimum distances select model files used by RF plots and inference.
+# NOTE: the plot-related settings kept OUT of the set above, and why (each one is pinned
+# by test_relaunch_compares_vae_plot_setting). Latent viz cadence count and step interval
+# control snapshot capture during training. Injection subsampling/outlier settings and
+# traversal frequency, steps, and sigma affect per-round plots. GIF frame count and the
+# UMAP fit sample cap change the saved UMAP fits. UMAP neighbor counts and minimum
+# distances select model files used by RF plots and inference.
 
 
 def _format_config_difference(difference: tuple[str, object, object]) -> str:
@@ -1980,7 +1982,13 @@ class TrainingPipeline:
     #     logger.info(f"TensorBoard logs directory: {logs_dir}")
     #     logger.info(f"Initial global_step: {self.global_step}")
 
-    def _round_producer_kwargs(self, v2: GenerationV2 | None) -> dict:
+    def _round_producer_kwargs(self, v2: GenerationV2 | None) -> dict[str, object]:
+        """The RoundDataProducer constructor arguments for this run's generator.
+
+        One method, so that the mapping the byte-identity tests run is the mapping the round
+        loop passes: the producer and in-process generation must write the same round data
+        for training.overlap_data_generation to be changeable on a relaunch (#600).
+        """
         return {
             "base_dir": self._round_data_base_dir,
             "n_samples": self.config.training.num_samples_beta_vae,

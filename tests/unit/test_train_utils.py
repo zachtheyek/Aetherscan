@@ -537,6 +537,24 @@ class TestResumeLoadPlan:
         # allowlist entry for the whole list.
         assert f"training.{key}" not in train._RESUME_RUNTIME_KEYS
 
+    def test_the_runtime_only_settings_are_these_twelve(self):
+        # Both guides list them by name and by count: a setting that joins or leaves the
+        # set has to be added or removed there too.
+        assert {
+            "gpu.per_gpu_memory_limit_mb",
+            "gpu.nccl_num_packs",
+            "gpu.use_async_allocator",
+            "gpu.gpu_thread_mode",
+            "gpu.gpu_thread_count",
+            "training.round_data_dir",
+            "training.keep_round_data",
+            "training.overlap_data_generation",
+            "training.latent_viz_gif_duration_ms",
+            "training.shap_max_samples_summary",
+            "training.shap_max_samples_interaction",
+            "training.shap_top_k_features_dependence",
+        } == train._RESUME_RUNTIME_KEYS
+
     def test_restart_tag_with_equal_configuration_resumes(self, tmp_path, caplog):
         pipeline = self._pipeline(tmp_path, load_tag=None)
         pipeline._init_run_state()

@@ -827,6 +827,9 @@ skipped. A pending stage uses the current duration for every GIF it renders, wit
 temporary frames. The duration does not enter the saved UMAP fits.
 
 The replica count still has to match. Training also compares the following settings.
+A manifest that holds only the hash of its configuration (it predates the record, or the
+record is damaged) requires an exact match of every setting, the runtime-only ones included,
+and cannot name the one that differs.
 
 | Training settings | Why they must match |
 | --- | --- |

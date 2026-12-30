@@ -560,8 +560,9 @@ def test_spawned_producer_generates_encoder_and_forest(prepared, tmp_path, monke
     from unittest.mock import Mock  # noqa: PLC0415
 
     from aetherscan.round_data import RoundDataProducer  # noqa: PLC0415
+    from aetherscan.train import TrainingPipeline  # noqa: PLC0415
 
-    _, settings = prepared
+    config, settings = prepared
     settings = replace(settings, workers=2)
     record_stage = Mock()
     monkeypatch.setattr("aetherscan.round_data.record_stage", record_stage)
@@ -574,26 +575,14 @@ def test_spawned_producer_generates_encoder_and_forest(prepared, tmp_path, monke
     encoder_manifest = generate_round_v2(settings, encoder_expected, 80, 30, 270, 1)
     forest_manifest = generate_round_v2(settings, forest_expected, 80, 3.5, 296.5, 2)
     db = Mock()
-    producer = RoundDataProducer(
-        base_dir=str(base_dir),
-        n_samples=80,
-        shm_name=None,
-        background_shape=(),
-        background_dtype="float32",
-        n_processes=2,
-        width_bin=512,
-        num_observations=6,
-        time_bins=16,
-        chunk_size=80,
-        task_size=7,
-        freq_resolution=2.79,
-        time_resolution=18,
-        db=db,
-        tag="test-v2",
-        array_dtype="float16",
-        normalization=settings.normalization,
-        v2=settings,
-    )
+    # The producer's arguments come from the method the round loop calls, so the v2 side
+    # of that mapping is what runs here. The v2 path reads the settings object, the sample
+    # count, the directory, the database and the tag from it.
+    pipeline = TrainingPipeline.__new__(TrainingPipeline)
+    pipeline.config = config
+    pipeline.db = db
+    pipeline._round_data_base_dir = str(base_dir)
+    producer = RoundDataProducer(**pipeline._round_producer_kwargs(settings))
     producer.start()
     try:
         producer.request_generation(1, 30, 270)
