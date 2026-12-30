@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import contextlib
 import gc
+import hashlib
 import importlib.util
 import json
 import logging
 import os
+import re
 import socket
 import sys
 import threading
@@ -45,6 +47,7 @@ from aetherscan.inference import (
     InferencePipeline,
     NonRetryableInferenceError,
     PermanentCadenceInferenceError,
+    ReferenceCloudReservoir,
     summarize_confidences,
     validate_stamp_frequency_count,
 )
@@ -885,8 +888,8 @@ def _run_streaming_csv_inference(
     loaded arrays plus the one being inferred, independent of catalog size):
 
         units = plan_cadences()                # cadence groups + .npy paths, no work yet
-        skip units with a live 'inferred' manifest row for this tag (fold their stored
-            aggregates into the totals); for the rest:
+        load the reference-cloud snapshot and skip completed units with coverage or
+            a known gap (fold their stored aggregates into the totals); for the rest:
         start the ED pool + first prefetch, then InferencePipeline(strategy) — models load
             once, hidden under the first cadence's energy detection
         for each pending cadence (prefetch depth = inference.prefetch_depth, #298 N2):
@@ -960,12 +963,12 @@ def _run_streaming_csv_inference(
         )
     }
 
-    planned_paths = {unit.npy_path for unit in units}
+    planned_units = {unit.npy_path: unit for unit in units}
     stale_outside_catalog = sorted(
         path
         for path, row in final_rows.items()
         if row["status"] == "inferred"
-        and path not in planned_paths
+        and path not in planned_units
         and row.get("config_fingerprint") != current_fingerprint
     )
     if stale_outside_catalog:
@@ -975,6 +978,28 @@ def _run_streaming_csv_inference(
             f"scored under a different inference config. Example stamp paths are {examples}. "
             "Use a new --save-tag with the changed settings or rerun with the original settings."
         )
+
+    reservoir = ReferenceCloudReservoir.load(config)
+    if reservoir.capacity > 0 and not reservoir.snapshot_loaded:
+        for path, row in final_rows.items():
+            if row["status"] != "inferred" or row.get("config_fingerprint") != current_fingerprint:
+                continue
+            if path in planned_units:
+                gap_key = cadence_content_key(planned_units[path].group.h5_paths)
+            else:
+                # Older manifest rows can still carry the content key in the stamp filename.
+                identity = row.get("cadence_identity")
+                key_hex = identity[:12] if identity else Path(path).stem
+                if not re.fullmatch(r"[0-9a-f]{12}", key_hex):
+                    continue
+                gap_key = int(key_hex, 16)
+            reservoir.known_gaps.add(gap_key)
+        if reservoir.known_gaps:
+            reservoir.save()
+            logger.warning(
+                f"Tag {tag}: {len(reservoir.known_gaps)} completed cadence(s) have no usable "
+                f"reference-cloud snapshot. Recording known gaps in the reference cloud."
+            )
 
     pending = []
     stale_config = 0
@@ -1005,6 +1030,15 @@ def _run_streaming_csv_inference(
                 )
                 pending.append(unit)
             continue
+        if reservoir.capacity > 0:
+            cadence_key = cadence_content_key(unit.group.h5_paths)
+            if cadence_key not in reservoir.covered and cadence_key not in reservoir.known_gaps:
+                logger.warning(
+                    f"Cadence {unit.group.key} under tag {tag}: completed cadence is missing from "
+                    f"the reference-cloud snapshot. Scoring it again to restore coverage."
+                )
+                pending.append(unit)
+                continue
         n_snippets = int(manifest_row.get("n_stamps") or 0)
         n_candidates = int(manifest_row.get("n_candidates") or 0)
         totals["n_cadence_snippets"] += n_snippets
@@ -1084,6 +1118,7 @@ def _run_streaming_csv_inference(
         logger.info(f"RAM preflight skipped ({e}); run is unaffected")
 
     transient_failures: dict[str, str] = {}
+    pipeline = None
     if pending:
         # Start the persistent energy-detection pool from the main thread BEFORE any
         # background thread exists (forking after threads spin up risks inheriting
@@ -1117,7 +1152,7 @@ def _run_streaming_csv_inference(
                 # 10-60 s encoder+RF+calibrator load hides under the first cadence's
                 # energy detection. The worker pool was forked before any thread existed,
                 # and every cadence reuses this one pipeline.
-                pipeline = InferencePipeline(strategy=strategy)
+                pipeline = InferencePipeline(strategy=strategy, reference_reservoir=reservoir)
 
                 n_consumed = 0
                 while in_flight:
@@ -1274,19 +1309,23 @@ def _run_streaming_csv_inference(
         if transient_failures:
             raise InferencePassError(permanent_failures, transient_failures, totals=totals)
 
-        # Reference cloud (#282): MC-score the seeded reject reservoir after the last
-        # pass. On a resumed run only the final attempt's cadences feed the reservoir
-        # (manifest-skipped cadences never re-offer their rejects) — the npz records the
-        # subsample size and rejects seen for provenance. Best-effort: the cloud degrades
-        # the uncertainty plot, never the science.
+    if pipeline is not None or reservoir.seen:
+        # A crash after the last commit can leave only the snapshot to finalize.
         try:
             with stage_timer("inference.reference_cloud"):
+                if pipeline is None:
+                    pipeline = InferencePipeline(strategy=strategy, reference_reservoir=reservoir)
                 pipeline.finalize_reference_cloud()
         except Exception as e:
+            raise_if_shutdown_requested(e)
             logger.error(
                 f"Reference-cloud finalization failed ({e}); the candidate uncertainty "
                 f"plot will lack the survey background; run continues"
             )
+        finally:
+            if not pending and pipeline is not None:
+                tf.keras.backend.clear_session()
+                logger.info("Cleared TensorFlow session state")
 
     if totals["n_cadences"] == 0:
         if permanent_failures:
@@ -1398,12 +1437,23 @@ def _run_legacy_test_files_inference(
                 raise RuntimeError(f"Could not supersede stale inference results for {npy_path}")
             try:
                 with stage_timer(stage):
+                    cadence_key = legacy_file_content_key(filepath)
+                    coverage_path = os.path.realpath(filepath)
+                    coverage_content_key = legacy_file_content_key(coverage_path)
+                    coverage_key = int.from_bytes(
+                        hashlib.blake2b(
+                            coverage_content_key.to_bytes(8, "big") + os.fsencode(coverage_path),
+                            digest_size=8,
+                        ).digest(),
+                        "big",
+                    )
                     results = pipeline.run_inference(
                         data=cadence_data.data,
                         npy_path=npy_path,
                         snippet_indices=cadence_data.snippet_indices,
                         n_file_rows=cadence_data.n_file_rows,
-                        cadence_key=legacy_file_content_key(filepath),
+                        cadence_key=cadence_key,
+                        coverage_key=coverage_key,
                         stamp_starts=stamp_starts,
                     )
             except DatabaseWriteError:
@@ -1440,6 +1490,7 @@ def _run_legacy_test_files_inference(
             try:
                 pipeline.finalize_reference_cloud()
             except Exception as e:
+                raise_if_shutdown_requested(e)
                 logger.error(f"Reference-cloud finalization failed ({e}); continuing")
         if permanent_failures:
             raise InferencePassError(permanent_failures, transient_failures, totals=totals)

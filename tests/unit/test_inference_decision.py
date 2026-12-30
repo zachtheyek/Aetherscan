@@ -41,6 +41,14 @@ def _stub_pipeline(db=None):
     return pipeline
 
 
+def test_direct_reference_reservoir_does_not_create_a_snapshot():
+    pipeline = _stub_pipeline()
+    reservoir = pipeline._reference_reservoir
+    reservoir.save()
+    pipeline.run_inference(np.full((2, 6), -8.0, dtype=np.float32), "stamps.npy")
+    assert reservoir.snapshot_path is None
+
+
 def test_catalog_positions_and_alone_persist_same_science_rows(tmp_path, monkeypatch):
     init_manager()
     db = init_db()
@@ -90,14 +98,18 @@ def test_mc_stats_for_same_stamp_ignore_other_rows(tmp_path):
     stamps = tmp_path / "stamps.npy"
     np.save(stamps, x)
 
-    def score(indices):
+    def score(indices, *, completes_cadence):
         return pipeline.run_inference(
-            x[indices], str(stamps), snippet_indices=np.array(indices), n_file_rows=len(x)
+            x[indices],
+            str(stamps),
+            snippet_indices=np.array(indices),
+            n_file_rows=len(x),
+            completes_cadence=completes_cadence,
         )
 
-    original = score([0, 1, 2])
+    original = score([0, 1, 2], completes_cadence=True)
     for subset in ([1], [2, 1], [2, 1, 0]):
-        actual = score(subset)
+        actual = score(subset, completes_cadence=len(subset) == len(x))
         for key in ("mc_mean", "mc_std"):
             np.testing.assert_array_equal(actual[key], original[key][subset])
 
@@ -220,7 +232,7 @@ def test_reference_cloud_is_identical_after_reordering_and_splitting(tmp_path):
     def build(groups):
         pipeline = _stub_pipeline()
         pipeline._reference_reservoir = inference.ReferenceCloudReservoir(5)
-        for cadence_key, subset in groups:
+        for cadence_key, subset, completes_cadence in groups:
             pipeline.run_inference(
                 x[subset],
                 "unused.npy",
@@ -228,12 +240,17 @@ def test_reference_cloud_is_identical_after_reordering_and_splitting(tmp_path):
                 snippet_indices=subset,
                 n_file_rows=len(x),
                 stamp_starts=list(range(8, 8 + len(x))),
+                completes_cadence=completes_cadence,
             )
         return (tmp_path / pipeline.finalize_reference_cloud()).read_bytes()
 
-    expected = build([(cadence_keys[0], rows), (cadence_keys[1], rows)])
+    expected = build([(cadence_keys[0], rows, True), (cadence_keys[1], rows, True)])
     assert expected == build(
-        [(cadence_keys[1], rows[::-1]), (cadence_keys[0], rows[::2]), (cadence_keys[0], rows[1::2])]
+        [
+            (cadence_keys[1], rows[::-1], True),
+            (cadence_keys[0], rows[::2], False),
+            (cadence_keys[0], rows[1::2], True),
+        ]
     )
 
 

@@ -13,7 +13,9 @@ import itertools
 import logging
 import os
 import time
+import zlib
 from dataclasses import dataclass
+from zipfile import BadZipFile
 
 import joblib
 import numpy as np
@@ -22,7 +24,7 @@ from scipy.sparse import issparse
 from sklearn.ensemble import RandomForestClassifier
 
 from aetherscan.benchmark import stage_timer
-from aetherscan.config import get_config
+from aetherscan.config import Config, get_config
 from aetherscan.db import get_db, get_machine_name
 from aetherscan.display_tag import display_tag
 from aetherscan.latent_variants import (
@@ -30,7 +32,10 @@ from aetherscan.latent_variants import (
     build_variant_features,
     variant_feature_count,
 )
+from aetherscan.manager.manager import raise_if_shutdown_requested
 from aetherscan.models import RandomForestModel, prepare_latent_features
+from aetherscan.owned_tmp import owned_tmp_path
+from aetherscan.run_state import inference_config_fingerprint
 from aetherscan.seeding import (
     INFERENCE_SEED_VERSION,
     STREAM_INFERENCE_MC,
@@ -298,7 +303,11 @@ class ReferenceCloudReservoir:
     def __init__(self, capacity: int):
         self.capacity = int(capacity)
         self.seen = 0
-        self._contributing_cadences: set[int] = set()
+        self.covered: set[int] = set()
+        self.known_gaps: set[int] = set()
+        self.snapshot_path: str | None = None
+        self.snapshot_loaded = False
+        self._pending_cadence: int | None = None
         # Max-heap via negated keys; the monotonic counter breaks exact key ties without
         # ever comparing the payload arrays
         self._heap: list[tuple[tuple, int, np.ndarray, np.ndarray, float]] = []
@@ -311,12 +320,26 @@ class ReferenceCloudReservoir:
         log_var_flat: np.ndarray,
         screening_probas: np.ndarray,
         identities: np.ndarray,
+        *,
+        cadence_key: int | None = None,
+        completes_cadence: bool = True,
     ) -> None:
         n_rows = len(mean_flat)
-        if self.capacity <= 0 or n_rows == 0:
+        if self.capacity <= 0:
+            return
+        if cadence_key is None:
+            if n_rows == 0:
+                return
+            cadence_key = int(identities[0, 0])
+        self._check_pending_cadence(cadence_key)
+        if cadence_key in self.covered:
+            return
+        self._pending_cadence = None if completes_cadence else cadence_key
+        if completes_cadence:
+            self.covered.add(cadence_key)
+        if n_rows == 0:
             return
         self.seen += n_rows
-        self._contributing_cadences.add(int(identities[0, 0]))
 
         # Prefilter against the worst retained priority. Process ties by stamp identity.
         if len(self._heap) >= self.capacity:
@@ -343,9 +366,16 @@ class ReferenceCloudReservoir:
             elif priority > self._heap[0][0]:
                 heapq.heapreplace(self._heap, item)
 
+    def _check_pending_cadence(self, cadence_key: int) -> None:
+        if self._pending_cadence is not None and self._pending_cadence != cadence_key:
+            raise ValueError(
+                f"Cadence {self._pending_cadence} is still open. A split cadence must be "
+                f"completed before another one is offered."
+            )
+
     @property
     def cadences_offered(self) -> int:
-        return len(self._contributing_cadences)
+        return len(self.covered)
 
     def arrays(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         if not self._heap:
@@ -358,6 +388,131 @@ class ReferenceCloudReservoir:
             np.asarray([item[4] for item in ordered], dtype=np.float32),
             np.asarray([(-item[0][1], -item[0][2]) for item in ordered], dtype=np.uint64),
         )
+
+    def save(self) -> None:
+        """Atomically publish the snapshot when configured by load()."""
+        path = self.snapshot_path
+        if path is None:
+            return
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        keys = [-item[0][0] for item in self._heap]
+        key_dtype = np.float64 if keys and isinstance(keys[0], float) else np.uint64
+        with owned_tmp_path(path) as tmp_path:
+            with open(tmp_path, "wb") as handle:
+                np.savez(
+                    handle,
+                    **self._snapshot_config,
+                    priority_keys=np.asarray(keys, dtype=key_dtype),
+                    tiebreaks=np.asarray([item[1] for item in self._heap], dtype=np.int64),
+                    identities=np.asarray(
+                        [(-item[0][1], -item[0][2]) for item in self._heap], dtype=np.uint64
+                    ).reshape(-1, 2),
+                    latent_mean=np.asarray([item[2] for item in self._heap])
+                    if keys
+                    else np.empty((0, 0), dtype=np.float32),
+                    latent_log_var=np.asarray([item[3] for item in self._heap])
+                    if keys
+                    else np.empty((0, 0), dtype=np.float32),
+                    screening_proba=np.asarray([item[4] for item in self._heap], dtype=np.float64),
+                    rejects_seen=np.int64(self.seen),
+                    covered=np.asarray(sorted(self.covered), dtype=np.uint64),
+                    known_gaps=np.asarray(sorted(self.known_gaps), dtype=np.uint64),
+                )
+            os.replace(tmp_path, path)
+
+    @classmethod
+    def load(cls, config: Config) -> ReferenceCloudReservoir:
+        """Build the configured reservoir, restoring a usable snapshot if present."""
+        capacity = config.inference.reference_cloud_size if config.inference.mc_draws else 0
+        reservoir = cls(capacity)
+        if capacity <= 0:
+            return reservoir
+
+        tag = display_tag(config.checkpoint.save_tag, get_machine_name())
+        path = os.path.join(config.output_path, f"inference_reference_cloud_state_{tag}.npz")
+        root_seed = config.reproducibility.seed
+        snapshot_config = {
+            "capacity": capacity,
+            "root_seed": str(-1 if root_seed is None else root_seed),
+            "reservoir_key_stream": STREAM_REFERENCE_CLOUD,
+            "seed_scheme_version": INFERENCE_SEED_VERSION,
+            "config_fingerprint": inference_config_fingerprint(config.to_dict()),
+        }
+        reservoir.snapshot_path = path
+        reservoir._snapshot_config = snapshot_config
+        try:
+            with np.load(path, allow_pickle=False) as state:
+                for field, expected in snapshot_config.items():
+                    stored = state[field].item()
+                    if stored != expected:
+                        raise ValueError(
+                            f"{field} differs (snapshot {stored!r}, current {expected!r})"
+                        )
+                seen = int(state["rejects_seen"].item())
+                covered = state["covered"]
+                gaps = state["known_gaps"]
+                keys = state["priority_keys"]
+                tiebreaks = state["tiebreaks"]
+                identities = state["identities"]
+                means = state["latent_mean"]
+                log_vars = state["latent_log_var"]
+                screening = state["screening_proba"]
+                rows = min(seen, capacity)
+                if (
+                    keys.shape != (rows,)
+                    or tiebreaks.shape != (rows,)
+                    or len(set(tiebreaks.tolist())) != rows
+                    or identities.shape != (rows, 2)
+                    or identities.dtype != np.uint64
+                    or means.ndim != 2
+                    or len(means) != rows
+                    or means.shape != log_vars.shape
+                    or screening.shape != (rows,)
+                    or covered.ndim != 1
+                    or covered.dtype != np.uint64
+                    or gaps.ndim != 1
+                    or gaps.dtype != np.uint64
+                ):
+                    raise ValueError("invalid reference-cloud snapshot rows or coverage")
+                heap = [
+                    (
+                        (-key.item(), -int(cadence), -int(stamp)),
+                        int(tiebreak),
+                        mean,
+                        log_var,
+                        float(proba),
+                    )
+                    for key, tiebreak, (cadence, stamp), mean, log_var, proba in zip(
+                        keys, tiebreaks, identities, means, log_vars, screening, strict=True
+                    )
+                ]
+                heapq.heapify(heap)
+        except FileNotFoundError:
+            return reservoir
+        except (
+            BadZipFile,
+            EOFError,
+            KeyError,
+            OverflowError,
+            TypeError,
+            ValueError,
+            zlib.error,
+        ) as e:
+            raise_if_shutdown_requested(e)
+            refused_path = f"{path}.refused"
+            os.replace(path, refused_path)
+            logger.warning(
+                f"Refused reference-cloud snapshot {path} ({e}). Moved to {refused_path}"
+            )
+            return reservoir
+
+        reservoir.seen = seen
+        reservoir.covered = set(covered.tolist())
+        reservoir.known_gaps = set(gaps.tolist())
+        reservoir._heap = heap
+        reservoir._tiebreak = itertools.count(int(tiebreaks.max()) + 1 if heap else 0)
+        reservoir.snapshot_loaded = True
+        return reservoir
 
 
 def _derive_encode_model(encoder):
@@ -399,7 +554,12 @@ def _derive_encode_model(encoder):
 class InferencePipeline:
     """Inference pipeline"""
 
-    def __init__(self, strategy: tf.distribute.Strategy = None):
+    def __init__(
+        self,
+        strategy: tf.distribute.Strategy = None,
+        *,
+        reference_reservoir: ReferenceCloudReservoir | None = None,
+    ):
         """
         Initialize the inference pipeline with an optional tf.distribute strategy (defaults to
         the current strategy, i.e. no-op for single-device).
@@ -447,8 +607,10 @@ class InferencePipeline:
         # the whole run — MC-scored once at finalize so the candidate uncertainty plot
         # compares candidates against the survey, not against other candidates. Selection
         # keys are derived per cadence at offer time (#401), so no reservoir-level rng.
-        self._reference_reservoir = ReferenceCloudReservoir(
-            capacity=self.config.inference.reference_cloud_size
+        self._reference_reservoir = (
+            ReferenceCloudReservoir.load(self.config)
+            if reference_reservoir is None
+            else reference_reservoir
         )
 
         # Lazily-built tf.function for the distributed encode step, cached so repeated
@@ -618,6 +780,8 @@ class InferencePipeline:
         h5_path: str | None = None,
         *,
         cadence_key: int | None = None,
+        coverage_key: int | None = None,
+        completes_cadence: bool = True,
         stamp_starts: list[int] | None = None,
         snippet_indices: np.ndarray | None = None,
         n_file_rows: int | None = None,
@@ -643,7 +807,10 @@ class InferencePipeline:
         stamp_frequencies_mhz, when given, is indexed by original row and takes precedence
         over the scalar frequency_mhz. stamp_starts is also indexed by original row.
         Without cadence_key, real files use the basename-and-size key and in-memory inputs
-        use a key derived from the path string.
+        use a key derived from the path string. coverage_key defaults to cadence_key.
+        For a cadence scored in parts, set completes_cadence=False on each part before
+        the last. Complete all parts before offering another cadence. Only the completing
+        call records coverage and saves the snapshot.
 
         Safe to call repeatedly on one pipeline instance (the per-cadence streaming loop does):
         models stay loaded, and per-call dataset state is released in the finally block. The
@@ -734,20 +901,27 @@ class InferencePipeline:
                     self.config, self.rf_model, self.calibrator, mean_flat, logvar_flat, identities
                 )
                 predictions = scores.candidates.astype(int)
-                rejects = ~scores.screened
-                if (
-                    self.config.inference.mc_draws
-                    and self._reference_reservoir.capacity
-                    and rejects.any()
-                ):
-                    reject_ids = identities[rejects]
-                    self._reference_reservoir.offer(
-                        reference_cloud_priorities(root_seed, cadence_key, reject_ids[:, 1]),
-                        mean_flat[rejects],
-                        logvar_flat[rejects],
-                        scores.screening[rejects],
-                        reject_ids,
-                    )
+                reservoir = self._reference_reservoir
+                if self.config.inference.mc_draws and reservoir.capacity > 0:
+                    if coverage_key is None:
+                        coverage_key = cadence_key
+                    if coverage_key not in reservoir.covered:
+                        rejects = ~scores.screened
+                        reject_ids = identities[rejects]
+                        reservoir.offer(
+                            reference_cloud_priorities(root_seed, cadence_key, reject_ids[:, 1]),
+                            mean_flat[rejects],
+                            logvar_flat[rejects],
+                            scores.screening[rejects],
+                            reject_ids,
+                            cadence_key=coverage_key,
+                            completes_cadence=completes_cadence,
+                        )
+                    else:
+                        reservoir._check_pending_cadence(coverage_key)
+                    if completes_cadence:
+                        # Publish coverage before the database writer can complete the cadence.
+                        reservoir.save()
 
             # Write results to database
             with stage_timer("db_write"):
@@ -1071,9 +1245,8 @@ class InferencePipeline:
                 -1 if self.config.reproducibility.seed is None else self.config.reproducibility.seed
             ),
             # Survey-representativeness signal (#401): how many cadences fed the
-            # reservoir. A failed-then-retried pass rebuilds it from only the final
-            # attempt's cadences — OOD consumers compare this against the run's
-            # inferred-cadence count and annotate when the cloud is unrepresentative.
+            # reservoir. OOD consumers compare this with the inferred-cadence count
+            # and annotate when there are gaps in coverage.
             n_contributing_cadences=np.int64(self._reference_reservoir.cadences_offered),
             seed_scheme_version=np.int64(INFERENCE_SEED_VERSION),
             reservoir_key_stream=np.array([STREAM_REFERENCE_CLOUD], dtype=np.int64),

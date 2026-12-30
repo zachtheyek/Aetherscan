@@ -112,6 +112,10 @@ are shown at full depth; the leaf component is what the report tool and resource
 | `inference.reference_cloud` | `main.py` | #282 MC reference-cloud finalization (best-effort, on a pass with no unresolved transient failures) |
 | `inference.viz` | `main.py` | Visualization suite |
 
+A pass with nothing pending and reject rows in the reference-cloud snapshot loads the
+models once in `inference.reference_cloud` to finalize the cloud. On a laptop SSD, the reviewer
+measured about 4.6 MB and 25 ms per snapshot write at default capacity with 41,000 covered cadences.
+
 ## The `pipeline_stages` table (schema v4)
 
 `record_stage()` calls `db.write_pipeline_stage()`, which queues a
