@@ -233,9 +233,17 @@ a DB row, `save_tag` included, changes:
 configuration mismatch refuses the relaunch unless `--restart-tag` requests a fresh run under the
 same tag. With a matching configuration, a manifest with no completed rounds and an unfinished
 VAE stage resumes at round 1 with fresh weights. Otherwise the resume plan selects the run's
-own final weights or the checkpoint for the last completed round in the shared `checkpoints/`
-directory ([#613](https://github.com/zachtheyek/Aetherscan/issues/613)), and refuses the relaunch
-when it has neither.
+own final weights or the checkpoint for the last completed round. Before loading a
+manifest-selected pair, the pipeline checks both files against the manifest's SHA-256 digests
+when recorded.
+If the live round pair is missing, unreadable during the digest check, or mismatched, the
+relaunch loads a pair with the recorded digests from `checkpoints/archive/` in place if it
+finds one. The pipeline searches in reverse order of directory names. The date and time in
+start-up archive names put their most recent directory first. The search also considers
+directories with other names. The pipeline checks the archive copy against the recorded
+digests before and after reading it. A round load without a digest record warns that ownership
+could not be verified. A final load without a digest record logs at INFO. Such a record may be
+absent in an older manifest or after forest retraining invalidates `final_save`.
 Inference uses the `inference_cadences` manifest for in-process
 retries. Stale rows from failed attempts are flagged `superseded` in the DB
 ([`DATABASE.md`](DATABASE.md)). Because model filenames carry the
@@ -274,7 +282,7 @@ Three roots, set by `AETHERSCAN_{DATA,MODEL,OUTPUT}_PATH` (defaults under
 
 {output_path}/
 ├── config_{tag}.json                  # resolved config snapshot (written by final_save / inference)
-├── run_state_{tag}.json               # training run manifest (stage machine + completed rounds)
+├── run_state_{tag}.json               # training manifest (stages, completed rounds, checkpoint digests)
 ├── inference_reference_cloud_{tag}.npz # MC-scored survey reference cloud (candidate uncertainty plot)
 ├── inference_reference_cloud_state_{tag}.npz         # resumable reference-cloud snapshot
 ├── inference_reference_cloud_state_{tag}.npz.refused # most recent snapshot refused on load

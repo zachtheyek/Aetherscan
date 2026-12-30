@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import os
 from itertools import product
 from unittest import mock
@@ -78,6 +79,57 @@ class TestRunStatePath:
 
 
 class TestRoundTrip:
+    @pytest.mark.parametrize(
+        "record",
+        [
+            None,
+            [],
+            {"round_01": {"encoder": "a" * 64}},
+            {"final": {"encoder": "x", "decoder": "b" * 64}},
+        ],
+    )
+    def test_checkpoint_digests_read_legacy_or_discard_damaged_record(
+        self, tmp_path, caplog, record
+    ):
+        path = tmp_path / "run_state_train.json"
+        payload = {"tag": "train", "run_start_time": 1.0, "completed_rounds": [1]}
+        if record is not None:
+            payload["checkpoint_digests"] = record
+        path.write_text(json.dumps(payload))
+
+        state = load_run_state(str(path))
+
+        assert state.completed_rounds == [1]
+        assert state.checkpoint_digests == {}
+        warnings = [r.message for r in caplog.records if r.levelno == logging.WARNING]
+        assert warnings == (
+            []
+            if record is None
+            else [
+                f"Run state at {path} has an invalid checkpoint_digests record — ignoring it."
+                if isinstance(record, list)
+                else f"Run state at {path} dropped 1 damaged checkpoint digest entry."
+            ]
+        )
+
+    def test_checkpoint_digests_keep_valid_entries_and_report_damage_count(self, tmp_path, caplog):
+        path = tmp_path / "run_state_train.json"
+        valid = {"round_01": {"encoder": "a" * 64, "decoder": "b" * 64}}
+        path.write_text(
+            json.dumps(
+                {
+                    "tag": "train",
+                    "run_start_time": 1.0,
+                    "checkpoint_digests": {**valid, "round_02": [], "final": {"encoder": "c" * 64}},
+                }
+            )
+        )
+
+        assert load_run_state(str(path)).checkpoint_digests == valid
+        assert [r.message for r in caplog.records if r.levelno == logging.WARNING] == [
+            f"Run state at {path} dropped 2 damaged checkpoint digest entries."
+        ]
+
     def test_save_then_load_preserves_all_fields(self, tmp_path):
         path = run_state_path(str(tmp_path), "test_v1")
         state = TrainingRunState(
@@ -143,6 +195,16 @@ class TestAtomicity:
 
 
 class TestBookkeeping:
+    def test_invalidating_final_save_drops_only_final_checkpoint_digest(self):
+        pair = {"encoder": "a" * 64, "decoder": "b" * 64}
+        state = TrainingRunState(
+            tag="test_v1", run_start_time=1.0, checkpoint_digests={"round_01": pair, "final": pair}
+        )
+        state.invalidate_from(STAGE_RF_PLOTS)
+        assert "final" in state.checkpoint_digests
+        state.invalidate_from(STAGE_FINAL_SAVE)
+        assert state.checkpoint_digests == {"round_01": pair}
+
     def test_stage_names(self):
         assert TRAINING_STAGES == (
             STAGE_VAE_ROUNDS,

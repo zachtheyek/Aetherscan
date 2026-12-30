@@ -745,7 +745,7 @@ the [CLI Reference](../README.md#cli-reference) for commands that print the flag
 | `random_forest_{tag}.joblib` (the winning variant) + `random_forest_{tag}_{variant}.joblib` (all 8 variants) + `rf_calibrator_{tag}.joblib` (only when calibration is kept) + `rf_eval_artifacts_{tag}.joblib` | End of `rf_train` | `{model_path}/` |
 | `vae_{encoder,decoder}_{tag}.keras` + `random_forest_{tag}.joblib` (if an in-memory forest needs to be saved) | `final_save`, after `rf_train` and before `rf_plots` | `{model_path}/` |
 | `config_{tag}.json` (resolved config snapshot) | Published atomically by `final_save`, before `rf_plots` | `{output_path}/` |
-| `run_state_{tag}.json` | Updated after every stage/round transition | `{output_path}/` |
+| `run_state_{tag}.json` | Updated after tracked VAE pair saves and every stage/round transition | `{output_path}/` |
 
 The RF forests are **self-describing** (#318): each is stamped at the fit site with
 `aetherscan_latent_variant_` (the variant it was trained on) and `aetherscan_active_dims_` (the
@@ -769,7 +769,13 @@ equal-length active-dim sets (see [`INFERENCE_PIPELINE.md`](INFERENCE_PIPELINE.m
   configuration record. The record keeps complete training configuration sections and
   includes the compiled background identity for generator v2.
 - `completed_rounds` — rounds whose checkpoint landed; the round loop resumes at
-  `max(completed_rounds) + 1`, reloading `round_{k:02d}` weights from `checkpoints/`.
+  `max(completed_rounds) + 1`, reloading `round_{k:02d}` weights from `checkpoints/` or
+  a matching archive entry when the plan selects a round pair.
+- `checkpoint_digests` — SHA-256 of both VAE files, stored as `encoder` and `decoder`
+  under each `round_XX` key and under `final` for the run's final pair. The pipeline hashes
+  the owned temporary files and records the digests after both files are published, before
+  marking a round complete.
+  A reset discards digests for dropped rounds and invalidated final weights.
 - `stages_done` / `stages_failed` — drive the stage machine
   (`train.py:_execute_training_stages`).
 
@@ -913,15 +919,17 @@ SHA-256 digest differs from the eval file's record at reload, remove the eval fi
 forest without its RF plots. If a required calibrator is missing, unreadable, or has a different
 digest, restore the calibrator that belongs to the forest. Restore an unreadable forest or a
 missing or unreadable saved config when the refusal names that file. To replace a finished model
-after a refusal, start a new run under a new `--save-tag` without the old `--load-tag`. A refusal
-stops the relaunch before final save, RF plots, or Hub upload.
+after a refusal, start a new run without `--load-tag`, `--load-dir`, `--start-round` or
+`--restart-tag`. A refusal stops the relaunch before final save, RF plots, or Hub upload.
 
 `final_save` saves the encoder and decoder to owned `.tmp.keras` files in the destination
 directory. After both saves succeed, it replaces each file atomically. A stop between the
 replacements can leave a new encoder beside the previous decoder, with both files complete.
-A pending `final_save` writes both files again. The stage also publishes the config atomically
-and records completion after publishing its outputs. Round checkpoints use the same model
-save and are recorded as complete only after it succeeds.
+A stop before recording the digests can also leave the manifest behind the published files.
+Either case can fail verification. A pending `final_save` writes both files again after any
+successful load. The stage also publishes the config atomically and records completion after
+publishing its outputs. Round checkpoints use the same model save and are recorded as complete
+only after it succeeds.
 `final_save` skips the forest write when the file matches the remembered digest and publishes it
 atomically otherwise. Hub upload takes the calibrator when the saved config records active
 calibration.
@@ -933,9 +941,15 @@ both files exist in the model root, or uses the last completed round number in t
 select a pair from the shared `checkpoints/` directory. If the planned final pair fails to load
 from an explicit `--load-dir`, drop `--load-dir` to load the pair in the model root.
 
-Round checkpoints are written to `checkpoints/`, which every run under this model path shares
-and archives into `checkpoints/archive/`, so a round file found there now may be another run's.
-Checkpoint ownership is tracked in [#613](https://github.com/zachtheyek/Aetherscan/issues/613).
+Before loading a manifest-selected pair, the pipeline compares both files with its recorded
+digests. It also checks a recorded live round pair after reading it because another run can
+replace either file between the first check and the read. Round checkpoints share `checkpoints/`
+across runs under the same model path, so a different run may have replaced them. A round load
+without a digest record warns once per attempt that ownership could not be verified. For a final
+pair with no digest record, the pipeline logs at INFO. A record can be absent on older manifests
+or after forest retraining invalidates `final_save`. The manifest loader keeps well-formed digest
+entries and logs one warning with the number it dropped. If the entire record has an invalid
+format, the loader ignores it and warns. Explicit seed files bypass digest verification.
 
 An explicit checkpoint that is missing or unreadable stops a warm start or its in-process
 retry on the attempt that cannot load it. The refusal names the requested checkpoint and
@@ -946,22 +960,27 @@ A failed load leaves the launch configuration as it was. If a file could not be 
 error was temporary, the same command can be repeated. Fresh launches and restarts that request
 no weights start with fresh weights.
 
-When the pair selected by the manifest is missing or unreadable, the refusal identifies
-the recorded round and both expected paths. Restore trusted copies of both files to resume
-the existing tag, or seed a new run from a trusted earlier checkpoint with
-`--load-dir checkpoints --load-tag round_XX`.
+If a recorded live round pair is missing, cannot be read for the digest check, or does not match,
+the pipeline searches `checkpoints/archive/` in reverse order of directory names. Start-up
+archives use date and time in their names, so the most recent of those comes first. The search
+also considers directories with other names. The pipeline checks the archive copy against the
+recorded digests before and after reading it. The warning names the archive directory. Loading
+from it leaves the live and archived files in place. The usual start-up archiving then runs. If
+the search finds no matching pair, the relaunch refuses and names the recorded round and expected
+paths. To resume the existing tag, restore both files with the recorded contents into a directory
+of their own under `checkpoints/archive/`. To seed a new run from a trusted earlier checkpoint,
+use `--load-dir checkpoints --load-tag round_XX`. To start fresh, launch without `--load-tag`,
+`--load-dir`, `--start-round` and `--restart-tag`.
 
-If a full-tag relaunch cannot load the planned final pair in the model root and `final_save`
-is pending, it can try the round number recorded in the manifest. The warning names the
-unreadable file and the fallback pair in the shared `checkpoints/` directory. The pending
-`final_save` publishes the final weights again. The relaunch refuses if there is no completed
-round or the fallback pair cannot be loaded. When neither pair can be loaded, the refusal
-names the pair to restore from a trusted copy (one with a missing or unreadable file), if
-there is one; the other way on is a new run, launched without `--load-tag`, `--load-dir`,
-`--start-round` and `--restart-tag`. Once `final_save` is recorded as done, an
-unreadable planned final file stops the relaunch without replacing the saved models or config.
-The attempt still counts in the manifest. Restore the unreadable file from a copy you trust,
-or start a new run, launched without those four options.
+If a full-tag relaunch cannot verify or load the planned final pair in the model root and
+`final_save` is pending, it can try the round number recorded in the manifest and checks the
+fallback pair's digests when recorded. The same archive search applies to the fallback round. The
+warning names the problem with the final pair and where the fallback was loaded from. The relaunch
+refuses if there is no completed round or the fallback pair cannot be loaded. Final pairs are
+looked for by tag in the model root. Once `final_save` is recorded as done, an unreadable or
+mismatching planned final file stops the relaunch without replacing the saved models or config.
+The attempt still counts in the manifest. Restore a trusted copy that matches the recorded digests
+when present, or start a new run, launched without those four options.
 
 A run seeded past the last VAE round with an explicit checkpoint can record the VAE stage as
 done with zero completed rounds of its own. With a matching configuration and the run's own
