@@ -780,11 +780,12 @@ flagged so default queries (and therefore the plots) ignore them — otherwise r
 would appear twice and corrupt every curve. Rows from completed rounds stay live; they are
 valid history. See [`DATABASE.md`](DATABASE.md) for the supersede mechanics.
 
-Explicit checkpoint flags (`--load-tag` / `--load-dir` [+ `--start-round`]) are the escape
-hatch: they override the manifest, trim `completed_rounds` below the forced start round, and
-clear `stages_done` so downstream stages re-run against the re-trained rounds. A full
+`--load-dir checkpoints --load-tag round_XX` seeds a new run. On an in-process retry, the same
+explicit options override the manifest, trim `completed_rounds` below the selected start round,
+and clear `stages_done` so downstream stages re-run against the re-trained rounds. A full
 `--load-tag {full-tag}` adopts that run's tag and always requires its own readable manifest,
-even when final weights are on disk. The manifest may be unavailable because the run stopped
+even when final weights are on disk. When the resume plan selects the final pair, `--load-dir`
+specifies where to load it from. The manifest may be unavailable because the run stopped
 before the pipeline constructor wrote it, because the file is unreadable, or because it was
 written on another host whose name is part of the filename. In those cases, start a new run
 without `--load-tag` or supply a tag with a readable manifest on this host. The CLI takes the
@@ -861,18 +862,20 @@ decoder, forests, RF evaluation artifacts, calibrator, saved UMAP models, and sa
 artifacts first, then the config, then the models. This order breaks the verified set before
 removing the config and removes the config before moving the forest. It then supersedes all prior
 rows for the tag in the three training tables above and writes the new manifest at attempt 1.
+If the launch stops during archiving, repeat the same command to complete the archive.
 `--force-tag` overrides tag collision guards, including the Hub guard for `--hf-upload`. A
 restart that also uploads needs both options when the tag already exists on the Hub: the Hub
 guard runs at start-up whatever else is given, and stops the launch before the pipeline is
 built.
-The constructor checks for a stale round-data producer after checking the configuration and
-before updating the run's state.
+After checking the configuration and choosing a weight source, the constructor checks for a
+stale round-data producer, flags stale training rows on resume, and records the attempt in
+the manifest before loading any weights.
 
-An explicit checkpoint reset of an existing tag archives the same files before loading its
+An explicit checkpoint reset of an existing tag occurs only on an in-process retry of a launch
+seeded with explicit checkpoint options. The retry archives the same files before loading the
 checkpoint. Its archive name includes the manifest attempt number. A new manifest also archives any
 earlier files for its tag in `{model_path}/archive/{display_tag}_{integer_run_start_time}_earlier_run/`.
-The pipeline creates no archive for a tag with no earlier files. If the launch stops during
-archiving, repeat the same command to complete the archive.
+The pipeline creates no archive for a tag with no earlier files.
 
 The local tag guard treats a run as unfinished when any of `vae_rounds`, `vae_plots`,
 `rf_train`, `final_save`, or `rf_plots` is incomplete, when upload is enabled for the
@@ -913,15 +916,52 @@ missing or unreadable saved config when the refusal names that file. To replace 
 after a refusal, start a new run under a new `--save-tag` without the old `--load-tag`. A refusal
 stops the relaunch before final save, RF plots, or Hub upload.
 
-`final_save` writes the encoder and decoder and publishes the config atomically. It skips the
-forest write when the file matches the remembered digest and publishes the forest atomically
-otherwise. Hub upload takes the calibrator when the saved config records active calibration.
+`final_save` saves the encoder and decoder to owned `.tmp.keras` files in the destination
+directory. After both saves succeed, it replaces each file atomically. A stop between the
+replacements can leave a new encoder beside the previous decoder, with both files complete.
+A pending `final_save` writes both files again. The stage also publishes the config atomically
+and records completion after publishing its outputs. Round checkpoints use the same model
+save and are recorded as complete only after it succeeds.
+`final_save` skips the forest write when the file matches the remembered digest and publishes it
+atomically otherwise. Hub upload takes the calibrator when the saved config records active
+calibration.
 
-While the VAE stage is still unfinished, a manifest with no completed rounds restarts training
-at round 1 with fresh weights under the same tag. In this case, `--start-round` has no effect
-because the run has no completed round to start from. Otherwise the pipeline loads the run's
-final weights when available or falls back to its last completed round for a matching
-training configuration.
+On a full-tag relaunch, a manifest with an unfinished VAE stage and no
+completed rounds restarts training at round 1 with fresh weights under the same tag.
+`--start-round` has no effect in this case. Otherwise the plan selects the final pair when
+both files exist in the model root, or uses the last completed round number in the manifest to
+select a pair from the shared `checkpoints/` directory. If the planned final pair fails to load
+from an explicit `--load-dir`, drop `--load-dir` to load the pair in the model root.
+
+Round checkpoints are written to `checkpoints/`, which every run under this model path shares
+and archives into `checkpoints/archive/`, so a round file found there now may be another run's.
+Checkpoint ownership is tracked in [#613](https://github.com/zachtheyek/Aetherscan/issues/613).
+
+An explicit checkpoint that is missing or unreadable stops a warm start or its in-process
+retry on the attempt that cannot load it. The refusal names the requested checkpoint and
+includes the archive location if the retry moved the tag's existing outputs. A missing round
+seed at or above the start round may have been moved into `checkpoints/archive/` during the
+first attempt's start-up.
+A failed load leaves the launch configuration as it was. If a file could not be read and the
+error was temporary, the same command can be repeated. Fresh launches and restarts that request
+no weights start with fresh weights.
+
+When the pair selected by the manifest is missing or unreadable, the refusal identifies
+the recorded round and both expected paths. Restore trusted copies of both files to resume
+the existing tag, or seed a new run from a trusted earlier checkpoint with
+`--load-dir checkpoints --load-tag round_XX`.
+
+If a full-tag relaunch cannot load the planned final pair in the model root and `final_save`
+is pending, it can try the round number recorded in the manifest. The warning names the
+unreadable file and the fallback pair in the shared `checkpoints/` directory. The pending
+`final_save` publishes the final weights again. The relaunch refuses if there is no completed
+round or the fallback pair cannot be loaded. When neither pair can be loaded, the refusal
+names the pair to restore from a trusted copy (one with a missing or unreadable file), if
+there is one; the other way on is a new run, launched without `--load-tag`, `--load-dir`,
+`--start-round` and `--restart-tag`. Once `final_save` is recorded as done, an
+unreadable planned final file stops the relaunch without replacing the saved models or config.
+The attempt still counts in the manifest. Restore the unreadable file from a copy you trust,
+or start a new run, launched without those four options.
 
 A run seeded past the last VAE round with an explicit checkpoint can record the VAE stage as
 done with zero completed rounds of its own. With a matching configuration and the run's own

@@ -7,7 +7,7 @@ path, so each write goes to a temporary of its own and is published with os.repl
 temporary's name says who is writing it, which lets a later run tell a file that a live run
 is still filling from one that a dead run left behind:
 
-    <target>.<scope>.<pid>.<start>.<hex>.tmp      (.tmp.npy for the stamp array)
+    <target>.<scope>.<pid>.<start>.<hex>.tmp      (.tmp.npy for arrays, .tmp.keras for VAE models)
 
 `scope` includes the host name, PID namespace and boot ID where available. The writer's
 start time lets a sweep tell whether a PID has been reused. A writer that cannot name
@@ -37,6 +37,7 @@ import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
+from typing import Literal
 
 import psutil
 
@@ -44,12 +45,11 @@ logger = logging.getLogger(__name__)
 
 # Fallback for temporaries whose owner cannot be judged from this process.
 _STALE_TMP_MAX_AGE_S = 24 * 3600
-_OWNER_TOKEN = re.compile(
-    r"\.([A-Za-z0-9-]+)\.([1-9][0-9]*)\.([0-9]+)\.[0-9a-f]{32}\.tmp(?:\.npy)?\Z"
-)
+_TMP_ENDING = r"\.tmp(?:\.(?:npy|keras))?\Z"
+_OWNER_TOKEN = re.compile(r"\.([A-Za-z0-9-]+)\.([1-9][0-9]*)\.([0-9]+)\.[0-9a-f]{32}" + _TMP_ENDING)
 # The format before the owner token, <target>.<pid>.<hex>.tmp, and the one a writer that
 # cannot name itself uses now, <target>.unowned.<pid>.<hex>.tmp (see build_tmp_path).
-_LEGACY_NAME = re.compile(r"\.[1-9][0-9]*\.[0-9a-f]{32}\.tmp(?:\.npy)?\Z")
+_LEGACY_NAME = re.compile(r"\.[1-9][0-9]*\.[0-9a-f]{32}" + _TMP_ENDING)
 _UNOWNED = "unowned"
 _USE_PROC_STAT = Path("/proc/self/stat").is_file()
 _live_tmps: set[str] = set()
@@ -152,10 +152,9 @@ def process_is_live(pid: int, start: int) -> bool:
     return _process_start(pid) == start
 
 
-def build_tmp_path(target: str, *, npy_suffix: bool = False) -> str:
+def build_tmp_path(target: str, *, suffix: Literal["", ".npy", ".keras"] = "") -> str:
     """Build a unique sibling path tagged with the creating process's identity."""
-    stem = os.path.splitext(target)[0] if npy_suffix else target
-    suffix = ".tmp.npy" if npy_suffix else ".tmp"
+    stem = os.path.splitext(target)[0] if suffix else target
     pid = os.getpid()
     try:
         # Under a /proc that numbers processes differently the entry under our PID is
@@ -169,8 +168,8 @@ def build_tmp_path(target: str, *, npy_suffix: bool = False) -> str:
         # The marker keeps the owner pattern from matching whatever the target is called:
         # with a target such as "x.<a scope>.1.npy" the bare "<stem>.<pid>.<hex>" would read
         # as scope, PID 1 and this PID as a start time, and a sweep would judge it by PID 1.
-        return f"{stem}.{_UNOWNED}.{pid}.{uuid.uuid4().hex}{suffix}"
-    return f"{stem}.{owner_scope()}.{pid}.{start}.{uuid.uuid4().hex}{suffix}"
+        return f"{stem}.{_UNOWNED}.{pid}.{uuid.uuid4().hex}.tmp{suffix}"
+    return f"{stem}.{owner_scope()}.{pid}.{start}.{uuid.uuid4().hex}.tmp{suffix}"
 
 
 def parse_tmp_owner(path: str) -> tuple[str, int, int] | None:
@@ -183,9 +182,9 @@ def parse_tmp_owner(path: str) -> tuple[str, int, int] | None:
 
 
 @contextmanager
-def owned_tmp_path(target: str, *, npy_suffix: bool = False) -> Iterator[str]:
+def owned_tmp_path(target: str, *, suffix: Literal["", ".npy", ".keras"] = "") -> Iterator[str]:
     """Yield a temporary for the caller to publish with os.replace; clean up on failure."""
-    path = build_tmp_path(target, npy_suffix=npy_suffix)
+    path = build_tmp_path(target, suffix=suffix)
     owner_pid = os.getpid()
     try:
         with _live_tmps_lock:
@@ -255,7 +254,7 @@ def sweep_abandoned_tmps(directory: str, *, stem: str | None = None, context: st
     cutoff = time.time() - _STALE_TMP_MAX_AGE_S
     scope = owner_scope()  # the same for every file of this sweep
     table_is_ours = process_table_is_ours()
-    for path in glob.glob(f"{prefix}.tmp.npy") + glob.glob(f"{prefix}.tmp"):
+    for path in glob.iglob(f"{prefix}.tmp*"):
         name = os.path.basename(path)
         if _OWNER_TOKEN.search(name) is None and _LEGACY_NAME.search(name) is None:
             continue  # not a temporary this code wrote

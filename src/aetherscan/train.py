@@ -265,17 +265,46 @@ def archive_directory(base_dir: str, target_dirs: list[str] | None = None, round
             logger.info(f"No files with round >= {round_num} found to delete")
 
 
-def _model_pair_exists(base_dir: str, tag: str) -> bool:
-    """True when the encoder/decoder pair for `tag` both exist in base_dir."""
-    return os.path.exists(
-        os.path.join(base_dir, f"vae_encoder_{display_tag(tag, get_machine_name())}.keras")
-    ) and os.path.exists(
-        os.path.join(base_dir, f"vae_decoder_{display_tag(tag, get_machine_name())}.keras")
+def _vae_model_paths(base_dir: str, tag: str) -> tuple[str, str]:
+    file_tag = display_tag(tag, get_machine_name())
+    return (
+        os.path.join(base_dir, f"vae_encoder_{file_tag}.keras"),
+        os.path.join(base_dir, f"vae_decoder_{file_tag}.keras"),
     )
 
 
+def _model_pair_exists(base_dir: str, tag: str) -> bool:
+    """True when the encoder/decoder pair for `tag` both exist in base_dir."""
+    return all(os.path.exists(path) for path in _vae_model_paths(base_dir, tag))
+
+
 class ResumeRefusedError(FileNotFoundError):
-    """A full-tag training relaunch cannot safely resume."""
+    """A training launch cannot safely proceed with the requested run or weights."""
+
+
+class _ModelReadError(ValueError):
+    """A model file is there and could not be read."""
+
+    def __init__(self, path: str, error: BaseException | str):
+        # The arguments are (path, cause), so the exception survives pickling.
+        super().__init__(path, error if isinstance(error, str) else _exception_detail(error))
+        self.path = path
+
+    def __str__(self) -> str:
+        return f"Cannot load {self.args[0]}: {self.args[1]}"
+
+
+_TEMPORARY_READ_RETRY = "\nIf the error was temporary, the same command can be repeated."
+# A full --load-tag is adopted as the run's tag (a new --save-tag alone starts nothing new),
+# and the other checkpoint options seed or restart from files that are already there.
+_NEW_RUN = (
+    "start a new run (launch without --load-tag, --load-dir, --start-round and --restart-tag)"
+)
+_SHARED_ROUND_CHECKPOINTS = (
+    "Round checkpoints are written to checkpoints/, which every run under this model path "
+    "shares and archives into checkpoints/archive/, so a round file found there now may be "
+    "another run's."
+)
 
 
 _RESUME_RUNTIME_KEYS = frozenset(
@@ -1550,26 +1579,164 @@ class TrainingPipeline:
         self._rf_artifact_refusals: dict[str, str] = {}
         self._rf_shap_cache: dict[str, dict] = {}
 
+        if plan is not None:
+            self._load_planned_models(*plan)
+        # A failed planned load ends the launch, so no later attempt needs these directories.
+        self._setup_directories()
+
+        # COMMENTED OUT: Removing TensorBoard support
+        # Setup TensorBoard logging
+        # self._setup_tensorboard_logging()
+
+    def _load_planned_models(self, tag: str | None, directory: str | None) -> None:
         try:
-            if plan is not None:
-                self.load_models(tag=plan[0], dir=plan[1])
-
+            self.load_models(tag=tag, dir=directory)
         except Exception as e:
-            logger.error(f"Error loading models from checkpoint: {e}")
-            logger.info("Resetting config.checkpoint to start training from scratch")
-            self.config.checkpoint.load_dir = None
-            self.config.checkpoint.load_tag = None
-            self.config.checkpoint.start_round = 1
-            raise  # Re-raise to propagate error
+            raise_if_shutdown_requested(e)
+            checkpoint = self.config.checkpoint
+            state = self.run_state
+            final_resume = directory is None and tag == checkpoint.save_tag
+            missing = isinstance(e, FileNotFoundError)
+            read_failed = isinstance(e, _ModelReadError)
+            retry = _TEMPORARY_READ_RETRY if read_failed else ""
+            base_dir = os.path.join(self.config.model_path, directory or "")
+            model_paths = _vae_model_paths(base_dir, tag if tag is not None else "final")
+            paths = ", ".join(model_paths)
+            if missing:
+                detail = (
+                    f"Cannot load requested weights: The checkpoint pair ({paths}) "
+                    f"is missing or incomplete."
+                )
+            elif read_failed:
+                detail = str(e)
+            else:
+                detail = (
+                    f"Cannot load requested weights from the checkpoint pair ({paths}): "
+                    f"{_exception_detail(e)}"
+                )
+            if directory == "checkpoints" and tag != checkpoint.load_tag and state.completed_rounds:
+                manifest_detail = (
+                    f"The manifest records round {state.resume_round - 1} as the last completed "
+                    f"round for run {state.tag!r}."
+                )
+                if missing:
+                    detail = (
+                        f"{manifest_detail} The expected checkpoint pair ({paths}) "
+                        f"is missing or incomplete."
+                    )
+                else:
+                    detail += f"\n{manifest_detail}"
+                    if isinstance(e, _ModelReadError):
+                        other_path = model_paths[1] if e.path == model_paths[0] else model_paths[0]
+                        detail += f" The other checkpoint file is {other_path}."
+                restore = (
+                    "To resume this run, restore trusted copies of both files. "
+                    if missing or read_failed
+                    else ""
+                )
+                raise ResumeRefusedError(
+                    f"{detail}{retry}\n{_SHARED_ROUND_CHECKPOINTS}\n"
+                    f"{restore}To seed a new run "
+                    f"from a trusted earlier checkpoint, use --load-dir checkpoints "
+                    f"--load-tag round_XX."
+                ) from e
 
-        finally:
-            # Regardless whether checkpoints were loaded or not, we finish the directory setup
-            # since fault tolerance expects a clean directory structure
-            self._setup_directories()
+            if not final_resume:
+                if self._checkpoint_reset_archive is not None:
+                    detail += f"\nEarlier files were archived at {self._checkpoint_reset_archive}."
+                if directory is not None and tag == checkpoint.save_tag:
+                    detail += (
+                        f"\nThe pair was looked for under --load-dir {directory}. The resume plan "
+                        f"found this run's final pair in the model root. Drop --load-dir to resume "
+                        f"from it."
+                    )
+                if (
+                    missing
+                    and directory == "checkpoints"
+                    and state.attempt > 1
+                    and (round_seed := re.fullmatch(r"round_(\d+)", tag or ""))
+                    and int(round_seed[1]) >= self._start_round
+                ):
+                    detail += (
+                        "\nThe first attempt's start-up may have moved the checkpoint into "
+                        "checkpoints/archive/."
+                    )
+                raise ResumeRefusedError(f"{detail}{retry}") from e
 
-            # COMMENTED OUT: Removing TensorBoard support
-            # Setup TensorBoard logging
-            # self._setup_tensorboard_logging()
+            if state.is_stage_done(STAGE_FINAL_SAVE):
+                recovery = f"To go on, {_NEW_RUN}."
+                if read_failed:
+                    recovery = f"Restore the unreadable file from a copy you trust, or {_NEW_RUN}."
+                elif missing:
+                    recovery = f"Restore trusted copies of the missing files, or {_NEW_RUN}."
+                raise ResumeRefusedError(
+                    f"{detail}{retry}\nThe manifest records final_save as done. {recovery}\n"
+                    f"{_SHARED_ROUND_CHECKPOINTS}"
+                ) from e
+
+            if not state.completed_rounds:
+                raise ResumeRefusedError(
+                    f"{detail}{retry}\nThis run has no completed round checkpoint. "
+                    f"To go on, {_NEW_RUN}."
+                ) from e
+
+            round_tag = f"round_{state.resume_round - 1:02d}"
+            round_dir = "checkpoints"
+            round_model_paths = _vae_model_paths(
+                os.path.join(self.config.model_path, round_dir), round_tag
+            )
+            round_paths = ", ".join(round_model_paths)
+            try:
+                self.load_models(tag=round_tag, dir=round_dir)
+            except Exception as fallback_error:
+                raise_if_shutdown_requested(fallback_error)
+                if isinstance(fallback_error, FileNotFoundError):
+                    fallback_detail = (
+                        f"The fallback checkpoint pair ({round_paths}) is missing or incomplete."
+                    )
+                elif isinstance(fallback_error, _ModelReadError):
+                    other_path = (
+                        round_model_paths[1]
+                        if fallback_error.path == round_model_paths[0]
+                        else round_model_paths[0]
+                    )
+                    fallback_detail = (
+                        f"Fallback checkpoint: {fallback_error} (the other checkpoint file "
+                        f"is {other_path})"
+                    )
+                    # One sentence about repeating, under the first read that failed.
+                    if not read_failed:
+                        fallback_detail += _TEMPORARY_READ_RETRY
+                else:
+                    fallback_detail = (
+                        f"Cannot load weights from the fallback checkpoint pair "
+                        f"({round_paths}): {_exception_detail(fallback_error)}"
+                    )
+                # Restoring helps only for a pair with a missing or unreadable file.
+                restorable = [
+                    name
+                    for name, at_fault in (
+                        ("the final pair", missing or read_failed),
+                        (
+                            "the round checkpoint pair",
+                            isinstance(fallback_error, (FileNotFoundError, _ModelReadError)),
+                        ),
+                    )
+                    if at_fault
+                ]
+                way_out = f"To go on, {_NEW_RUN}."
+                if restorable:
+                    target = "either pair" if len(restorable) == 2 else restorable[0]
+                    way_out = (
+                        f"Restore a trusted copy of {target} to resume this run, or {_NEW_RUN}."
+                    )
+                raise ResumeRefusedError(
+                    f"{detail}{retry}\n{fallback_detail}\n{_SHARED_ROUND_CHECKPOINTS}\n{way_out}"
+                ) from fallback_error
+            logger.warning(
+                f"{detail}\nResuming from the shared checkpoints/ directory using the pair "
+                f"for round {state.resume_round - 1} ({round_paths}).\n{_SHARED_ROUND_CHECKPOINTS}"
+            )
 
     # COMMENTED OUT: Removing TensorBoard support
     # def __del__(self):
@@ -1739,8 +1906,8 @@ class TrainingPipeline:
 
         plan = self._resume_load_plan(state)
 
-        # A refusal leaves the producer records alone. Reap before changing the manifest,
-        # touching checkpoints, or clearing round directories.
+        # Reap before changing the manifest, touching checkpoints, or clearing round directories.
+        self._checkpoint_reset_archive = None
         self._round_data_base_dir = self._resolve_round_data_base_dir()
         reap_stale_producer(self._round_data_base_dir)
 
@@ -1787,12 +1954,16 @@ class TrainingPipeline:
         if restarting:
             self._archive_run_models(tag, file_tag, archive, plan)
         elif manifest is not None and explicit_checkpoint:
+            # NOTE: this retry trims the rounds, clears the stages, archives the tag's outputs and
+            # writes the manifest before the seed is loaded, so a seed that then cannot be loaded
+            # is refused after the move (the refusal names the archive). Loading first belongs
+            # with the manifest's record of the seed (#596).
             archive = os.path.join(
                 self.config.model_path,
                 "archive",
                 f"{file_tag}_{int(state.run_start_time)}_attempt_{state.attempt}",
             )
-            self._archive_run_models(tag, file_tag, archive, plan)
+            self._checkpoint_reset_archive = self._archive_run_models(tag, file_tag, archive, plan)
         elif manifest is None:
             archive = os.path.join(
                 self.config.model_path,
@@ -1829,7 +2000,7 @@ class TrainingPipeline:
         file_tag: str,
         archive: str,
         plan: tuple[str | None, str | None] | None,
-    ) -> None:
+    ) -> str | None:
         model_dir = self.config.model_path
         model_names = (
             f"vae_encoder_{file_tag}.keras",
@@ -1873,7 +2044,7 @@ class TrainingPipeline:
                     )
 
         if not sources:
-            return
+            return None
         os.makedirs(archive, exist_ok=True)
         for source in sources:
             target = os.path.join(archive, os.path.basename(source))
@@ -1887,6 +2058,7 @@ class TrainingPipeline:
                     os.replace(temp, target)
                 os.unlink(source)
         logger.info(f"Archived the earlier attempt's model artifacts and saved config at {archive}")
+        return archive
 
     def _persist_run_state(self):
         """Persist the run manifest (atomic tmp -> replace)."""
@@ -8535,45 +8707,30 @@ class TrainingPipeline:
         if tag is None:
             tag = self.config.checkpoint.save_tag
 
-        if dir is not None:
-            encoder_path = os.path.join(
-                self.config.model_path,
-                dir,
-                f"vae_encoder_{display_tag(tag, get_machine_name())}.keras",
-            )
-            decoder_path = os.path.join(
-                self.config.model_path,
-                dir,
-                f"vae_decoder_{display_tag(tag, get_machine_name())}.keras",
-            )
-            rf_path = os.path.join(
-                self.config.model_path,
-                dir,
-                f"random_forest_{display_tag(tag, get_machine_name())}.joblib",
-            )
-        else:
-            encoder_path = os.path.join(
-                self.config.model_path, f"vae_encoder_{display_tag(tag, get_machine_name())}.keras"
-            )
-            decoder_path = os.path.join(
-                self.config.model_path, f"vae_decoder_{display_tag(tag, get_machine_name())}.keras"
-            )
-            rf_path = os.path.join(
-                self.config.model_path,
-                f"random_forest_{display_tag(tag, get_machine_name())}.joblib",
-            )
+        base_dir = (
+            os.path.join(self.config.model_path, dir) if dir is not None else self.config.model_path
+        )
+        encoder_path, decoder_path = _vae_model_paths(base_dir, tag)
+        rf_path = os.path.join(
+            base_dir, f"random_forest_{display_tag(tag, get_machine_name())}.joblib"
+        )
+        os.makedirs(base_dir, exist_ok=True)
+        for path in (encoder_path, decoder_path):
+            stem = os.path.splitext(os.path.basename(path))[0]
+            sweep_abandoned_tmps(base_dir, stem=stem, context=f"{stem}: ")
 
-        os.makedirs(
-            os.path.dirname(encoder_path), exist_ok=True
-        )  # Create dir if it doesn't exist (encoder_path, decoder_path, rf_path all share parent dir)
-
-        # Save VAE encoder (main model for inference)
-        self.vae.encoder.save(encoder_path)
-        logger.info(f"Saved VAE encoder to {encoder_path}")
-
-        # Save decoder
-        self.vae.decoder.save(decoder_path)
-        logger.info(f"Saved VAE decoder to {decoder_path}")
+        with (
+            owned_tmp_path(encoder_path, suffix=".keras") as encoder_tmp,
+            owned_tmp_path(decoder_path, suffix=".keras") as decoder_tmp,
+        ):
+            self.vae.encoder.save(encoder_tmp)
+            self.vae.decoder.save(decoder_tmp)
+            # NOTE: A stop between replacements can leave a new encoder beside an old decoder.
+            # Each file is complete, and a pending final_save writes both again.
+            os.replace(encoder_tmp, encoder_path)
+            logger.info(f"Saved VAE encoder to {encoder_path}")
+            os.replace(decoder_tmp, decoder_path)
+            logger.info(f"Saved VAE decoder to {decoder_path}")
 
         # Save Random Forest
         if self.rf_model is not None:
@@ -8604,57 +8761,59 @@ class TrainingPipeline:
 
         tag = _resolve_load_tag(base_dir, tag)
 
-        # Construct filepaths
-        encoder_path = os.path.join(
-            base_dir, f"vae_encoder_{display_tag(tag, get_machine_name())}.keras"
-        )
-        decoder_path = os.path.join(
-            base_dir, f"vae_decoder_{display_tag(tag, get_machine_name())}.keras"
-        )
+        encoder_path, decoder_path = _vae_model_paths(base_dir, tag)
         rf_path = os.path.join(
             base_dir, f"random_forest_{display_tag(tag, get_machine_name())}.joblib"
         )
 
-        # Load the models
-        try:
-            logger.info(f"Loading models from {base_dir} with tag '{tag}'")
+        logger.info(f"Loading models from {base_dir} with tag '{tag}'")
 
-            # Load encoder & decoder
-            checkpoint_encoder = tf.keras.models.load_model(encoder_path)
-            checkpoint_decoder = tf.keras.models.load_model(decoder_path)
-
-            # Transfer weights
-            self.vae.encoder.set_weights(checkpoint_encoder.get_weights())
-            self.vae.decoder.set_weights(checkpoint_decoder.get_weights())
-
-            logger.info("VAE loaded successfully")
-
-            # Load Random Forest if it exists
-            if os.path.exists(rf_path):
+        def read(path: str):
+            try:
+                return tf.keras.models.load_model(path)
+            except Exception as e:
+                raise_if_shutdown_requested(e)
+                logger.error(f"Failed to load models: {e}")
+                # A file that vanished after the pair was found is missing, not unreadable.
+                # Only a clear "not there" counts: a path that cannot be examined stays a
+                # read error.
                 try:
-                    model = RandomForestModel()
-                    model.load(rf_path)
-                except Exception as e:
-                    raise_if_shutdown_requested(e)
-                    logger.warning(
-                        f"Cannot load Random Forest at {rf_path}: {_exception_detail(e)}"
-                    )
-                else:
-                    self.rf_model = model
-                    self._rf_loaded_from_tag = tag
-                    self._rf_forest_digest = None
-                    self._rf_resume_failure = None
-                    logger.info("Random Forest loaded successfully")
+                    os.stat(path)
+                    gone = False
+                except FileNotFoundError:
+                    gone = True
+                except OSError:
+                    gone = False
+                if gone:
+                    raise FileNotFoundError(f"{path} is no longer there") from e
+                raise _ModelReadError(path, e) from e
+
+        checkpoint_encoder = read(encoder_path)
+        checkpoint_decoder = read(decoder_path)
+        self.vae.encoder.set_weights(checkpoint_encoder.get_weights())
+        self.vae.decoder.set_weights(checkpoint_decoder.get_weights())
+        logger.info("VAE loaded successfully")
+
+        # Load Random Forest if it exists
+        if os.path.exists(rf_path):
+            try:
+                model = RandomForestModel()
+                model.load(rf_path)
+            except Exception as e:
+                raise_if_shutdown_requested(e)
+                logger.warning(f"Cannot load Random Forest at {rf_path}: {_exception_detail(e)}")
             else:
-                logger.info(
-                    f"Random Forest not found at {rf_path} - this is normal if RF hasn't been trained yet"
-                )
+                self.rf_model = model
+                self._rf_loaded_from_tag = tag
+                self._rf_forest_digest = None
+                self._rf_resume_failure = None
+                logger.info("Random Forest loaded successfully")
+        else:
+            logger.info(
+                f"Random Forest not found at {rf_path} - this is normal if RF hasn't been trained yet"
+            )
 
-            logger.info(f"Successfully loaded models from {base_dir} with tag '{tag}'")
-
-        except Exception as e:
-            logger.error(f"Failed to load models: {e}")
-            raise  # Re-raise to propagate error
+        logger.info(f"Successfully loaded models from {base_dir} with tag '{tag}'")
 
     def _attempt_plots(self, plot_calls: list[tuple[Callable, str]], failures: list[str]) -> None:
         """

@@ -350,7 +350,9 @@ still need the ones after it:
    background-plate block.
 2. **Pools** — stop managed multiprocessing pools and any registered plot pools before shared
    memory is released.
-   After the pools stop, remove the process's registered cache temporaries.
+   After the pools stop, remove the process's registered temporaries, including `.tmp.keras`
+   files from an interrupted VAE model save. Model saves sweep abandoned temporaries for the
+   files they publish.
 3. **Shared memory** — nothing is attached anymore; unlink + verify.
 4. **Monitor** — stopping it triggers the final resource plot, which *queries the DB*.
 5. **Database** — final buffer flush; nothing writes after this.

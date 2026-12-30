@@ -233,7 +233,9 @@ a DB row, `save_tag` included, changes:
 configuration mismatch refuses the relaunch unless `--restart-tag` requests a fresh run under the
 same tag. With a matching configuration, a manifest with no completed rounds and an unfinished
 VAE stage resumes at round 1 with fresh weights. Otherwise the resume plan selects the run's
-own final weights or its last completed round, and refuses the relaunch when it has neither.
+own final weights or the checkpoint for the last completed round in the shared `checkpoints/`
+directory ([#613](https://github.com/zachtheyek/Aetherscan/issues/613)), and refuses the relaunch
+when it has neither.
 Inference uses the `inference_cadences` manifest for in-process
 retries. Stale rows from failed attempts are flagged `superseded` in the DB
 ([`DATABASE.md`](DATABASE.md)). Because model filenames carry the
