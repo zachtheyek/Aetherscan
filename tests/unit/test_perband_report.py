@@ -116,15 +116,19 @@ def test_map_catalog_cadences_matches_inference_node_grouping(make_inference_csv
         f"/data/{node}_guppi_{scan}.h5" for node in ("blc46", "blc26") for scan in range(6)
     ]
     ordinary_paths = [f"/data/spliced_guppi_{scan}.h5" for scan in range(6)]
+    other_node_paths = [f"/other{path}" for path in node_paths]
+    padded = {**colliding, "Cadence ID": " 4-blc26 "}
     csv_path = str(
         make_inference_csv(
             "perband_nodes.csv",
             groups=[
                 (ordinary, ordinary_paths),
                 ({**split, "Cadence ID": " 2 "}, node_paths),
+                (split, other_node_paths),
                 (incomplete, node_paths[:-1]),
+                ({**incomplete, "Cadence ID": "3-mixed"}, ordinary_paths + node_paths[:6]),
                 (colliding, node_paths),
-                ({**colliding, "Cadence ID": "4-blc26"}, ordinary_paths),
+                (padded, ordinary_paths),
                 ({**colliding, "Cadence ID": " "}, node_paths),
             ],
         )
@@ -135,7 +139,16 @@ def test_map_catalog_cadences_matches_inference_node_grouping(make_inference_csv
 
     grouped = perband_report._group_catalog_csv(csv_path, columns, h5_column, expected_obs=6)
 
-    assert [key for key, _, _ in grouped] == [group.key for group in valid]
+    assert (
+        [key for key, _, _ in grouped]
+        == [group.key for group in valid]
+        == [
+            tuple(ordinary.values()),
+            tuple({**split, "Cadence ID": "2-blc46"}.values()),
+            tuple({**split, "Cadence ID": "2-blc26"}.values()),
+            tuple(padded.values()),
+        ]
+    )
     assert (
         perband_report.map_catalog_cadences(csv_path)
         == [(index, group.key[2], float(group.key[4])) for index, group in enumerate(valid, 1)]

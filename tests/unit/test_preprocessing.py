@@ -409,11 +409,12 @@ class TestGroupNodeStreams:
         assert valid == [preprocessing.CadenceGroup(tuple(key.values()), paths, csv_path, 6, True)]
 
     @pytest.mark.parametrize("node_group_case", ["node_major"], indirect=True)
+    @pytest.mark.parametrize("existing_id", ["44740-blc26", " 44740-blc46 "], ids=["raw", "padded"])
     def test_group_rejects_entire_split_when_later_catalog_key_collides(
-        self, node_group_case, make_inference_csv, h5_col, caplog
+        self, node_group_case, make_inference_csv, h5_col, caplog, existing_id
     ):
         _, _, key, paths, _ = node_group_case
-        existing_key = {**key, "Cadence ID": "44740-blc26"}
+        existing_key = {**key, "Cadence ID": existing_id}
         existing_paths = [f"/data/already_qualified_{scan}.h5" for scan in range(6)]
         csv_path = str(
             make_inference_csv(
@@ -430,7 +431,40 @@ class TestGroupNodeStreams:
         assert flagged == [
             preprocessing.CadenceGroup(tuple(key.values()), paths, csv_path, 6, False)
         ]
-        assert f"qualified key {existing} collides" in caplog.text
+        qualified = tuple({**existing_key, "Cadence ID": existing_id.strip()}.values())
+        assert f"qualified key {qualified} is already used by another cadence of this catalog" in (
+            caplog.text
+        )
+
+    @pytest.mark.parametrize("node_group_case", ["node_major"], indirect=True)
+    def test_group_keeps_first_split_when_stream_keys_are_already_issued(
+        self, node_group_case, make_inference_csv, h5_col, caplog
+    ):
+        _, _, key, paths, streams = node_group_case
+        first = {**key, "Cadence ID": "44740"}
+        second = {**key, "Cadence ID": " 44740"}
+        second_paths = [f"/other{path}" for path in paths]
+        csv_path = str(
+            make_inference_csv("collision.csv", groups=[(first, paths), (second, second_paths)])
+        )
+
+        valid, flagged = group_observations_from_csv(
+            csv_path, list(key), h5_col, split_node_streams=True
+        )
+
+        assert valid == [
+            preprocessing.CadenceGroup(
+                ("T", "S", "C", f"44740-{node}", "5063"), stream, csv_path, 6, True
+            )
+            for node, stream in streams.items()
+        ]
+        assert flagged == [
+            preprocessing.CadenceGroup(tuple(second.values()), second_paths, csv_path, 6, False)
+        ]
+        qualified = ("T", "S", "C", "44740-blc46", "5063")
+        assert f"qualified key {qualified} is already used by another cadence of this catalog" in (
+            caplog.text
+        )
 
     @pytest.mark.parametrize("node_group_case", ["node_major"], indirect=True)
     def test_group_plans_one_unit_per_node(self, initialized_runtime, node_group_case):

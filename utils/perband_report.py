@@ -194,6 +194,16 @@ def _group_catalog_csv(
     # Duplicate the planner's node split here so this report can run without aetherscan.
     column_indices = {col.strip().lower(): i for i, col in enumerate(group_by_cols)}
     cadence_id_index = column_indices.get("cadence id")
+    taken_keys: set[tuple] = set()
+    if cadence_id_index is not None:
+        taken_keys = {
+            (
+                *key[:cadence_id_index],
+                (key[cadence_id_index] or "").strip(),
+                *key[cadence_id_index + 1 :],
+            )
+            for key in groups
+        }
     valid = []
     for key, (paths, band, frequency) in groups.items():
         if len(paths) == expected_obs:
@@ -217,7 +227,8 @@ def _group_catalog_csv(
             (*key[:cadence_id_index], f"{cadence_id}-{node}", *key[cadence_id_index + 1 :])
             for node in node_counts
         ]
-        if not any(stream_key in groups for stream_key in stream_keys):
+        if not any(stream_key in taken_keys for stream_key in stream_keys):
+            taken_keys.update(stream_keys)
             valid.extend((stream_key, band, frequency) for stream_key in stream_keys)
     return valid
 

@@ -65,7 +65,8 @@ from `inference.cadence_h5_path_col` (default `".h5 path"`):
 - Other wrong-count groups are **flagged and skipped** with a warning, including
   incomplete streams, groups with missing node prefixes, duplicated spliced cadences,
   and oversized groups with a missing or blank `Cadence ID` or a qualified key that
-  collides with an existing catalog key.
+  matches an existing catalog key after stripping its identifier or matches a stream key
+  issued for an earlier group in the same catalog.
 - A missing required CSV column raises `KeyError` (logged, and the CSV is skipped).
 
 `DataPreprocessor.plan_cadences()` turns the valid groups into `PendingCadence` work units,

@@ -54,7 +54,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--session", help="Optional exact Session value for --catalog resolution")
     parser.add_argument(
         "--cadence-id",
-        help="Exact Cadence ID for --catalog, including the node suffix for a split stream",
+        help="Optional exact Cadence ID value for --catalog resolution (with the node suffix "
+        "for a per-node stream, e.g. 44740-blc46)",
     )
     parser.add_argument(
         "--frequency-mhz",
@@ -177,10 +178,10 @@ def _format_catalog_match(group: Any) -> str:
 
 
 def _resolve_catalog(args: argparse.Namespace, config: Any) -> list[str]:
-    """Group the catalog as inference does and find the requested cadence."""
     from aetherscan.preprocessing import group_observations_from_csv  # noqa: PLC0415
 
     group_by_cols = list(config.inference.cadence_group_by_cols)
+    # NOTE: reuses preprocessing.py:967-1044, preserving ordered grouping and flagged groups.
     valid, flagged = group_observations_from_csv(
         csv_path=args.catalog,
         group_by_cols=group_by_cols,

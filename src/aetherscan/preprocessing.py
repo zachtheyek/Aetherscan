@@ -1242,7 +1242,8 @@ def group_observations_from_csv(
     flagged_groups rather than valid_groups. When split_node_streams is enabled, oversized
     groups can yield one cadence per backend node if every row has a node prefix and every
     node has exactly expected_obs rows. The stripped Cadence ID must be nonempty, and every
-    qualified stream key must be distinct from the catalog's existing keys.
+    qualified stream key must be distinct from the catalog's keys with stripped identifiers
+    and from previously issued stream keys.
 
     Raises FileNotFoundError if csv_path doesn't exist, and KeyError if any column in
     group_by_cols + [h5_path_col] is missing from the CSV header.
@@ -1284,9 +1285,19 @@ def group_observations_from_csv(
     valid: list[CadenceGroup] = []
     flagged: list[CadenceGroup] = []
     cadence_id_index = None
+    taken_keys: set[tuple] = set()
     if split_node_streams:
         column_indices = {col.strip().lower(): i for i, col in enumerate(group_by_cols)}
         cadence_id_index = column_indices.get("cadence id")
+        if cadence_id_index is not None:
+            taken_keys = {
+                (
+                    *key[:cadence_id_index],
+                    (key[cadence_id_index] or "").strip(),
+                    *key[cadence_id_index + 1 :],
+                )
+                for key in groups
+            }
     split_groups = split_streams = 0
 
     for key, h5_paths in groups.items():
@@ -1319,9 +1330,10 @@ def group_observations_from_csv(
                         )
                         streams[stream_key] = paths
                     collision = next(
-                        (stream_key for stream_key in streams if stream_key in groups), None
+                        (stream_key for stream_key in streams if stream_key in taken_keys), None
                     )
                     if collision is None:
+                        taken_keys.update(streams)
                         valid.extend(
                             CadenceGroup(stream_key, paths, csv_path, expected_obs, True)
                             for stream_key, paths in streams.items()
@@ -1339,7 +1351,8 @@ def group_observations_from_csv(
                     )
                 if collision is not None:
                     details.append(
-                        f"qualified key {collision} collides with an existing catalog group"
+                        f"qualified key {collision} is already used by another cadence "
+                        "of this catalog"
                     )
                 logger.warning(
                     f"Cadence group {key} in {csv_path}: flagged and skipped. Could not split "
