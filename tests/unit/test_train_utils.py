@@ -1365,6 +1365,8 @@ def test_verified_live_checkpoint_load_error_routing(recorded_round_plan, monkey
     monkeypatch.setattr(pipeline, "load_models", loader)
     search = Mock(wraps=train._find_checkpoint_archive)
     monkeypatch.setattr(train, "_find_checkpoint_archive", search)
+    digest = Mock(wraps=train._file_digest)
+    monkeypatch.setattr(train, "_file_digest", digest)
 
     if error == "missing":
         pipeline._load_planned_models(*plan)
@@ -1378,6 +1380,9 @@ def test_verified_live_checkpoint_load_error_routing(recorded_round_plan, monkey
         message = str(refused.value)
         if error == "read":
             assert message.splitlines()[0] == str(failures[error])
+            assert [call.args[0] for call in digest.call_args_list] == [
+                str(path) for path in pair * 2
+            ]
             assert (
                 message.count("If the error was temporary, the same command can be repeated.") == 1
             )
@@ -1449,6 +1454,10 @@ def test_archived_checkpoint_load_error_routing(recorded_round_plan, monkeypatch
             f"The checkpoint pair in {archive} changed while it was being read. "
             "Repeating the command searches the archive again."
         )
+        assert lines[1] == (
+            f"The manifest records round 1 as the last completed round for "
+            f"run {pipeline.run_state.tag!r}."
+        )
     if error == "vanished-before-read":
         for wrong_hint in (
             "refusing to fall back",
@@ -1483,6 +1492,82 @@ def test_archive_search_skips_unreadable_encoder(recorded_round_plan, monkeypatc
     hashed = [call.args[0] for call in hash_file.call_args_list]
     assert str(unreadable / pair[0].name) in hashed
     assert str(unreadable / pair[1].name) not in hashed
+
+
+@pytest.mark.parametrize(
+    ("skipped", "read_error"),
+    [(0, None), (1, None), (2, None), (None, None), (1, "live"), (None, "live"), (None, "final")],
+)
+def test_archive_search_refusal_reports_unreadable_paths(
+    recorded_checkpoints, monkeypatch, skipped, read_error
+):
+    pipeline, _, paths = recorded_checkpoints
+    pair = paths["round_01"]
+    archive_root = pair[0].parent / "archive"
+    unreadable = {
+        _archive_round_pair(pair, f"20260101_12000{index}") / pair[0].name
+        for index in range(skipped or 0)
+    }
+    if read_error == "final":
+        read_path = paths["final"][0]
+    else:
+        read_path = pair[0]
+        for path in paths["final"]:
+            path.unlink()
+    if read_error:
+        unreadable.add(read_path)
+    if read_error != "live":
+        pair[0].write_bytes(b"another run's encoder")
+    plan = pipeline._init_run_state()
+    real_digest = train._file_digest
+
+    def digest(path):
+        if Path(path) in unreadable:
+            raise OSError("temporary I/O error")
+        return real_digest(path)
+
+    monkeypatch.setattr(train, "_file_digest", digest)
+    if skipped is None:
+        archive_root.mkdir()
+        listdir = os.listdir
+
+        def list_archive(path):
+            if Path(path) == archive_root:
+                raise PermissionError("archive inaccessible")
+            return listdir(path)
+
+        monkeypatch.setattr(train.os, "listdir", list_archive)
+
+    with pytest.raises(ResumeRefusedError) as refused:
+        pipeline._load_planned_models(*plan)
+
+    message = str(refused.value)
+    lines = message.splitlines()
+    if skipped is None:
+        search_line = (
+            f"The archive {archive_root} could not be listed "
+            "(PermissionError: archive inaccessible), so it was not searched."
+        )
+        assert "No copy with the recorded contents was found" not in message
+    elif skipped:
+        search_line = (
+            f"No copy with the recorded contents was found in {archive_root}; "
+            f"{skipped} of its directories could not be read."
+        )
+    else:
+        search_line = f"No copy with the recorded contents was found in {archive_root}."
+    assert search_line in lines
+    assert message.count("If the error was temporary") == (0 if skipped == 0 else 1)
+    if skipped != 0:
+        retry_after = search_line
+        if read_error:
+            retry_after = (
+                f"Cannot read {read_path} to check it against the manifest: "
+                "OSError: temporary I/O error"
+            )
+        assert lines[lines.index(retry_after) + 1] == (
+            "If the error was temporary, the same command can be repeated."
+        )
 
 
 def test_finished_final_hash_read_error_keeps_read_refusal(recorded_checkpoints, monkeypatch):
@@ -1565,8 +1650,9 @@ def test_fallback_refusal_places_temporary_retry_once(
 
 
 @pytest.mark.parametrize("has_archive", [True, False], ids=["archived", "refused"])
+@pytest.mark.parametrize("read_fails", [False, True], ids=["read-succeeds", "read-fails"])
 def test_relaunch_detects_live_round_replacement_during_load(
-    recorded_checkpoints, monkeypatch, caplog, has_archive
+    recorded_checkpoints, monkeypatch, caplog, has_archive, read_fails
 ):
     pipeline, _, paths = recorded_checkpoints
     pair = paths["round_01"]
@@ -1580,6 +1666,8 @@ def test_relaunch_detects_live_round_replacement_during_load(
     def replace_during_live_load(*, tag, dir):
         if dir == "checkpoints":
             replacement.replace(pair[0])
+            if read_fails:
+                raise train._ModelReadError(str(pair[0]), OSError("unreadable replacement"))
 
     load_models = Mock(side_effect=replace_during_live_load)
     monkeypatch.setattr(pipeline, "load_models", load_models)
@@ -1593,8 +1681,12 @@ def test_relaunch_detects_live_round_replacement_during_load(
         (warning,) = [r.message for r in caplog.records if r.levelno == logging.WARNING]
         assert f"Resuming from this run's round checkpoint in {archive}." in warning
     else:
-        with pytest.raises(ResumeRefusedError, match="No copy with the recorded contents"):
+        with pytest.raises(ResumeRefusedError, match="No copy with the recorded contents") as error:
             pipeline._load_planned_models(*plan)
+        assert str(error.value).splitlines()[0] == (
+            f"The checkpoint pair ({pair[0]}, {pair[1]}) does not match the digests recorded "
+            f"in the manifest: SHA-256 differs for {pair[0]}."
+        )
         load_models.assert_called_once_with(tag="round_01", dir="checkpoints")
 
 

@@ -1439,11 +1439,19 @@ def _file_digest(path: str) -> str:
 
 
 def _verify_checkpoint(paths: tuple[str, str], expected: dict[str, str]) -> None:
+    """Check an encoder/decoder pair against the digests recorded for it in the manifest.
+
+    Raises FileNotFoundError when a file is gone, _CheckpointReadError when one is there
+    and unreadable, and _CheckpointMismatchError when the bytes differ — load_round()
+    routes on all three.
+    """
     differing = []
     for part, path in zip(("encoder", "decoder"), paths, strict=True):
         try:
             digest = _file_digest(path)
         except FileNotFoundError:
+            # Load-bearing: FileNotFoundError is an OSError, and "gone" must stay distinct from
+            # "there and unreadable" for the caller's routing.
             raise
         except OSError as e:
             raise_if_shutdown_requested(e)
@@ -1460,9 +1468,19 @@ def _verify_checkpoint(paths: tuple[str, str], expected: dict[str, str]) -> None
 
 def _find_checkpoint_archive(
     archive_root: str, paths: tuple[str, str], expected: dict[str, str]
-) -> str | None:
+) -> tuple[str | None, int | OSError]:
+    try:
+        entries = os.listdir(archive_root)
+    except FileNotFoundError as e:
+        raise_if_shutdown_requested(e)
+        return None, 0
+    except OSError as e:
+        raise_if_shutdown_requested(e)
+        return None, e
+
     names = tuple(os.path.basename(path) for path in paths)
-    for entry in sorted(glob.iglob("*", root_dir=archive_root), reverse=True):
+    skipped = 0
+    for entry in sorted(entries, reverse=True):
         directory = os.path.join(archive_root, entry)
         encoder, decoder = (os.path.join(directory, name) for name in names)
         try:
@@ -1472,10 +1490,11 @@ def _find_checkpoint_archive(
                 and os.path.isfile(decoder)
                 and _file_digest(decoder) == expected["decoder"].lower()
             ):
-                return directory
+                return directory, skipped
         except OSError as e:
             raise_if_shutdown_requested(e)
-    return None
+            skipped += 1
+    return None, skipped
 
 
 def _shap_input_fingerprint(
@@ -1637,6 +1656,8 @@ class TrainingPipeline:
         if plan is not None:
             self._load_planned_models(*plan)
         # A failed planned load ends the launch, so no later attempt needs these directories.
+        # The archive search needs to see checkpoints/ and its archive as the previous start-up
+        # left them, before this start-up's own archiving changes them.
         self._setup_directories()
 
         # COMMENTED OUT: Removing TensorBoard support
@@ -1662,22 +1683,32 @@ class TrainingPipeline:
         )
 
         def load_round(
-            round_tag: str, model_paths: tuple[str, str], expected: dict[str, str] | None
+            round_tag: str,
+            model_paths: tuple[str, str],
+            expected: dict[str, str] | None,
+            *,
+            retry_already_reported: bool = False,
         ) -> str | None:
             if expected is None:
                 self.load_models(tag=round_tag, dir="checkpoints")
                 return None
             try:
                 _verify_checkpoint(model_paths, expected)
-                self.load_models(tag=round_tag, dir="checkpoints")
-                # The final pair uses this run's tag in the model root and has no other writer.
+                try:
+                    self.load_models(tag=round_tag, dir="checkpoints")
+                except _ModelReadError as read_error:
+                    raise_if_shutdown_requested(read_error)
+                    _verify_checkpoint(model_paths, expected)
+                    raise
+                # Checked again: another run can replace either file between the check above and the
+                # read, since checkpoints/ is shared.
                 _verify_checkpoint(model_paths, expected)
             except (FileNotFoundError, _CheckpointMismatchError, _CheckpointReadError) as e:
                 raise_if_shutdown_requested(e)
                 archive_root = os.path.abspath(
                     os.path.join(os.path.dirname(model_paths[0]), "archive")
                 )
-                archive = _find_checkpoint_archive(archive_root, model_paths, expected)
+                archive, unreadable = _find_checkpoint_archive(archive_root, model_paths, expected)
                 if archive is None:
                     pair = ", ".join(model_paths)
                     if isinstance(e, FileNotFoundError):
@@ -1688,9 +1719,24 @@ class TrainingPipeline:
                         )
                     else:
                         detail = str(e)
+                    if isinstance(unreadable, OSError):
+                        search_detail = (
+                            f"The archive {archive_root} could not be listed "
+                            f"({_exception_detail(unreadable)}), so it was not searched."
+                        )
+                    else:
+                        search_detail = (
+                            f"No copy with the recorded contents was found in {archive_root}"
+                        )
+                        if unreadable:
+                            search_detail += f"; {unreadable} of its directories could not be read"
+                        search_detail += "."
+                    if unreadable and not (
+                        retry_already_reported or isinstance(e, _CheckpointReadError)
+                    ):
+                        search_detail += _TEMPORARY_READ_RETRY
                     raise ResumeRefusedError(
-                        f"{detail}\n{manifest_detail}\n"
-                        f"No copy with the recorded contents was found in {archive_root}.\n"
+                        f"{detail}\n{manifest_detail}\n{search_detail}\n"
                         f"To resume this run, restore both files with the recorded contents "
                         f"into their own directory under {archive_root}.\n"
                         f"{_SEED_NEW_RUN} You can also {_NEW_RUN}."
@@ -1702,7 +1748,7 @@ class TrainingPipeline:
                     raise_if_shutdown_requested(changed)
                     raise ResumeRefusedError(
                         f"The checkpoint pair in {archive} changed while it was being read. "
-                        f"Repeating the command searches the archive again.\n"
+                        f"Repeating the command searches the archive again.\n{manifest_detail}\n"
                         f"{_SEED_NEW_RUN} You can also {_NEW_RUN}."
                     ) from changed
                 except Exception as archive_error:
@@ -1739,6 +1785,8 @@ class TrainingPipeline:
                 archive = load_round(tag, model_paths, digests)
             else:
                 if digests is not None:
+                    # One check suffices: the final pair uses this run's tag in the model root,
+                    # and no other run publishes it.
                     _verify_checkpoint(model_paths, digests)
                 self.load_models(tag=tag, dir=directory)
         except Exception as e:
@@ -1823,7 +1871,9 @@ class TrainingPipeline:
             round_paths = ", ".join(round_model_paths)
             round_digests = state.checkpoint_digests.get(round_tag)
             try:
-                archive = load_round(round_tag, round_model_paths, round_digests)
+                archive = load_round(
+                    round_tag, round_model_paths, round_digests, retry_already_reported=read_failed
+                )
             except Exception as fallback_error:
                 raise_if_shutdown_requested(fallback_error)
                 if isinstance(fallback_error, ResumeRefusedError):
@@ -8868,6 +8918,7 @@ class TrainingPipeline:
 
         destination = os.path.realpath(base_dir)
         checkpoint_key = None
+        digests = None
         if tag == self.run_state.tag and destination == os.path.realpath(self.config.model_path):
             checkpoint_key = "final"
         elif re.fullmatch(r"round_[0-9]{2,}", tag) and destination == os.path.realpath(
@@ -8893,7 +8944,7 @@ class TrainingPipeline:
             os.replace(decoder_tmp, decoder_path)
             logger.info(f"Saved VAE decoder to {decoder_path}")
 
-        if checkpoint_key is not None:
+        if digests is not None:
             self.run_state.checkpoint_digests[checkpoint_key] = digests
             self._persist_run_state()
 
@@ -8918,6 +8969,7 @@ class TrainingPipeline:
         An explicit `tag` must exist in the target directory (FileNotFoundError otherwise);
         the tag=None default loads only the conventional 'final' pair, else fails loudly —
         there is no scan for "the latest tag present" (see _resolve_load_tag() and issue #142).
+        An absolute `dir`, such as an archive directory, is used directly by `os.path.join`.
         """
         if dir is not None:
             base_dir = os.path.join(self.config.model_path, dir)
