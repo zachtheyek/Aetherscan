@@ -956,12 +956,12 @@ is pending, it can try the round number recorded in the manifest. The warning na
 unreadable file and the fallback pair in the shared `checkpoints/` directory. The pending
 `final_save` publishes the final weights again. The relaunch refuses if there is no completed
 round or the fallback pair cannot be loaded. When neither pair can be loaded, the refusal
-names the pair that a trusted copy would repair (one with a missing or unreadable file),
-if there is one; the other way on is a new run, launched without `--load-tag`,
-`--load-dir`, `--start-round` and `--restart-tag`. Once `final_save` is recorded as done, an
+names the pair to restore from a trusted copy (one with a missing or unreadable file), if
+there is one; the other way on is a new run, launched without `--load-tag`, `--load-dir`,
+`--start-round` and `--restart-tag`. Once `final_save` is recorded as done, an
 unreadable planned final file stops the relaunch without replacing the saved models or config.
 The attempt still counts in the manifest. Restore the unreadable file from a copy you trust,
-or start a new run under a new `--save-tag` without the old `--load-tag`.
+or start a new run, launched without those four options.
 
 A run seeded past the last VAE round with an explicit checkpoint can record the VAE stage as
 done with zero completed rounds of its own. With a matching configuration and the run's own
