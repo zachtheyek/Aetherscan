@@ -308,14 +308,14 @@ Explicit flags take precedence.
 
 A full-tag relaunch compares the result-affecting configuration, including the v2 compiled
 background identity. You can pass a new `--background-dir` for the same compiled backgrounds.
-With a stored configuration, training allows changes to the ten runtime-only settings
+With a stored configuration, training allows changes to the twelve runtime-only settings
 listed in the [training guide](TRAINING_PIPELINE.md#the-run-state-manifest) (five GPU settings,
-`--round-data-dir`, `--keep-round-data`, the two SHAP sample caps and the SHAP dependence panel
-count). The SHAP time budget is not part of the fingerprint at all. Other mismatches,
-`--overlap-data-generation` among them,
-refuse the relaunch and list the differing settings. A hash-only manifest requires an exact
-hash match, and a matching relaunch adds the configuration record to it. To keep both runs,
-drop the old `--load-tag` and use a new `--save-tag`.
+`--round-data-dir`, `--keep-round-data`, `--overlap-data-generation`,
+`--latent-viz-gif-duration-ms`, the two SHAP sample caps, and the SHAP dependence panel count).
+The fingerprint excludes the SHAP time budget. Other mismatches refuse the relaunch and list the
+differing settings. A hash-only manifest requires an exact hash match, and a matching relaunch
+adds the configuration record to it. To keep both runs, drop the old `--load-tag` and use a new
+`--save-tag`.
 
 In training, `--restart-tag` requires a full `--load-tag` and starts over under that tag
 when the configuration differs. A matching configuration resumes.

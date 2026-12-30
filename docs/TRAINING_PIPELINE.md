@@ -809,13 +809,35 @@ runtime-only sections, inactive v2 settings, and legacy normalization settings. 
 uses the startup defaults for the four RF sweep outputs, so recording those outputs during
 training does not interrupt an in-process retry. The SHAP budget is excluded from the fingerprint.
 With a stored configuration, a relaunch logs and allows differences in the GPU memory limit, NCCL
-pack count, async allocator, GPU thread mode and count, round-data directory and retention, SHAP
-summary and interaction sample caps, and SHAP dependence panel count. The replica count still has
-to match, and so does the generation mode
-(`overlap_data_generation`): the two modes are meant to write the same round data, but that
-is pinned by tests only for the v2 generator and the legacy RF dataset, not for the legacy
-generator's VAE rounds. Other mismatches refuse the relaunch and list the differing settings
-with their recorded and current values.
+pack count, async allocator, GPU thread mode and count, round-data directory and retention,
+generation mode (`overlap_data_generation`), latent GIF frame duration
+(`latent_viz_gif_duration_ms`), SHAP summary and interaction sample caps, and SHAP dependence
+panel count. Byte-identity tests compare the legacy producer and in-process parameter mappings
+without a pool for a VAE round and the RF dataset, compare a spawned legacy producer with a
+worker pool against in-process generation, and check that v2 produces the same bytes across
+worker counts.
+A completed `vae_plots` stage is skipped. A pending stage uses the current duration for every
+GIF it renders, with fresh temporary frames. The duration does not enter the saved UMAP fits.
+
+The replica count still has to match. Training also compares the following settings.
+
+| Training settings | Why they must match |
+| --- | --- |
+| `latent_viz_num_cadences_per_type` | Selects the cadences captured in `latent_snapshots`. |
+| `latent_viz_step_interval` | Sets how often rounds write `latent_snapshots`. |
+| `plot_injection_subsampling_count` | Sets the per-round injection scatter plot sample count. |
+| `plot_injection_outlier_percentile` | Sets the per-round injection scatter plot threshold. |
+| `latent_traversal_every_round` | Controls whether each remaining round plots traversal. |
+| `latent_traversal_num_steps` | Sets the per-round traversal step count. |
+| `latent_traversal_max_sigma` | Sets the per-round traversal range. |
+| `latent_viz_gif_max_frames` | Selects the snapshots used to fit saved UMAP models. |
+| `latent_viz_umap_fit_max_samples` | Caps the samples used to fit saved UMAP models. |
+| `latent_viz_umap_n_neighbors` | Selects saved UMAP model files by neighbor count. |
+| `latent_viz_umap_min_dist` | Selects saved UMAP model files by minimum distance. |
+
+The RF decision-boundary plot and inference latent projection load those saved UMAP models.
+Other mismatches refuse the relaunch and list the differing settings with their recorded and current
+values.
 The refusal preserves the manifest, training rows, checkpoints, plots, and round data.
 A manifest with a missing or damaged configuration record still requires an exact hash match.
 The next matching relaunch fills in its configuration record.

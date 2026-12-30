@@ -286,14 +286,17 @@ _RESUME_RUNTIME_KEYS = frozenset(
         "gpu.gpu_thread_count",
         "training.round_data_dir",
         "training.keep_round_data",
+        "training.overlap_data_generation",
+        "training.latent_viz_gif_duration_ms",
         "training.shap_max_samples_summary",
         "training.shap_max_samples_interaction",
         "training.shap_top_k_features_dependence",
     }
 )
-# NOTE: training.overlap_data_generation is still compared. The two modes are meant to
-# write the same round data, and tests pin that for the v2 generator and for the legacy
-# RF dataset, but not for the legacy generator's VAE rounds (#600).
+# Latent viz cadence count and step interval control snapshot capture during training.
+# Injection subsampling/outlier settings and traversal frequency, steps, and sigma affect
+# per-round plots. GIF frame count and the UMAP fit sample cap change the saved UMAP fits.
+# UMAP neighbor counts and minimum distances select model files used by RF plots and inference.
 
 
 def _format_config_difference(difference: tuple[str, object, object]) -> str:
@@ -1977,6 +1980,35 @@ class TrainingPipeline:
     #     logger.info(f"TensorBoard logs directory: {logs_dir}")
     #     logger.info(f"Initial global_step: {self.global_step}")
 
+    def _round_producer_kwargs(self, v2: GenerationV2 | None) -> dict:
+        return {
+            "base_dir": self._round_data_base_dir,
+            "n_samples": self.config.training.num_samples_beta_vae,
+            "shm_name": None if v2 is not None else self.data_generator.shm.name,
+            "background_shape": () if v2 is not None else self.data_generator._background_shape,
+            "background_dtype": "float32"
+            if v2 is not None
+            else str(self.data_generator._background_dtype),
+            "n_processes": v2.workers if v2 is not None else self.data_generator.n_processes,
+            "width_bin": 512 if v2 is not None else self.data_generator.width_bin,
+            "num_observations": self.config.data.num_observations,
+            "time_bins": self.config.data.time_bins,
+            "chunk_size": self.config.training.signal_injection_chunk_size,
+            "task_size": self.config.training.data_gen_task_size,
+            "freq_resolution": self.config.data.freq_resolution
+            if v2 is not None
+            else self.data_generator.freq_resolution,
+            "time_resolution": self.config.data.time_resolution
+            if v2 is not None
+            else self.data_generator.time_resolution,
+            "db": self.db,
+            "tag": self.config.checkpoint.save_tag,
+            "seed": self.config.reproducibility.seed,
+            "array_dtype": self.config.training.round_array_dtype,
+            "normalization": self.config.data.normalization,
+            "v2": v2,
+        }
+
     def train_beta_vae(self):
         """
         Train beta-VAE with curriculum learning & adaptive LR setup
@@ -2006,35 +2038,7 @@ class TrainingPipeline:
         if self.config.training.overlap_data_generation:
             v2 = getattr(self, "_v2_generation", None)
             if v2 is not None or self.data_generator.shm is not None:
-                self._round_producer = RoundDataProducer(
-                    base_dir=self._round_data_base_dir,
-                    n_samples=self.config.training.num_samples_beta_vae,
-                    shm_name=None if v2 is not None else self.data_generator.shm.name,
-                    background_shape=()
-                    if v2 is not None
-                    else self.data_generator._background_shape,
-                    background_dtype="float32"
-                    if v2 is not None
-                    else str(self.data_generator._background_dtype),
-                    n_processes=v2.workers if v2 is not None else self.data_generator.n_processes,
-                    width_bin=512 if v2 is not None else self.data_generator.width_bin,
-                    num_observations=self.config.data.num_observations,
-                    time_bins=self.config.data.time_bins,
-                    chunk_size=self.config.training.signal_injection_chunk_size,
-                    task_size=self.config.training.data_gen_task_size,
-                    freq_resolution=self.config.data.freq_resolution
-                    if v2 is not None
-                    else self.data_generator.freq_resolution,
-                    time_resolution=self.config.data.time_resolution
-                    if v2 is not None
-                    else self.data_generator.time_resolution,
-                    db=self.db,
-                    tag=self.config.checkpoint.save_tag,
-                    seed=self.config.reproducibility.seed,
-                    array_dtype=self.config.training.round_array_dtype,
-                    normalization=self.config.data.normalization,
-                    v2=v2,
-                )
+                self._round_producer = RoundDataProducer(**self._round_producer_kwargs(v2))
                 self._round_producer.start()
                 # Kick off the first round's data right away (nothing to overlap with yet —
                 # the unavoidable serial start)
