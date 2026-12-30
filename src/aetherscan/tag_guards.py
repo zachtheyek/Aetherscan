@@ -231,14 +231,16 @@ def find_inference_tag_collisions(tag: str) -> list[str]:
     return collisions
 
 
-def _exit_on_collisions(tag: str, collisions: list[str], resume_hint: str) -> None:
+def _exit_on_collisions(
+    tag: str, collisions: list[str], resume_hint: str, new_tag_hint: str = "pick a new --save-tag"
+) -> None:
     """Log the collision list plus the user's options, then hard-exit."""
     logger.error("=" * 60)
     logger.error(f"--save-tag '{tag}' collides with existing state from a previous run:")
     for collision in collisions:
         logger.error(f"  - {collision}")
     logger.error("Options:")
-    logger.error("  - pick a new --save-tag")
+    logger.error(f"  - {new_tag_hint}")
     logger.error(f"  - {resume_hint}")
     logger.error("  - pass --force-tag to consciously override this guard")
     logger.error("=" * 60)
@@ -336,9 +338,14 @@ def enforce_tag_guards(args: argparse.Namespace) -> None:
                         )
                     else:
                         resume_hint = (
-                            f"to resume an unfinished run, re-run its command with --load-tag {tag}"
+                            "this tag has no run-state manifest marking an unfinished run on "
+                            "this host, so there is nothing to resume under it"
                         )
-                    _exit_on_collisions(tag, collisions, resume_hint)
+                    # A colliding training tag is always an adopted --load-tag (a bare
+                    # --save-tag mints a new one), and an adopted tag ignores --save-tag.
+                    _exit_on_collisions(
+                        tag, collisions, resume_hint, "drop --load-tag and pick a new --save-tag"
+                    )
         if config.hf.upload_after_training:
             _guard_hf_tag(tag, force, state)
 

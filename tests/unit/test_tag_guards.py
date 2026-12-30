@@ -395,8 +395,10 @@ class TestEnforceTagGuardsTrain:
         with pytest.raises(SystemExit) as excinfo:
             enforce_tag_guards(_args("train", save_tag=tag))
         assert excinfo.value.code == 1
+        assert "drop --load-tag and pick a new --save-tag" in caplog.text
         assert (
-            f"to resume an unfinished run, re-run its command with --load-tag {tag}" in caplog.text
+            "this tag has no run-state manifest marking an unfinished run on this host, so there "
+            "is nothing to resume under it" in caplog.text
         )
 
     def test_explicit_tag_clean_slate_passes(self, fake_db):
@@ -632,11 +634,14 @@ class TestEnforceTagGuardsHf:
 
 
 class TestEnforceTagGuardsInference:
-    def test_completed_run_collision_exits(self, fake_db):
+    def test_completed_run_collision_exits(self, fake_db, caplog):
         config = _set_tag()
         _touch(os.path.join(config.output_path, f"config_{TAG}.json"))
         with pytest.raises(SystemExit):
             enforce_tag_guards(_args("inference"))
+        # An inference tag is not adopted from a load tag: a new --save-tag is a real option.
+        assert "  - pick a new --save-tag" in caplog.text
+        assert "drop --load-tag" not in caplog.text
 
     def test_resumable_manifest_rows_pass(self, fake_db):
         _set_tag()
