@@ -121,9 +121,10 @@ zero channels means no overlap: the stride is then the stamp width.**
   181,000 rows a second.
 - Where: #451 (the design, the cost model and the amendment, comments of 2026-12-31); PR #638
   (the tile grid and its reader, whose tiles are bit-identical to the proposal stage's stamps
-  at the same start: 5,872 tiles compared in review, no mismatch).
-- Status: pending: the grid and its reader are merged (PR #638) and nothing calls them yet;
-  the path itself is not merged. To be measured before it can become the default:
+  at the same start: 5,872 tiles compared in review, no mismatch); PR #641 (the path itself,
+  entry 1.8).
+- Status: pending: the grid and its reader are merged (PR #638); the path is in review as
+  PR #641 and stays off by default. To be measured before it can become the default:
   recovery on the grid by S/N and band, candidates and events per cadence, wall time and peak
   memory against the existing path, the encoder's steady-state rate inside the pipeline, and
   whether a tile's scores are identical whatever its neighbours in a batch.
@@ -184,6 +185,37 @@ cause.**
 - Why: review notes. No released model checked contains a calibrator file.
 - Where: #628, PR #631; the retry behaviour is #630.
 - Status: in force.
+
+**1.8 How the tile proposal runs a cadence (`--proposal tile_grid`, off by default): blocks of
+tiles, bounded in bytes, are read and scored one at a time; a cadence scored in parts is
+completed by one explicit call, and a half-scored cadence is restored; the candidates' pixels
+are written before the database commit; a tile run's directory always ends in
+`run_<fingerprint>`; the setting enters the fingerprints only when it is not the default.**
+- Decided: 2026-12-31, assistant. Two points were settled on questions of the implementing
+  worker before any code was written: what survives a failure of the last steps, and a tile run
+  and an energy-detection run in one directory.
+- Instead of: a completing scoring call on the last block with one block of lookahead (two
+  blocks alive, and a special case for a last block without a valid tile); leaving the
+  reference-cloud reservoir refusing every other cadence after a failed part, which is what the
+  split scoring did before (nothing used it); an explicit `--preprocess-output-dir` used as
+  given (a stamp file of an energy-detection run at the same path would give the figures the
+  wrong pixels, and two tile runs with different thresholds would overwrite each other's
+  candidate files); a fixed number of tiles per block (eight times the memory when stamps are
+  kept at native width); per-block progress lines at INFO (INFO reaches Slack); a user setting
+  for the block size.
+- Why: the scoring call uses its completion flag only for the reference-cloud reservoir, so
+  completion can be one call after the last part, and with the restore a failed cadence is
+  recorded as failed and the next one is scored. In review, a randomised comparison of the
+  reservoir against a reference model (4,000 sequences, 83,368 operations) found no mismatch,
+  and both fingerprints of the default configuration and of six others are equal, hex for hex,
+  on master and on the change. A block is 1 GiB of stored tiles in whole encoder steps: 5,120
+  tiles with the defaults and five GPUs, about 2.4 GB at the reading peak for float32 files and
+  about 3.9 GB for float64 files.
+- Where: #451, PR #641; [`INFERENCE_PIPELINE.md`](INFERENCE_PIPELINE.md), section "The
+  tile-grid proposal (experimental)".
+- Status: pending (in review as PR #641). It is not merged before a real cadence has been
+  scored end to end, twice and against the location probe. Blocks are read in the main process
+  in this first version; the limits are listed in `KNOWN_ISSUES.md`.
 
 ## 2. Training data and normalisation
 
