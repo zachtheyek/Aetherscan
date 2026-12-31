@@ -217,9 +217,11 @@ not `energy_detection`, whatever the default becomes.**
   were increasing, on the grid's phase and inside the band (starts 0, 8 and 4,096 passed
   where the grid was 0, 2,048 and 4,096); comparing the files by size and modification time
   only, as the stamp cache does (a restored file keeps both); the change time in that
-  comparison (it also shows a file rewritten in place, but the replicas of a GlusterFS
-  volume can report different change times for an unchanged file, and the archive is on
-  GlusterFS: unchanged cadences could fail); holding the six files open
+  comparison (it also shows a file rewritten in place, but GlusterFS, which holds the
+  archive, takes time attributes from a replica's bricks and cannot make change times match
+  again after a self-heal or a rebalance, as its feature document on consistent time
+  attributes says, so unchanged cadences could fail; tar's "file changed as we read it" on
+  GlusterFS is that); holding the six files open
   for a whole cadence (the pooled reader that follows opens them per task, in worker
   processes); dropping
   the reservoir's backup when the cadence is marked as covered (a snapshot that could not be
