@@ -114,7 +114,7 @@ src/aetherscan/
 ├── location_probe.py    # Preprocessing and scoring at one cadence frequency
 ├── injection_recovery.py # Physical injections and isolated/joint cascade replay
 ├── inference_viz.py     # End-of-run inference visualization suite
-├── candidate_figures.py # Per-candidate figure renderer (TF-free; forkserver pool; called by inference_viz.py)
+├── candidate_figures.py # Candidate and event figures (TF-free forkserver renderer)
 ├── candidate_events.py  # Group candidate stamps and write event catalogues
 ├── candidate_triage.py  # Report-time frequency exclusion + OOD review ordering (TF-free; stdlib-only at import)
 ├── normalization.py     # Shared model input transforms and display inversion

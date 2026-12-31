@@ -4,7 +4,10 @@ containment (a bad row degrades to None, never aborts the batch)."""
 
 from __future__ import annotations
 
+import json
+import logging
 import os
+from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
@@ -25,6 +28,172 @@ from aetherscan.candidate_figures import (
 )
 from aetherscan.config import LEGACY_NORMALIZATION
 from aetherscan.normalization import normalize
+
+
+def _event(npy_path, size):
+    members = [
+        {
+            "npy_path": str(npy_path),
+            "snippet_index": index,
+            "start_channel": 12 + index * 4,
+            "frequency_mhz": 1500.0 - (16 + index * 4) * 0.001,
+            "confidence": confidence,
+            "survey_ood_distance": None,
+            "mc_std": None,
+            "is_center_stamp": False,
+        }
+        for index, confidence in enumerate((0.99, 0.93, 0.95, 0.92, 0.97, 0.94, 0.89)[:size])
+    ]
+    return {
+        "event_id": "ev123",
+        "rank": 2,
+        "rank_triage": 4,
+        "npy_path": str(npy_path),
+        "representative_snippet_index": size - 1,
+        "members": members,
+        "n_stamps": size,
+        "n_ed_hits": 2,
+        "confidence": members[-1]["confidence"],
+        "flags": [],
+    }
+
+
+@pytest.mark.parametrize(
+    ("size", "expected"), [(1, [0]), (5, list(range(5))), (7, [0, 2, 4, 5, 6])]
+)
+def test_event_display_members(size, expected):
+    event = _event("cadence.npy", size)
+    event["members"].reverse()
+    shown = candidate_figures.event_display_members(event)
+    assert [member["snippet_index"] for member in shown] == expected
+    assert event["representative_snippet_index"] in expected
+
+
+def test_event_annotation():
+    event = _event("cadence.npy", 7)
+    event.update(
+        target="HIP123",
+        session="S1",
+        band="L",
+        frequency_mhz=1575.0,
+        anchor_source="center_stamp",
+        freq_lo_mhz=1574.99,
+        freq_hi_mhz=1575.01,
+        span_khz=20.0,
+        survey_ood_distance=3.5,
+        survey_ood_percentile=99.0,
+        training_ood_distance=1.5,
+        training_ood_percentile=88.0,
+        mc_mean=0.9,
+        mc_std=0.03,
+        flags=[
+            {
+                "kind": "allocation",
+                "bands": [("GPS L1", 1574.4, 1576.4), ("Band two", 1574.9, 1575.1)],
+            },
+            {"kind": "exclusion", "ranges": [(1574.5, 1575.5), (1575.0, 1576.0)]},
+            {
+                "kind": "recurrence",
+                "recurrence_n_targets": 3,
+                "recurrence_n_targets_exact": 2,
+                "recurrence_n_cadences": 4,
+                "recurrence_group": "rg123",
+                "targets": ["A", "B", "C"],
+            },
+        ],
+    )
+    assert candidate_figures.event_annotation(event).splitlines() == [
+        "event: ev123",
+        "rank: 2 | rank_triage: 4",
+        "target: HIP123 | session: S1 | band: L",
+        "anchor (MHz): 1575.000000 (center_stamp)",
+        "extent (MHz): 1574.990000 to 1575.010000 | span (kHz): 20.000",
+        "stamps: 7 | hits: 2 (showing 5 of 7 stamps)",
+        "confidence: 0.8900",
+        "survey OOD: distance 3.5000 | percentile 99.00",
+        "training OOD: distance 1.5000 | percentile 88.00",
+        "MC: mean 0.9000 | spread 0.0300",
+        "allocation: GPS L1, Band two",
+        "exclusion (MHz): 1574.5 to 1575.5, 1575 to 1576",
+        "recurrence: 3 targets | 2 exact | 4 cadences | group rg123 | targets A, B, C",
+    ]
+    missing = _event("cadence.npy", 1)
+    missing["mc_mean"] = float("nan")
+    annotation = candidate_figures.event_annotation(missing)
+    assert "target: n/a | session: n/a | band: n/a" in annotation
+    assert "anchor (MHz): n/a (n/a)" in annotation
+    assert "extent (MHz): n/a to n/a | span (kHz): n/a" in annotation
+    assert "MC: mean n/a | spread n/a" in annotation
+    assert "distance n/a | percentile n/a" in annotation
+    assert "None" not in annotation and "nan" not in annotation
+    assert "showing" not in annotation
+
+
+@pytest.mark.parametrize(
+    ("size", "pruned", "copied"),
+    [(1, False, False), (7, False, False), (7, True, False), (1, True, True)],
+)
+def test_render_event_figure(tmp_path, size, pruned, copied):
+    pixels = tmp_path / "cadence.npy"
+    stamps = np.arange(size * 6 * 4 * 8, dtype=np.float32).reshape(size, 6, 4, 8) + 1
+    np.save(pixels, stamps)
+    event = _event(tmp_path / "remote" / pixels.name if copied else pixels, size)
+    pixels.with_suffix(".json").write_text(
+        json.dumps(
+            {
+                "geometry" if copied else "header": {"fch1": 1500.0, "foff": -0.001},
+                "stamp_starts": [member["start_channel"] for member in event["members"]],
+                "stamp_width": 8,
+            }
+        ),
+        encoding="utf-8",
+    )
+    normalization = "cadence_minmax_log"
+    expected = load_display_cadence(str(pixels), 0, normalization)
+    if pruned:
+        write_candidate_snippet_sidecar(str(pixels), range(size))
+        pixels.unlink()
+    with patch.object(candidate_figures, "draw_cadence_strip", wraps=draw_cadence_strip) as draw:
+        path = candidate_figures.render_event_figure(
+            event,
+            "test",
+            tmp_path,
+            normalization=normalization,
+            stamp_dir=tmp_path if copied else None,
+        )
+    assert draw.call_count == min(size, 5)
+    assert len(draw.call_args_list[0].args[0]) == 6
+    np.testing.assert_array_equal(draw.call_args_list[0].args[1], expected)
+    assert draw.call_args_list[0].kwargs["freq_range_mhz"] == (1499.988, 1499.981)
+    assert Path(path) == tmp_path / "events" / "candidate_event_ev123_test.png"
+    png = Path(path).read_bytes()
+    assert png.startswith(b"\x89PNG\r\n\x1a\n") and len(png) > 1_000
+
+
+def test_render_event_figures_isolates_failure(tmp_path, caplog):
+    pixels = tmp_path / "cadence.npy"
+    np.save(pixels, np.ones((1, 6, 4, 8), dtype=np.float32))
+    original = _event(pixels, 1)
+    missing = _event(tmp_path / "missing.npy", 1)
+    missing["event_id"] = "ev_missing"
+    last = {**original, "event_id": "ev_last"}
+    results = candidate_figures.render_event_figures(
+        [last, missing, original], "test", tmp_path, normalization=LEGACY_NORMALIZATION
+    )
+    directory = tmp_path / "events"
+    assert results == [
+        ("ev_last", str(directory / "candidate_event_ev_last_test.png")),
+        ("ev_missing", None),
+        ("ev123", str(directory / "candidate_event_ev123_test.png")),
+    ]
+    assert sorted(path.name for path in directory.glob("*.png")) == [
+        "candidate_event_ev123_test.png",
+        "candidate_event_ev_last_test.png",
+    ]
+    assert any(
+        record.levelno == logging.ERROR and "ev_missing" in record.message
+        for record in caplog.records
+    )
 
 
 def test_candidate_annotation_prefers_catalog_id_and_falls_back_to_legacy():

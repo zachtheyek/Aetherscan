@@ -23,6 +23,7 @@ import pytest
 from aetherscan import candidate_events
 from aetherscan.candidate_events import write_candidate_event_report
 from aetherscan.candidate_triage import frequency_excluded
+from aetherscan.config import get_config
 from aetherscan.display_tag import display_tag
 
 TAG = "inf_20261231_120000"
@@ -138,6 +139,266 @@ def _cli(*args: str, output: Path) -> subprocess.CompletedProcess[str]:
         text=True,
         check=False,
     )
+
+
+@pytest.fixture
+def event_figure_run(tmp_path: Path):
+    starts = [0, 24, 48, 72]
+    remote = _sidecar(tmp_path, "figures", starts)
+    pixels = np.arange(1, 4 * 6 * 4 * 8 + 1, dtype=np.float32).reshape(4, 6, 4, 8)
+    np.save(tmp_path / "figures.npy", pixels)
+    rows = [_row(remote, index, start) for index, start in enumerate(starts)]
+    manifest = [(TAG, remote, "inferred", "figures", 0)]
+    db = tmp_path / "figures.db"
+    _db(db, rows, manifest)
+    _db(tmp_path / "reverse.db", rows[::-1], manifest)
+    output = Path(get_config().output_path)
+    (output / f"config_{NAME}.json").write_text(
+        json.dumps(
+            {
+                "data": {"normalization": "cadence_minmax_log"},
+                "inference": {"report_exclude_frequency_ranges": [[1400.002, 1400.006]]},
+            }
+        ),
+        encoding="utf-8",
+    )
+    return db, output
+
+
+def test_report_records_ranked_and_explicit_figures(tmp_path, event_figure_run, monkeypatch):
+    from aetherscan import candidate_figures  # noqa: PLC0415
+
+    db, _ = event_figure_run
+    normalizations = []
+    real_render = candidate_figures.render_event_figures
+
+    def render(*args, normalization, **kwargs):
+        normalizations.append(normalization)
+        return real_render(*args, normalization=normalization, **kwargs)
+
+    monkeypatch.setattr(candidate_figures, "render_event_figures", render)
+
+    def report(name, database=db, **options):
+        paths = write_candidate_event_report(
+            TAG,
+            db_path=database,
+            out_dir=tmp_path / name,
+            stamp_dir=tmp_path,
+            min_targets=5,
+            **options,
+        )
+        assert paths is not None
+        return paths
+
+    paths = report("ranked", figures=2)
+    events = json.loads(paths[1].read_text(encoding="utf-8"))["events"]
+    assert [event["rank_triage"] for event in events] == [1, 2, 3, 0]
+    expected = [f"events/candidate_event_{event['event_id']}_{NAME}.png" for event in events[:2]]
+    assert [event["figure"] for event in events] == [*expected, None, None]
+    with paths[0].open(newline="", encoding="utf-8") as file:
+        assert [row["figure"] for row in csv.DictReader(file)] == [*expected, "", ""]
+    assert {
+        str(p.relative_to(paths[0].parent)) for p in paths[0].parent.glob("events/*.png")
+    } == set(expected)
+    stale = paths[0].parent / "events" / "candidate_event_old.png"
+    stale.touch()
+    previous = [path.read_bytes() for path in paths]
+    for name, database in (("ranked", db), ("shuffled", tmp_path / "reverse.db")):
+        assert [path.read_bytes() for path in report(name, database, figures=2)] == previous
+    assert stale.is_file()
+    explicit = report("explicit", event_ids=[events[-1]["event_id"]])
+    explicit_events = json.loads(explicit[1].read_text(encoding="utf-8"))["events"]
+    assert [event["event_id"] for event in explicit_events if event["figure"]] == [
+        events[-1]["event_id"]
+    ]
+    assert (explicit[0].parent / explicit_events[-1]["figure"]).is_file()
+    assert [p.read_bytes() for p in report("zero", figures=0)] == [
+        p.read_bytes() for p in report("default")
+    ]
+    assert not (tmp_path / "zero" / "events").exists()
+    assert not (tmp_path / "default" / "events").exists()
+    assert normalizations == ["cadence_minmax_log"] * 4
+    with pytest.raises(ValueError, match="unknown-id"):
+        report("invalid", figures=2, event_ids=["unknown-id"])
+    assert not (tmp_path / "invalid").exists()
+    assert normalizations == ["cadence_minmax_log"] * 4
+
+
+def test_report_uses_current_display_normalization_without_snapshot(
+    tmp_path, event_figure_run, monkeypatch, caplog
+):
+    from aetherscan import candidate_figures  # noqa: PLC0415
+
+    db, output = event_figure_run
+    (output / f"config_{NAME}.json").unlink()
+    calls = []
+
+    def render(events, tag, directory, *, normalization, stamp_dir):
+        calls.append(normalization)
+        return [(event["event_id"], None) for event in events]
+
+    monkeypatch.setattr(candidate_figures, "render_event_figures", render)
+    write_candidate_event_report(
+        TAG, db_path=db, out_dir=tmp_path / "report", stamp_dir=tmp_path, figures=1
+    )
+    assert calls == [get_config().data.normalization]
+    warnings = [
+        record.message for record in caplog.records if "configuration snapshot" in record.message
+    ]
+    assert len(warnings) == 1
+    assert "current configuration's display normalization" in warnings[0]
+
+
+def test_report_uses_supplied_run_config_instead_of_snapshot(
+    tmp_path, event_figure_run, monkeypatch
+):
+    from aetherscan import candidate_figures  # noqa: PLC0415
+
+    db, output = event_figure_run
+    snapshot = output / f"config_{NAME}.json"
+    real_read = candidate_events._read_json
+    calls = []
+
+    def read(path):
+        assert path != snapshot
+        return real_read(path)
+
+    def training(rows, model_path, config_path):
+        calls.append((model_path, config_path))
+        return {}
+
+    def render(events, tag, directory, *, normalization, stamp_dir):
+        calls.append(normalization)
+        return [(event["event_id"], None) for event in events]
+
+    monkeypatch.setattr(candidate_events, "_read_json", read)
+    monkeypatch.setattr(candidate_events, "training_ood_scores", training)
+    monkeypatch.setattr(candidate_figures, "render_event_figures", render)
+    ranges = [[1400.026, 1400.03]]
+    run_config = {
+        "inference": {"report_exclude_frequency_ranges": ranges, "config_path": "train.json"},
+        "paths": {"model_path": "/run/models"},
+        "data": {"normalization": "observation_minmax_log"},
+    }
+    paths = write_candidate_event_report(
+        TAG,
+        db_path=db,
+        out_dir=tmp_path / "report",
+        stamp_dir=tmp_path,
+        figures=1,
+        run_config=run_config,
+    )
+    assert paths is not None
+    parameters = json.loads(paths[1].read_text(encoding="utf-8"))["parameters"]
+    assert parameters["exclusion_ranges"] == ranges
+    assert parameters["exclusion_ranges_source"] == "run_config"
+    assert calls == [("/run/models", "train.json"), "observation_minmax_log"]
+
+
+def test_shared_event_ids_get_no_figures(tmp_path, caplog):
+    paths = [tmp_path / folder / "same.npy" for folder in ("a", "b")]
+    unique = tmp_path / "unique.npy"
+    for pixels in [*paths, unique]:
+        pixels.parent.mkdir(exist_ok=True)
+        np.save(pixels, np.ones((1, 6, 4, 8), dtype=np.float32))
+    db = tmp_path / "duplicates.db"
+    _db(
+        db,
+        [
+            _row(str(path), 0, start)
+            for path, start in zip([paths[0], unique, paths[1]], [0, 24, 48], strict=True)
+        ],
+        [],
+    )
+    out = tmp_path / "ranked"
+    report = write_candidate_event_report(TAG, db_path=db, out_dir=out, figures=2)
+    assert report is not None
+    first, second, third = json.loads(report[1].read_text(encoding="utf-8"))["events"]
+    shared = first["event_id"]
+    assert shared == third["event_id"] and shared != second["event_id"]
+    assert first["figure"] is None and third["figure"] is None
+    assert list((out / "events").iterdir()) == [out / second["figure"]]
+    with report[0].open(newline="", encoding="utf-8") as file:
+        assert [row["figure"] for row in csv.DictReader(file)] == ["", second["figure"], ""]
+    warning = (
+        f"Candidate events: skipping figures for 1 shared event identifier(s); first: {shared}"
+    )
+    assert [r.message for r in caplog.records if "shared event identifier" in r.message] == [
+        warning
+    ]
+    caplog.clear()
+    explicit = tmp_path / "explicit"
+    write_candidate_event_report(TAG, db_path=db, out_dir=explicit, event_ids=[shared])
+    assert not (explicit / "events").exists()
+    assert [r.message for r in caplog.records if "shared event identifier" in r.message] == [
+        warning
+    ]
+
+
+def test_cli_writes_ranked_and_repeatable_event_figures(tmp_path, event_figure_run):
+    db, output = event_figure_run
+    first_args = (
+        "--save-tag",
+        TAG,
+        "--db-path",
+        str(db),
+        "--stamp-dir",
+        str(tmp_path),
+        "--min-targets",
+        "5",
+    )
+    out = tmp_path / "figures"
+    result = _cli(*first_args, "--out-dir", str(out), "--figures", "1", output=output)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[-1] == f"Wrote 1 event figure(s) to {out / 'events'}."
+    events = json.loads((out / f"candidate_events_{NAME}.json").read_text(encoding="utf-8"))[
+        "events"
+    ]
+    assert [event["rank"] for event in events if event["figure"]] == [0]
+    selected = [event["event_id"] for event in events[-2:]]
+    result = _cli(
+        *first_args,
+        "--out-dir",
+        str(out),
+        "--event-id",
+        selected[0],
+        "--event-id",
+        selected[1],
+        output=output,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[-1] == f"Wrote 2 event figure(s) to {out / 'events'}."
+    events = json.loads((out / f"candidate_events_{NAME}.json").read_text(encoding="utf-8"))[
+        "events"
+    ]
+    assert [event["event_id"] for event in events if event["figure"]] == selected
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (("--figures", "-1"), "--figures must be non-negative"),
+        (("--figures", "banana"), "invalid int value: 'banana'"),
+        (("--event-id", "ev_unknown"), "Unknown event identifier 'ev_unknown'"),
+    ],
+)
+def test_cli_rejects_invalid_figure_options(tmp_path, event_figure_run, args, message):
+    db, output = event_figure_run
+    destination = tmp_path / "invalid"
+    result = _cli(
+        "--save-tag",
+        TAG,
+        "--db-path",
+        str(db),
+        "--out-dir",
+        str(destination),
+        "--stamp-dir",
+        str(tmp_path),
+        *args,
+        output=output,
+    )
+    assert result.returncode == 2 and message in result.stderr
+    assert not result.stdout and not destination.exists()
 
 
 def test_report_is_byte_identical_after_shuffling(tmp_path: Path) -> None:
@@ -823,7 +1084,9 @@ def test_cli_recurrence_acceptance_and_order(tmp_path: Path) -> None:
             output=tmp_path,
         )
         assert result.returncode == 0, result.stderr
-        outputs.append([Path(path).read_bytes() for path in result.stdout.splitlines()])
+        *paths, summary = result.stdout.splitlines()
+        assert summary == f"Wrote 0 event figure(s) to {tmp_path / database.stem / 'events'}."
+        outputs.append([Path(path).read_bytes() for path in paths])
     assert outputs[0] == outputs[1]
     event_csv, event_json, stamp_csv = outputs[0]
     report = json.loads(event_json)
@@ -927,7 +1190,7 @@ def test_cli_allocation_at_extent_edge_and_exclusion_sources(tmp_path: Path) -> 
         for arg in ("--exclude-frequency-range", str(low), str(high))
     ]
     for source, ranges, overrides in (
-        ("config_snapshot", snapshot_ranges, []),
+        ("run_config", snapshot_ranges, []),
         ("cli", cli_ranges, cli_args),
     ):
         result = _cli(
@@ -943,7 +1206,9 @@ def test_cli_allocation_at_extent_edge_and_exclusion_sources(tmp_path: Path) -> 
             output=tmp_path,
         )
         assert result.returncode == 0, result.stderr
-        _, event_json, stamp_csv = map(Path, result.stdout.splitlines())
+        *paths, summary = result.stdout.splitlines()
+        assert summary == f"Wrote 0 event figure(s) to {tmp_path / source / 'events'}."
+        _, event_json, stamp_csv = map(Path, paths)
         report = json.loads(event_json.read_text(encoding="utf-8"))
         assert report["parameters"]["exclusion_ranges"] == [list(interval) for interval in ranges]
         assert report["parameters"]["exclusion_ranges_source"] == source
@@ -1002,7 +1267,7 @@ def test_cli_ignores_and_logs_malformed_snapshot_ranges(tmp_path: Path) -> None:
     ) in result.stderr.splitlines()
     event_json = Path(result.stdout.splitlines()[1])
     report = json.loads(event_json.read_text(encoding="utf-8"))
-    assert report["parameters"]["exclusion_ranges_source"] == "config_snapshot"
+    assert report["parameters"]["exclusion_ranges_source"] == "run_config"
     assert report["parameters"]["exclusion_ranges"] == []
     (event,) = report["events"]
     assert event["excluded_by_report_filter"] is False

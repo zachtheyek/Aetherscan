@@ -1,5 +1,5 @@
 """
-Process-parallel per-candidate figure rendering for the inference viz suite (#298 I9).
+Process-parallel candidate and event figures for the inference viz suite.
 
 The ≤ max_candidate_plots per-candidate figures are independent (one DB row dict + one
 memmap stamp read + one PNG each) but were rendered strictly serially on the main thread at
@@ -23,11 +23,15 @@ from __future__ import annotations
 import functools
 import json
 import logging
+import math
 import os
+from heapq import nsmallest
+from pathlib import Path
 
 import numpy as np
 from matplotlib.figure import Figure
 
+from aetherscan.candidate_events import _representative_key
 from aetherscan.db.db import preferred_cadence_id
 from aetherscan.manager.manager import (
     block_shutdown_retry_for_children,
@@ -48,6 +52,7 @@ OBS_ROW_LABELS = ("ON", "OFF", "ON", "OFF", "ON", "OFF")
 # pool spin-up would cost more than it saves and rendering stays in-process.
 _MAX_RENDER_WORKERS = 8
 _MIN_ROWS_FOR_POOL = 4
+_MAX_EVENT_COLUMNS = 5
 
 
 def candidate_sidecar_path(npy_path: str) -> str:
@@ -352,3 +357,175 @@ def render_candidate_figures(
             f"Candidate-figure pool failed ({e}); rendering the remaining figures in-process"
         )
         return [_render_task(task) for task in tasks]
+
+
+def _is_representative(event: dict, member: dict) -> bool:
+    return (
+        member["npy_path"] == event["npy_path"]
+        and member["snippet_index"] == event["representative_snippet_index"]
+    )
+
+
+def event_display_members(event: dict) -> list[dict]:
+    """Keep the representative and its best alternatives, in start-channel order."""
+    members = event["members"]
+    representative = next(member for member in members if _is_representative(event, member))
+    others = nsmallest(
+        _MAX_EVENT_COLUMNS - 1,
+        (member for member in members if member is not representative),
+        key=_representative_key,
+    )
+    return sorted([representative, *others], key=lambda member: member["start_channel"])
+
+
+def _event_value(value, fmt: str = "") -> str:
+    if value is None or value == "" or (isinstance(value, float) and not math.isfinite(value)):
+        return "n/a"
+    return format(value, fmt)
+
+
+def event_annotation(event: dict) -> str:
+    """Format the scores, geometry and evidence displayed alongside the waterfalls."""
+    field = event.get
+    stamps = field("n_stamps")
+    showing = ""
+    if stamps is not None and stamps > _MAX_EVENT_COLUMNS:
+        showing = f" (showing {_MAX_EVENT_COLUMNS} of {stamps} stamps)"
+    lines = [
+        f"event: {_event_value(field('event_id'))}",
+        f"rank: {_event_value(field('rank'))} | rank_triage: {_event_value(field('rank_triage'))}",
+        f"target: {_event_value(field('target'))} | session: {_event_value(field('session'))} "
+        f"| band: {_event_value(field('band'))}",
+        f"anchor (MHz): {_event_value(field('frequency_mhz'), '.6f')} "
+        f"({_event_value(field('anchor_source'))})",
+        f"extent (MHz): {_event_value(field('freq_lo_mhz'), '.6f')} to "
+        f"{_event_value(field('freq_hi_mhz'), '.6f')} | span (kHz): "
+        f"{_event_value(field('span_khz'), '.3f')}",
+        f"stamps: {_event_value(stamps)} | hits: {_event_value(field('n_ed_hits'))}{showing}",
+        f"confidence: {_event_value(field('confidence'), '.4f')}",
+    ]
+    for label in ("survey", "training"):
+        distance = _event_value(field(f"{label}_ood_distance"), ".4f")
+        percentile = _event_value(field(f"{label}_ood_percentile"), ".2f")
+        lines.append(f"{label} OOD: distance {distance} | percentile {percentile}")
+    mean = _event_value(field("mc_mean"), ".4f")
+    spread = _event_value(field("mc_std"), ".4f")
+    lines.append(f"MC: mean {mean} | spread {spread}")
+    for flag in field("flags", []):
+        if flag["kind"] == "recurrence":
+            targets = (
+                ", ".join(_event_value(target) for target in flag.get("targets") or ()) or "n/a"
+            )
+            lines.append(
+                f"recurrence: {_event_value(flag.get('recurrence_n_targets'))} targets | "
+                f"{_event_value(flag.get('recurrence_n_targets_exact'))} exact | "
+                f"{_event_value(flag.get('recurrence_n_cadences'))} cadences | "
+                f"group {_event_value(flag.get('recurrence_group'))} | targets {targets}"
+            )
+        elif flag["kind"] == "allocation":
+            bands = ", ".join(_event_value(band[0]) for band in flag.get("bands") or ())
+            lines.append(f"allocation: {bands or 'n/a'}")
+        elif flag["kind"] == "exclusion":
+            ranges = ", ".join(
+                f"{_event_value(low, '.12g')} to {_event_value(high, '.12g')}"
+                for low, high in flag.get("ranges") or ()
+            )
+            lines.append(f"exclusion (MHz): {ranges or 'n/a'}")
+    return "\n".join(lines)
+
+
+def render_event_figure(
+    event: dict,
+    tag: str,
+    plots_dir: str | Path,
+    *,
+    normalization: str,
+    stamp_dir: str | Path | None = None,
+) -> str:
+    """Save the event's cadence strips and review metadata as a PNG."""
+    members = event_display_members(event)
+    n_obs = len(OBS_ROW_LABELS)
+    fig = Figure(figsize=(6 + 2.25 * len(members), 7))
+    grid = fig.add_gridspec(
+        n_obs,
+        len(members) + 1,
+        width_ratios=[2.25] * len(members) + [5.5],
+        hspace=0.15,
+        wspace=0.36,
+        left=0.08,
+        right=0.97,
+        top=0.85,
+    )
+    for column, member in enumerate(members):
+        npy_path = member["npy_path"]
+        if stamp_dir is not None:
+            npy_path = str(Path(stamp_dir) / Path(npy_path).name)
+        index = member["snippet_index"]
+        snippet = load_display_cadence(npy_path, index, normalization)
+        frequency_range = candidate_frequency_range_mhz({**member, "npy_path": npy_path})
+        if frequency_range is None:
+            metadata = _load_sidecar_cached(cadence_metadata_path(npy_path))
+            if metadata and isinstance(metadata.get("geometry"), dict):
+                frequency_range = stamp_frequency_range_mhz(
+                    {**metadata, "header": metadata["geometry"]}, index
+                )
+        axes = [fig.add_subplot(grid[obs, column]) for obs in range(n_obs)]
+        draw_cadence_strip(axes, snippet, label_rows=column == 0, freq_range_mhz=frequency_range)
+        role = "Representative\n" if _is_representative(event, member) else ""
+        center = _event_value(member["frequency_mhz"], ".6f")
+        confidence = _event_value(member["confidence"], ".4f")
+        axes[0].set_title(f"{role}{center} MHz\nconfidence {confidence}", fontsize=8)
+
+    text_ax = fig.add_subplot(grid[:, -1])
+    text_ax.set_axis_off()
+    text_ax.text(0, 1, event_annotation(event), va="top", fontsize=9, family="monospace")
+    event_id = event["event_id"]
+    fig.suptitle(f"Event {event['rank']} ({tag}): {event_id}")
+
+    path = Path(plots_dir) / "events" / f"candidate_event_{event_id}_{tag}.png"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path, dpi=150, bbox_inches="tight")
+    fig.clear()
+    return str(path)
+
+
+def _render_event_task(args: tuple) -> tuple[str, str | None]:
+    event, tag, plots_dir, normalization, stamp_dir = args
+    event_id = event["event_id"]
+    try:
+        path = render_event_figure(
+            event, tag, plots_dir, normalization=normalization, stamp_dir=stamp_dir
+        )
+        return event_id, path
+    except Exception as e:
+        raise_if_shutdown_requested(e)
+        logger.error(f"Event figure {event_id} failed (continuing without it): {e}")
+        return event_id, None
+
+
+def render_event_figures(
+    events: list[dict],
+    tag: str,
+    plots_dir: str | Path,
+    n_workers: int | None = None,
+    *,
+    normalization: str,
+    stamp_dir: str | Path | None = None,
+) -> list[tuple[str, str | None]]:
+    """Render event figures with the same pool sizing and fallback as candidate figures."""
+    tasks = [(event, tag, plots_dir, normalization, stamp_dir) for event in events]
+    n_workers = min(_MAX_RENDER_WORKERS, len(tasks), n_workers or (os.cpu_count() or 1))
+    if n_workers <= 1 or len(tasks) < _MIN_ROWS_FOR_POOL:
+        return [_render_event_task(task) for task in tasks]
+
+    try:
+        with plot_worker_pool(
+            n_workers, name="event-figures", initializer=_pin_worker_threads
+        ) as pool:
+            with block_shutdown_retry_for_children():
+                results = pool.map(_render_event_task, tasks)
+            return list(results)
+    except Exception as e:
+        raise_if_shutdown_requested(e)
+        logger.error(f"Event-figure pool failed ({e}); rendering the figures in-process")
+        return [_render_event_task(task) for task in tasks]

@@ -478,7 +478,9 @@ second start can use the same tag.
    On a laptop SSD, the reviewer measured about 4.6 MB and 25 ms per snapshot write at
    default capacity with 41,000 covered cadences.
    With `inference.inference_viz_enabled`, `render_inference_visualizations()` then draws
-   the whole suite, every figure individually exception-guarded.
+   the whole suite, with each figure individually exception-guarded. The `candidate_events` stage
+   runs after `candidate_triage` and writes the event reports and figures using the active run
+   configuration.
 
    The command saves its config snapshot, logs the scoring summary, and posts the run
    reports before returning a non-zero status for permanent failures or exhausted retries.
@@ -701,13 +703,14 @@ number of rejected rows and the `failed` manifest row retains that count.
 | Artifact | Where | Notes |
 | --- | --- | --- |
 | Stamp arrays + metadata | `{data_path}/cache/stamps/ed_<fingerprint12>/<sha12>.npy` + `.json` | Content-addressed (#298/#412): shared across runs and catalogs with the same ED config — though with pruning ON (#302; OFF by default since #399) each `.npy` is deleted once its cadence is scored, leaving the `.json`. The `.json` carries hit provenance: stamp starts/frequencies/statistics/p-values, ED statistic histograms, the pre-binned `hit_spectrum_hist` + merged hit list and stored `bandpass_envelopes` (#301 — the raw per-hit frequency list is no longer stored; see [`PREPROCESSING.md`](PREPROCESSING.md)), the `.h5` header, the resolved cadence `geometry` including per-file `rows_available`, and the `ed_config_fingerprint` + per-file `(size, mtime)` the resume guard checks (#412). |
-| Candidate snippet sidecars | same directory, `*.candidates.npz` | Written by the pruning step (#302): each pruned cadence's candidate snippets (~196 KB each), atomically published; `load_display_cadence` falls back to it when the stamp `.npy` is gone, so candidate figures and galleries survive pruning. |
+| Candidate snippet sidecars | same directory, `*.candidates.npz` | Written by the pruning step (#302): each pruned cadence's candidate snippets (~196 KB each), atomically published; `load_display_cadence` falls back to it when the stamp `.npy` is gone, so candidate figures, event figures, and candidate galleries survive pruning. |
 | Candidate rows | `inference_results` table | Positives only, with latents + provenance + the two-pass scores (`screening_proba`/`mc_mean`/`mc_std`, schema v5). |
 | Run manifest | `inference_cadences` table | Per-cadence stages, aggregates, durations. |
 | Reference cloud | `{output_path}/inference_reference_cloud_{tag}.npz` | MC scores AND latent `z_mean` rows (#397) for the seeded uniform reservoir of pass-1 rejects — the survey background of the candidate uncertainty figure and the reference for survey-OOD triage scores (regenerable without re-running inference). |
 | Reference-cloud snapshot | `{output_path}/inference_reference_cloud_state_{tag}.npz` | Retained rejects with keys, latent parameters and screen scores, plus reject count, coverage, known gaps, and configuration identifiers. |
 | Config snapshot | `{output_path}/config_{tag}.json` | The resolved (saved-config + CLI) view this run actually used. |
-| Figures | `{output_path}/plots/inference/{tag}/` | The visualization suite below; also uploaded to the run's Slack thread. |
+| Figures | `{output_path}/plots/inference/{tag}/` | The visualization suite below also uploads selected figures to the run's Slack thread. |
+| Candidate event reports and figures | `{output_path}/plots/inference/{tag}/` and its `events/` subdirectory | Ranked event CSV and JSON, stamp membership CSV, and local PNGs for the first `max_candidate_plots` ranks. [Candidate events](CANDIDATE_EVENTS.md) |
 | Resource plot | `{output_path}/plots/resource_utilization_{tag}.png` | Written by the monitor at shutdown. |
 | PFB response cache | `{data_path}/cache/pfb/pfb_response_*.npy` | Content-addressed by channelization geometry; one file per `(width, coarse count, taps)`, shared across all `.h5` and all runs. Moved from `{output_path}` into the unified `{data_path}/cache/` root by #412. See [The PFB response cache](#the-pfb-response-cache). |
 
@@ -759,14 +762,13 @@ each figure records its own `pipeline_stages` sub-span, alongside `load_metadata
 `upload_drain` spans (#301), so the suite's wall is attributable instead of one opaque
 `inference.viz` span. Slack uploads go through a single-worker FIFO background
 uploader (#298 — figure ordering and API rate unchanged; drained before teardown), and the
-per-candidate figures render across a forkserver process pool in the TF-free
+per-candidate and event figures render across a forkserver process pool in the TF-free
 [`candidate_figures.py`](../src/aetherscan/candidate_figures.py) (empty preload — the
 `shap_parallel`/`latent_gif` isolation pattern; per-figure failures degrade the suite
 exactly like `_viz_safe`; its metadata-sidecar reads are memoized through a small
 `lru_cache`, #301 — sidecars are immutable once published, and candidates cluster on few
-cadences). Every real-MHz waterfall in the suite — the stamp gallery, the candidate gallery,
-and the per-candidate figures — goes through one shared `draw_cadence_strip()` helper in that
-module, so their frequency axes cannot drift apart: the bottom panel of each column carries a
+cadences). Every real-MHz waterfall in the suite uses that module's shared
+`draw_cadence_strip()` helper. The bottom panel of each column carries a
 `Frequency (MHz)` title with the MHz value at the **left and right borders** as its only two
 tick labels. Bin order is preserved rather than sorted, so a negative `foff` prints those
 borders high → low; a stamp with no recoverable `fch1`/`foff` (legacy sidecar) falls back to a
@@ -783,6 +785,7 @@ borders high → low; a stamp with no recoverable `fch1`/`foff` (legacy sidecar)
 | `candidate_frequency_map_{tag}.png` | A dot-histogram (#423): frequencies binned along x, each bin's candidates **stacked bottom-up as dots** so column height reads as candidates-per-bin (log-scale y past 10⁴ total candidates, or past a 400-deep single bin — the trigger that fires on coincidence-heavy runs), **colored by target** with legend labels (top-18 targets by candidate count, distinct hues first + one gray aggregate entry; band is deliberately absent from the legend — x-position implies it), report-excluded ranges (#395) shaded. | The load-bearing read is one TALL, MULTI-COLOR column (#394): the same frequency stacking high across many targets is the multi-target-coincidence signature of a terrestrial transmitter; a genuine technosignature is a short single-color stack. [The RFI-triage report](#the-candidate-rfi-triage-report-utilscandidate_rfi_reportpy) (#396) quantifies the same signal off-cluster. |
 | `candidate_gallery_{tag}.png` + `candidate_{i}_{tag}.png` | Gallery of top candidates + up to `max_candidate_plots` (50) per-candidate figures: 6-panel waterfall, its frequency axis labeled with the MHz value at the left and right borders, annotated with confidence, frequency, target/session/band, and the latent bar chart; the gallery's column titles additionally carry the survey-OOD percentile (#397, when the reference cloud carries latents). Sourced from `inference_results`, so resumed cadences are included. Ordered by confidence desc, tie-broken by survey-OOD distance desc then MC spread asc (#397 — within a saturated P=1.000 tie, the candidate least like the survey background reviews first). Report-excluded candidates (#395) keep their saved figures but are dropped from the gallery and the Slack uploads. | The human veto stage. Check the ON/OFF pattern by eye, the frequency against known RFI allocations, and whether the latent vector resembles the true-class latents from training. |
 | `candidate_triage_{tag}.csv` | One row per candidate in review order: confidence, MC mean/spread, survey-OOD distance/percentile (vs this run's reference cloud), training-OOD distance/percentile (vs the training run's true-class features from the cluster-local `rf_eval_artifacts` joblib; `z_mean` variant only, gracefully skipped otherwise), and the report-exclusion flag. Not uploaded — Slack surfaces stay image-only. | The triage sheet (#397). OOD scores RANK review order and never gate candidacy — a genuine technosignature is itself OOD with respect to synthetic training data. High survey-OOD = unlike the surveyed sky background; high training-OOD = unlike the synthetic signal manifold. |
+| `candidate_events_{tag}.csv`, `candidate_events_{tag}.json`, `candidate_event_stamps_{tag}.csv` and `events/candidate_event_{event_id}_{tag}.png` | The `candidate_events` stage flushes the database and writes the ranked event list, flag evidence, stamp membership, and representative figures using the active run configuration. | Review events across adjacent stamps, including candidates retained in pruned sidecars. [Candidate events](CANDIDATE_EVENTS.md) |
 | `candidate_uncertainty_{tag}.png` | Candidate decision score on the x axis with the selected rule's classification threshold. Color shows MC mean and height shows MC spread for sampled candidates. Candidates without MC statistics appear along the bottom. | The reference cloud shows pass-1 probabilities under `deterministic` and MC means under `mc_mean`, with MC spread on the y axis. |
 | `inference_latent_projection_{tag}.png` | This run's cadence-level latents projected through the **training run's persisted UMAP** (`umap_cadence_nn*_md*_*.joblib`, located via the training config JSON's `model_path` + tag), over the training embedding as backdrop; candidates highlighted. Skips gracefully if the UMAP is absent. | "Where does real data live relative to the synthetic classes?" Real snippets clustering onto the training false-class region = healthy. Candidates far from *any* training class are the interesting anomalies; candidates inside the false-class cloud are threshold noise. |
 | `inference_summary_{tag}.png` | Table-style run card: cadence/snippet/candidate counts (plus excluded vs reported-after-exclusion when `--report-exclude-frequency-range` is set, #395), per-stage durations and throughput from the manifest, per-target/band candidate counts. | The one-glance run report — read it before opening anything else. |

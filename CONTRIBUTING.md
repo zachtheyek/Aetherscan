@@ -178,7 +178,7 @@ Aetherscan/
 │   ├── location_probe.py       # Preprocessing and scoring at one cadence frequency
 │   ├── injection_recovery.py   # Physical injections and isolated/joint cascade replay
 │   ├── inference_viz.py        # Inference visualization suite
-│   ├── candidate_figures.py    # Per-candidate figure renderer (TF-free; forkserver pool; called by inference_viz.py)
+│   ├── candidate_figures.py    # Candidate and event figures (TF-free forkserver renderer)
 │   ├── candidate_events.py     # Group candidate stamps and write event catalogues
 │   ├── candidate_triage.py     # Report-time frequency exclusion + OOD review ordering (TF-free)
 │   ├── normalization.py        # Shared model input transforms and display inversion
@@ -283,7 +283,7 @@ Aetherscan/
 | `location_probe.py`       | Preprocessing and scoring at one cadence frequency. `utils/probe_candidate_location.py` is its command line. |
 | `injection_recovery.py`   | Physical injections and isolated/joint cascade replay                  |
 | `inference_viz.py`        | End-of-run inference visualization suite                               |
-| `candidate_figures.py`    | Per-candidate figure rendering (TF-free; forkserver + empty preload; called by `inference_viz.py`) |
+| `candidate_figures.py`    | TF-free candidate and event figure rendering with a forkserver and empty preload |
 | `candidate_triage.py`     | Report-time candidate triage: frequency-exclusion partitioning for tallies/Slack surfaces and Mahalanobis OOD scores for review ordering (TF-free; stdlib-only at import so `cli.py` can import its validator) |
 | `normalization.py`        | Shared model input transforms and display inversion                   |
 | `preprocessing.py`        | Data loading / downsampling / log-normalization + energy detection     |

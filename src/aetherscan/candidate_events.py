@@ -9,7 +9,7 @@ import logging
 import math
 import os
 import sqlite3
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
@@ -389,14 +389,13 @@ def _groups(stamps: list[_Stamp]) -> Iterator[list[_Stamp]]:
         yield members
 
 
-def _representative_key(stamp: _Stamp) -> tuple:
-    member = stamp.member
+def _representative_key(member: _Row) -> tuple:
     return (
         -member["confidence"],
         -(member["survey_ood_distance"] or 0),
         math.inf if member["mc_std"] is None else member["mc_std"],
         0 if member["is_center_stamp"] else 1,
-        stamp.start,
+        member["start_channel"],
         member["snippet_index"],
     )
 
@@ -436,7 +435,7 @@ def _anchor(stamps: Iterable[_Stamp]) -> tuple[int, str]:
 
 
 def _event(stamps: list[_Stamp]) -> _Row:
-    rep = min(stamps, key=_representative_key)
+    rep = min(stamps, key=lambda stamp: _representative_key(stamp.member))
     members = [stamp.member for stamp in stamps]
     scores = rep.member
     first = last = span = high = span_khz = None
@@ -967,6 +966,26 @@ def _stamp_rows(events: list[_Row]) -> Iterator[_Row]:
             }
 
 
+def _events_for_figures(events: list[_Row], figures: int, event_ids: Sequence[str]) -> list[_Row]:
+    counts = Counter(event["event_id"] for event in events)
+    for event_id in event_ids:
+        if event_id not in counts:
+            raise ValueError(f"Unknown event identifier {event_id!r}")
+    shared = sorted(event_id for event_id, count in counts.items() if count > 1)
+    if shared:
+        logger.warning(
+            f"Candidate events: skipping figures for {len(shared)} shared event identifier(s); "
+            f"first: {shared[0]}"
+        )
+    requested = set(event_ids)
+    return [
+        event
+        for event in events
+        if (event["rank"] < figures or event["event_id"] in requested)
+        and counts[event["event_id"]] == 1
+    ]
+
+
 def write_candidate_event_report(
     save_tag: str,
     *,
@@ -978,10 +997,15 @@ def write_candidate_event_report(
     recurrence_window_mhz: float = 0.2,
     min_targets: int = 3,
     exclusion_ranges: Sequence[Sequence[float]] | None = None,
+    figures: int = 0,
+    event_ids: Sequence[str] = (),
+    run_config: Mapping[str, Any] | None = None,
 ) -> tuple[Path, Path, Path] | None:
-    """Write the event CSV, event JSON and stamp CSV for one tag."""
+    """Write the event reports and optional figures using the run config or its saved snapshot."""
     from aetherscan.config import get_config, init_config  # noqa: PLC0415
 
+    if figures < 0:
+        raise ValueError("--figures must be non-negative")
     _check_interference_parameters(recurrence_window_mhz, min_targets)
     ranges = normalized_frequency_ranges(exclusion_ranges)
     config = get_config() or init_config()
@@ -990,6 +1014,8 @@ def write_candidate_event_report(
         Path(db_path) if db_path is not None else output / "db" / "aetherscan.db", save_tag
     )
     if not rows:
+        if event_ids:
+            raise ValueError(f"Unknown event identifier {event_ids[0]!r}")
         return None
     for row in rows:
         for field in (*_ROW_NUMBERS, "timestamp_observed"):
@@ -1008,34 +1034,37 @@ def write_candidate_event_report(
     )
     snapshot = output / f"config_{name}.json"
     snapshot_warning = None
-    try:
-        saved = _read_json(snapshot)
-    except FileNotFoundError:
-        saved = {}
-        snapshot_warning = (
-            f"Candidate events: configuration snapshot not found at {snapshot}. "
-            "Training OOD columns are empty."
-        )
-    except (OSError, ValueError) as exc:
-        saved = {}
-        snapshot_warning = (
-            f"Candidate events: configuration snapshot unreadable at {snapshot} ({exc}). "
-            "Training OOD columns are empty."
-        )
-    inference = saved.get("inference") or {}
+    settings = run_config
+    if settings is None:
+        try:
+            settings = _read_json(snapshot)
+        except FileNotFoundError:
+            settings = {}
+            snapshot_warning = (
+                f"Candidate events: configuration snapshot not found at {snapshot}. "
+                "Training OOD columns are empty."
+            )
+        except (OSError, ValueError) as exc:
+            settings = {}
+            snapshot_warning = (
+                f"Candidate events: configuration snapshot unreadable at {snapshot} ({exc}). "
+                "Training OOD columns are empty."
+            )
+    inference = settings.get("inference") or {}
     if exclusion_ranges is not None:
         exclusion_source = "cli"
     elif snapshot_warning is None:
-        exclusion_source = "config_snapshot"
+        exclusion_source = "run_config"
         try:
             ranges = normalized_frequency_ranges(inference.get("report_exclude_frequency_ranges"))
         except ValueError as exc:
-            logger.error(f"Ignoring malformed report_exclude_frequency_ranges in {snapshot}: {exc}")
+            source = "the run configuration" if run_config is not None else str(snapshot)
+            logger.error(f"Ignoring malformed report_exclude_frequency_ranges in {source}: {exc}")
             ranges = []
     else:
         exclusion_source = "none"
     training_config = inference.get("config_path")
-    model_path = (saved.get("paths") or {}).get("model_path") or config.model_path
+    model_path = (settings.get("paths") or {}).get("model_path") or config.model_path
     cloud_found = cloud.is_file()
     survey = survey_ood_scores(rows, str(cloud)) if cloud_found else {}
     training = (
@@ -1052,6 +1081,35 @@ def write_candidate_event_report(
         min_targets=min_targets,
         exclusion_ranges=ranges,
     )
+    selected = _events_for_figures(events, figures, event_ids) if figures or event_ids else []
+    if selected:
+        from aetherscan.candidate_figures import render_event_figures  # noqa: PLC0415
+
+        data = settings.get("data")
+        normalization = data.get("normalization") if isinstance(data, Mapping) else None
+        if not isinstance(normalization, str) or not normalization:
+            normalization = config.data.normalization
+            notice = f"Using the current configuration's display normalization ({normalization})."
+            if snapshot_warning is None:
+                source = (
+                    f"configuration snapshot {snapshot}"
+                    if run_config is None
+                    else "the run configuration"
+                )
+                snapshot_warning = (
+                    f"Candidate events: no display normalization in {source}. {notice}"
+                )
+            else:
+                snapshot_warning = f"{snapshot_warning} {notice}"
+        figure_paths = dict(
+            render_event_figures(
+                selected, name, destination, normalization=normalization, stamp_dir=stamp_dir
+            )
+        )
+        for event in selected:
+            if path := figure_paths[event["event_id"]]:
+                event["figure"] = Path(path).relative_to(destination).as_posix()
+
     report = {
         "schema_version": 1,
         "tag": save_tag,

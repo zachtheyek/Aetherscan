@@ -363,8 +363,10 @@ def test_import_without_tensorflow() -> None:
         [
             sys.executable,
             "-c",
-            "import sys; sys.modules['tensorflow'] = sys.modules['numpy'] = None; "
+            "import sys; sys.modules['tensorflow'] = sys.modules['numpy'] = "
+            "sys.modules['matplotlib'] = None; "
             "import aetherscan.candidate_events; "
+            "assert 'aetherscan.candidate_figures' not in sys.modules; "
             "assert 'aetherscan.preprocessing' not in sys.modules; "
             "assert 'aetherscan.db' not in sys.modules",
         ],
