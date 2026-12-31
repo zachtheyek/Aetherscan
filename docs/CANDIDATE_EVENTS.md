@@ -59,15 +59,18 @@ to the directory cannot take part in the write-ahead log.
   2026-07-12 lack `merged_hit_frequencies_mhz`. A missing or non-list value still
   allows stamps to group without hit attribution. The JSON counts these cadences
   in `cadences_without_hit_list`.
-- Cadence identity comes from the manifest, then the digest of the ordered sidecar
-  `h5_paths`, then the stamp file's basename. These sources appear as
-  `manifest`, `sidecar`, and `stamp_file_name`. An ID based on the basename survives
-  a directory move. Renaming that file changes the ID. An event with geometry has
-  an ID unique within a list. It hashes the cadence identity, the frequency grid
-  (`fch1`, `foff`, and stamp width), and the channel extent (first and exclusive last
-  channel). An event without geometry hashes the cadence identity together with the
-  stamp file's basename and snippet index. For the same cadence, stamps from two
-  directories with the same basename and index share an ID.
+- Cadence identity comes from the manifest, then the digest of the ordered
+  sidecar `h5_paths`, then the stamp file's basename. These sources appear as
+  `manifest`, `sidecar`, and `stamp_file_name`. An ID based on the basename
+  survives a directory move. Renaming that file changes the ID. An event with
+  geometry has an ID unique within a list. It hashes the cadence identity, the
+  frequency grid (`fch1`, `foff`, and stamp width), and the channel extent
+  (first and exclusive last channel). An event without geometry hashes the
+  cadence identity together with the stamp file's basename and snippet index. An
+  event of tiles (a tile-grid sidecar, see below) adds the marker `tile_grid` to
+  either key, so it never shares an ID with an event of detected stamps. For the
+  same cadence, stamps of one kind from two directories with the same basename
+  and index share an ID.
 - The representative uses confidence descending, survey OOD distance descending,
   and MC spread ascending with missing spread last. Ties prefer the centre copy
   of its own hit, followed by start channel and snippet index. A report rank starts

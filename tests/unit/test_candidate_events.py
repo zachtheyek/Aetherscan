@@ -187,8 +187,9 @@ def test_tile_grid_sidecar_rows_can_still_be_unusable(tmp_path: Path, damage: st
     [entry], counts = events.build_candidate_events([row], {})
     assert counts["sidecar_unusable"] == 1
     assert entry["first_channel"] is None and entry["anchor_source"] == "database"
-    # An event without geometry keeps the count it always had.
-    assert entry["n_ed_hits"] == 0
+    # No detection ran for a tile, whether or not its geometry can be used: the count is
+    # empty, not zero. (A detected stamp without geometry keeps the zero it always had.)
+    assert entry["n_ed_hits"] is None and entry["ed_statistic_max"] is None
 
 
 _ABSENT = object()
@@ -291,6 +292,63 @@ def test_events_without_geometry_keep_the_kinds_apart(tmp_path: Path) -> None:
     assert by_path[str(detected)] == (
         "ev" + hashlib.sha256(json.dumps(key).encode()).hexdigest()[:16]
     )
+
+
+def test_a_detected_stamp_without_geometry_still_counts_zero_hits(tmp_path: Path) -> None:
+    path = tmp_path / "cadence.npy"
+    rows = _sidecar(path, starts=[16], hits=[20])
+    sidecar = json.loads(path.with_suffix(".json").read_text())
+    sidecar["stamp_frequencies_mhz"][0] = None
+    path.with_suffix(".json").write_text(json.dumps(sidecar))
+    [entry], counts = events.build_candidate_events(rows, {})
+    assert counts["sidecar_unusable"] == 1 and entry["first_channel"] is None
+    assert entry["n_ed_hits"] == 0
+
+
+def test_a_tile_event_is_anchored_on_the_grid_not_on_the_database_frequency(
+    tmp_path: Path,
+) -> None:
+    # The row's frequency may differ from the grid's by rounding and still agree with it; the
+    # event's frequency is the grid's value at the centre of the representative tile.
+    path = tmp_path / "cadence.npy"
+    row = dict(_tile_sidecar(path, stride=8)[2])
+    exact = _freq(2 * 8 + WIDTH // 2)
+    row["frequency_mhz"] = math.nextafter(exact, math.inf)
+    assert row["frequency_mhz"] != exact
+    [entry], counts = events.build_candidate_events([row], {})
+    assert counts["sidecar_unusable"] == counts["frequency_mismatch"] == 0
+    assert entry["anchor_source"] == "tile_center"
+    assert entry["frequency_mhz"] == exact
+
+
+def test_a_detected_stamp_keeps_the_cascade_bounds_check(tmp_path: Path) -> None:
+    # The same odd width as below, for a detected stamp: its check is twice the half width,
+    # as it always was, so this stamp keeps its geometry (and its last channel runs one past
+    # the band, which is the cascade's own convention and not this change's to alter).
+    path = tmp_path / "cadence.npy"
+    width, nchans, start = 7, 32, 26
+    frequency = _freq(start + width // 2)
+    path.with_suffix(".json").write_text(
+        json.dumps(
+            {
+                "geometry": {"fch1": FCH1, "foff": FOFF, "nchans": nchans},
+                "stamp_starts": [start],
+                "stamp_width": width,
+                "stamp_statistics": [10.0],
+                "stamp_frequencies_mhz": [frequency],
+                "merged_hit_frequencies_mhz": [],
+                "h5_paths": ["/telescope/cadence.h5"],
+                "overlap_search": False,
+                "overlap_fraction": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+    [entry], counts = events.build_candidate_events([_row(path, 0, frequency)], {})
+    assert counts["geometry_mismatch"] == counts["sidecar_unusable"] == 0
+    assert (entry["first_channel"], entry["last_channel"]) == (start, start + width)
+    key = [entry["cadence_identity"], FCH1, FOFF, width, start, start + width]
+    assert entry["event_id"] == "ev" + hashlib.sha256(json.dumps(key).encode()).hexdigest()[:16]
 
 
 def test_a_tile_must_fit_the_band(tmp_path: Path) -> None:

@@ -538,10 +538,9 @@ def _event(stamps: list[_Stamp]) -> _Row:
         anchor_source=anchor_source,
         n_stamps=len(members),
         n_center_stamps=sum(bool(member["is_center_stamp"]) for member in members),
-        # Empty for an event made of tiles: no detection ran, which is not "no hits".
-        n_ed_hits=(
-            None if rep.grid is not None and rep.grid.tile else len(hits) + len(unattributed_stats)
-        ),
+        # Empty for an event made of tiles, with or without usable geometry: no detection
+        # ran, which is not "no hits".
+        n_ed_hits=None if rep.tile else len(hits) + len(unattributed_stats),
         confidence_min=min(member["confidence"] for member in members),
         ed_statistic_max=ed_max,
         representative_snippet_index=scores["snippet_index"],
