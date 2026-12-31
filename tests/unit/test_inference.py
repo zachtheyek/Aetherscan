@@ -1235,3 +1235,63 @@ def test_complete_split_cadence_matches_unsplit(snapshot_pipeline):
             actual.arrays(), unsplit._reference_reservoir.arrays(), strict=True
         ):
             np.testing.assert_array_equal(array, expected)
+
+
+def test_failed_split_snapshot_save_discards_its_cadence(snapshot_pipeline, monkeypatch):
+    pipeline = snapshot_pipeline()
+    _score_snapshot_cadence(pipeline, 9)
+    reservoir = pipeline._reference_reservoir
+    before = reservoir.arrays()
+    seen = reservoir.seen
+    snapshot = Path(reservoir.snapshot_path)
+    before_bytes = snapshot.read_bytes()
+
+    pipeline.run_inference(_make_data(5), "split.npy", cadence_key=1, completes_cadence=False)
+    assert reservoir.seen == seen + 5
+    # The failure is inside the real save(), after it has started: the backup must last
+    # until the snapshot has been written.
+    with monkeypatch.context() as patch:
+        patch.setattr(np, "savez", Mock(side_effect=OSError("disk full")))
+        with pytest.raises(OSError, match="disk full"):
+            pipeline.complete_split_cadence(1)
+    assert reservoir.covered == {9, 1}
+    pipeline.discard_open_cadence()
+
+    assert reservoir.seen == seen
+    assert reservoir.covered == {9}
+    for actual, expected in zip(reservoir.arrays(), before, strict=True):
+        np.testing.assert_array_equal(actual, expected)
+    assert snapshot.read_bytes() == before_bytes
+
+    _score_snapshot_cadence(pipeline, 3)
+    restored = ReferenceCloudReservoir.load(get_config())
+    assert restored.seen == seen + 4
+    assert restored.covered == {9, 3}
+    assert 1 not in restored.arrays()[-1][:, 0]
+
+
+@pytest.mark.parametrize("release", ["save", "discard_open_cadence"])
+def test_reservoir_refuses_another_cadence_until_split_snapshot_resolved(tmp_path, release):
+    reservoir = ReferenceCloudReservoir(4)
+    reservoir.snapshot_path = str(tmp_path / "snapshot.npz")
+    keys = np.array([1], dtype=np.uint64)
+    rows = np.ones((1, 2), dtype=np.float32)
+    probas = np.zeros(1, dtype=np.float32)
+    assert reservoir.offer(keys, rows, rows, probas, _reservoir_ids(1, 1), completes_cadence=False)
+    assert reservoir.offer(
+        keys[:0], rows[:0], rows[:0], probas[:0], _reservoir_ids(1, 0), cadence_key=1
+    )
+    before = reservoir.arrays()
+    assert not reservoir.offer(keys, rows, rows, probas, _reservoir_ids(1, 1))
+    with pytest.raises(ValueError, match="Cadence 1 awaits its snapshot"):
+        reservoir.offer(keys, rows, rows, probas, _reservoir_ids(2, 1))
+    assert reservoir.seen == 1
+    assert reservoir.covered == {1}
+    for actual, expected in zip(reservoir.arrays(), before, strict=True):
+        np.testing.assert_array_equal(actual, expected)
+
+    getattr(reservoir, release)()
+    assert reservoir.offer(keys, rows, rows, probas, _reservoir_ids(2, 1))
+    expected_coverage = {1, 2} if release == "save" else {2}
+    assert reservoir.covered == expected_coverage
+    assert reservoir.seen == len(expected_coverage)

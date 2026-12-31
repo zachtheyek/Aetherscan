@@ -68,6 +68,8 @@ from aetherscan.preprocessing import (
     InvalidInferenceDataError,
     LoadedInferenceData,
     PendingCadence,
+    TileDirectoryError,
+    _observation_file_identities,
     catalog_stamp_starts,
     derive_cadence_provenance,
     refusal_provenance_matches,
@@ -785,7 +787,8 @@ def _load_cadence_provenance(
     config: Config,
     *,
     grid: bool = False,
-) -> tuple[list[int] | np.ndarray, dict]:
+) -> tuple[list[int] | np.ndarray, dict, list[list[int]]]:
+    identities: list[list[int]] = []
     # Per-cadence provenance from the group key + metadata JSON
     try:
         with open(cadence_result.metadata_path) as f:
@@ -807,6 +810,46 @@ def _load_cadence_provenance(
                 raise ValueError("geometry.nchans must be an integer")
             if int(stamp_starts[-1]) + config.inference.stamp_width > nchans:
                 raise ValueError("last tile extends beyond the band")
+            if metadata["proposal"] != "tile_grid":
+                raise ValueError("proposal must be tile_grid")
+            if metadata["h5_paths"] != cadence_result.h5_paths:
+                raise ValueError("h5_paths do not match the planned observations")
+            identities = metadata["h5_file_identities"]
+            if (
+                not isinstance(identities, list)
+                or len(identities) != len(cadence_result.h5_paths)
+                or any(
+                    not isinstance(identity, list)
+                    or len(identity) != 3
+                    or any(type(value) is not int for value in identity)
+                    for identity in identities
+                )
+            ):
+                raise ValueError("h5_file_identities must contain three integers per observation")
+            if metadata["inference_config_fingerprint"] != inference_config_fingerprint(
+                config.to_dict()
+            ):
+                raise ValueError("inference_config_fingerprint does not match this run")
+            width = config.inference.stamp_width
+            stride = tile_grid.tile_stride(config)
+            if metadata["stamp_width"] != width or metadata["tile_stride"] != stride:
+                raise ValueError("stamp_width or tile_stride does not match the configured grid")
+            if (nchans - width) // stride + 1 != n_file_rows or not np.array_equal(
+                stamp_starts, tile_grid.tile_starts(nchans, width, stride)
+            ):
+                raise ValueError("stamp_starts do not match the configured grid")
+            geometry = metadata["geometry"]
+            fch1, foff = geometry["fch1"], geometry["foff"]
+            frequencies = metadata["stamp_frequencies_mhz"]
+            if (
+                not isinstance(frequencies, list)
+                or len(frequencies) != n_file_rows
+                or any(
+                    frequency != fch1 + foff * (int(start) + width // 2)
+                    for frequency, start in zip(frequencies, stamp_starts, strict=True)
+                )
+            ):
+                raise ValueError("stamp_frequencies_mhz do not match the configured grid")
             stamp_starts = stamp_starts.astype(np.int64, copy=False)
     except (OSError, ValueError, KeyError, TypeError) as e:
         raise PermanentCadenceInferenceError(
@@ -820,7 +863,7 @@ def _load_cadence_provenance(
         metadata=metadata,
     )
 
-    return stamp_starts, provenance
+    return stamp_starts, provenance, identities
 
 
 def _infer_cadence(
@@ -848,7 +891,7 @@ def _infer_cadence(
 
     _check_all_rows_rejected(cadence_data)
 
-    stamp_starts, provenance = _load_cadence_provenance(
+    stamp_starts, provenance, _ = _load_cadence_provenance(
         cadence_result, cadence_data.n_file_rows, config
     )
 
@@ -954,7 +997,9 @@ def _infer_tile_cadence(
         raise ValueError("get_db() returned None")
 
     n_tiles = cadence_result.n_hits
-    starts, provenance = _load_cadence_provenance(cadence_result, n_tiles, config, grid=True)
+    starts, provenance, planned_identities = _load_cadence_provenance(
+        cadence_result, n_tiles, config, grid=True
+    )
     npy_path = cadence_result.npy_path
     h5_paths = cadence_result.h5_paths
     cadence_key = cadence_content_key(h5_paths)
@@ -1004,6 +1049,15 @@ def _infer_tile_cadence(
                         candidate_indices.append(indices[candidates])
                         candidate_stamps.append(raw[valid_positions[candidates]])
                 del raw, normalized
+            current_identities = _observation_file_identities(h5_paths)
+            for path, planned, current in zip(
+                h5_paths, planned_identities, current_identities, strict=True
+            ):
+                if planned != current:
+                    raise RuntimeError(
+                        f"Observation file {path} changed while the cadence was being scored "
+                        f"(inode, size, mtime in ns: planned {planned}, now {current})"
+                    )
             if scored_blocks:
                 pipeline.complete_split_cadence(cadence_key)
         except Exception as e:
@@ -1105,12 +1159,17 @@ def _run_streaming_csv_inference(
             tile_grid.tile_stride(config)
         except ValueError as e:
             raise NonRetryableInferenceError(str(e)) from e
+        except TypeError as e:
+            # A value of the wrong type (a null in a saved configuration) is there on every
+            # attempt too.
+            raise NonRetryableInferenceError(f"Unusable tile-grid setting: {e}") from e
 
     try:
         units = preprocessor.plan_cadences()
     except ValueError as e:
-        if tile_proposal:
-            # A stamp file at a tile path is there on every attempt.
+        if tile_proposal or isinstance(e, TileDirectoryError):
+            # A stamp file at a tile path, or a tile run's marker in a stamp directory, is
+            # there on every attempt.
             raise NonRetryableInferenceError(str(e)) from e
         raise
     if not units:

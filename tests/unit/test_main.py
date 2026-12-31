@@ -50,7 +50,7 @@ from aetherscan.candidate_figures import (
 )
 from aetherscan.config import LEGACY_NORMALIZATION, get_config
 from aetherscan.data_generation import log_norm
-from aetherscan.db import get_db
+from aetherscan.db import get_db, get_machine_name
 from aetherscan.display_tag import display_tag
 from aetherscan.inference import (
     InferencePipeline,
@@ -66,6 +66,8 @@ from aetherscan.preprocessing import (
     DataPreprocessor,
     LoadedInferenceData,
     PendingCadence,
+    _observation_file_identities,
+    _observation_file_stats,
     resolve_cadence_geometry,
 )
 from aetherscan.run_state import (
@@ -3292,11 +3294,11 @@ def tile_streaming(
     monkeypatch.setattr(InferencePipeline, "_distributed_encode", encode)
     monkeypatch.setattr(inference, "score_stamps", scores)
 
-    def make_preprocessor(targets=("A",)):
+    def make_preprocessor(targets=("A",), *, n_chans=6 * 4096):
         groups = []
         for target in targets:
             paths = [
-                str(make_h5_observation(f"{target}-{i}.h5", n_chans=6 * 4096)) for i in range(6)
+                str(make_h5_observation(f"{target}-{i}.h5", n_chans=n_chans)) for i in range(6)
             ]
             fields = [target, "session", "L", "1", "8421"]
             groups.append(
@@ -3513,6 +3515,20 @@ def test_tile_cadence_replays_after_pixel_file_failure(tile_streaming, monkeypat
         ("geometry", None),
         ("geometry", []),
         ("geometry", {"nchans": 24576.0}),
+        ("proposal", "energy_detection"),
+        ("h5_paths", "reverse"),
+        ("inference_config_fingerprint", "another run"),
+        ("stamp_width", 2048),
+        ("tile_stride", 2048),
+        ("stamp_starts", [0, 8, 4096]),
+        ("stamp_frequencies_mhz", None),
+        ("stamp_frequencies_mhz", "invalid"),
+        ("stamp_frequencies_mhz", [1.0]),
+        ("stamp_frequencies_mhz", [0.0] * 6),
+        ("h5_file_identities", None),
+        ("h5_file_identities", [[1, 2, 3]] * 5),
+        ("h5_file_identities", [[1.0, 2, 3]] * 6),
+        ("h5_file_identities", [[True, 2, 3]] * 6),
     ],
     ids=[
         "negative",
@@ -3525,21 +3541,45 @@ def test_tile_cadence_replays_after_pixel_file_failure(tile_streaming, monkeypat
         "no-geometry",
         "malformed-geometry",
         "noninteger-nchans",
+        "wrong-proposal",
+        "reordered-paths",
+        "wrong-fingerprint",
+        "wrong-width",
+        "wrong-stride",
+        "wrong-grid",
+        "missing-frequencies",
+        "invalid-frequencies",
+        "short-frequencies",
+        "wrong-frequencies",
+        "missing-identities",
+        "short-identities",
+        "float-identities",
+        "bool-identities",
     ],
 )
 def test_tile_cadence_refuses_an_unusable_grid_in_the_sidecar(
     tile_streaming, monkeypatch, field, value
 ):
     _, strategy, make_preprocessor = tile_streaming
-    preprocessor = make_preprocessor()
+    wrong_grid = field == "stamp_starts" and value == [0, 8, 4096]
+    if wrong_grid:
+        get_config().inference.overlap_search = True
+    preprocessor = make_preprocessor(n_chans=8192 if wrong_grid else 6 * 4096)
     [unit] = preprocessor.plan_cadences()
     cadence = preprocessor.process_pending_cadence(unit)
     path = Path(cadence.metadata_path)
     metadata = json.loads(path.read_text())
     if value is None:
         del metadata[field]
+    elif field == "h5_paths":
+        metadata[field].reverse()
     else:
         metadata[field] = value
+    if wrong_grid:
+        geometry = metadata["geometry"]
+        metadata["stamp_frequencies_mhz"] = [
+            geometry["fch1"] + geometry["foff"] * (start + 2048) for start in value
+        ]
     path.write_text(json.dumps(metadata))
     pipeline = InferencePipeline(strategy=strategy)
     score = Mock(side_effect=AssertionError("scored"))
@@ -3710,6 +3750,20 @@ def test_tile_streaming_refuses_a_stamp_file_at_a_tile_path(tile_streaming):
     assert not Path(preprocessor.cadence_metadata_path(unit.npy_path)).exists()
 
 
+def test_stamp_run_in_a_tile_directory_is_not_retried(tile_streaming):
+    _, strategy, make_preprocessor = tile_streaming
+    preprocessor = make_preprocessor()
+    [unit] = preprocessor.plan_cadences()
+    directory = Path(unit.npy_path).parent
+    config = get_config()
+    config.inference.proposal = "energy_detection"
+    config.inference.preprocess_output_dir = str(directory)
+    # Not worth a retry: the marker is there on every attempt.
+    with pytest.raises(NonRetryableInferenceError, match="holds a tile-grid run's files"):
+        _run_streaming_csv_inference(preprocessor, strategy)
+    assert sorted(path.name for path in directory.iterdir()) == [".tile_grid"]
+
+
 def test_tile_streaming_failure_does_not_stop_next_cadence(tile_streaming):
     db, strategy, make_preprocessor = tile_streaming
     preprocessor = make_preprocessor(("A", "B"))
@@ -3728,6 +3782,8 @@ def test_tile_streaming_failure_does_not_stop_next_cadence(tile_streaming):
     ("section", "field", "value", "message"),
     [
         ("data", "time_bins", 12, "16-time-bin model geometry"),
+        ("data", "time_bins", 16.0, r"data\.time_bins must be a positive integer"),
+        ("data", "downsample_factor", 0, "downsample_factor must be a positive integer"),
         (
             "inference",
             "cadence_expected_obs",
@@ -3736,6 +3792,7 @@ def test_tile_streaming_failure_does_not_stop_next_cadence(tile_streaming):
         ),
         # Callers that configure inference in code bypass the CLI checks.
         ("inference", "overlap_fraction", 0.3, "Invalid tile stride 1228"),
+        ("inference", "overlap_fraction", None, "Unusable tile-grid setting"),
     ],
 )
 def test_tile_streaming_validates_geometry_before_planning(
@@ -3748,3 +3805,112 @@ def test_tile_streaming_validates_geometry_before_planning(
     with pytest.raises(NonRetryableInferenceError, match=message):
         _run_streaming_csv_inference(preprocessor, strategy=None)
     preprocessor.plan_cadences.assert_not_called()
+
+
+def test_tile_candidate_files_are_isolated_by_tag(tile_streaming, monkeypatch):
+    db, strategy, make_preprocessor = tile_streaming
+    config = get_config()
+    preprocessor = make_preprocessor()
+    base = Path(config.data_path) / "cache" / "tiles"
+    fingerprint = inference_config_fingerprint(config.to_dict())
+    candidate_by_tag = {"test_v1": 0, "test_v2": 3}
+
+    def score(config, model, calibrator, mean, logvar, identities):
+        candidates = identities[:, 1] == candidate_by_tag[config.checkpoint.save_tag] * 4096
+        proba = candidates.astype(float)
+        return inference.StampScores(proba, proba, candidates, proba, proba, proba, candidates)
+
+    monkeypatch.setattr(inference, "score_stamps", score)
+    for tag in candidate_by_tag:
+        config.checkpoint.save_tag = tag
+        totals = _run_streaming_csv_inference(preprocessor, strategy)
+        assert totals["n_candidates"] == 1
+
+    for tag, index in candidate_by_tag.items():
+        [row] = db.query_inference_result(tag=tag, prediction=1)
+        assert row["snippet_index"] == index
+        with np.load(candidate_sidecar_path(row["npy_path"])) as pixels:
+            np.testing.assert_array_equal(pixels["snippet_indices"], [index])
+        run_display_tag = display_tag(tag, get_machine_name())
+        assert Path(row["npy_path"]).parent == base / run_display_tag / f"run_{fingerprint[:12]}"
+        assert load_display_cadence(row["npy_path"], index, config.data.normalization).shape == (
+            6,
+            16,
+            512,
+        )
+
+
+@pytest.mark.parametrize("preserve_mtime", [False, True], ids=["mtime-changed", "inode-only"])
+def test_tile_replans_after_observations_change_between_blocks(
+    tile_streaming, monkeypatch, preserve_mtime
+):
+    db, strategy, make_preprocessor = tile_streaming
+    preprocessor = make_preprocessor()
+    [unit] = preprocessor.plan_cadences()
+    paths = unit.group.h5_paths
+    observation = Path(paths[0])
+    metadata_path = Path(preprocessor.cadence_metadata_path(unit.npy_path))
+    pixels_path = Path(candidate_sidecar_path(unit.npy_path))
+    original_stats = _observation_file_stats(paths)
+    original_identities = _observation_file_identities(paths)
+    pipelines = []
+    n_reads = 0
+    read = tile_grid.read_tile_block
+
+    def make_pipeline(**kwargs):
+        pipeline = InferencePipeline(**kwargs)
+        pipelines.append(pipeline)
+        return pipeline
+
+    def replace_between_blocks(context, starts):
+        nonlocal n_reads
+        n_reads += 1
+        if n_reads == 2:
+            assert pipelines[0]._reference_reservoir.seen > 0
+            replacement = observation.with_suffix(".replacement")
+            replacement.write_bytes(observation.read_bytes())
+            with h5py.File(replacement, "r+") as handle:
+                handle["data"][0, 0, 4096] += 1
+            stat = observation.stat()
+            mtime = stat.st_mtime_ns if preserve_mtime else stat.st_mtime_ns + 2_000_000_000
+            os.utime(replacement, ns=(stat.st_atime_ns, mtime))
+            os.replace(replacement, observation)
+        return read(context, starts)
+
+    monkeypatch.setattr(main, "InferencePipeline", make_pipeline)
+    monkeypatch.setattr(tile_grid, "read_tile_block", replace_between_blocks)
+    commit = Mock(wraps=db.commit_inference_cadence)
+    monkeypatch.setattr(db, "commit_inference_cadence", commit)
+    with pytest.raises(inference.InferencePassError) as error:
+        _run_streaming_csv_inference(preprocessor, strategy)
+    assert f"Observation file {observation} changed while the cadence" in str(error.value)
+
+    commit.assert_not_called()
+    assert not db.query_inference_result(tag="test_v1", prediction=1)
+    assert not db.query_inference_cadences(tag="test_v1", status="inferred")
+    assert not pixels_path.exists()
+    metadata = json.loads(metadata_path.read_text())
+    assert metadata["h5_file_stats"] == original_stats
+    assert metadata["h5_file_identities"] == original_identities
+    reservoir = pipelines[0]._reference_reservoir
+    assert reservoir.seen == 0
+    assert not reservoir.covered
+    assert not len(reservoir.arrays()[0])
+
+    new_stats = _observation_file_stats(paths)
+    new_identities = _observation_file_identities(paths)
+    assert new_identities[0][0] != original_identities[0][0]
+    # The error gives both sets of values, so a refusal can be diagnosed.
+    assert f"planned {original_identities[0]}, now {new_identities[0]}" in str(error.value)
+    if preserve_mtime:
+        assert new_stats == original_stats
+        assert new_identities[0][1:] == original_identities[0][1:]
+    else:
+        assert new_stats != original_stats
+    totals = _run_streaming_csv_inference(preprocessor, strategy)
+    assert totals["n_candidates"] == 2
+    commit.assert_called_once()
+    assert pixels_path.exists()
+    metadata = json.loads(metadata_path.read_text())
+    assert metadata["h5_file_stats"] == new_stats
+    assert metadata["h5_file_identities"] == new_identities

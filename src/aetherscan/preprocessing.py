@@ -911,6 +911,10 @@ class CadenceGeometry:
     nfpc_disagreements: tuple[str, ...]
 
 
+class TileDirectoryError(ValueError):
+    """An energy-detection run was given a directory that holds a tile-grid run's files."""
+
+
 class CadenceSkipError(ValueError):
     """An expected preprocessing skip with a machine-readable reason."""
 
@@ -930,6 +934,10 @@ def read_observation_geometry(path: str) -> tuple[str, dict, tuple[int, ...]]:
 
 def _observation_file_stats(paths: list[str]) -> list[dict[str, int | float]]:
     return [{"size": stat.st_size, "mtime": stat.st_mtime} for stat in map(os.stat, paths)]
+
+
+def _observation_file_identities(paths: list[str]) -> list[list[int]]:
+    return [[stat.st_ino, stat.st_size, stat.st_mtime_ns] for stat in map(os.stat, paths)]
 
 
 def refusal_provenance_matches(paths: list[str], recorded_json: str | None) -> bool:
@@ -2040,12 +2048,33 @@ class DataPreprocessor:
         if tile_proposal:
             fingerprint = inference_config_fingerprint(self.config.to_dict())
             base_dir = explicit_output_dir or os.path.join(self.config.data_path, "cache", "tiles")
-            output_dir = os.path.join(base_dir, f"run_{fingerprint[:12]}")
+            tag = self.config.checkpoint.save_tag
+            # One path component: the tag names a directory of its own.
+            if (
+                not isinstance(tag, str)
+                or not re.fullmatch(r"[A-Za-z0-9_.-]+", tag)
+                or tag in {".", ".."}
+            ):
+                raise ValueError(f"A tile-grid run needs a safe save tag, got {tag!r}")
+            run_display_tag = display_tag(tag, get_machine_name())
+            output_dir = os.path.join(base_dir, run_display_tag, f"run_{fingerprint[:12]}")
+            marker = os.path.join(output_dir, ".tile_grid")
+            if os.path.lexists(output_dir) and (
+                not os.path.isdir(output_dir)
+                or (not os.path.isfile(marker) and os.listdir(output_dir))
+            ):
+                raise ValueError(
+                    f"Tile directory {output_dir} holds files that are not a tile-grid run's"
+                )
         else:
             ed_fingerprint = preprocessing_config_fingerprint(self.config.to_dict())
             output_dir = explicit_output_dir or os.path.join(
                 self.config.data_path, "cache", "stamps", f"ed_{ed_fingerprint[:12]}"
             )
+            if os.path.lexists(os.path.join(output_dir, ".tile_grid")):
+                raise TileDirectoryError(
+                    f"Output directory {output_dir} holds a tile-grid run's files"
+                )
             os.makedirs(output_dir, exist_ok=True)
             logger.info(f"Stamp cache directory: {output_dir}")
             self._sweep_cache_dir_once(output_dir)
@@ -2110,9 +2139,13 @@ class DataPreprocessor:
                 planned_npy_paths[npy_path] = group.h5_paths
                 units.append(PendingCadence(group=group, npy_path=npy_path, index=len(units) + 1))
 
-        if tile_proposal:
+        if tile_proposal and units:
             os.makedirs(output_dir, exist_ok=True)
-            logger.info(f"Tile cache directory: {output_dir} (scoped by inference fingerprint)")
+            with contextlib.suppress(FileExistsError), open(marker, "xb"):
+                pass
+            logger.info(
+                f"Tile cache directory: {output_dir} (scoped by display tag and fingerprint)"
+            )
             self._sweep_cache_dir_once(output_dir)
         logger.info(
             f"Planned {len(units)} cadence work unit(s) across {len(inference_files)} CSV(s)"
@@ -2170,9 +2203,17 @@ class DataPreprocessor:
         with stage_timer(f"inference.preprocess_cadence_{unit.index:03d}", metadata=metadata):
             try:
                 # Capture the files before opening their headers for either stamps or a refusal.
+                h5_file_identities = (
+                    _observation_file_identities(group.h5_paths) if tile_proposal else None
+                )
                 h5_file_stats = _observation_file_stats(group.h5_paths)
-                if tile_proposal:
-                    return self._plan_tile_cadence(group, npy_path, h5_file_stats=h5_file_stats)
+                if h5_file_identities is not None:
+                    return self._plan_tile_cadence(
+                        group,
+                        npy_path,
+                        h5_file_stats=h5_file_stats,
+                        h5_file_identities=h5_file_identities,
+                    )
                 return self._process_cadence(group, npy_path, h5_file_stats=h5_file_stats)
             except DatabaseWriteError:
                 raise
@@ -2403,6 +2444,7 @@ class DataPreprocessor:
         npy_path: str,
         *,
         h5_file_stats: list[dict[str, int | float]],
+        h5_file_identities: list[list[int]],
     ) -> CadenceResult:
         """Publish the tile grid and its provenance without reading or writing pixels."""
         cadence_start_time = time.time()
@@ -2433,6 +2475,7 @@ class DataPreprocessor:
             "csv_path": group.csv_path,
             "h5_paths": group.h5_paths,
             "h5_file_stats": h5_file_stats,
+            "h5_file_identities": h5_file_identities,
             "header": observations[0][1],
             "geometry": {
                 "coarse_channel_width": geometry.coarse_channel_width,

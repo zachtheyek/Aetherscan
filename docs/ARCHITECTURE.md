@@ -267,7 +267,7 @@ Three roots, set by `AETHERSCAN_{DATA,MODEL,OUTPUT}_PATH` (defaults under
     ├── stamps/ed_<fingerprint12>/     # content-addressed per-cadence stamp .npy + metadata
     │                                  #   .json — <sha12-of-ordered-h5-paths>.npy: runs and
     │                                  #   catalogs sharing an ED config reuse each other's stamps
-    ├── tiles/run_<fingerprint12>/     # tile metadata and pixels scoped by inference fingerprint
+    ├── tiles/<display-tag>/run_<fp12>/ # tile metadata and pixels, per run and fingerprint
     └── pfb/pfb_response_*.npy         # content-addressed PFB passband responses (tag-independent)
 
 {model_path}/

@@ -143,7 +143,7 @@ def test_score_locations_rejects_missing_stamps_before_stacking(synthetic_cadenc
         (
             {"time_bins": 8},
             {},
-            "This probe requires the production six-observation, 16-time-bin model geometry; "
+            "The production six-observation, 16-time-bin model geometry is required; "
             "saved config declares (6, 8)",
         ),
         (
@@ -640,3 +640,28 @@ def test_cli_prints_stamp_traceback_and_keeps_other_rows(
     assert printed_rows == [f"{frequency:.9f}" for frequency in frequencies]
     with output.open(newline="") as handle:
         assert [row["status"] for row in csv.DictReader(handle)] == ["error", "ok", "ok"]
+
+
+@pytest.mark.parametrize("value", [16.0, 6.0, None, True, 0, -1])
+@pytest.mark.parametrize(
+    ("argument", "field"),
+    [
+        ("num_observations", "data.num_observations"),
+        ("time_bins", "data.time_bins"),
+        ("stamp_width", "inference.stamp_width"),
+        ("width_bin", "data.width_bin"),
+        ("downsample_factor", "data.downsample_factor"),
+    ],
+)
+def test_model_geometry_errors_requires_positive_integer_dimensions(argument, field, value):
+    dimensions = {
+        "num_observations": 6,
+        "time_bins": 16,
+        "stamp_width": 4096,
+        "width_bin": 4096,
+        "downsample_factor": 8,
+    }
+    dimensions[argument] = value
+    assert list(location_probe.model_geometry_errors(**dimensions)) == [
+        f"{field} must be a positive integer, got {value!r}"
+    ]

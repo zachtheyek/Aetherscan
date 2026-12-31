@@ -2903,13 +2903,15 @@ def test_stamp_starts_from_hits_matches_old_inline_placement(
 
 
 @pytest.mark.parametrize("explicit", [False, True])
-def test_tile_cache_is_scoped_by_inference_fingerprint(
-    tmp_path, initialized_runtime, make_inference_csv, explicit
+def test_tile_cache_is_scoped_by_tag_and_inference_fingerprint(
+    tmp_path, initialized_runtime, make_inference_csv, monkeypatch, explicit
 ):
     config = get_config()
     config.data.inference_files = ["subset.csv"]
     make_inference_csv()
     config.inference.proposal = "tile_grid"
+    config.checkpoint.save_tag = "inf_20270101_120000"
+    monkeypatch.setattr(preprocessing, "get_machine_name", lambda: "test-host")
     base = Path(config.data_path) / "cache" / "tiles"
     if explicit:
         base = tmp_path / "explicit"
@@ -2918,9 +2920,10 @@ def test_tile_cache_is_scoped_by_inference_fingerprint(
     [unit] = preprocessor.plan_cadences()
     tile_path = Path(unit.npy_path)
     fingerprint = inference_config_fingerprint(config.to_dict())
-    assert tile_path == base / f"run_{fingerprint[:12]}" / preprocessor._cadence_npy_filename(
-        unit.group.h5_paths
-    )
+    assert tile_path.parent == base / "inf_test-host_20270101_120000" / f"run_{fingerprint[:12]}"
+    assert tile_path.name == preprocessor._cadence_npy_filename(unit.group.h5_paths)
+    assert (tile_path.parent / ".tile_grid").read_bytes() == b""
+    assert preprocessor.plan_cadences() == [unit]
     config.inference.classification_threshold = 0.7
     [new_unit] = preprocessor.plan_cadences()
     assert new_unit.npy_path != unit.npy_path
@@ -2930,8 +2933,111 @@ def test_tile_cache_is_scoped_by_inference_fingerprint(
     with pytest.raises(ValueError, match="holds stamp files of an energy-detection run") as exc:
         preprocessor.plan_cadences()
     assert str(tile_path) in str(exc.value)
-    assert list(tile_path.parent.iterdir()) == [tile_path]
+    assert set(tile_path.parent.iterdir()) == {tile_path, tile_path.parent / ".tile_grid"}
     assert tile_path.read_bytes() == b"cascade stamp"
+
+
+@pytest.mark.parametrize(
+    "existing", ["pruned-stamp-cache", "dangling-marker", "empty-directory", "file"]
+)
+def test_tile_cache_checks_directory_ownership(
+    tmp_path, initialized_runtime, make_inference_csv, existing
+):
+    config = get_config()
+    config.data.inference_files = ["subset.csv"]
+    make_inference_csv()
+    config.inference.proposal = "tile_grid"
+    config.inference.preprocess_output_dir = str(tmp_path / "tiles")
+    config.checkpoint.save_tag = "test_v1"
+    fingerprint = inference_config_fingerprint(config.to_dict())
+    directory = tmp_path / "tiles" / "test_v1" / f"run_{fingerprint[:12]}"
+    paths = [f"/data/obs_{i}.h5" for i in range(6)]
+    stamp_path = directory / DataPreprocessor._cadence_npy_filename(paths)
+    marker = directory / ".tile_grid"
+
+    if existing == "file":
+        directory.parent.mkdir(parents=True)
+        directory.write_bytes(b"occupied")
+    else:
+        directory.mkdir(parents=True)
+
+    preprocessor = DataPreprocessor()
+    if existing == "empty-directory":
+        [unit] = preprocessor.plan_cadences()
+        assert Path(unit.npy_path) == stamp_path
+        assert marker.read_bytes() == b""
+        return
+
+    if existing in ("pruned-stamp-cache", "dangling-marker"):
+        sidecar = stamp_path.with_suffix(".json")
+        pixels = stamp_path.with_suffix(".candidates.npz")
+        sidecar.write_bytes(b'{"source":"energy_detection"}')
+        pixels.write_bytes(b"energy-detection candidate pixels")
+    if existing == "dangling-marker":
+        # Only a file is a marker.
+        marker.symlink_to(directory / "absent")
+
+    with pytest.raises(ValueError, match="holds files that are not a tile-grid run's"):
+        preprocessor.plan_cadences()
+
+    assert not marker.exists()
+    if existing == "file":
+        assert directory.read_bytes() == b"occupied"
+    else:
+        assert set(directory.iterdir()) - {marker} == {sidecar, pixels}
+        assert sidecar.read_bytes() == b'{"source":"energy_detection"}'
+        assert pixels.read_bytes() == b"energy-detection candidate pixels"
+
+
+def test_tile_cache_with_no_units_does_not_create_directory(
+    initialized_runtime, make_inference_csv
+):
+    config = get_config()
+    catalog = make_inference_csv()
+    catalog.write_text(catalog.read_text().splitlines()[0] + "\n")
+    config.data.inference_files = ["subset.csv"]
+    config.inference.proposal = "tile_grid"
+    config.checkpoint.save_tag = "test_v1"
+    assert DataPreprocessor().plan_cadences() == []
+    assert not (Path(config.data_path) / "cache" / "tiles").exists()
+
+
+@pytest.mark.parametrize("tag", [None, "", ".", "..", "../test", "one/two", "white space"])
+def test_tile_cache_refuses_unsafe_tags(initialized_runtime, make_inference_csv, tag):
+    config = get_config()
+    config.data.inference_files = ["subset.csv"]
+    make_inference_csv()
+    config.inference.proposal = "tile_grid"
+    config.checkpoint.save_tag = tag
+    with pytest.raises(ValueError, match="safe save tag"):
+        DataPreprocessor().plan_cadences()
+    assert not (Path(config.data_path) / "cache" / "tiles").exists()
+
+
+def test_stamp_cache_refuses_a_tile_directory(initialized_runtime, make_inference_csv, monkeypatch):
+    config = get_config()
+    config.data.inference_files = ["subset.csv"]
+    make_inference_csv()
+    config.checkpoint.save_tag = "test_v1"
+    config.inference.proposal = "tile_grid"
+    preprocessor = DataPreprocessor()
+    [unit] = preprocessor.plan_cadences()
+    directory = Path(unit.npy_path).parent
+    marker = directory / ".tile_grid"
+    assert marker.read_bytes() == b""
+
+    config.inference.proposal = "energy_detection"
+    config.inference.preprocess_output_dir = str(directory)
+    sweep = Mock()
+    monkeypatch.setattr(preprocessor, "_sweep_cache_dir_once", sweep)
+    with pytest.raises(ValueError, match="holds a tile-grid run's files"):
+        preprocessor.plan_cadences()
+    sweep.assert_not_called()
+    assert list(directory.iterdir()) == [marker]
+
+    config.inference.preprocess_output_dir = None
+    [cascade_unit] = preprocessor.plan_cadences()
+    assert not (Path(cascade_unit.npy_path).parent / ".tile_grid").exists()
 
 
 @pytest.mark.parametrize("case", ["grid", "short_band", "grid_mismatch"])
@@ -2974,6 +3080,7 @@ def test_plan_tile_cadence_sidecar_and_refusals(
         "csv_path",
         "h5_paths",
         "h5_file_stats",
+        "h5_file_identities",
         "header",
         "geometry",
         "stamp_starts",
@@ -2988,6 +3095,9 @@ def test_plan_tile_cadence_sidecar_and_refusals(
         "n_tiles",
         "inference_config_fingerprint",
     }
+    assert metadata["h5_file_identities"] == [
+        [stat.st_ino, stat.st_size, stat.st_mtime_ns] for stat in map(os.stat, paths)
+    ]
     geometry = metadata["geometry"]
     assert set(geometry) == {
         "coarse_channel_width",

@@ -507,10 +507,14 @@ for candidates.
 
 Run a catalog with `inference --inference-files catalog.csv --proposal tile_grid` and your
 usual model and run options. A saved configuration that carries the setting restores it, and
-the command line overrides it. The proposal needs the production model geometry (six
-observations of sixteen time bins, a stamp as wide as the model's input) and as many files
-per cadence as the model has observations. Validation refuses an unusable grid step or
-an observation count mismatch before GPU setup. It also requires
+the command line overrides it. After loading the saved configuration and before GPU setup,
+validation checks the configuration: the model's five dimensions are positive integers (six
+observations of sixteen time bins, a stamp as wide as the model's input, a downsample factor
+that divides the stamp width and leaves 512 frequency bins),
+`inference.cadence_expected_obs` equals the observation count, and the grid step is usable.
+Other values of the wrong type in a hand-edited saved configuration are not all reported
+as validation errors (#648). The files of a cadence are counted later, when the cadence is
+planned. Validation also requires
 `--inference-files` with `--proposal tile_grid`: the grid is read from a
 catalogue's raw observations, and `--test-files` scores stamp files that already exist. Tiles
 start at fine-channel index zero and advance by
@@ -521,15 +525,31 @@ whose channel count is not a multiple of the step can leave fewer than one step 
 uncovered after the last tile. All 5,587 cadence units of the production stamp cache have
 a channel count divisible by 4,096.
 
-The default artifact directory is `{data_path}/cache/tiles/run_<fingerprint>/`, where
-`<fingerprint>` is the first 12 hex digits of the inference fingerprint. Passing
-`--preprocess-output-dir X` puts the same `run_<fingerprint>/` subdirectory under `X`.
-The fingerprint keeps results from different models or thresholds in different directories.
+The default artifact directory is `{data_path}/cache/tiles/<tag>/run_<fingerprint>/`, where
+`<tag>` is the run's display tag (the save tag with the machine's name in it, as in the
+names of a run's other files) and `<fingerprint>` is the first 12 hex digits of the
+inference fingerprint. Passing `--preprocess-output-dir X` puts the same
+`<tag>/run_<fingerprint>/` subdirectory under `X`. A tile run requires a save tag that
+consists of ASCII letters, digits, underscores, periods, or hyphens and is neither `.` nor
+`..`. Candidate pixels are scoring results, so each run has its own files even when two runs
+share a fingerprint. Each invocation of `inference` resolves its own tag (the prefix and the
+start time), so a tile directory belongs to one invocation and its retry passes.
+
 Each cadence has a JSON sidecar with the geometry and the full grid. Cadences with candidates
 also have a `.candidates.npz` containing raw pixels indexed by tile number. The `.npy` path
 is the database key and provides the stem for both sidecars. A tile run writes no stamp
-file. If a planned path already holds one, the directory belongs to an energy-detection run:
-the command ends before it writes anything, and it is not retried.
+file. It uses its directory only if the directory is new, empty, or carries the `.tile_grid`
+marker that a tile run writes there once it has planned a cadence; it refuses a directory
+that holds anything else, and a stamp file at a planned tile path. An energy-detection run
+given a directory with the
+marker refuses it before it writes anything. Each of these refusals ends the command without
+a retry. The checks run when a run plans its cadences, so two runs started into each other's
+directory at the same moment are not protected.
+
+Before reading tiles, inference checks that the sidecar names the tile proposal and the
+ordered observation files, matches the inference fingerprint, and records the expected
+width, stride, starts, and centre frequencies for its geometry, and one identity per
+observation file. A mismatch fails the cadence permanently.
 
 A tile with a non-finite or negative sample, or without a positive one, is not scored: it
 fails the same validity rule as a stamp, and it is counted as rejected.
@@ -542,7 +562,8 @@ same configuration. If a completed tile cadence is missing from the reference-cl
 inference records a known gap and skips rescoring it. A tag that already holds a completed
 (`inferred`) cadence from another configuration, a changed inference setting or an
 energy-detection run, trips the existing guard for a different inference configuration.
-Use a new `--save-tag` for the changed run.
+Use a new `--save-tag` for the changed run. The guard compares inference fingerprints, which
+do not cover the forest settings that a model's saved configuration restores (#644).
 (A tag that holds only failed or refused cadences from the other configuration is not
 refused; its cadences are scored again.)
 
@@ -571,13 +592,31 @@ and the scoring call's own stages), against about five rows per cadence for the 
 about 40 rows for a cadence of 32,767 tiles and about 1,000 for the largest unit. The
 per-block rows are what the throughput measurements of the next step need.
 
-Each valid block is scored as it is read. The log has one INFO line per cadence (its
-tiles, blocks and block size); the per-block progress lines are at DEBUG. After the last
-block, inference completes the reference-cloud contribution and saves its snapshot,
-publishes candidate pixels, then commits the candidate rows and manifest together. A failure during scoring abandons any
-open reference-cloud contribution and leaves candidate publication for a retry. After
-completion, the snapshot and any candidate file already published survive later errors.
-A retry replays the scoring and uses the existing reference-cloud coverage.
+Each valid block is scored as it is read. About its blocks, the log has one INFO line per
+cadence (its tiles, blocks and block size); the per-block progress lines are at DEBUG.
+
+When a cadence is planned, before any header is read, the planner records each observation
+file's inode number, size and modification time in nanoseconds in the sidecar. After the
+last block, inference takes them again. If a file differs, the cadence fails for this pass:
+no candidate pixels and no result rows are published (the sidecar and the cadence's failed
+manifest row remain), the error names the file and both sets of values, and the next pass
+plans the cadence again from the files as they are then. The comparison sees a file replaced
+by another one when the inode number, the size or the modification time differs, so also a
+restored file that kept its size and modification time. It does not see a file rewritten in
+place whose modification time is put back, and neither does the stamp cache's guard, which
+compares size and modification time. It relies on the file system reporting the same three
+values for an unchanged file; one that does not would fail unchanged cadences in the same
+way.
+
+Once the comparison has passed, inference completes the reference-cloud contribution and
+saves its snapshot, then publishes candidate pixels and commits the candidate rows and
+manifest together. A scoring failure, a changed file, or a snapshot that cannot be saved
+restores the reservoir to its state before this cadence, including its coverage, and no
+candidate pixels or results are published for that attempt. After a successful snapshot
+save, the snapshot and any candidate file already published survive later errors: a retry
+replays the scoring, and the reference cloud keeps the first attempt's rows. If the files
+changed between those two attempts, these are the rows of the earlier files (#647; the same
+holds for energy detection).
 
 The figure suite leaves out the five figures that show energy detection's output (the
 statistic's distribution, the hit spectrum, the bandpass flattening, the stamp gallery and

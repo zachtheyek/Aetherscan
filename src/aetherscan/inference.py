@@ -318,13 +318,14 @@ class ReferenceCloudReservoir:
         self._heap: list[tuple[tuple, int, np.ndarray, np.ndarray, float]] = []
         self._tiebreak = itertools.count()
         self._open_backup: (
-            tuple[list[tuple[tuple, int, np.ndarray, np.ndarray, float]], int] | None
+            tuple[int, list[tuple[tuple, int, np.ndarray, np.ndarray, float]], int] | None
         ) = None
 
     def discard_open_cadence(self) -> None:
         """Restore the reservoir to before the first part of the open cadence."""
         if self._open_backup is not None:
-            self._heap, self.seen = self._open_backup
+            cadence_key, self._heap, self.seen = self._open_backup
+            self.covered.discard(cadence_key)
             self._open_backup = None
             self._pending_cadence = None
 
@@ -357,14 +358,18 @@ class ReferenceCloudReservoir:
                 f"Cadence {self._pending_cadence} is still open. A split cadence must be "
                 f"completed before another one is offered."
             )
+        if self._pending_cadence is None and self._open_backup is not None:
+            completed_key = self._open_backup[0]
+            if cadence_key != completed_key:
+                raise ValueError(f"Cadence {completed_key} awaits its snapshot.")
         if cadence_key in self.covered:
             return False
         if not completes_cadence and self._pending_cadence is None:
-            self._open_backup = (self._heap.copy(), self.seen)
+            self._open_backup = (cadence_key, self._heap.copy(), self.seen)
         self._pending_cadence = None if completes_cadence else cadence_key
         if completes_cadence:
             self.covered.add(cadence_key)
-            self._open_backup = None
+            # Keep a split cadence's backup until its snapshot is published.
         if n_rows == 0:
             return True
         self.seen += n_rows
@@ -420,6 +425,7 @@ class ReferenceCloudReservoir:
             )
         path = self.snapshot_path
         if path is None:
+            self._open_backup = None
             return
         os.makedirs(os.path.dirname(path), exist_ok=True)
         keys = [-item[0][0] for item in self._heap]
@@ -445,6 +451,7 @@ class ReferenceCloudReservoir:
                     known_gaps=np.asarray(sorted(self.known_gaps), dtype=np.uint64),
                 )
             os.replace(tmp_path, path)
+        self._open_backup = None
 
     @classmethod
     def load(cls, config: Config) -> ReferenceCloudReservoir:

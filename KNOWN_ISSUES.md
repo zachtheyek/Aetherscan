@@ -62,6 +62,11 @@ receiver's frequency range are scored like the rest of the recorded band. A tile
 about six stage-timing rows per block of tiles, so its `pipeline_stages` table grows about
 ten times faster than a cascade run's. Each of these is a later part of #451; see
 [the tile-grid proposal](docs/INFERENCE_PIPELINE.md#the-tile-grid-proposal-experimental).
+The figure collector retains every candidate's latent vector, so memory grows with the
+number of candidates (#645). An unexpected error during cadence planning records that cadence
+as `skipped_preprocessing_error` and the run continues (#646). A cadence scored again after
+its snapshot was saved keeps its first contribution to the reference cloud, also when its
+files changed in between (#647). All three hold for energy detection too.
 
 ---
 

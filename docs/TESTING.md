@@ -37,7 +37,7 @@ tests/
 │                                #   equivalence gate runs against real data, not just synthetic
 ├── unit/                        # fast, hardware-independent; the CI surface
 │   ├── test_config.py               # singleton semantics, to_dict round-trip
-│   ├── test_cli_validation.py       # tag pattern, divisibility, saved config, active inference inputs, proposal selection
+│   ├── test_cli_validation.py       # tag pattern, divisibility, saved config, active inference inputs, proposal selection and model geometry
 │   ├── test_print_cli_help.py       # Standalone help output and target validation
 │   ├── test_headless_backend.py     # fresh interpreter: Agg default, explicit MPLBACKEND preserved
 │   ├── test_tag_guards.py           # save-tag dedup matrix: local/HF collisions, --force-tag
@@ -65,14 +65,14 @@ tests/
 │   │                                #   ECE/min-margin selection, probability calibrator, variant/active-dims stamp joblib round-trip (TF-free)
 │   ├── test_rf_metrics.py           # pure RF eval-metric helper: AUC/AP/Brier/confusion/quantile hand-computed cases, degenerate single-class split
 │   ├── test_shap_parallel.py        # positive-class shape normalization + MP-vs-single-process byte-identity (all three passes)
-│   ├── test_preprocessing.py        # k² equivalence gates, dedup, grouping, DC spike, spline, tile planning and refusals
+│   ├── test_preprocessing.py        # k² equivalence gates, dedup, grouping, DC spike, spline, tile planning, tag paths and directory guards
 │   ├── test_preprocessing_geometry.py # HDF5 grid and time rows, cache fingerprints, skip provenance
 │   ├── test_normalization.py        # transform and inverse parity, scratch bounds, training/inference parity
 │   ├── test_pfb.py                  # response shape/symmetry/flatness, C++ sinc cross-check
-│   ├── test_inference.py            # padding fix, provenance mapping, confidence summaries, split-cadence completion and discard
+│   ├── test_inference.py            # padding fix, provenance mapping, confidence summaries, split-cadence completion and snapshot rollback
 │   ├── test_inference_decision.py   # both rules, float32 cutoff and stamp-keyed MC/reference-cloud stability
 │   ├── test_inference_viz.py        # every figure smoke-tested against tiny synthetic inputs; tile runs' figure selection
-│   ├── test_main.py                 # streaming-loop resume/containment with stubbed stages; tile scoring block by block
+│   ├── test_main.py                 # streaming-loop resume/containment with stubbed stages; tile scoring, sidecar refusals and observation changes
 │   ├── test_hf_hub.py               # revision resolution, artifact download, upload staging, card
 │   ├── test_db.py                   # writer thread, flush/supersede sentinels, migrations, queries
 │   ├── test_manager.py              # pool/SHM tracking and cleanup idempotence
@@ -90,7 +90,7 @@ tests/
 │   ├── test_perband_report.py       # per-band plot: umbrella-vs-child span isolation, catalog
 │   │                                #   join + count-guard skip, per-band stats, non-empty PNG
 │   ├── test_injection_recovery.py   # overlays, recovery replay, S/N, cutoff, resume and intervals
-│   ├── test_location_probe.py       # reader parity, dtype validation, lazy imports, CLI diagnostics
+│   ├── test_location_probe.py       # reader parity, dtype validation, lazy imports, CLI diagnostics, model geometry rules
 │   ├── test_tile_grid.py            # tile coverage, block sizing, coalesced reads, and bitwise probe parity
 │   ├── test_probe_candidate_location.py # cascade location probe: frequency->bin under both foff
 │   │                                #   signs, stamp clamping, ED window predicate, CSV row contract

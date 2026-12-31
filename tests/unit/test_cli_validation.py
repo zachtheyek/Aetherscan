@@ -3651,3 +3651,94 @@ def test_tile_grid_observation_count_validation(proposal):
         assert (
             "inference.cadence_expected_obs=5 must equal data.num_observations=6" in error.message
         )
+
+
+@pytest.mark.parametrize("proposal", ["tile_grid", "energy_detection"])
+@pytest.mark.parametrize(
+    ("data", "inference_settings", "field", "message", "cascade_message"),
+    [
+        ({"num_observations": 5}, {}, "data.num_observations", "six-observation", None),
+        ({"time_bins": 12}, {}, "data.time_bins", "16-time-bin", None),
+        (
+            {"width_bin": 2048},
+            {},
+            "inference.stamp_width",
+            "Saved config mismatch",
+            "--stamp-width (4096) must equal --width-bin (2048)",
+        ),
+        (
+            {"width_bin": 4095},
+            {"stamp_width": 4095},
+            "inference.stamp_width",
+            "stamp_width=4095 is not divisible by downsample_factor=8",
+            "--stamp-width (4095) must be divisible by --downsample-factor (8)",
+        ),
+        (
+            {"downsample_factor": 4},
+            {},
+            "data.width_bin",
+            "1024 frequency bins",
+            None,
+        ),
+        ({"downsample_factor": 0}, {}, "data.downsample_factor", "positive integer", None),
+        ({"downsample_factor": -8}, {}, "data.downsample_factor", "positive integer", None),
+        ({"downsample_factor": 8.0}, {}, "data.downsample_factor", "positive integer", None),
+        ({"downsample_factor": True}, {}, "data.downsample_factor", "positive integer", None),
+    ],
+)
+def test_tile_grid_validates_saved_geometry(
+    tmp_path, proposal, data, inference_settings, field, message, cascade_message
+):
+    path = tmp_path / "saved.json"
+    path.write_text(
+        json.dumps(
+            {
+                "data": data,
+                "inference": {"decision_score": "deterministic", **inference_settings},
+            }
+        )
+    )
+    apply_saved_config(str(path))
+    args = _parse(["inference", "--inference-files", "catalog.csv", "--proposal", proposal])
+    errors = collect_validation_errors(args, 1)
+    if proposal == "tile_grid":
+        matching = [
+            error
+            for error in errors
+            if error.field == "inference.config_path" and message in error.message
+        ]
+        [error] = matching
+        assert error.fix_kind == "cross_param"
+    else:
+        messages = [error.message for error in errors if error.field == field]
+        if cascade_message is None:
+            assert messages == []
+        else:
+            assert len(messages) == 1 and cascade_message in messages[0]
+
+
+@pytest.mark.parametrize("value", [16.0, 6.0, None, True])
+@pytest.mark.parametrize(
+    ("section", "field"),
+    [
+        ("data", "num_observations"),
+        ("data", "time_bins"),
+        ("inference", "stamp_width"),
+        ("data", "width_bin"),
+        ("data", "downsample_factor"),
+    ],
+)
+def test_tile_grid_rejects_noninteger_saved_geometry(tmp_path, section, field, value):
+    path = tmp_path / "saved.json"
+    saved = {"data": {}, "inference": {"decision_score": "deterministic"}}
+    saved[section][field] = value
+    path.write_text(json.dumps(saved))
+    apply_saved_config(str(path))
+    args = _parse(["inference", "--inference-files", "catalog.csv", "--proposal", "tile_grid"])
+    message = f"{section}.{field} must be a positive integer, got {value!r}"
+    [error] = [error for error in collect_validation_errors(args, 1) if error.message == message]
+    assert error.field == "inference.config_path"
+    assert error.fix_kind == "cross_param"
+
+    args.proposal = "energy_detection"
+    assert all(error.message != message for error in collect_validation_errors(args, 1))

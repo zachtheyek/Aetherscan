@@ -31,6 +31,7 @@ from aetherscan.config import (
     TrainingConfig,
     get_config,
 )
+from aetherscan.location_probe import model_geometry_errors
 from aetherscan.run_state import (
     _INFERENCE_FINGERPRINT_EXCLUDE_INFERENCE_KEYS,
     _INFERENCE_SAVED_CONFIG_DATA_KEYS,
@@ -1134,7 +1135,7 @@ def _add_inference_flags_to(parser):
             "change resolves to a fresh directory. Pass a directory explicitly to "
             "pin/share one location (reuse is still guarded by the sidecar's recorded "
             "h5 paths, ED fingerprint, and per-file size/mtime). With --proposal tile_grid, "
-            "use a run_<inference fingerprint prefix> subdirectory of the given directory "
+            "use <display tag>/run_<inference fingerprint prefix> under the given directory "
             "or {data_path}/cache/tiles by default. Tile output directories must contain "
             "no stamp .npy files at planned paths."
         ),
@@ -3236,7 +3237,12 @@ def collect_validation_errors(
         if inf_files is not None:
             sw_inf = _resolve(args, "stamp_width", config.inference.stamp_width)
             wb_inf = _resolve(args, "width_bin", config.data.width_bin)
-            if sw_inf is not None and wb_inf is not None and sw_inf != wb_inf:
+            if (
+                proposal != "tile_grid"
+                and sw_inf is not None
+                and wb_inf is not None
+                and sw_inf != wb_inf
+            ):
                 errors.append(
                     ValidationError(
                         field="inference.stamp_width",
@@ -3269,7 +3275,8 @@ def collect_validation_errors(
             )
             df_inf = _resolve(args, "downsample_factor", config.data.downsample_factor)
             if (
-                store_ds
+                proposal != "tile_grid"
+                and store_ds
                 and sw_inf is not None
                 and df_inf is not None
                 and df_inf > 0
@@ -3437,7 +3444,7 @@ def collect_validation_errors(
             if (
                 stamp_width is not None
                 and stamp_width > 0
-                and downsample_factor is not None
+                and type(downsample_factor) is int
                 and downsample_factor > 0
                 and overlap_fraction is not None
                 and 0 <= overlap_fraction <= 1
@@ -3464,6 +3471,19 @@ def collect_validation_errors(
                 args, "cadence_expected_obs", config.inference.cadence_expected_obs
             )
             num_observations = _resolve(args, "num_observations", config.data.num_observations)
+            time_bins = _resolve(args, "time_bins", config.data.time_bins)
+            width_bin = _resolve(args, "width_bin", config.data.width_bin)
+            for message in model_geometry_errors(
+                num_observations, time_bins, stamp_width, width_bin, downsample_factor
+            ):
+                errors.append(
+                    ValidationError(
+                        field="inference.config_path",
+                        current=artifact_paths["config_path"],
+                        message=message,
+                        fix_kind="cross_param",
+                    )
+                )
             if expected_obs != num_observations:
                 errors.append(
                     ValidationError(
