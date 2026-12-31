@@ -455,7 +455,7 @@ def _event(stamps: list[_Stamp]) -> _Row:
             unattributed_stats.add(stat)
     unattributed_stats -= attributed_stats
     if rep.grid is None:
-        extent = ["stamp", Path(scores["npy_path"]).name, scores["snippet_index"]]
+        event_key = [rep.identity, "stamp", Path(scores["npy_path"]).name, scores["snippet_index"]]
     else:
         first = stamps[0].start
         last = max(stamp.stop for stamp in stamps)
@@ -464,7 +464,7 @@ def _event(stamps: list[_Stamp]) -> _Row:
         span_khz = 1000 * abs(rep.grid.foff) * span
         channel, anchor_source = _anchor(stamp for stamp in stamps if stamp.member["k2"] == ed_max)
         frequency = rep.grid.frequency(channel)
-        extent = [first, last]
+        event_key = [rep.identity, rep.grid.fch1, rep.grid.foff, rep.grid.width, first, last]
     for column, value in (
         ("freq_lo_mhz", low),
         ("freq_hi_mhz", high),
@@ -473,7 +473,7 @@ def _event(stamps: list[_Stamp]) -> _Row:
         ("timestamp_observed", rep.row.get("timestamp_observed")),
     ):
         _check_number(rep.row, column, value)
-    digest = hashlib.sha256(json.dumps([rep.identity, *extent]).encode()).hexdigest()[:16]
+    digest = hashlib.sha256(json.dumps(event_key).encode()).hexdigest()[:16]
     event = dict.fromkeys(_EVENT_FIELDS)
     event.update(
         event_id=f"ev{digest}",

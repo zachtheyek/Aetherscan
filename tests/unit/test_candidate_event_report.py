@@ -201,6 +201,8 @@ def test_report_is_byte_identical_after_shuffling(tmp_path: Path) -> None:
     }
     assert report["parameters"]["inputs"]["survey_ood_scores"]
     catalogue = report["events"]
+    geometry_ids = [event["event_id"] for event in catalogue if event["first_channel"] is not None]
+    assert len(set(geometry_ids)) == len(geometry_ids) == 4
     group_ids = {group["group_id"] for group in report["recurrence_groups"]}
     assert {event["recurrence_group"] for event in catalogue} - {None} == group_ids
     assert [event["rank_triage"] for event in catalogue] == list(range(6))

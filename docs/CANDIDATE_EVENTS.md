@@ -60,11 +60,12 @@ to the directory cannot take part in the write-ahead log.
 - Cadence identity comes from the manifest, then the digest of the ordered sidecar
   `h5_paths`, then the stamp file's basename. These sources appear as
   `manifest`, `sidecar`, and `stamp_file_name`. An ID based on the basename survives
-  a directory move. Renaming that file changes the ID. Singleton IDs cannot distinguish
-  stamps at the same index when one tag scores the same cadence from two cache
-  directories with stamp files of the same name. Stamps of one cadence on two
-  different grids (which one extraction cannot produce) are kept apart, and two such
-  events with the same channel bounds would share an ID.
+  a directory move. Renaming that file changes the ID. An event with geometry has
+  an ID unique within a list. It hashes the cadence identity, the frequency grid
+  (`fch1`, `foff`, and stamp width), and the channel extent (first and exclusive last
+  channel). An event without geometry hashes the cadence identity together with the
+  stamp file's basename and snippet index. For the same cadence, stamps from two
+  directories with the same basename and index share an ID.
 - The representative uses confidence descending, survey OOD distance descending,
   and MC spread ascending with missing spread last. Ties prefer the centre copy
   of its own hit, followed by start channel and snippet index. A report rank starts

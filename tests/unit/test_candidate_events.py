@@ -211,11 +211,17 @@ def test_anchor(
     assert event["span_khz"] == max(starts) + WIDTH - min(starts)
 
 
-def test_event_id_depends_on_identity_and_extent(tmp_path: Path) -> None:
+def test_event_id_depends_on_identity_grid_and_extent(tmp_path: Path) -> None:
     site_a, site_b = tmp_path / "a.npy", tmp_path / "renamed.npy"
     h5_paths = ["/remote/target A.h5", "/remote/target B.h5"]
     rows = _sidecar(site_a, starts=[12, 16], hits=[20], h5_paths=h5_paths)
     moved = _sidecar(site_b, starts=[12, 16], hits=[20], h5_paths=h5_paths)
+    for path, fch1 in ((site_a, 1500), (site_b, 1500.0)):
+        metadata = path.with_suffix(".json")
+        data = json.loads(metadata.read_text(encoding="utf-8"))
+        data["header"] = data.pop("geometry")
+        data["header"]["fch1"] = fch1
+        metadata.write_text(json.dumps(data), encoding="utf-8")
     for row in rows:
         row.update(tag="run-a")
     for row in moved:
@@ -224,7 +230,8 @@ def test_event_id_depends_on_identity_and_extent(tmp_path: Path) -> None:
     (second,), _ = events.build_candidate_events(moved[::-1], {})
     (shorter,), _ = events.build_candidate_events(moved[1:], {})
     identity = hashlib.sha256(json.dumps(h5_paths).encode()).hexdigest()
-    digest = hashlib.sha256(json.dumps([identity, 12, 24]).encode()).hexdigest()[:16]
+    event_key = [identity, FCH1, FOFF, WIDTH, 12, 24]
+    digest = hashlib.sha256(json.dumps(event_key).encode()).hexdigest()[:16]
     assert first["event_id"] == second["event_id"] == f"ev{digest}"
     assert shorter["event_id"] != first["event_id"]
 
@@ -424,6 +431,15 @@ def test_singleton_id_distinguishes_files_with_same_cadence(tmp_path: Path) -> N
     assert first == second
 
 
+def test_geometryless_singletons_share_id_for_same_basename_and_index(tmp_path: Path) -> None:
+    paths = [tmp_path / directory / "same.npy" for directory in ("a", "b")]
+    rows = [_row(path, 0, frequency) for path, frequency in zip(paths, (1400, 1500), strict=True)]
+    result, _ = events.build_candidate_events(rows, {})
+    assert [event["first_channel"] for event in result] == [None, None]
+    digest = hashlib.sha256(b'["same.npy", "stamp", "same.npy", 0]').hexdigest()[:16]
+    assert [event["event_id"] for event in result] == [f"ev{digest}"] * 2
+
+
 def test_overlapping_stamps_of_different_widths_stay_separate(tmp_path: Path) -> None:
     rows = []
     for index, (start, width) in enumerate(((10, 24), (12, 4), (24, 8))):
@@ -522,12 +538,12 @@ def test_overlapping_stamps_of_different_frequency_grids_stay_separate(
 ) -> None:
     first, second = (tmp_path / name for name in ("first.npy", "second.npy"))
     rows = _sidecar(first, starts=[12], hits=[16])
-    second_rows = _sidecar(second, starts=[16], hits=[20])
+    second_rows = _sidecar(second, starts=[12], hits=[16])
     metadata = second.with_suffix(".json")
     data = json.loads(metadata.read_text(encoding="utf-8"))
     data["geometry"][component] *= 2
     base, offset = (data["geometry"][field] for field in ("fch1", "foff"))
-    frequency = base + offset * 20
+    frequency = base + offset * 16
     data["merged_hit_frequencies_mhz"] = data["stamp_frequencies_mhz"] = [frequency]
     metadata.write_text(json.dumps(data), encoding="utf-8")
     second_rows[0]["frequency_mhz"] = frequency
@@ -537,8 +553,9 @@ def test_overlapping_stamps_of_different_frequency_grids_stay_separate(
     assert {entry["cadence_identity"] for entry in result} == {"same"}
     assert sorted((e["first_channel"], e["last_channel"], e["n_stamps"]) for e in result) == [
         (12, 20, 1),
-        (16, 24, 1),
+        (12, 20, 1),
     ]
+    assert len({event["event_id"] for event in result}) == len(result)
 
 
 def test_nonfinite_hit_frequency_preserves_grouping_and_known_copies(tmp_path: Path) -> None:
