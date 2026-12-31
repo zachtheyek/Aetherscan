@@ -70,6 +70,7 @@ from aetherscan.latent_variants import (
     build_z_aug_training_set,
     expected_calibration_error,
     fit_probability_calibrator,
+    is_probability_calibrator,
     latent_dim_variances,
     recall_at_fpr,
     sample_z_flat,
@@ -345,6 +346,10 @@ _TEMPORARY_READ_RETRY = "\nIf the error was temporary, the same command can be r
 # and the other checkpoint options seed or restart from files that are already there.
 _NEW_RUN = (
     "start a new run (launch without --load-tag, --load-dir, --start-round and --restart-tag)"
+)
+_INVALID_CALIBRATOR = (
+    "not a probability calibrator (expected a dictionary with 'method' and 'model' keys "
+    "and a known method)"
 )
 _SHARED_ROUND_CHECKPOINTS = (
     "Round checkpoints are written to checkpoints/, which every run under this model path "
@@ -1333,6 +1338,12 @@ def _exception_detail(error: BaseException) -> str:
     name = type(error).__name__
     message = str(error).strip()
     return f"{name}: {message}" if message else name
+
+
+def _calibrator_method_mismatch(loaded: str, recorded: str | None) -> str | None:
+    if recorded is not None and loaded != recorded:
+        return f"calibrator method '{loaded}' does not match the recorded '{recorded}'"
+    return None
 
 
 def _ndarray_rows(cached: object, key: str) -> int | str:
@@ -4080,7 +4091,7 @@ class TrainingPipeline:
                         f"random_forest_{display_tag(tag, get_machine_name())}_{variant}.joblib",
                     )
                     os.makedirs(os.path.dirname(variant_path), exist_ok=True)
-                    joblib.dump(clf, variant_path)
+                    _atomic_joblib_dump(clf, variant_path)
                     del fit_features, fit_labels, eval_features
                     gc.collect()
 
@@ -4472,9 +4483,16 @@ class TrainingPipeline:
                 )
             if calibration_active:
                 path = calibrator_path
-                if not bound and not os.path.exists(calibrator_path):
-                    return self._refuse_rf_set("missing", calibrator_path, "Calibrator is missing")
-                if bound and artifacts.get("calibrator_sha256") != _file_digest(calibrator_path):
+                if not bound:
+                    if not os.path.exists(calibrator_path):
+                        return self._refuse_rf_set("missing", path, "Calibrator is missing")
+                    calibrator = joblib.load(calibrator_path)
+                    if not is_probability_calibrator(calibrator):
+                        return self._refuse_rf_set("unreadable", path, _INVALID_CALIBRATOR)
+                    mismatch = _calibrator_method_mismatch(calibrator["method"], calibration_method)
+                    if mismatch is not None:
+                        return self._refuse_rf_set("mismatch", path, mismatch)
+                elif artifacts.get("calibrator_sha256") != _file_digest(calibrator_path):
                     return self._refuse_rf_set(
                         "mismatch", calibrator_path, f"SHA-256 does not match {artifact_path}"
                     )
@@ -4576,11 +4594,23 @@ class TrainingPipeline:
                 f"{config_path}: {_exception_detail(e)}. Restore the file, or {new_run}."
             ) from e
 
-        if calibration_active and not os.path.exists(calibrator_path):
-            raise ResumeRefusedError(
-                f"Cannot reuse the finished Random Forest for {tag!r}: {calibrator_path}: "
-                f"Calibrator is missing. {restore_calibrator}"
-            )
+        if calibration_active:
+            refusal = f"Cannot reuse the finished Random Forest for {tag!r}: {calibrator_path}: "
+            try:
+                calibrator = joblib.load(calibrator_path)
+            except Exception as e:
+                raise_if_shutdown_requested(e)
+                cause = (
+                    "Calibrator is missing"
+                    if isinstance(e, FileNotFoundError)
+                    else _exception_detail(e)
+                )
+                raise ResumeRefusedError(f"{refusal}{cause}. {restore_calibrator}") from e
+            if not is_probability_calibrator(calibrator):
+                raise ResumeRefusedError(f"{refusal}{_INVALID_CALIBRATOR}. {restore_calibrator}")
+            mismatch = _calibrator_method_mismatch(calibrator["method"], calibration_method)
+            if mismatch is not None:
+                raise ResumeRefusedError(f"{refusal}{mismatch}. {restore_calibrator}")
 
         self.rf_model = model
         self._rf_forest_digest = digest
@@ -4844,7 +4874,7 @@ class TrainingPipeline:
         # Workers load the forest from disk. A set's recorded bytes must survive plotting.
         bound_digest = self._rf_forest_digest if tag == self.config.checkpoint.save_tag else None
         if bound_digest is None:
-            _atomic_joblib_dump(self.rf_model.model, rf_path)
+            self.rf_model.save(rf_path)
         changed = f"Random Forest at {rf_path} changed since the evaluation set loaded"
         try:
             rf_digest = _file_digest(rf_path)

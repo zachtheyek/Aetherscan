@@ -900,26 +900,32 @@ Before replacing the set, training persists the invalidation of `final_save`, `r
 atomically publishes the forest, and atomically publishes the kept calibrator or removes an
 earlier one. It publishes the eval file atomically last, with SHA-256 digests of the forest
 and any kept calibrator. It keeps the `rf_train` completion mark so a relaunch can attempt
-reload. Per-variant forests are written during the sweep.
+reload. The sweep publishes each per-variant forest atomically.
 
 An unfinished run can reuse the forest when the eval file loads and its digests match. The
 pipeline restores the recorded feature and calibration settings. Legacy eval files without a
-forest digest are accepted with a warning if calibration is inactive or the calibrator file exists.
+forest digest are accepted with a warning if calibration is inactive or the calibrator loads
+as a dictionary with `method` and `model` keys. The method must be `isotonic` or `sigmoid`
+and must match any method recorded in the eval file.
 When reload fails on an unfinished run with no preloaded forest or with its own forest preloaded,
 the pipeline trains again. A missing forest also permits retraining. If a finished run's forest
 exists but cannot be loaded, the pipeline refuses to replace it.
 
 When a finished run's eval file is missing or unreadable, a relaunch loads the forest from disk
-if needed and keeps it with its on-disk digest. It checks that the calibrator file exists when
-the saved config requires it, then restores the sweep outcome. If a later read succeeds, RF
-plots can use an eval file whose recorded forest digest matches the kept forest. The plot loader
+if needed and keeps it with its on-disk digest. When the saved config requires calibration, the
+relaunch checks that the calibrator loads as a dictionary with `method` and `model` keys.
+The method must be `isotonic` or `sigmoid` and must match any method recorded in the saved
+config. The relaunch then restores the sweep outcome. If a later read succeeds, RF plots
+can use an eval file whose recorded forest digest matches the kept forest. The plot loader
 checks the recorded digest against the retained digest and caches the refusal for later plots
-if they differ. SHAP uses the kept file. If a readable forest's
+if they differ. SHAP uses the kept file. When SHAP recomputes without a remembered digest for
+the tag, it publishes the forest through the model's atomic save. If a readable forest's
 SHA-256 digest differs from the eval file's record at reload, remove the eval file to keep the
-forest without its RF plots. If a required calibrator is missing, unreadable, or has a different
-digest, restore the calibrator that belongs to the forest. Restore an unreadable forest or a
-missing or unreadable saved config when the refusal names that file. To replace a finished model
-after a refusal, start a new run without `--load-tag`, `--load-dir`, `--start-round` or
+forest without its RF plots. If a required calibrator is missing, unreadable, has the wrong
+structure or method, or has a different digest, restore the calibrator that belongs to the forest.
+Restore an unreadable forest or a missing or unreadable saved config when the refusal names
+that file. To replace a finished model after a refusal, start a new run without
+`--load-tag`, `--load-dir`, `--start-round` or
 `--restart-tag`. A refusal stops the relaunch before final save, RF plots, or Hub upload.
 
 `final_save` saves the encoder and decoder to owned `.tmp.keras` files in the destination

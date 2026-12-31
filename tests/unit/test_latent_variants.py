@@ -15,6 +15,7 @@ from aetherscan.latent_variants import (
     build_z_aug_training_set,
     expected_calibration_error,
     fit_probability_calibrator,
+    is_probability_calibrator,
     per_cadence_kl,
     recall_at_fpr,
     sample_z_flat,
@@ -176,6 +177,27 @@ class TestSelectionMetrics:
 
 
 class TestCalibrator:
+    def test_accepts_fitted_calibrator(self):
+        calibrator = fit_probability_calibrator(
+            np.array([0.1, 0.9]), np.array([0, 1]), min_isotonic=2
+        )
+        assert is_probability_calibrator(calibrator)
+
+    @pytest.mark.parametrize(
+        ("obj", "expected"),
+        [
+            (["method", "model"], False),
+            ({"method": "isotonic"}, False),
+            ({"model": None}, False),
+            (None, False),
+            ({"method": "unknown", "model": None}, False),
+            ({"method": "sigmoid", "model": None}, True),
+        ],
+        ids=["list", "missing-model", "missing-method", "none", "unknown-method", "sigmoid"],
+    )
+    def test_calibrator_shape(self, obj, expected):
+        assert is_probability_calibrator(obj) is expected
+
     def test_isotonic_when_large_and_improves_ece(self):
         rng = np.random.default_rng(6)
         n = 5000
