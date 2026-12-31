@@ -8,6 +8,7 @@ import logging
 import types
 from contextlib import nullcontext
 from pathlib import Path
+from pickle import UnpicklingError
 from unittest.mock import Mock
 
 import joblib
@@ -493,6 +494,26 @@ class TestLoadProbabilityCalibrator:
         assert str(refused.value) == f"Refusing to score: {path}: EOFError"
         assert isinstance(refused.value.__cause__, EOFError)
 
+    def test_non_pickle_calibrator_includes_error_type_and_message(self, calibrator_artifacts):
+        config, rf_path, path, _ = calibrator_artifacts
+        path.write_bytes(b"hello world\n")
+        with pytest.raises(ValueError) as refused:
+            load_probability_calibrator(rf_path, config)
+        cause = refused.value.__cause__
+        assert isinstance(cause, UnpicklingError)
+        assert str(cause)
+        assert str(refused.value) == f"Refusing to score: {path}: UnpicklingError: {cause}"
+
+    def test_missing_companion_file_is_read_error(self, calibrator_artifacts, monkeypatch):
+        config, rf_path, path, fitted = calibrator_artifacts
+        joblib.dump(fitted, path)
+        error = FileNotFoundError("companion file missing")
+        monkeypatch.setattr(inference.joblib, "load", Mock(side_effect=error))
+        with pytest.raises(ValueError) as refused:
+            load_probability_calibrator(rf_path, config)
+        assert str(refused.value) == f"Refusing to score: {path}: FileNotFoundError: {error}"
+        assert refused.value.__cause__ is error
+
     def test_read_error_includes_original_message(self, calibrator_artifacts, monkeypatch):
         config, rf_path, path, _ = calibrator_artifacts
         error = OSError("read failed")
@@ -526,16 +547,24 @@ class TestLoadProbabilityCalibrator:
         )
 
     @pytest.mark.parametrize("recorded", ["sigmoid", None], ids=["matching", "unrecorded"])
-    def test_returns_calibrator(self, calibrator_artifacts, recorded):
+    def test_returns_calibrator(self, calibrator_artifacts, caplog, recorded):
         config, rf_path, path, fitted = calibrator_artifacts
         config.rf.calibration_method = recorded
         joblib.dump(fitted, path)
-        loaded = load_probability_calibrator(rf_path, config)
+        with caplog.at_level(logging.INFO, logger=inference.__name__):
+            loaded = load_probability_calibrator(rf_path, config)
         assert loaded["method"] == "sigmoid"
         inputs = np.array([[0.1], [0.9]])
         np.testing.assert_array_equal(
             loaded["model"].predict_proba(inputs), fitted["model"].predict_proba(inputs)
         )
+        assert caplog.record_tuples == [
+            (
+                inference.__name__,
+                logging.INFO,
+                f"Loaded probability calibrator (sigmoid) from {path}",
+            )
+        ]
 
     def test_shutdown_during_load_takes_precedence(self, calibrator_artifacts, monkeypatch):
         config, rf_path, path, _ = calibrator_artifacts
@@ -588,10 +617,15 @@ def test_init_models_checks_probability_calibrator(
         pipeline.calibrator["model"].predict_proba(inputs), fitted["model"].predict_proba(inputs)
     )
     assert (
-        inference.__name__,
-        logging.INFO,
-        f"Loaded probability calibrator (sigmoid) from {path}",
-    ) in caplog.record_tuples
+        caplog.record_tuples.count(
+            (
+                inference.__name__,
+                logging.INFO,
+                f"Loaded probability calibrator (sigmoid) from {path}",
+            )
+        )
+        == 1
+    )
 
 
 class TestRfFeatureLayoutGuard:

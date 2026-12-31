@@ -239,8 +239,13 @@ paths:
   replicas). The `Sampling` layer is registered serializable, so no `custom_objects` needed.
 - `--rf-path` → `RandomForestModel.load()` (joblib). When the saved config records an active
   calibrator (`rf.calibration_active`), `rf_calibrator_{tag}.joblib` is loaded from the same
-  directory. A **missing, unreadable, or invalid calibrator is a hard error at startup**, as
-  is a calibrator whose method differs from the recorded method. The saved
+  directory. A missing, unreadable, or unusable calibrator, or one whose method differs from
+  the recorded method, raises an error during model loading and prevents uncalibrated scoring.
+  The command handles this like other model-load failures (catalogue runs load models after
+  submitting the first cadences), with up to `inference.max_retries` attempts in total
+  (three by default, the first included), `inference.retry_delay` apart, before exiting with
+  status 1 if the error persists ([#630](https://github.com/zachtheyek/Aetherscan/issues/630)
+  tracks making these refusals permanent at once). The saved
   `rf.latent_variant` / `rf.active_dims` drive how features are rebuilt from the encoder
   outputs (never hardcoded — see candidate scoring below), and `_check_rf_feature_layout()`
   cross-checks them against the loaded forest via **three complementary checks** (#282/#318),

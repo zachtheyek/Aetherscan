@@ -29,6 +29,7 @@ from unittest.mock import Mock
 import joblib
 import numpy as np
 import pytest
+from sklearn.isotonic import IsotonicRegression
 
 from aetherscan import cli, data_generation, main, owned_tmp, seeding, shap_parallel, train
 from aetherscan.config import RandomForestConfig, get_config
@@ -6099,8 +6100,9 @@ class TestRFTrainingInvalidation:
             {"method": "isotonic"},
             {"method": "unknown", "model": None},
             {"method": "sigmoid", "model": None},
+            {"method": "isotonic", "model": IsotonicRegression},
         ],
-        ids=["list", "missing-model", "unknown-method", "missing-scoring-call"],
+        ids=["list", "missing-model", "unknown-method", "missing-scoring-call", "estimator-class"],
     )
     @pytest.mark.parametrize("with_eval", [True, False], ids=["legacy-eval", "saved-config"])
     def test_wrong_calibrator_shape_refuses_finished_relaunch(self, pipeline, payload, with_eval):
@@ -6113,8 +6115,8 @@ class TestRFTrainingInvalidation:
         _, calibrator, _, _ = self._paths(pipeline)
         joblib.dump(payload, calibrator)
         detail = (
-            "not a probability calibrator (expected a dictionary with a known 'method' and a "
-            "'model' that provides that method's scoring call)"
+            "not a usable probability calibrator (expected a dictionary with a known 'method' "
+            "and a fitted 'model' that maps a probability)"
         )
 
         assert not pipeline.try_load_rf_for_resume()

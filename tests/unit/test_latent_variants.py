@@ -6,8 +6,11 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import joblib
 import numpy as np
 import pytest
+from sklearn.isotonic import IsotonicRegression
+from sklearn.linear_model import LogisticRegression
 
 from aetherscan.latent_variants import (
     VARIANT_ORDER,
@@ -180,10 +183,15 @@ class TestSelectionMetrics:
 
 class TestCalibrator:
     @pytest.mark.parametrize(("method", "min_isotonic"), [("isotonic", 2), ("sigmoid", 3)])
-    def test_accepts_and_applies_fitted_calibrator(self, method, min_isotonic):
+    @pytest.mark.parametrize("persisted", [False, True], ids=["fresh", "joblib-roundtrip"])
+    def test_accepts_and_applies_fitted_calibrator(self, method, min_isotonic, persisted, tmp_path):
         calibrator = fit_probability_calibrator(
             np.array([0.1, 0.9]), np.array([0, 1]), min_isotonic=min_isotonic
         )
+        if persisted:
+            path = tmp_path / "calibrator.joblib"
+            joblib.dump(calibrator, path)
+            calibrator = joblib.load(path)
         assert calibrator["method"] == method
         assert is_probability_calibrator(calibrator)
         raw = np.array([0.1, 0.4, 0.9])
@@ -218,6 +226,19 @@ class TestCalibrator:
     def test_calibrator_shape(self, obj, expected):
         assert is_probability_calibrator(obj) is expected
 
+    def test_refuses_list_method(self):
+        model = SimpleNamespace(predict_proba=lambda _: np.array([[0.5, 0.5]]))
+        assert not is_probability_calibrator({"method": ["isotonic"], "model": model})
+
+    @pytest.mark.parametrize(
+        ("method", "estimator"),
+        [("isotonic", IsotonicRegression), ("sigmoid", LogisticRegression)],
+    )
+    @pytest.mark.parametrize("is_class", [True, False], ids=["class", "unfitted"])
+    def test_refuses_estimator_that_cannot_score(self, method, estimator, is_class):
+        model = estimator if is_class else estimator()
+        assert not is_probability_calibrator({"method": method, "model": model})
+
     @pytest.mark.parametrize(
         ("method", "needed", "other"),
         [("isotonic", "predict", "predict_proba"), ("sigmoid", "predict_proba", "predict")],
@@ -226,6 +247,28 @@ class TestCalibrator:
     def test_requires_callable_for_method(self, method, needed, other, problem):
         attrs = {other: float} if problem == "other-call-only" else {needed: 0}
         assert not is_probability_calibrator({"method": method, "model": SimpleNamespace(**attrs)})
+
+    @pytest.mark.parametrize("at_lookup", [False, True], ids=["scoring", "attribute-lookup"])
+    def test_refuses_model_that_raises(self, at_lookup):
+        def fail(_):
+            raise RuntimeError("scoring failed")
+
+        class FailingLookup:
+            @property
+            def predict(self):
+                raise RuntimeError("scoring attribute lookup failed")
+
+        model = FailingLookup() if at_lookup else SimpleNamespace(predict=fail)
+        assert not is_probability_calibrator({"method": "isotonic", "model": model})
+
+    @pytest.mark.parametrize(
+        "result",
+        [[0.4, 0.6], [np.nan], [1.1], [-0.1], object()],
+        ids=["two-values", "nan", "above-one", "below-zero", "not-array-like"],
+    )
+    def test_refuses_bad_probe_result(self, result):
+        model = SimpleNamespace(predict=lambda _: result)
+        assert not is_probability_calibrator({"method": "isotonic", "model": model})
 
     def test_isotonic_when_large_and_improves_ece(self):
         rng = np.random.default_rng(6)

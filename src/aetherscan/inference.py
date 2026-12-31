@@ -611,6 +611,7 @@ def load_probability_calibrator(rf_path: str, config: Config) -> dict | None:
     mismatch = calibrator_method_mismatch(calibrator["method"], recorded_method)
     if mismatch is not None:
         raise ValueError(f"Refusing to score: {calibrator_path}: {mismatch}")
+    logger.info(f"Loaded probability calibrator ({calibrator['method']}) from {calibrator_path}")
     return calibrator
 
 
@@ -725,17 +726,7 @@ class InferencePipeline:
 
         self._check_rf_feature_layout()
 
-        # Probability calibrator (#282): apply the same calibration used at training time.
         self.calibrator = load_probability_calibrator(rf_path, self.config)
-        if self.calibrator is not None:
-            calibrator_path = os.path.join(
-                os.path.dirname(rf_path),
-                os.path.basename(rf_path).replace("random_forest", "rf_calibrator"),
-            )
-            logger.info(
-                f"Loaded probability calibrator ({self.calibrator['method']}) from "
-                f"{calibrator_path}"
-            )
         logger.info(
             f"Inference feature layout: latent_variant='{self.config.rf.latent_variant}', "
             f"active_dims={self.config.rf.active_dims}"
