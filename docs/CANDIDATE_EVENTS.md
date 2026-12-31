@@ -162,9 +162,11 @@ to the directory cannot take part in the write-ahead log.
 The range for each band is the union of the printed ranges, so the report flags
 the fewest events where the sources disagree. In GHz, S combines 1.80–2.80 and
 1.7–2.7, C combines 4.0–7.8, 3.9–8.0, and 4.0–8.0, and X combines 7.8–12.3 and
-8.0–11.6. The L notch uses 1.20–1.34 GHz as given by Price, Lebofsky, and Ma.
-Enriquez gives 1.33 GHz as the upper edge and reports no hits up to 1.35 GHz.
-Price also gives 1.341 GHz as the upper edge.
+8.0–11.6. A notch cannot follow that rule, because the sources that disagree
+do so by 10 MHz in both directions. The L notch uses 1.20–1.34 GHz, the value
+of Price, Lebofsky, and Ma (the search this pipeline follows excluded exactly
+that interval). Enriquez gives 1.33 GHz as the upper edge in one place and
+reports no hits up to 1.35 GHz in another, and Price also gives 1.341 GHz.
 
 - Price et al. (2020), *AJ* 159, 86. Table 1 gives the L and S ranges.
   Section 2.3 gives the L and S notches and the C and X ranges. Section 6 gives
@@ -195,7 +197,10 @@ lists `receiver_band_status` immediately after `excluded_by_report_filter`.
 - `unknown` means the catalogue label is missing or unrecognized, or the
   event has no frequency.
 
-The JSON counts `events_with_unknown_band` even when it is zero. Its
+The JSON counts `events_with_unknown_band` even when it is zero: the events
+whose catalogue label is missing or not in the table. An event of a known band
+without a frequency also has the status `unknown`, and is counted under
+`events_without_frequency`. Its
 `parameters` include `receiver_bands` with `range_mhz` and `notches_mhz`
 for each band, and `receiver_bands_source`. The build logs the four status
 counts at INFO level. Receiver flags count toward `n_interference_flags` and

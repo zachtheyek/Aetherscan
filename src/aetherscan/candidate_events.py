@@ -39,7 +39,7 @@ KNOWN_RFI_BANDS: list[tuple[str, float, float]] = [
 # Range unions and notch limits in MHz from Price et al. 2020 (Table 1, §§2.3, 6),
 # Lebofsky et al. 2019 (Table 6, Figs. 11–12), Enriquez et al. 2017, and Ma et al. 2023
 # (Methods). See the citations in docs/CANDIDATE_EVENTS.md.
-RECEIVER_BANDS = {
+RECEIVER_BANDS: dict[str, dict[str, tuple]] = {
     "L": {"range_mhz": (1100, 1900), "notches_mhz": ((1200, 1340),)},
     "S": {"range_mhz": (1700, 2800), "notches_mhz": ((2300, 2360),)},
     "C": {"range_mhz": (3900, 8000), "notches_mhz": ()},
@@ -808,16 +808,16 @@ def _annotate_interference(
         if receiver is None:
             continue
         bounds = receiver["range_mhz"]
-        low, high = bounds
+        range_low, range_high = bounds
         notch = next(
             (
-                (low, high)
-                for low, high in receiver["notches_mhz"]
-                if low <= extent.low and extent.high <= high
+                (notch_low, notch_high)
+                for notch_low, notch_high in receiver["notches_mhz"]
+                if notch_low <= extent.low and extent.high <= notch_high
             ),
             None,
         )
-        if extent.high < low or extent.low > high:
+        if extent.high < range_low or extent.low > range_high:
             event["receiver_band_status"] = "outside"
             flag = {"kind": "receiver_range", "range_mhz": bounds}
         elif notch is not None:
@@ -928,7 +928,11 @@ def build_candidate_events(
     missing = _annotate_interference(events, recurrence_window_mhz, min_targets, ranges)
     counts["events_without_frequency"] = missing
     receiver_statuses = Counter(event["receiver_band_status"] for event in events)
-    counts["events_with_unknown_band"] = receiver_statuses["unknown"]
+    # The count is about the label alone: an event of a known band without a frequency has
+    # the status "unknown" too and is counted under events_without_frequency.
+    counts["events_with_unknown_band"] = sum(
+        (event.get("band") or "").strip().upper() not in RECEIVER_BANDS for event in events
+    )
     events.sort(key=_rank_key)
     for rank, event in enumerate(events):
         event["rank_triage"] = rank

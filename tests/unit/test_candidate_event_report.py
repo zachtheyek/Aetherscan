@@ -1441,7 +1441,9 @@ def test_report_missing_frequency(tmp_path: Path, caplog: pytest.LogCaptureFixtu
     assert paths is not None
     report = json.loads(paths[1].read_text(encoding="utf-8"))
     assert report["counts"]["events_without_frequency"] == 1
-    assert report["counts"]["events_with_unknown_band"] == 1
+    # The band is known; the event only lacks a frequency, which has its own count.
+    assert report["counts"]["events_with_unknown_band"] == 0
+    assert [event["receiver_band_status"] for event in report["events"]] == ["unknown"]
     assert "1 event(s) without frequency" in caplog.text
     assert report["recurrence_groups"] == []
     (event,) = report["events"]

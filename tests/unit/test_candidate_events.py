@@ -879,6 +879,12 @@ def test_receiver_band_table() -> None:
         "C": {"range_mhz": (3900, 8000), "notches_mhz": ()},
         "X": {"range_mhz": (7800, 12300), "notches_mhz": ()},
     }
+    # A notch lies inside its range: the status rule tests the range first, and an event
+    # cannot be both outside the range and inside a notch.
+    for band in events.RECEIVER_BANDS.values():
+        range_low, range_high = band["range_mhz"]
+        for notch_low, notch_high in band["notches_mhz"]:
+            assert range_low <= notch_low < notch_high <= range_high
 
 
 @pytest.mark.parametrize(
