@@ -132,6 +132,40 @@ def test_event_annotation():
     assert "showing" not in annotation
 
 
+@pytest.mark.parametrize(
+    ("flag", "line"),
+    [
+        (
+            {"kind": "receiver_range", "band": "L", "range_mhz": [1100, 1900]},
+            "receiver range (L): 1100 to 1900 MHz, event outside",
+        ),
+        (
+            {"kind": "receiver_notch", "band": "L", "notch_mhz": [1200, 1340]},
+            "receiver notch (L): 1200 to 1340 MHz",
+        ),
+        (
+            {"kind": "receiver_range", "band": "X", "range_mhz": [7800.0, 12300.0]},
+            "receiver range (X): 7800 to 12300 MHz, event outside",
+        ),
+        # A report from another writer: a missing or null value costs its field, not the figure.
+        (
+            {"kind": "receiver_range", "band": None, "range_mhz": None},
+            "receiver range (n/a): n/a to n/a MHz, event outside",
+        ),
+        ({"kind": "receiver_notch"}, "receiver notch (n/a): n/a to n/a MHz"),
+        (
+            {"kind": "receiver_notch", "band": "L", "notch_mhz": [None, 1340.0]},
+            "receiver notch (L): n/a to 1340 MHz",
+        ),
+    ],
+)
+def test_event_annotation_receiver_flags(flag, line):
+    event = _event("cadence.npy", 1)
+    event["flags"] = [flag]
+    unflagged = candidate_figures.event_annotation({**event, "flags": []})
+    assert candidate_figures.event_annotation(event) == f"{unflagged}\n{line}"
+
+
 @pytest.mark.parametrize(("size", "note"), [(5, ""), (6, " (showing 5 of 6 stamps)")])
 def test_event_annotation_notes_only_omitted_stamps(size, note):
     annotation = candidate_figures.event_annotation(_event("cadence.npy", size))

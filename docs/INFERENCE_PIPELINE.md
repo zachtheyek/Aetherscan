@@ -820,7 +820,8 @@ python utils/candidate_rfi_report.py --save-tag <tag> \
 
 The [candidate event report](CANDIDATE_EVENTS.md) groups overlapping or abutting
 stamps within each cadence. It ranks events using cross-target recurrence,
-allocation overlap, and report exclusions, with links to the evidence stamps.
+allocation overlap, report exclusions, and the receiver's range and notch
+filter, with links to the evidence stamps.
 
 ## The cascade location probe (`utils/probe_candidate_location.py`)
 

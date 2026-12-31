@@ -145,9 +145,75 @@ to the directory cannot take part in the write-ahead log.
   allocation table, recurrence window, and target threshold.
 - The JSON's `flags` list carries the values behind each flag and links to the
   evidence events and detections. Recurrence links use representative stamps.
-  Allocation and exclusion use the event's member stamps. Events without a
-  frequency have no frequency flags or recurrence counts. The JSON always
-  includes their tally in `events_without_frequency`, including zero.
+  Allocation, exclusion, `receiver_range`, and `receiver_notch` use the
+  event's member stamps. Events without a frequency have no frequency flags
+  or recurrence counts. The JSON always includes their tally in
+  `events_without_frequency`, including zero.
+
+## Receiver range and notch filter
+
+| Catalogue band | Receiver range (MHz) | Notch (MHz) |
+| --- | ---: | ---: |
+| L | 1100–1900 | 1200–1340 |
+| S | 1700–2800 | 2300–2360 |
+| C | 3900–8000 | None |
+| X | 7800–12300 | None |
+
+The range for each band is the union of the printed ranges, so the report flags
+the fewest events where the sources disagree. In GHz, S combines 1.80–2.80 and
+1.7–2.7, C combines 4.0–7.8, 3.9–8.0, and 4.0–8.0, and X combines 7.8–12.3 and
+8.0–11.6.
+
+A notch works the other way round: the wider the notch, the more events are
+flagged, so the fewest flags would come from the intersection of the printed
+notches. The table does not take the intersection. The L notch is 1.20–1.34 GHz,
+the value of Price, Lebofsky, and Ma: three of the four sources, and exactly the
+interval that the search this pipeline follows excluded. The consequence is
+that an event lying entirely within 1330–1340 MHz is flagged `receiver_notch`,
+although Enriquez's stated notch of 1.20–1.33 GHz would leave it in band.
+Enriquez also reports no hits up to 1.35 GHz, and Price also gives 1.341 GHz.
+The two sources that give an S notch agree on 2.30–2.36 GHz.
+
+- Price et al. (2020), *AJ* 159, 86. Table 1 gives the L and S ranges.
+  Section 2.3 gives the L and S notches and the C and X ranges. Section 6 gives
+  the alternate C and X ranges. Section 4.1.1 gives the 1.200–1.341 GHz L notch.
+  [arXiv:1906.07750](https://arxiv.org/abs/1906.07750)
+- Lebofsky et al. (2019), *PASP* 131, 124505. Table 6 gives the L, S, C, and
+  X ranges. The captions of Figures 11 and 12 give the L and S notches.
+  [arXiv:1906.07391](https://arxiv.org/abs/1906.07391)
+- Enriquez et al. (2017), *ApJ* 849, 104. The L range is 1.1–1.9 GHz, the
+  stated notch is 1.20–1.33 GHz, and the reported gap in hits is 1.20–1.35 GHz.
+  [arXiv:1709.03491](https://arxiv.org/abs/1709.03491)
+- Ma et al. (2023), *Nat. Astron.* 7, 492. The Methods place the excluded
+  frequencies below 1.1 GHz, above 1.9 GHz, and between 1.2 and 1.34 GHz.
+  [arXiv:2301.12670](https://arxiv.org/abs/2301.12670)
+
+The report strips whitespace from the catalogue's band label and converts it to
+uppercase for lookup. It uses the full event extent, or the single frequency of
+a singleton without geometry. Intervals include both endpoints. The event CSV
+lists `receiver_band_status` immediately after `excluded_by_report_filter`.
+
+- `outside` means the event is disjoint from the receiver range. Its
+  `receiver_range` flag records `band` and `range_mhz`.
+- `notch` means the entire event lies in a single notch. Its
+  `receiver_notch` flag records `band` and `notch_mhz`.
+- `in_range` covers the remaining events with a known band and frequency.
+  Events that straddle a range or notch edge can contain usable frequencies,
+  so they receive no receiver flag.
+- `unknown` means the catalogue label is missing or unrecognized, or the
+  event has no frequency.
+
+The JSON counts `events_with_unknown_band` even when it is zero: the events
+whose catalogue label is missing or not in the table. An event of a known band
+without a frequency also has the status `unknown`, and is counted under
+`events_without_frequency`. The JSON's `parameters` include `receiver_bands`
+with `range_mhz` and `notches_mhz` for each band, and `receiver_bands_source`.
+The build logs the four status counts at INFO level. Receiver flags count
+toward `n_interference_flags` and are listed in `interference_flags`.
+
+The search this pipeline is modelled on (Ma et al. 2023) left these L-band
+regions out altogether. This pipeline still searches these frequencies (#632).
+The report keeps every event and applies the published two-class order.
 
 ## Files
 
