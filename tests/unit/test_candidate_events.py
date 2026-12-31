@@ -17,6 +17,7 @@ from typing import Any
 import pytest
 
 from aetherscan import candidate_events as events
+from aetherscan import candidate_figures
 from aetherscan.candidate_triage import triage_sort_rows
 
 FCH1 = 1500.0
@@ -51,6 +52,30 @@ def _sidecar(
                 "h5_paths": h5_paths if h5_paths is not None else [f"/telescope/{path.stem}.h5"],
                 "overlap_search": overlap,
                 "overlap_fraction": fraction if overlap else None,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return [_row(path, i, frequency) for i, frequency in enumerate(frequencies)]
+
+
+def _tile_sidecar(path: Path, *, stride: int, nchans: int = 256) -> list[dict[str, Any]]:
+    """Write the sidecar of a tile-grid cadence and return one row per tile of its grid."""
+    starts = list(range(0, nchans - WIDTH + 1, stride))
+    frequencies = [_freq(start + WIDTH // 2) for start in starts]
+    path.with_suffix(".json").write_text(
+        json.dumps(
+            {
+                "geometry": {"fch1": FCH1, "foff": FOFF, "nchans": nchans},
+                "stamp_starts": starts,
+                "stamp_width": WIDTH,
+                "stamp_frequencies_mhz": frequencies,
+                "h5_paths": [f"/telescope/{path.stem}.h5"],
+                "overlap_search": stride < WIDTH,
+                "overlap_fraction": stride / WIDTH if stride < WIDTH else None,
+                "proposal": "tile_grid",
+                "tile_stride": stride,
+                "n_tiles": len(starts),
             }
         ),
         encoding="utf-8",
@@ -95,6 +120,86 @@ def test_event_sweep(
         range(len(rows))
     )
     assert counts["stamps"] == len(rows)
+
+
+@pytest.mark.parametrize(
+    ("stride", "tiles", "extents", "sizes"),
+    [
+        # Half-width steps: neighbouring candidate tiles overlap and form one event.
+        (4, [3, 4, 5, 9], [(12, 28), (36, 44)], [3, 1]),
+        # Full-width steps: neighbouring candidate tiles abut, and still form one event.
+        (8, [2, 3, 6], [(16, 32), (48, 56)], [2, 1]),
+        # The tile between two candidates is not one: at half-width steps the two abut, and
+        # join. Two tiles between them leave a gap.
+        (4, [3, 5], [(12, 28)], [2]),
+        (4, [3, 6], [(12, 20), (24, 32)], [1, 1]),
+    ],
+)
+def test_tile_grid_candidates_form_events(
+    tmp_path: Path,
+    stride: int,
+    tiles: list[int],
+    extents: list[tuple[int, int]],
+    sizes: list[int],
+) -> None:
+    grid = _tile_sidecar(tmp_path / "cadence.npy", stride=stride)
+    rows = [dict(grid[index]) for index in tiles]
+    # The second candidate has the highest score and represents its event.
+    rows[1]["confidence"] = 0.99
+    result, counts = events.build_candidate_events(rows[::-1], {})
+    result.sort(key=lambda event: event["first_channel"])
+    assert [(entry["first_channel"], entry["last_channel"]) for entry in result] == extents
+    assert [entry["n_stamps"] for entry in result] == sizes
+    assert counts["sidecar_unusable"] == counts["cadences_without_hit_list"] == 0
+    assert counts["geometry_cadences"] == 1 and counts["events"] == len(extents)
+    for entry in result:
+        # A tile has no detection statistic: nothing is counted as a hit, and the anchor
+        # is the centre of the tile that represents the event.
+        assert entry["anchor_source"] == "tile_center"
+        assert entry["n_ed_hits"] is None and entry["ed_statistic_max"] is None
+        assert entry["n_center_stamps"] == 0
+        representative = entry["representative_snippet_index"]
+        assert entry["frequency_mhz"] == _freq(representative * stride + WIDTH // 2)
+        for member in entry["members"]:
+            assert member["k2"] is None and member["is_center_stamp"] is None
+            assert member["start_channel"] == member["snippet_index"] * stride
+    owner = next(entry for entry in result if tiles[1] in entry["member_snippet_indices"])
+    assert owner["representative_snippet_index"] == tiles[1]
+    assert owner["confidence"] == 0.99
+    lines = candidate_figures.event_annotation(owner).splitlines()
+    assert any(line.endswith("(tile_center)") for line in lines)
+    assert any(line.startswith("stamps:") and "| hits: n/a" in line for line in lines)
+
+
+@pytest.mark.parametrize("damage", ["index", "start", "frequency"])
+def test_tile_grid_sidecar_rows_can_still_be_unusable(tmp_path: Path, damage: str) -> None:
+    path = tmp_path / "cadence.npy"
+    grid = _tile_sidecar(path, stride=4)
+    row = dict(grid[3])
+    sidecar = json.loads(path.with_suffix(".json").read_text())
+    if damage == "index":
+        row["snippet_index"] = len(grid) + 5
+    elif damage == "start":
+        sidecar["stamp_starts"][3] = "12"
+    else:
+        sidecar["stamp_frequencies_mhz"][3] = None
+    path.with_suffix(".json").write_text(json.dumps(sidecar))
+    [entry], counts = events.build_candidate_events([row], {})
+    assert counts["sidecar_unusable"] == 1
+    assert entry["first_channel"] is None and entry["anchor_source"] == "database"
+    # An event without geometry keeps the count it always had.
+    assert entry["n_ed_hits"] == 0
+
+
+def test_a_statistic_is_still_required_outside_a_tile_grid(tmp_path: Path) -> None:
+    path = tmp_path / "cadence.npy"
+    rows = _sidecar(path, starts=[12, 16], hits=[20])
+    sidecar = json.loads(path.with_suffix(".json").read_text())
+    del sidecar["stamp_statistics"]
+    path.with_suffix(".json").write_text(json.dumps(sidecar))
+    result, counts = events.build_candidate_events(rows, {})
+    assert counts["sidecar_unusable"] == 2
+    assert all(entry["first_channel"] is None for entry in result)
 
 
 def test_ranges_link_only_within_a_cadence(tmp_path: Path) -> None:

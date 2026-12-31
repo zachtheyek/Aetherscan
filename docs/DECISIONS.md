@@ -94,11 +94,12 @@ using the same receiver-band table as the report-time flags (entry 4.4).**
 grid whose stride is the proposal stage's existing flank offset (half the stamp width with the
 default settings); pixels cut by the same operation the proposal stage uses to store a stamp;
 only candidates are kept on disk, in the format a cadence already has once its stamp file is
-pruned (the sidecar, and the candidates' pixels in `.candidates.npz`), with a candidate's
-index being its tile's index; a tile carries no proposal statistic; the kept files live in a
-directory keyed by the run's fingerprint; the settings that switch the path on are off by
-default and enter the fingerprints only when they are not at their default. A flank offset of
-zero channels means no overlap: the stride is then the stamp width.**
+pruned (the sidecar, and the candidates' pixels in `.candidates.npz`), with a candidate's index
+being its tile's index; a tile carries no proposal statistic, and an event made of tiles is
+anchored at the centre of its representative tile; the kept files live in a directory keyed by
+the run's fingerprint; the settings that switch the path on are off by default and enter the
+fingerprints only when they are not at their default. A flank offset of zero channels means no
+overlap: the stride is then the stamp width.**
 - Decided: 2026-12-31, assistant (the design; that the path is built is entry 1.1). The kept
   format and the zero-offset rule were settled the same day, the second on a review note.
 - Instead of: a stride of a full stamp width (a narrow line at a tile's edge is never centred)
