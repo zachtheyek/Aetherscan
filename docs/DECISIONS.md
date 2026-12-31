@@ -137,12 +137,14 @@ forest's probability on the posterior-mean features exceeds 0.99**
   candidates are a subset of the screen's. It can still be selected with
   `--decision-score mc_mean`.
 - Why: two audit measurements of clean ON-only recall with the v1.2.0 weights, both on
-  backgrounds of a target the model never saw (HIP15638; entry 8.9). In the release comparison,
-  30,000 clean cadences in the three S/N ranges shared by the two releases (matched subtype,
-  S/N and background row): 0.84% under the old default and 78.6% under the deterministic score
-  above 0.99. In the held-out synthetic test, 40,000 cadences per class: 0.97% under the old
-  default, 77.9% under the deterministic score above 0.99, and 96.6% above 0.5. The two samples
-  differ in size, and agree within a point on the deterministic score above 0.99.
+  backgrounds of a target the model never saw, HIP15638 (issue #447 says so for the release
+  comparison, the audit report's section 1.1 for the synthetic test). In the release
+  comparison, 30,000 clean cadences in the three S/N ranges shared by the two releases (matched
+  subtype, S/N and background row): 0.84% under the old default and 78.6% under the
+  deterministic score above 0.99. In the held-out synthetic test, 40,000 cadences per class:
+  0.97% under the old default, 77.9% under the deterministic score above 0.99, and 96.6% above
+  0.5. The two samples differ in size, and agree within a point on the deterministic score
+  above 0.99.
 - Where: #447, #449, PR #504; [audit report](audits/2026-12-pre-roadmap-audit.md), summary
   and section 1.1.
 - Status: in force. The deterministic rule's real-data row count (16,547) replaces the old
