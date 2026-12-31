@@ -3737,6 +3737,13 @@ def test_tile_streaming_with_the_figure_suite(tile_streaming, monkeypatch, caplo
     assert report["counts"]["cadences_without_hit_list"] == 0
     assert {event["anchor_source"] for event in report["events"]} == {"tile_center"}
     assert all(event["n_ed_hits"] is None for event in report["events"])
+    assert all(event["ed_statistic_max"] is None for event in report["events"])
+    # The published CSV leaves the two detection columns empty for events of tiles.
+    with (plots / "candidate_events_test_v1.csv").open(newline="") as handle:
+        published = list(csv.DictReader(handle))
+    assert len(published) == len(report["events"]) == 2
+    assert {row["anchor_source"] for row in published} == {"tile_center"}
+    assert {(row["n_ed_hits"], row["ed_statistic_max"]) for row in published} == {("", "")}
     # The candidates' figures read their pixels from the kept file: no stamp file exists.
     assert {f"candidate_{index}_test_v1.png" for index in range(2)} <= written
     for stem in (

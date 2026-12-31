@@ -191,15 +191,132 @@ def test_tile_grid_sidecar_rows_can_still_be_unusable(tmp_path: Path, damage: st
     assert entry["n_ed_hits"] == 0
 
 
-def test_a_statistic_is_still_required_outside_a_tile_grid(tmp_path: Path) -> None:
+_ABSENT = object()
+
+
+@pytest.mark.parametrize(
+    "proposal", [_ABSENT, None, "energy_detection", "tile", "TILE_GRID", True, 1, ["tile_grid"]]
+)
+def test_a_statistic_is_still_required_outside_a_tile_grid(tmp_path: Path, proposal: Any) -> None:
+    # Only the exact marker makes a sidecar a tile grid's.
     path = tmp_path / "cadence.npy"
     rows = _sidecar(path, starts=[12, 16], hits=[20])
     sidecar = json.loads(path.with_suffix(".json").read_text())
     del sidecar["stamp_statistics"]
+    if proposal is not _ABSENT:
+        sidecar["proposal"] = proposal
     path.with_suffix(".json").write_text(json.dumps(sidecar))
     result, counts = events.build_candidate_events(rows, {})
     assert counts["sidecar_unusable"] == 2
     assert all(entry["first_channel"] is None for entry in result)
+
+
+def test_a_tile_sidecar_ignores_detection_fields(tmp_path: Path) -> None:
+    # A tile sidecar that also carries statistics and a hit list (it never does): the marker
+    # decides, and nothing of a detection is read into the events.
+    path = tmp_path / "cadence.npy"
+    grid = _tile_sidecar(path, stride=8)
+    sidecar = json.loads(path.with_suffix(".json").read_text())
+    sidecar["stamp_statistics"] = [50.0] * len(grid)
+    sidecar["merged_hit_frequencies_mhz"] = sidecar["stamp_frequencies_mhz"]
+    path.with_suffix(".json").write_text(json.dumps(sidecar))
+    result, counts = events.build_candidate_events([dict(grid[2]), dict(grid[3])], {})
+    [entry] = result
+    assert (entry["first_channel"], entry["last_channel"]) == (16, 32)
+    assert entry["anchor_source"] == "tile_center"
+    assert entry["n_ed_hits"] is None and entry["ed_statistic_max"] is None
+    assert entry["n_center_stamps"] == 0
+    assert all(m["k2"] is None and m["is_center_stamp"] is None for m in entry["members"])
+    assert counts["sidecar_unusable"] == counts["cadences_without_hit_list"] == 0
+
+
+@pytest.mark.parametrize(("tile_index", "same_extent"), [(3, False), (2, True)])
+def test_tiles_and_detected_stamps_of_one_cadence_do_not_join(
+    tmp_path: Path, tile_index: int, same_extent: bool
+) -> None:
+    # A report over rows of both kinds for one cadence (two runs' files read together): a
+    # detected stamp at [16, 24) and a tile that abuts it or covers the same channels.
+    detected, tiles = tmp_path / "detected.npy", tmp_path / "tiles.npy"
+    rows = _sidecar(detected, starts=[16], hits=[20])
+    rows.append(dict(_tile_sidecar(tiles, stride=8)[tile_index]))
+    manifest = {str(detected): "one", str(tiles): "one"}
+    result, counts = events.build_candidate_events(rows, manifest)
+    by_anchor = {entry["anchor_source"]: entry for entry in result}
+    assert set(by_anchor) == {"center_stamp", "tile_center"}
+    assert counts["events"] == 2 and counts["sidecar_unusable"] == 0
+    assert by_anchor["center_stamp"]["n_ed_hits"] == 1
+    assert by_anchor["center_stamp"]["ed_statistic_max"] == 10.0
+    assert by_anchor["tile_center"]["n_ed_hits"] is None
+    assert all(entry["n_stamps"] == 1 for entry in result)
+    extents = {(entry["first_channel"], entry["last_channel"]) for entry in result}
+    assert (len(extents) == 1) is same_extent
+    assert len({entry["event_id"] for entry in result}) == 2
+
+
+def test_an_event_identifier_of_detected_stamps_is_what_it_was(tmp_path: Path) -> None:
+    # The identifier of an energy-detection event does not depend on the tile marker's
+    # existence: it is the digest of the same key as before.
+    path = tmp_path / "cadence.npy"
+    [entry], _ = events.build_candidate_events(_sidecar(path, starts=[16], hits=[20]), {})
+    key = [entry["cadence_identity"], FCH1, FOFF, WIDTH, 16, 24]
+    assert entry["event_id"] == "ev" + hashlib.sha256(json.dumps(key).encode()).hexdigest()[:16]
+    tile_path = tmp_path / "tiles.npy"
+    [tile], _ = events.build_candidate_events([dict(_tile_sidecar(tile_path, stride=8)[2])], {})
+    tile_key = [tile["cadence_identity"], FCH1, FOFF, WIDTH, 16, 24, "tile_grid"]
+    assert tile["event_id"] == (
+        "ev" + hashlib.sha256(json.dumps(tile_key).encode()).hexdigest()[:16]
+    )
+
+
+def test_events_without_geometry_keep_the_kinds_apart(tmp_path: Path) -> None:
+    # Two runs keep a cadence's files under the same name in their own directories. With both
+    # sidecars unusable, a detected stamp and a tile with the same index still get their own
+    # identifiers; the detected stamp's is the one it always had.
+    (tmp_path / "ed").mkdir()
+    (tmp_path / "tiles").mkdir()
+    detected, tiles = tmp_path / "ed" / "cadence.npy", tmp_path / "tiles" / "cadence.npy"
+    rows = _sidecar(detected, starts=[16], hits=[20])[:1]
+    rows.append(dict(_tile_sidecar(tiles, stride=8)[0]))
+    for path in (detected, tiles):
+        sidecar = json.loads(path.with_suffix(".json").read_text())
+        sidecar["stamp_frequencies_mhz"][0] = None
+        path.with_suffix(".json").write_text(json.dumps(sidecar))
+    manifest = {str(detected): "one", str(tiles): "one"}
+    result, counts = events.build_candidate_events(rows, manifest)
+    assert counts["sidecar_unusable"] == 2
+    assert all(entry["first_channel"] is None for entry in result)
+    by_path = {entry["members"][0]["npy_path"]: entry["event_id"] for entry in result}
+    assert len(set(by_path.values())) == 2
+    key = ["one", "stamp", "cadence.npy", 0]
+    assert by_path[str(detected)] == (
+        "ev" + hashlib.sha256(json.dumps(key).encode()).hexdigest()[:16]
+    )
+
+
+def test_a_tile_must_fit_the_band(tmp_path: Path) -> None:
+    # An odd width: the cascade's check (twice the half width) would let the last channel
+    # run one past the band. A tile is checked at its full width.
+    path = tmp_path / "cadence.npy"
+    width, nchans, start = 7, 32, 26
+    frequency = _freq(start + width // 2)
+    path.with_suffix(".json").write_text(
+        json.dumps(
+            {
+                "geometry": {"fch1": FCH1, "foff": FOFF, "nchans": nchans},
+                "stamp_starts": [start],
+                "stamp_width": width,
+                "stamp_frequencies_mhz": [frequency],
+                "h5_paths": ["/telescope/cadence.h5"],
+                "overlap_search": False,
+                "overlap_fraction": None,
+                "proposal": "tile_grid",
+            }
+        ),
+        encoding="utf-8",
+    )
+    [entry], counts = events.build_candidate_events([_row(path, 0, frequency)], {})
+    assert counts["geometry_mismatch"] == 1
+    assert entry["first_channel"] is None and entry["anchor_source"] == "database"
 
 
 def test_ranges_link_only_within_a_cadence(tmp_path: Path) -> None:

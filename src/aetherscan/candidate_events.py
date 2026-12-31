@@ -169,6 +169,8 @@ class _Grid:
     nchans: int
     source: str
     copies: dict[int, tuple[int, bool]]
+    # A tile-grid sidecar: every tile of a regular grid, with no detection behind any of them.
+    tile: bool = False
 
     def frequency(self, channel: int) -> float:
         return self.fch1 + self.foff * channel
@@ -181,6 +183,8 @@ class _Stamp:
     identity: str
     identity_source: str
     grid: _Grid | None
+    # Whether the stamp's sidecar is a tile grid's, known even when its geometry is not usable.
+    tile: bool = False
 
     @property
     def start(self) -> int:
@@ -279,7 +283,8 @@ def _read_grid(sidecar: _Row, source: str) -> _Grid | None:
             (overlap or fraction is not None) and not _finite_number(fraction)
         ):
             return None
-        frequencies = sidecar.get("merged_hit_frequencies_mhz")
+        tile = _is_tile_sidecar(sidecar)
+        frequencies = None if tile else sidecar.get("merged_hit_frequencies_mhz")
         if not isinstance(frequencies, list):
             frequencies = []
         placements: dict[int, list[tuple[int, bool]]] = defaultdict(list)
@@ -300,7 +305,7 @@ def _read_grid(sidecar: _Row, source: str) -> _Grid | None:
             if len(slots) == len(placements[start])
             for index, copy in zip(slots, placements[start], strict=True)
         }
-        return _Grid(width, float(fch1), float(foff), nchans, source, copies)
+        return _Grid(width, float(fch1), float(foff), nchans, source, copies, tile)
     except (KeyError, TypeError, ValueError, OverflowError):
         return None
 
@@ -315,8 +320,9 @@ def _select_grid(
         if grid is None:
             continue
         half = grid.width // 2
+        extent = grid.width if grid.tile else 2 * half
         if all(
-            start + 2 * half <= grid.nchans
+            start + extent <= grid.nchans
             and _frequencies_agree(grid.frequency(start + half), expected)
             for start, _, expected in valid
         ):
@@ -335,12 +341,16 @@ def _check_number(row: _Row, column: str, value: float | None, *, required: bool
         )
 
 
+def _is_tile_sidecar(sidecar: _Row) -> bool:
+    return sidecar.get("proposal") == "tile_grid"
+
+
 def _sidecar_stamp(sidecar: _Row, index: int) -> _StampFields | None:
     if index < 0:
         return None
     # A tile-grid sidecar lists every tile of a regular grid: a tile has no detection
     # statistic, and that is not a defect of the sidecar.
-    tile = sidecar.get("proposal") == "tile_grid"
+    tile = _is_tile_sidecar(sidecar)
     try:
         start = sidecar["stamp_starts"][index]
         k2 = None if tile else sidecar["stamp_statistics"][index]
@@ -367,6 +377,8 @@ def _stamp(
     grid_problem: str | None,
     survey: _Scores,
     training: _Scores,
+    *,
+    tile: bool = False,
 ) -> tuple[_Stamp, str | None]:
     numbers = {field: row.get(field) for field in _ROW_NUMBERS}
     for field, value in numbers.items():
@@ -398,7 +410,7 @@ def _stamp(
         "training_ood_percentile": t_pct if _finite_number(t_pct) else None,
         **numbers,
     }
-    return _Stamp(row, member, identity, source, grid), problem
+    return _Stamp(row, member, identity, source, grid, tile), problem
 
 
 def _groups(stamps: list[_Stamp]) -> Iterator[list[_Stamp]]:
@@ -482,22 +494,26 @@ def _event(stamps: list[_Stamp]) -> _Row:
     unattributed_stats -= attributed_stats
     if rep.grid is None:
         event_key = [rep.identity, "stamp", Path(scores["npy_path"]).name, scores["snippet_index"]]
+        if rep.tile:
+            event_key.append("tile_grid")
     else:
         first = stamps[0].start
         last = max(stamp.stop for stamp in stamps)
         span = last - first
         low, high = sorted((rep.grid.frequency(first), rep.grid.frequency(last)))
         span_khz = 1000 * abs(rep.grid.foff) * span
-        if ed_max is None:
-            # Only tiles of a regular grid have geometry without a statistic: the event is
-            # anchored at the centre of the tile that represents it.
+        event_key = [rep.identity, rep.grid.fch1, rep.grid.foff, rep.grid.width, first, last]
+        if rep.grid.tile:
+            # Tiles have geometry without a statistic: the event is anchored at the centre
+            # of the tile that represents it, and is not the event an energy-detection run
+            # would report over the same channels.
             channel, anchor_source = rep.start + rep.grid.width // 2, "tile_center"
+            event_key.append("tile_grid")
         else:
             channel, anchor_source = _anchor(
                 stamp for stamp in stamps if stamp.member["k2"] == ed_max
             )
         frequency = rep.grid.frequency(channel)
-        event_key = [rep.identity, rep.grid.fch1, rep.grid.foff, rep.grid.width, first, last]
     for column, value in (
         ("freq_lo_mhz", low),
         ("freq_hi_mhz", high),
@@ -524,7 +540,7 @@ def _event(stamps: list[_Stamp]) -> _Row:
         n_center_stamps=sum(bool(member["is_center_stamp"]) for member in members),
         # Empty for an event made of tiles: no detection ran, which is not "no hits".
         n_ed_hits=(
-            None if rep.grid is not None and ed_max is None else len(hits) + len(unattributed_stats)
+            None if rep.grid is not None and rep.grid.tile else len(hits) + len(unattributed_stats)
         ),
         confidence_min=min(member["confidence"] for member in members),
         ed_statistic_max=ed_max,
@@ -908,17 +924,16 @@ def build_candidate_events(
             stamp_path = Path(stamp_dir) / original.name
         by_sidecar[stamp_path.with_suffix(".json").resolve()].extend(candidates)
 
-    buckets: dict[tuple[str, float, float, int], list[_Stamp]] = defaultdict(list)
+    buckets: dict[tuple[str, float, float, int, bool], list[_Stamp]] = defaultdict(list)
     grid_cadences: dict[str, set[str]] = {"geometry": set(), "header": set()}
     cadences_without_hit_list: set[str] = set()
     events = []
     for path, candidates in by_sidecar.items():
         sidecar = _load_sidecar(path) or {}
         # A tile-grid sidecar has no hit list by design and is not counted as lacking one.
-        has_hit_list = (
-            isinstance(sidecar.get("merged_hit_frequencies_mhz"), list)
-            or sidecar.get("proposal") == "tile_grid"
-        )
+        has_hit_list = isinstance(
+            sidecar.get("merged_hit_frequencies_mhz"), list
+        ) or _is_tile_sidecar(sidecar)
         h5_paths = sidecar.get("h5_paths")
         fallback = (
             _cadence_identity(h5_paths)
@@ -937,14 +952,28 @@ def build_candidate_events(
             else:
                 identity, source = Path(row["npy_path"]).name, "stamp_file_name"
             stamp, problem = _stamp(
-                row, identity, source, stamp_fields, grid, grid_problem, survey, training
+                row,
+                identity,
+                source,
+                stamp_fields,
+                grid,
+                grid_problem,
+                survey,
+                training,
+                tile=_is_tile_sidecar(sidecar),
             )
             if problem:
                 counts[problem] += 1
                 events.append(_event([stamp]))
             else:
                 assert stamp.grid is not None
-                key = (identity, stamp.grid.fch1, stamp.grid.foff, stamp.grid.width)
+                key = (
+                    identity,
+                    stamp.grid.fch1,
+                    stamp.grid.foff,
+                    stamp.grid.width,
+                    stamp.grid.tile,
+                )
                 buckets[key].append(stamp)
                 grid_cadences[stamp.grid.source].add(identity)
                 if not has_hit_list:
