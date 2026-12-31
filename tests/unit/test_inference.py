@@ -451,6 +451,19 @@ class TestReferenceCloudReservoir:
         np.testing.assert_allclose(screening_vals, [0.03, 0.2, 0.32], atol=1e-6)
 
 
+def _none_scoring_error() -> str:
+    # The interpreter's own text for the missing call, so that the tests below do not
+    # pin a CPython message.
+    try:
+        None.predict_proba  # noqa: B018
+    except AttributeError as e:
+        return f"AttributeError: {e}"
+    raise AssertionError("None has no predict_proba")
+
+
+_NONE_SCORING_ERROR = _none_scoring_error()
+
+
 @pytest.fixture
 def calibrator_artifacts(tmp_path):
     config = get_config()
@@ -531,7 +544,7 @@ class TestLoadProbabilityCalibrator:
             (
                 {"method": "sigmoid", "model": None},
                 "not a usable probability calibrator: its model could not map a probability "
-                "(AttributeError: 'NoneType' object has no attribute 'predict_proba')",
+                f"({_NONE_SCORING_ERROR})",
             ),
         ],
         ids=["list", "missing-model", "missing-scoring-call"],
@@ -629,8 +642,7 @@ def test_init_models_checks_probability_calibrator(
             pipeline.init_models(str(encoder_path), rf_path)
         assert str(refused.value) == (
             f"Refusing to score: {path}: not a usable probability calibrator: "
-            "its model could not map a probability "
-            "(AttributeError: 'NoneType' object has no attribute 'predict_proba')"
+            f"its model could not map a probability ({_NONE_SCORING_ERROR})"
         )
         return
 

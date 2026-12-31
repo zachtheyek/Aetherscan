@@ -352,9 +352,9 @@ def fit_probability_calibrator(probas: np.ndarray, labels: np.ndarray, min_isoto
 
 
 def exception_detail(error: BaseException) -> str:
-    """The exception's type, and its message when it has one."""
+    """The exception's type, and its message when it has one, on one line."""
     name = type(error).__name__
-    message = str(error).strip()
+    message = " ".join(str(error).splitlines()).strip()
     return f"{name}: {message}" if message else name
 
 
@@ -369,9 +369,9 @@ def probability_calibrator_problem(obj: object) -> str | None:
         mapped = apply_probability_calibrator(obj, np.array([0.5]))
     except Exception as e:
         raise_if_shutdown_requested(e)
-        detail = " ".join(exception_detail(e).splitlines())
         return (
-            f"not a usable probability calibrator: its model could not map a probability ({detail})"
+            "not a usable probability calibrator: its model could not map a probability "
+            f"({exception_detail(e)})"
         )
 
     try:
@@ -381,15 +381,12 @@ def probability_calibrator_problem(obj: object) -> str | None:
             if np.isfinite(mapped) and 0 <= mapped <= 1:
                 return None
     except Exception as e:
+        # NOTE: Not a swallow. A value that cannot be compared is reported below from
+        # `mapped`, not from the error; only a requested shutdown leaves here.
         raise_if_shutdown_requested(e)
 
-    value = " ".join(repr(mapped).splitlines())
+    value = " ".join(repr(mapped).splitlines())[:200]
     return f"not a usable probability calibrator: its model mapped 0.5 to {value}"
-
-
-def is_probability_calibrator(obj: object) -> bool:
-    """Check that a persisted probability calibrator can map a probe probability."""
-    return probability_calibrator_problem(obj) is None
 
 
 def calibrator_method_mismatch(loaded: str, recorded: str | None) -> str | None:
