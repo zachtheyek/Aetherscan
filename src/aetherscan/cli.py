@@ -23,6 +23,7 @@ from aetherscan.config import (
     LEGACY_NORMALIZATION,
     LEGACY_PROPOSAL,
     NORMALIZATION_CHOICES,
+    PROPOSAL_CHOICES,
     TRANSFORM_VERSIONS,
     BetaVAEConfig,
     DataConfig,
@@ -974,7 +975,7 @@ def _add_inference_flags_to(parser):
     )
     parser.add_argument(
         "--proposal",
-        choices=("energy_detection", "tile_grid"),
+        choices=PROPOSAL_CHOICES,
         default=None,
         help=(
             "Use energy_detection (default), or score every tile on a regular grid with "
@@ -3080,14 +3081,14 @@ def collect_validation_errors(
             )
 
         proposal = _resolve(args, "proposal", config.inference.proposal)
-        if proposal not in ("energy_detection", "tile_grid"):
+        if proposal not in PROPOSAL_CHOICES:
             errors.append(
                 ValidationError(
                     field="inference.proposal",
                     current=proposal,
                     message=f"--proposal must be energy_detection or tile_grid, got {proposal!r}",
                     fix_kind="enum",
-                    allowed=("energy_detection", "tile_grid"),
+                    allowed=PROPOSAL_CHOICES,
                 )
             )
         elif proposal == "tile_grid" and inf_files is None:

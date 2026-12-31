@@ -13,7 +13,14 @@ from unittest import mock
 import pytest
 
 from aetherscan import run_state, seeding
-from aetherscan.config import NORMALIZATION_CHOICES, TRANSFORM_VERSIONS, InferenceConfig, get_config
+from aetherscan.config import (
+    LEGACY_PROPOSAL,
+    NORMALIZATION_CHOICES,
+    PROPOSAL_CHOICES,
+    TRANSFORM_VERSIONS,
+    InferenceConfig,
+    get_config,
+)
 from aetherscan.run_state import (
     STAGE_FINAL_SAVE,
     STAGE_HF_UPLOAD,
@@ -794,6 +801,13 @@ def test_proposal_fingerprints_match_master_by_default(settings):
     payload["inference"]["proposal"] = "tile_grid"
     for fingerprint in (inference_config_fingerprint, preprocessing_config_fingerprint):
         assert fingerprint(payload) != fingerprint(legacy)
+
+
+def test_legacy_proposal_names_energy_detection():
+    # The constant says what configurations written before the setting meant. It is not the
+    # default: editing it would change the fingerprint of every energy-detection run.
+    assert LEGACY_PROPOSAL == "energy_detection"
+    assert PROPOSAL_CHOICES == ("energy_detection", "tile_grid")
 
 
 def test_proposal_fingerprints_use_legacy_value_after_default_changes(monkeypatch):
