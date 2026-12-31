@@ -91,6 +91,7 @@ tests/
 │   │                                #   join + count-guard skip, per-band stats, non-empty PNG
 │   ├── test_injection_recovery.py   # overlays, recovery replay, S/N, cutoff, resume and intervals
 │   ├── test_location_probe.py       # reader parity, dtype validation, lazy imports, CLI diagnostics
+│   ├── test_tile_grid.py            # tile coverage, coalesced reads, and bitwise probe parity
 │   ├── test_probe_candidate_location.py # cascade location probe: frequency->bin under both foff
 │   │                                #   signs, stamp clamping, ED window predicate, CSV row contract
 │   ├── test_candidate_events.py     # Native-channel grouping, anchors, ranking, and identity
