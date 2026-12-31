@@ -319,7 +319,8 @@ def select_winner(
 
 # ------------------------------------------------------------------ probability calibration
 
-_CALIBRATOR_METHODS = ("isotonic", "sigmoid")
+_ISOTONIC, _SIGMOID = "isotonic", "sigmoid"
+_CALIBRATOR_METHODS = (_ISOTONIC, _SIGMOID)
 
 
 def fit_probability_calibrator(probas: np.ndarray, labels: np.ndarray, min_isotonic: int) -> dict:
@@ -332,15 +333,14 @@ def fit_probability_calibrator(probas: np.ndarray, labels: np.ndarray, min_isoto
     """
     probas = np.asarray(probas, dtype=np.float64)
     labels = np.asarray(labels, dtype=np.int64)
-    isotonic, sigmoid = _CALIBRATOR_METHODS
     if len(probas) >= min_isotonic:
         model = IsotonicRegression(y_min=0.0, y_max=1.0, out_of_bounds="clip")
         model.fit(probas, labels)
-        method = isotonic
+        method = _ISOTONIC
     else:
         model = LogisticRegression(solver="lbfgs")
         model.fit(probas.reshape(-1, 1), labels)
-        method = sigmoid
+        method = _SIGMOID
     return {"method": method, "model": model}
 
 
@@ -358,6 +358,6 @@ def apply_probability_calibrator(calibrator: dict | None, probas: np.ndarray) ->
     if calibrator is None:
         return np.asarray(probas)
     probas = np.asarray(probas, dtype=np.float64)
-    if calibrator["method"] == "isotonic":
+    if calibrator["method"] == _ISOTONIC:
         return calibrator["model"].predict(probas)
     return calibrator["model"].predict_proba(probas.reshape(-1, 1))[:, 1]
