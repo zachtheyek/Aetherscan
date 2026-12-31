@@ -273,7 +273,14 @@ class InferenceVizCollector:
                 catalog_index=catalog_index,
                 n_stamps=int(results["n_cadence_snippets"]),
                 n_candidates=int(results["n_candidates"]),
-                provenance=provenance,
+                # Without the per-row frequency list (one float per stamp, or per tile of
+                # the whole grid): no figure reads it, and keeping it for every cadence
+                # would make the collector grow with the catalogue.
+                provenance={
+                    key: value
+                    for key, value in provenance.items()
+                    if key != "stamp_frequencies_mhz"
+                },
                 confidence_hist=confidence_hist,
                 inference_duration_s=duration_s,
             )

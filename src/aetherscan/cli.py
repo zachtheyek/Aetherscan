@@ -3088,6 +3088,21 @@ def collect_validation_errors(
                     allowed=("energy_detection", "tile_grid"),
                 )
             )
+        elif proposal == "tile_grid" and inf_files is None:
+            # The --test-files path scores stamp files that exist and has no tile branch:
+            # without this the setting would be ignored and still change the fingerprints.
+            errors.append(
+                ValidationError(
+                    field="inference.proposal",
+                    current=proposal,
+                    message=(
+                        "--proposal tile_grid needs --inference-files: the tile grid is read "
+                        "from a catalogue's raw observations, and --test-files scores stamp "
+                        "files that already exist"
+                    ),
+                    fix_kind="cross_param",
+                )
+            )
 
         decision_score = _resolve(args, "decision_score", config.inference.decision_score)
         if decision_score not in ("deterministic", "mc_mean"):

@@ -195,7 +195,8 @@ their final score strictly against `--classification-threshold` in float32.
 `inference --proposal` sets `inference.proposal` to `energy_detection` (the default)
 or `tile_grid` (experimental). Saved configurations without this field use
 `energy_detection`. Only the non-default value contributes to the inference and
-preprocessing fingerprints. For tile runs, `--preprocess-output-dir X` puts artifacts in
+preprocessing fingerprints. `tile_grid` needs `--inference-files` and is refused at
+validation without it. For tile runs, `--preprocess-output-dir X` puts artifacts in
 `X/run_<fingerprint12>/`, a subdirectory scoped to the inference fingerprint.
 See [the tile-grid proposal](INFERENCE_PIPELINE.md#the-tile-grid-proposal-experimental)
 for the grid, artifacts, and resume rules.

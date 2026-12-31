@@ -58,9 +58,12 @@ Face upload runs after the plots.
 the main process, which is slow. The candidate event list reports one event per tile
 candidate without geometry, so neighbouring candidate tiles are not joined. The location
 probe and injection-recovery tool still use energy-detection placements. Tiles outside the
-receiver's frequency range are scored like the rest of the recorded band. Each of these is a
-later part of #451; see
+receiver's frequency range are scored like the rest of the recorded band. A tile run writes
+about six stage-timing rows per block of tiles, so its `pipeline_stages` table grows about
+ten times faster than a cascade run's. Each of these is a later part of #451; see
 [the tile-grid proposal](docs/INFERENCE_PIPELINE.md#the-tile-grid-proposal-experimental).
+
+---
 
 ## 1. CUDA Factory Registration Warnings
 

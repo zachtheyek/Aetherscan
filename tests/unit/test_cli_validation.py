@@ -3564,3 +3564,27 @@ def test_proposal_cli_and_saved_config(tmp_path, caplog, capsys):
     )
     [error] = [error for error in errors if error.field == "inference.proposal"]
     assert "energy_detection" in error.message and "tile_grid" in error.message
+
+
+@pytest.mark.parametrize(
+    ("proposal", "inference_files", "refused"),
+    [
+        ("tile_grid", None, True),
+        ("tile_grid", ["catalog.csv"], False),
+        ("energy_detection", None, False),
+    ],
+)
+def test_tile_proposal_needs_a_catalogue(proposal, inference_files, refused):
+    # The --test-files path has no tile branch: the setting would be ignored there and
+    # would still change the fingerprints.
+    args = argparse.Namespace(
+        command="inference", proposal=proposal, inference_files=inference_files
+    )
+    messages = [
+        error.message
+        for error in collect_validation_errors(args, 1)
+        if error.field == "inference.proposal"
+    ]
+    assert len(messages) == int(refused)
+    if refused:
+        assert "--inference-files" in messages[0] and "--test-files" in messages[0]

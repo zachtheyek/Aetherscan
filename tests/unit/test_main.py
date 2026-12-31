@@ -3463,6 +3463,65 @@ def test_tile_cadence_failure_before_publication(tile_streaming, monkeypatch, fa
     assert pipeline._reference_reservoir.seen == 0
 
 
+def test_tile_cadence_replays_after_pixel_file_failure(tile_streaming, monkeypatch):
+    db, strategy, make_preprocessor = tile_streaming
+    preprocessor = make_preprocessor()
+    [unit] = preprocessor.plan_cadences()
+    cadence = preprocessor.process_pending_cadence(unit)
+    pipeline = InferencePipeline(strategy=strategy)
+    write = main.write_candidate_snippets
+    attempt = Mock(side_effect=[OSError("disk full"), None])
+    monkeypatch.setattr(
+        main, "write_candidate_snippets", lambda *a, **kw: attempt() or write(*a, **kw)
+    )
+    discard = Mock(wraps=pipeline.discard_open_cadence)
+    monkeypatch.setattr(pipeline, "discard_open_cadence", discard)
+    fingerprint = inference_config_fingerprint(get_config().to_dict())
+    with pytest.raises(OSError, match="disk full"):
+        main._infer_tile_cadence(pipeline, unit, cadence, fingerprint)
+
+    # The cadence was completed before the file was written: its coverage stays, nothing
+    # is committed, and there is no pixel file yet.
+    reservoir = pipeline._reference_reservoir
+    before = reservoir.arrays()
+    seen = reservoir.seen
+    assert reservoir.covered == {cadence_content_key(cadence.h5_paths)}
+    sidecar = Path(candidate_sidecar_path(cadence.npy_path))
+    assert not sidecar.exists()
+    assert not db.query_inference_cadences(tag="test_v1", status="inferred")
+
+    result = main._infer_tile_cadence(pipeline, unit, cadence, fingerprint)
+    assert result["n_candidates"] == 2 and sidecar.exists()
+    [row] = db.query_inference_cadences(tag="test_v1", status="inferred")
+    assert row["n_candidates"] == 2
+    assert reservoir.seen == seen
+    for actual, expected in zip(reservoir.arrays(), before, strict=True):
+        np.testing.assert_array_equal(actual, expected)
+    discard.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "starts",
+    [[-4096, 0, 4096, 8192, 12288, 16384], [0.5, 4096, 8192, 12288, 16384, 20480], [0, 4096]],
+    ids=["negative", "not-integers", "too-few"],
+)
+def test_tile_cadence_refuses_an_unusable_grid_in_the_sidecar(tile_streaming, monkeypatch, starts):
+    _, strategy, make_preprocessor = tile_streaming
+    preprocessor = make_preprocessor()
+    [unit] = preprocessor.plan_cadences()
+    cadence = preprocessor.process_pending_cadence(unit)
+    path = Path(cadence.metadata_path)
+    metadata = json.loads(path.read_text())
+    metadata["stamp_starts"] = starts
+    path.write_text(json.dumps(metadata))
+    pipeline = InferencePipeline(strategy=strategy)
+    score = Mock(side_effect=AssertionError("scored"))
+    monkeypatch.setattr(pipeline, "run_inference", score)
+    with pytest.raises(PermanentCadenceInferenceError, match="stamp sidecar .* is unusable"):
+        main._infer_tile_cadence(pipeline, unit, cadence, "test fingerprint")
+    score.assert_not_called()
+
+
 def test_tile_cadence_replays_after_commit_failure(tile_streaming, monkeypatch):
     db, strategy, make_preprocessor = tile_streaming
     preprocessor = make_preprocessor()
@@ -3551,6 +3610,67 @@ def test_tile_streaming_resume_and_changed_config_guard(tile_streaming, monkeypa
         _run_streaming_csv_inference(preprocessor, strategy)
 
 
+def test_tile_streaming_with_the_figure_suite(tile_streaming, monkeypatch, caplog):
+    _, strategy, make_preprocessor = tile_streaming
+    config = get_config()
+    config.inference.inference_viz_enabled = True
+    preprocessor = make_preprocessor(("A", "B"))
+    collectors = []
+    render = main.render_inference_visualizations
+
+    def capture(collector, *args, **kwargs):
+        collectors.append(collector)
+        return render(collector, *args, **kwargs)
+
+    monkeypatch.setattr(main, "render_inference_visualizations", capture)
+    caplog.set_level(logging.INFO)
+    totals = _run_streaming_csv_inference(preprocessor, strategy)
+    assert totals["n_cadences"] == 2 and totals["n_candidates"] == 4
+
+    # Nothing of the suite fails or warns on tile sidecars (the test harness has no Slack
+    # logger, which is the one warning it produces itself).
+    suite = [
+        record
+        for record in caplog.records
+        if record.levelno >= logging.WARNING and record.name != "aetherscan.logger.logger"
+    ]
+    assert [(record.name, record.getMessage()) for record in suite] == []
+    assert sum("Tile proposal skips" in message for message in caplog.messages) == 1
+
+    plots = Path(config.output_path) / "plots" / "inference" / "test_v1"
+    written = {path.name for path in plots.iterdir() if path.is_file()}
+    for name in (
+        "confidence_distribution_test_v1.png",
+        "candidate_frequency_map_test_v1.png",
+        "candidate_gallery_test_v1.png",
+        "candidate_triage_test_v1.csv",
+        "candidate_events_test_v1.csv",
+        "candidate_events_test_v1.json",
+        "candidate_event_stamps_test_v1.csv",
+        "candidate_uncertainty_test_v1.png",
+        "inference_summary_test_v1.png",
+    ):
+        assert name in written
+    assert len(list((plots / "events").glob("candidate_event_*.png"))) == 4
+    # The candidates' figures read their pixels from the kept file: no stamp file exists.
+    assert {f"candidate_{index}_test_v1.png" for index in range(4)} <= written
+    for stem in (
+        "ed_stat_distributions",
+        "ed_hit_spectrum",
+        "bandpass_flattening",
+        "stamp_gallery",
+        "preproc_funnel",
+    ):
+        assert not [name for name in written if name.startswith(stem)]
+
+    # The collector's records do not keep a float per tile.
+    [collector] = collectors
+    assert len(collector.records) == 2
+    for record in collector.records:
+        assert "stamp_frequencies_mhz" not in record.provenance
+        assert record.provenance["target"] in ("A", "B")
+
+
 def test_tile_streaming_refuses_a_stamp_file_at_a_tile_path(tile_streaming):
     _, strategy, make_preprocessor = tile_streaming
     preprocessor = make_preprocessor()
@@ -3581,6 +3701,9 @@ def test_tile_streaming_failure_does_not_stop_next_cadence(tile_streaming):
     [
         ("data", "time_bins", 12, "16-time-bin model geometry"),
         ("inference", "cadence_expected_obs", 5, "cadence_expected_obs must equal"),
+        # A fraction the command line accepts whose step the grid cannot use: refused once
+        # here, not as an error for every cadence.
+        ("inference", "overlap_fraction", 0.3, "Invalid tile stride 1228"),
     ],
 )
 def test_tile_streaming_validates_geometry_before_planning(

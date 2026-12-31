@@ -1439,3 +1439,21 @@ def test_tile_visualizations_skip_only_energy_detection_figures(tmp_path, monkey
     ):
         assert name in skip
     assert not [record for record in caplog.records if record.levelname == "WARNING"]
+
+
+def test_record_processed_does_not_keep_the_per_row_frequencies():
+    # One float per stamp, or per tile of a whole grid: kept on every record it would make the
+    # collector grow with the catalogue, and no figure reads it.
+    collector = InferenceVizCollector()
+    provenance = {"target": "A", "band": "L", "stamp_frequencies_mhz": [1400.0] * 5}
+    results = {
+        "proba_true": np.zeros(5),
+        "predictions": np.zeros(5, dtype=int),
+        "latents": np.zeros((30, 1), dtype=np.float32),
+        "n_cadence_snippets": 5,
+        "n_candidates": 0,
+    }
+    collector.record_processed(("A",), "a.npy", "a.json", provenance, results, 1.0)
+    [record] = collector.records
+    assert record.provenance == {"target": "A", "band": "L"}
+    assert provenance["stamp_frequencies_mhz"] == [1400.0] * 5

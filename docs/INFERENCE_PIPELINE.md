@@ -509,10 +509,14 @@ Run a catalog with `inference --inference-files catalog.csv --proposal tile_grid
 usual model and run options. A saved configuration that carries the setting restores it, and
 the command line overrides it. The proposal needs the production model geometry (six
 observations of sixteen time bins, a stamp as wide as the model's input) and as many files
-per cadence as the model has observations; otherwise the command refuses to start. Tiles
+per cadence as the model has observations; otherwise the command refuses to start. It also
+refuses a grid step it cannot use (see below), once and before any cadence is planned, and
+it refuses `--proposal tile_grid` without `--inference-files`: the grid is read from a
+catalogue's raw observations, and `--test-files` scores stamp files that already exist. Tiles
 start at fine-channel index zero and advance by
 `--overlap-fraction` times `--stamp-width`, truncated to an integer number of channels.
-With overlap search off or a zero-channel offset, the step is the stamp width. A band
+With overlap search off or a zero-channel offset, the step is the stamp width. When stamps
+are stored downsampled (the default) the step must be a multiple of the downsample factor. A band
 whose channel count is not a multiple of the step can leave fewer than one step of channels
 uncovered after the last tile. All 5,587 cadence units of the production stamp cache have
 a channel count divisible by 4,096.
@@ -534,9 +538,11 @@ A `preprocessed` row counts all planned tiles in `n_stamps`. An `inferred` row c
 scored tiles in `n_stamps` and candidates in `n_candidates`. Its confidence summary reports
 the total `n_tiles` and the invalid tiles as `n_load_rejected`. A failed cadence records
 the planned count and its failure reason. Inference resumes a completed cadence under the
-same configuration. A changed inference setting or a previous energy-detection run under the
-same tag trips the existing guard for a different inference configuration. Use a new
-`--save-tag` for the changed run.
+same configuration. A tag that already holds a completed (`inferred`) cadence from another
+configuration, a changed inference setting or an energy-detection run, trips the existing
+guard for a different inference configuration: use a new `--save-tag` for the changed run.
+(A tag that holds only failed or refused cadences from the other configuration is not
+refused; its cadences are scored again.)
 
 The block size fits whole encoder steps into a 1 GiB stored-tile budget, with at least one
 step. Each encoder step holds the number of replicas times the per-replica inference batch
@@ -548,8 +554,19 @@ as large. Including the tile block, peak read memory is about 2.4 GB for float32
 3.9 GB for float64 files. During normalization, the block, a one-byte-per-sample validity
 mask (0.25 GB), and a copy of the valid tiles (up to 1.01 GB) take about 2.3 GB. One block
 is live at a time. At native width the block holds 1,280 tiles (2.0 GB), with a peak of
-about 3 GB. Candidate pixels and scoring outputs accumulate separately until cadence
-completion.
+about 3 GB.
+
+Three things last for the whole cadence and are not in those figures. The per-tile scores and
+latents: about 230 bytes per tile, 0.2 GB for the largest production unit (851,967 tiles),
+and twice that for a moment when they are joined at the end. The candidates' raw pixels:
+196,608 bytes each (1,572,864 at native width), held twice while the file is written, so
+1% candidates on the largest unit is about 1.7 GB, and twice that at the peak. The list of
+centre frequencies and the sidecar: about 28 MB and 25 MB for the largest unit.
+
+Every block writes about six rows to the `pipeline_stages` table (reading, normalisation,
+and the scoring call's own stages), against about five rows per cadence for the cascade:
+about 40 rows for a cadence of 32,767 tiles and about 1,000 for the largest unit. The
+per-block rows are what the throughput measurements of the next step need.
 
 Each valid block is scored as it is read. The log has one INFO line per cadence (its
 tiles, blocks and block size); the per-block progress lines are at DEBUG. After the last

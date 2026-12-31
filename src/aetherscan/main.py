@@ -1094,6 +1094,9 @@ def _run_streaming_csv_inference(
             location_probe.validate_config(config)
             if config.inference.cadence_expected_obs != config.data.num_observations:
                 raise ValueError("cadence_expected_obs must equal data.num_observations")
+            # Here once, not as an error per cadence: the command line accepts fractions
+            # whose step the grid cannot use.
+            tile_grid.tile_stride(config)
         except ValueError as e:
             raise NonRetryableInferenceError(str(e)) from e
 
