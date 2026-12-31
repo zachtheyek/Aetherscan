@@ -65,9 +65,10 @@ def main(argv: list[str] | None = None) -> int:
     else:
         for path in paths:
             print(path)
-        with paths[0].open(newline="", encoding="utf-8") as file:
-            figures_written = sum(bool(row["figure"]) for row in csv.DictReader(file))
-        print(f"Wrote {figures_written} event figure(s) to {paths[0].parent / 'events'}.")
+        if args.figures > 0 or args.event_ids:
+            with paths[0].open(newline="", encoding="utf-8") as file:
+                figures_written = sum(bool(row["figure"]) for row in csv.DictReader(file))
+            print(f"Wrote {figures_written} event figure(s) to {paths[0].parent / 'events'}.")
     return 0
 
 

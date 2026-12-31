@@ -346,16 +346,16 @@ def test_shared_event_ids_get_no_figures(tmp_path, caplog):
     warning = (
         f"Candidate events: skipping figures for 1 shared event identifier(s); first: {shared}"
     )
-    assert [r.message for r in caplog.records if "shared event identifier" in r.message] == [
-        warning
-    ]
+    assert [
+        (r.levelno, r.message) for r in caplog.records if "shared event identifier" in r.message
+    ] == [(logging.WARNING, warning)]
     caplog.clear()
     explicit = tmp_path / "explicit"
     write_candidate_event_report(TAG, db_path=db, out_dir=explicit, event_ids=[shared])
     assert not (explicit / "events").exists()
-    assert [r.message for r in caplog.records if "shared event identifier" in r.message] == [
-        warning
-    ]
+    assert [
+        (r.levelno, r.message) for r in caplog.records if "shared event identifier" in r.message
+    ] == [(logging.WARNING, warning)]
 
 
 def test_cli_writes_ranked_and_repeatable_event_figures(tmp_path, event_figure_run):
@@ -516,7 +516,10 @@ def test_report_is_byte_identical_after_shuffling(tmp_path: Path) -> None:
     assert [row["event_id"] for row in stamp_rows[:2]] == [catalogue[0]["event_id"]] * 2
 
 
-def test_cli_reads_legacy_database_without_changes(tmp_path: Path) -> None:
+@pytest.mark.parametrize("figure_options", [(), ("--figures", "0")], ids=["default", "zero"])
+def test_cli_reads_legacy_database_without_changes(
+    tmp_path: Path, figure_options: tuple[str, ...]
+) -> None:
     db_path = tmp_path / "catalog ?#.db"
     remote = _sidecar(tmp_path, "cadence", [12, 16])
     _db(
@@ -527,11 +530,23 @@ def test_cli_reads_legacy_database_without_changes(tmp_path: Path) -> None:
     )
     original = db_path.read_bytes()
     result = _cli(
-        "--save-tag", TAG, "--db-path", str(db_path), "--stamp-dir", str(tmp_path), output=tmp_path
+        "--save-tag",
+        TAG,
+        "--db-path",
+        str(db_path),
+        "--stamp-dir",
+        str(tmp_path),
+        *figure_options,
+        output=tmp_path,
     )
     assert result.returncode == 0, result.stderr
     assert db_path.read_bytes() == original
     folder = tmp_path / "plots" / "inference" / NAME
+    assert result.stdout.splitlines() == [
+        str(folder / f"candidate_events_{NAME}.csv"),
+        str(folder / f"candidate_events_{NAME}.json"),
+        str(folder / f"candidate_event_stamps_{NAME}.csv"),
+    ]
     report = json.loads((folder / f"candidate_events_{NAME}.json").read_text(encoding="utf-8"))
     (event,) = report["events"]
     assert event["identity_source"] == "sidecar"
@@ -547,6 +562,15 @@ def test_cli_succeeds_when_tag_has_no_candidates(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
     assert "No live candidates" in result.stdout
     assert not (tmp_path / "plots").exists()
+
+
+def test_report_rejects_event_id_when_tag_has_no_candidates(tmp_path: Path) -> None:
+    db = tmp_path / "catalog.db"
+    _db(db, [_row("/cluster/stamps/a.npy", 0, 0, tag="other")], [])
+    out = tmp_path / "report"
+    with pytest.raises(ValueError, match="Unknown event identifier 'ev_unknown'"):
+        write_candidate_event_report(TAG, db_path=db, out_dir=out, event_ids=["ev_unknown"])
+    assert not out.exists()
 
 
 def test_report_connection_is_read_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1107,9 +1131,7 @@ def test_cli_recurrence_acceptance_and_order(tmp_path: Path) -> None:
             output=tmp_path,
         )
         assert result.returncode == 0, result.stderr
-        *paths, summary = result.stdout.splitlines()
-        assert summary == f"Wrote 0 event figure(s) to {tmp_path / database.stem / 'events'}."
-        outputs.append([Path(path).read_bytes() for path in paths])
+        outputs.append([Path(path).read_bytes() for path in result.stdout.splitlines()])
     assert outputs[0] == outputs[1]
     event_csv, event_json, stamp_csv = outputs[0]
     report = json.loads(event_json)
@@ -1229,9 +1251,7 @@ def test_cli_allocation_at_extent_edge_and_exclusion_sources(tmp_path: Path) -> 
             output=tmp_path,
         )
         assert result.returncode == 0, result.stderr
-        *paths, summary = result.stdout.splitlines()
-        assert summary == f"Wrote 0 event figure(s) to {tmp_path / source / 'events'}."
-        _, event_json, stamp_csv = map(Path, paths)
+        _, event_json, stamp_csv = map(Path, result.stdout.splitlines())
         report = json.loads(event_json.read_text(encoding="utf-8"))
         assert report["parameters"]["exclusion_ranges"] == [list(interval) for interval in ranges]
         assert report["parameters"]["exclusion_ranges_source"] == source

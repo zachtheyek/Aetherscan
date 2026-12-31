@@ -8,7 +8,7 @@ import json
 import logging
 import os
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 import numpy as np
 import pytest
@@ -27,6 +27,8 @@ from aetherscan.candidate_figures import (
     write_candidate_snippet_sidecar,
 )
 from aetherscan.config import LEGACY_NORMALIZATION
+from aetherscan.manager import init_manager
+from aetherscan.manager.manager import ShutdownRequested
 from aetherscan.normalization import normalize
 
 
@@ -130,6 +132,14 @@ def test_event_annotation():
     assert "showing" not in annotation
 
 
+@pytest.mark.parametrize(("size", "note"), [(5, ""), (6, " (showing 5 of 6 stamps)")])
+def test_event_annotation_notes_only_omitted_stamps(size, note):
+    annotation = candidate_figures.event_annotation(_event("cadence.npy", size))
+    assert [line for line in annotation.splitlines() if line.startswith("stamps:")] == [
+        f"stamps: {size} | hits: 2{note}"
+    ]
+
+
 @pytest.mark.parametrize(
     ("size", "pruned", "copied"),
     [(1, False, False), (7, False, False), (7, True, False), (1, True, True)],
@@ -154,7 +164,10 @@ def test_render_event_figure(tmp_path, size, pruned, copied):
     if pruned:
         write_candidate_snippet_sidecar(str(pixels), range(size))
         pixels.unlink()
-    with patch.object(candidate_figures, "draw_cadence_strip", wraps=draw_cadence_strip) as draw:
+    with (
+        patch.object(candidate_figures, "draw_cadence_strip", wraps=draw_cadence_strip) as draw,
+        patch.object(Figure, "suptitle", autospec=True, side_effect=Figure.suptitle) as title,
+    ):
         path = candidate_figures.render_event_figure(
             event,
             "test",
@@ -166,17 +179,61 @@ def test_render_event_figure(tmp_path, size, pruned, copied):
     assert len(draw.call_args_list[0].args[0]) == 6
     np.testing.assert_array_equal(draw.call_args_list[0].args[1], expected)
     assert draw.call_args_list[0].kwargs["freq_range_mhz"] == (1499.988, 1499.981)
+    title.assert_called_once_with(ANY, "Event 2 (test): ev123")
     assert Path(path) == tmp_path / "events" / "candidate_event_ev123_test.png"
     png = Path(path).read_bytes()
     assert png.startswith(b"\x89PNG\r\n\x1a\n") and len(png) > 1_000
 
 
-def test_render_event_figures_isolates_failure(tmp_path, caplog):
+@pytest.fixture
+def pruned_event(tmp_path):
     pixels = tmp_path / "cadence.npy"
-    np.save(pixels, np.ones((1, 6, 4, 8), dtype=np.float32))
-    original = _event(pixels, 1)
-    missing = _event(tmp_path / "missing.npy", 1)
-    missing["event_id"] = "ev_missing"
+    np.save(pixels, np.ones((3, 6, 4, 8), dtype=np.float32))
+    write_candidate_snippet_sidecar(str(pixels), [0, 1])
+    pixels.unlink()
+    return _event(pixels, 3)
+
+
+def test_load_pruned_event_member_pixels(pruned_event):
+    load = candidate_figures._load_event_member_pixels
+    path = pruned_event["npy_path"]
+    expected = load_display_cadence(path, 0, LEGACY_NORMALIZATION)
+    actual = load(path, 0, LEGACY_NORMALIZATION, representative=False)
+    np.testing.assert_array_equal(actual, expected)
+    assert load(path, 2, LEGACY_NORMALIZATION, representative=False) is None
+    with pytest.raises(KeyError, match="snippet 2"):
+        load(path, 2, LEGACY_NORMALIZATION, representative=True)
+
+
+@pytest.mark.parametrize("blank_column", [0, 2], ids=["first", "last"])
+def test_render_event_figure_keeps_missing_member_column(tmp_path, pruned_event, blank_column):
+    pruned_event["representative_snippet_index"] = 1
+    if blank_column == 0:
+        pruned_event["members"][2]["start_channel"] = 8
+
+    savefig = Figure.savefig
+
+    def check_empty_column(fig, *args, **kwargs):
+        first = blank_column * 6
+        axes = fig.axes[first : first + 6]
+        assert len(axes) == 6
+        assert axes[0].get_title() == "1499.976000 MHz\nconfidence 0.9500\npixels unavailable"
+        assert all(not axis.images and not len(axis.get_xticks()) for axis in axes)
+        assert all(not len(axis.get_yticks()) for axis in axes)
+        expected = candidate_figures.OBS_ROW_LABELS if blank_column == 0 else ("",) * 6
+        assert tuple(axis.get_ylabel() for axis in axes) == expected
+        return savefig(fig, *args, **kwargs)
+
+    with patch.object(Figure, "savefig", check_empty_column):
+        path = candidate_figures.render_event_figure(
+            pruned_event, "test", tmp_path, normalization=LEGACY_NORMALIZATION
+        )
+    assert Path(path).read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def test_render_event_figures_isolates_failure(tmp_path, pruned_event, caplog):
+    original = _event(pruned_event["npy_path"], 2)
+    missing = {**pruned_event, "event_id": "ev_missing"}
     last = {**original, "event_id": "ev_last"}
     results = candidate_figures.render_event_figures(
         [last, missing, original], "test", tmp_path, normalization=LEGACY_NORMALIZATION
@@ -192,7 +249,29 @@ def test_render_event_figures_isolates_failure(tmp_path, caplog):
         "candidate_event_ev_last_test.png",
     ]
     assert any(
-        record.levelno == logging.ERROR and "ev_missing" in record.message
+        record.levelno == logging.ERROR
+        and "ev_missing" in record.message
+        and "snippet 2" in record.message
+        for record in caplog.records
+    )
+
+
+def test_render_event_task_propagates_shutdown_after_render_failure(monkeypatch, caplog):
+    manager = init_manager()
+    cause = OSError("pixels became unavailable")
+
+    def fail(*args, **kwargs):
+        raise cause
+
+    event = _event("cadence.npy", 1)
+    task = (event, "test", ".", LEGACY_NORMALIZATION, None)
+    monkeypatch.setattr(candidate_figures, "render_event_figure", fail)
+    with monkeypatch.context() as stopping, pytest.raises(ShutdownRequested) as error:
+        stopping.setattr(manager, "_signal_exit_status", 143)
+        candidate_figures._render_event_task(task)
+    assert error.value.__cause__ is cause
+    assert not any(
+        record.levelno == logging.ERROR and event["event_id"] in record.message
         for record in caplog.records
     )
 

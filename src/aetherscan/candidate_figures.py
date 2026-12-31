@@ -435,6 +435,19 @@ def event_annotation(event: dict) -> str:
     return "\n".join(lines)
 
 
+def _load_event_member_pixels(
+    npy_path: str, snippet_index: int, normalization: str, *, representative: bool
+) -> np.ndarray | None:
+    """Load a displayed member, leaving a blank column for a missing non-representative."""
+    try:
+        return load_display_cadence(npy_path, snippet_index, normalization)
+    except Exception as e:
+        raise_if_shutdown_requested(e)
+        if representative:
+            raise
+        return None
+
+
 def render_event_figure(
     event: dict,
     tag: str,
@@ -462,20 +475,34 @@ def render_event_figure(
         if stamp_dir is not None:
             npy_path = str(Path(stamp_dir) / Path(npy_path).name)
         index = member["snippet_index"]
-        snippet = load_display_cadence(npy_path, index, normalization)
-        frequency_range = candidate_frequency_range_mhz({**member, "npy_path": npy_path})
-        if frequency_range is None:
-            metadata = _load_sidecar_cached(cadence_metadata_path(npy_path))
-            if metadata and isinstance(metadata.get("geometry"), dict):
-                frequency_range = stamp_frequency_range_mhz(
-                    {**metadata, "header": metadata["geometry"]}, index
-                )
+        representative = _is_representative(event, member)
+        snippet = _load_event_member_pixels(
+            npy_path, index, normalization, representative=representative
+        )
         axes = [fig.add_subplot(grid[obs, column]) for obs in range(n_obs)]
-        draw_cadence_strip(axes, snippet, label_rows=column == 0, freq_range_mhz=frequency_range)
-        role = "Representative\n" if _is_representative(event, member) else ""
+        if snippet is None:
+            for obs, ax in enumerate(axes):
+                ax.set(xticks=[], yticks=[])
+                if column == 0:
+                    ax.set_ylabel(
+                        OBS_ROW_LABELS[obs], fontsize=8, rotation=0, ha="right", va="center"
+                    )
+        else:
+            frequency_range = candidate_frequency_range_mhz({**member, "npy_path": npy_path})
+            if frequency_range is None:
+                metadata = _load_sidecar_cached(cadence_metadata_path(npy_path))
+                if metadata and isinstance(metadata.get("geometry"), dict):
+                    frequency_range = stamp_frequency_range_mhz(
+                        {**metadata, "header": metadata["geometry"]}, index
+                    )
+            draw_cadence_strip(
+                axes, snippet, label_rows=column == 0, freq_range_mhz=frequency_range
+            )
+        role = "Representative\n" if representative else ""
         center = _event_value(member["frequency_mhz"], ".6f")
         confidence = _event_value(member["confidence"], ".4f")
-        axes[0].set_title(f"{role}{center} MHz\nconfidence {confidence}", fontsize=8)
+        unavailable = "\npixels unavailable" if snippet is None else ""
+        axes[0].set_title(f"{role}{center} MHz\nconfidence {confidence}{unavailable}", fontsize=8)
 
     text_ax = fig.add_subplot(grid[:, -1])
     text_ax.set_axis_off()

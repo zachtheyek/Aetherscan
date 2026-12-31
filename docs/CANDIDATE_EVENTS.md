@@ -177,6 +177,10 @@ border frequencies when the sidecar supplies them. The text panel shows the
 event's ranks, target, anchor and extent, stamp and hit counts, confidence, OOD
 and MC scores, and values behind each interference flag.
 
+If another displayed stamp's pixels are unavailable, its column is left empty
+and marked `pixels unavailable` below its frequency and confidence. The
+representative's pixels are required to render the figure.
+
 The waterfalls use the run's display normalization. A readable run configuration
 without `data.normalization` uses the legacy transform. Pruned stamps render from
 the `.candidates.npz` sidecars. The standalone command warns and uses the current
@@ -197,6 +201,9 @@ configuration directly to the report writer because inference saves the
 configuration snapshot after the suite. It requests
 `inference.max_candidate_plots` figures and saves the reports and PNGs locally.
 
-With the same run inputs, running the standalone command later with `--figures N`
-equal to the run's `inference.max_candidate_plots` reproduces its three report
-files byte for byte.
+To reproduce the run's three report files byte for byte, run the standalone
+command on the same machine with the same output path and `--figures N` equal to
+the run's `inference.max_candidate_plots`. The display tag includes the machine
+name. Use the same database rows, stamp sidecars, reference cloud, and training
+artifacts. A later inference attempt that adds database rows writes the event
+list again.
