@@ -256,6 +256,18 @@ def test_render_event_figures_isolates_failure(tmp_path, pruned_event, caplog):
     )
 
 
+def test_render_event_figures_empty_skips_worker_sizing(tmp_path):
+    with patch.object(
+        candidate_figures.os, "cpu_count", side_effect=AssertionError("worker sizing")
+    ):
+        assert (
+            candidate_figures.render_event_figures(
+                [], "test", tmp_path, normalization=LEGACY_NORMALIZATION
+            )
+            == []
+        )
+
+
 def test_render_event_task_propagates_shutdown_after_render_failure(monkeypatch, caplog):
     manager = init_manager()
     cause = OSError("pixels became unavailable")
@@ -345,6 +357,31 @@ class TestStampFrequencyRange:
     def test_candidate_range_missing_sidecar_is_none(self, tmp_path):
         row = {"npy_path": str(tmp_path / "nope.npy"), "snippet_index": 0}
         assert candidate_frequency_range_mhz(row) is None
+
+    @pytest.mark.parametrize(
+        ("geometry", "expected"),
+        [
+            ({"fch1": 1500.0, "foff": -0.001}, (1499.988, 1499.981)),
+            ({"fch1": 1500.0}, (1400.012, 1400.019)),
+        ],
+        ids=["geometry-first", "header-fallback"],
+    )
+    def test_event_range_prefers_geometry_over_header(self, tmp_path, geometry, expected):
+        pixels = tmp_path / "cad.npy"
+        pixels.with_suffix(".json").write_text(
+            json.dumps(
+                {
+                    "header": {"fch1": 1400.0, "foff": 0.001},
+                    "geometry": geometry,
+                    "stamp_starts": [12],
+                    "stamp_width": 8,
+                }
+            ),
+            encoding="utf-8",
+        )
+        row = {"npy_path": str(pixels), "snippet_index": 0}
+        assert candidate_figures._event_frequency_range_mhz(row) == expected
+        assert candidate_frequency_range_mhz(row) == (1400.012, 1400.019)
 
 
 class TestCandidateSnippetSidecar:

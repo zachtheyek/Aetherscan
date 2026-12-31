@@ -163,6 +163,7 @@ def test_representative_key(
     survey = {(str(path), i): (distance, 75.0) for i, distance in enumerate(distances)}
     training = {(str(path), i): (i + 1.0, 30.0) for i in range(len(rows))}
     (event,), _ = events.build_candidate_events(rows[::-1], {}, survey=survey, training=training)
+    assert min(event["members"], key=events.representative_key)["snippet_index"] == representative
     assert event["representative_snippet_index"] == representative
     assert event["target"] == f"target {representative}"
     assert event["confidence_min"] == min(confidences)

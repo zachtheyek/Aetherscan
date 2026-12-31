@@ -389,7 +389,8 @@ def _groups(stamps: list[_Stamp]) -> Iterator[list[_Stamp]]:
         yield members
 
 
-def _representative_key(member: _Row) -> tuple:
+def representative_key(member: _Row) -> tuple:
+    """Order event members for representative selection and display."""
     return (
         -member["confidence"],
         -(member["survey_ood_distance"] or 0),
@@ -435,7 +436,7 @@ def _anchor(stamps: Iterable[_Stamp]) -> tuple[int, str]:
 
 
 def _event(stamps: list[_Stamp]) -> _Row:
-    rep = min(stamps, key=lambda stamp: _representative_key(stamp.member))
+    rep = min(stamps, key=lambda stamp: representative_key(stamp.member))
     members = [stamp.member for stamp in stamps]
     scores = rep.member
     first = last = span = high = span_khz = None
@@ -971,19 +972,20 @@ def _events_for_figures(events: list[_Row], figures: int, event_ids: Sequence[st
     for event_id in event_ids:
         if event_id not in counts:
             raise ValueError(f"Unknown event identifier {event_id!r}")
-    shared = sorted(event_id for event_id, count in counts.items() if count > 1)
-    if shared:
-        logger.warning(
-            f"Candidate events: skipping figures for {len(shared)} shared event identifier(s); "
-            f"first: {shared[0]}"
-        )
     requested = set(event_ids)
-    return [
-        event
-        for event in events
-        if (event["rank"] < figures or event["event_id"] in requested)
-        and counts[event["event_id"]] == 1
+    wanted = [
+        event for event in events if event["rank"] < figures or event["event_id"] in requested
     ]
+    shared = sorted({event["event_id"] for event in wanted if counts[event["event_id"]] > 1})
+    if shared:
+        identifiers = ", ".join(shared[:5])
+        if len(shared) > 5:
+            identifiers += f" (and {len(shared) - 5} more)"
+        logger.warning(
+            f"Candidate events: skipping figures for {len(shared)} shared event identifier(s): "
+            f"{identifiers}"
+        )
+    return [event for event in wanted if counts[event["event_id"]] == 1]
 
 
 def write_candidate_event_report(
@@ -1083,6 +1085,8 @@ def write_candidate_event_report(
     )
     selected = _events_for_figures(events, figures, event_ids) if figures or event_ids else []
     if selected:
+        # NOTE: Keep this import deferred so candidate_events imports without NumPy or
+        # matplotlib. candidate_figures also imports this module at module scope.
         from aetherscan.candidate_figures import render_event_figures  # noqa: PLC0415
 
         data = settings.get("data")
@@ -1165,4 +1169,10 @@ def write_candidate_event_report(
         )
     if snapshot_warning is not None:
         logger.warning(snapshot_warning)
+    flagged = sum(event["n_interference_flags"] > 0 for event in events)
+    figures_written = sum(bool(event["figure"]) for event in events)
+    logger.info(
+        f"Candidate event list saved to {destination}: "
+        f"{len(events)} event(s), {flagged} flagged, {figures_written} figure(s)"
+    )
     return paths

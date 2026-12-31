@@ -343,9 +343,7 @@ def test_shared_event_ids_get_no_figures(tmp_path, caplog):
     assert list((out / "events").iterdir()) == [out / second["figure"]]
     with report[0].open(newline="", encoding="utf-8") as file:
         assert [row["figure"] for row in csv.DictReader(file)] == ["", second["figure"], ""]
-    warning = (
-        f"Candidate events: skipping figures for 1 shared event identifier(s); first: {shared}"
-    )
+    warning = f"Candidate events: skipping figures for 1 shared event identifier(s): {shared}"
     assert [
         (r.levelno, r.message) for r in caplog.records if "shared event identifier" in r.message
     ] == [(logging.WARNING, warning)]
@@ -356,6 +354,84 @@ def test_shared_event_ids_get_no_figures(tmp_path, caplog):
     assert [
         (r.levelno, r.message) for r in caplog.records if "shared event identifier" in r.message
     ] == [(logging.WARNING, warning)]
+
+
+def test_report_does_not_warn_about_unselected_shared_event_ids(tmp_path, caplog):
+    unique = tmp_path / "unique.npy"
+    np.save(unique, np.ones((1, 6, 4, 8), dtype=np.float32))
+    db = tmp_path / "duplicates.db"
+    _db(
+        db,
+        [
+            _row(str(unique), 0, 0),
+            _row(str(tmp_path / "a" / "shared.npy"), 0, 24),
+            _row(str(tmp_path / "b" / "shared.npy"), 0, 48),
+        ],
+        [],
+    )
+    cloud = tmp_path / "cloud.npz"
+    np.savez(cloud, latent_mean=np.array([[0.0], [0.1], [0.2]]))
+    out = tmp_path / "report"
+    paths = write_candidate_event_report(
+        TAG,
+        db_path=db,
+        out_dir=out,
+        reference_cloud=cloud,
+        figures=1,
+        run_config={},
+    )
+    assert paths is not None
+    first, second, third = json.loads(paths[1].read_text(encoding="utf-8"))["events"]
+    assert second["event_id"] == third["event_id"] != first["event_id"]
+    assert (out / first["figure"]).is_file()
+    assert second["figure"] is None and third["figure"] is None
+    assert not [record.message for record in caplog.records if record.levelno >= logging.WARNING]
+
+
+def test_shared_event_id_warning_lists_first_five_in_order(caplog):
+    identifiers = [f"ev{i}" for i in range(7, 0, -1)]
+    events = [{"event_id": event_id, "rank": rank} for rank, event_id in enumerate(identifiers * 2)]
+    assert candidate_events._events_for_figures(events, 0, identifiers[:-1]) == []
+    assert [(record.levelno, record.message) for record in caplog.records] == [
+        (
+            logging.WARNING,
+            "Candidate events: skipping figures for 6 shared event identifier(s): "
+            "ev2, ev3, ev4, ev5, ev6 (and 1 more)",
+        )
+    ]
+
+
+def test_report_publishes_with_one_failed_figure(tmp_path, event_figure_run, caplog):
+    db, _ = event_figure_run
+    pixels = tmp_path / "figures.npy"
+    stamps = np.load(pixels)
+    np.save(pixels, stamps[:2])
+    out = tmp_path / "report"
+    caplog.set_level(logging.INFO, logger=candidate_events.__name__)
+    paths = write_candidate_event_report(
+        TAG,
+        db_path=db,
+        out_dir=out,
+        stamp_dir=tmp_path,
+        min_targets=5,
+        figures=2,
+    )
+    assert paths is not None
+    assert all(path.is_file() for path in paths)
+    events = json.loads(paths[1].read_text(encoding="utf-8"))["events"]
+    assert [event["representative_snippet_index"] for event in events[:2]] == [1, 2]
+    figure = events[0]["figure"]
+    assert figure and list((out / "events").iterdir()) == [out / figure]
+    assert [event["figure"] for event in events] == [figure, None, None, None]
+    with paths[0].open(newline="", encoding="utf-8") as file:
+        assert [row["figure"] for row in csv.DictReader(file)] == [figure, "", "", ""]
+    assert [
+        (record.levelno, record.message)
+        for record in caplog.records
+        if record.message.startswith("Candidate event list saved to ")
+    ] == [
+        (logging.INFO, f"Candidate event list saved to {out}: 4 event(s), 1 flagged, 1 figure(s)")
+    ]
 
 
 def test_cli_writes_ranked_and_repeatable_event_figures(tmp_path, event_figure_run):
@@ -371,9 +447,14 @@ def test_cli_writes_ranked_and_repeatable_event_figures(tmp_path, event_figure_r
         "5",
     )
     out = tmp_path / "figures"
+    expected_paths = [
+        str(out / f"candidate_events_{NAME}.csv"),
+        str(out / f"candidate_events_{NAME}.json"),
+        str(out / f"candidate_event_stamps_{NAME}.csv"),
+    ]
     result = _cli(*first_args, "--out-dir", str(out), "--figures", "1", output=output)
     assert result.returncode == 0, result.stderr
-    assert result.stdout.splitlines()[-1] == f"Wrote 1 event figure(s) to {out / 'events'}."
+    assert result.stdout.splitlines() == expected_paths
     events = json.loads((out / f"candidate_events_{NAME}.json").read_text(encoding="utf-8"))[
         "events"
     ]
@@ -390,7 +471,7 @@ def test_cli_writes_ranked_and_repeatable_event_figures(tmp_path, event_figure_r
         output=output,
     )
     assert result.returncode == 0, result.stderr
-    assert result.stdout.splitlines()[-1] == f"Wrote 2 event figure(s) to {out / 'events'}."
+    assert result.stdout.splitlines() == expected_paths
     events = json.loads((out / f"candidate_events_{NAME}.json").read_text(encoding="utf-8"))[
         "events"
     ]

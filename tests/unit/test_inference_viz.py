@@ -803,6 +803,7 @@ def test_event_stage_flushes_and_matches_standalone(
     calls = []
     real_flush = db.flush
     real_read = candidate_events._load_candidates
+    real_open = Path.open
 
     def flush(*args, **kwargs):
         result = real_flush(*args, **kwargs)
@@ -813,11 +814,23 @@ def test_event_stage_flushes_and_matches_standalone(
         calls.append("read")
         return real_read(*args, **kwargs)
 
+    def write(*args, **kwargs):
+        calls.append("write")
+        assert args == (TAG,)
+        assert kwargs == {"figures": 1, "run_config": config.to_dict()}
+        return candidate_events.write_candidate_event_report(*args, **kwargs)
+
+    def open_during_stage(path, mode="r", *args, **kwargs):
+        assert path.suffix != ".csv" or mode == "w", f"Stage read a CSV: {path}"
+        return real_open(path, mode, *args, **kwargs)
+
     monkeypatch.setattr(db, "flush", flush)
     monkeypatch.setattr(candidate_events, "_load_candidates", read)
-    caplog.set_level("INFO", logger=inference_viz.__name__)
-    paths = inference_viz.write_candidate_event_list()
-    assert calls == ["flush", "read"]
+    monkeypatch.setattr(inference_viz, "write_candidate_event_report", write)
+    with monkeypatch.context() as stage:
+        stage.setattr(Path, "open", open_during_stage)
+        paths = inference_viz.write_candidate_event_list()
+    assert calls == ["flush", "write", "read"]
     assert paths is not None
     assert not snapshot.exists()
     with snapshot.open("w", encoding="utf-8") as file:
@@ -839,10 +852,6 @@ def test_event_stage_flushes_and_matches_standalone(
             path.relative_to(file.parent).as_posix() for path in file.parent.glob("events/*.png")
         ] == [unflagged["figure"]]
     assert "configuration snapshot not found" not in caplog.text
-    messages = [r.message for r in caplog.records if r.name == inference_viz.__name__]
-    assert messages == [
-        f"Candidate event list saved to {paths[1].parent}: 2 event(s), 1 flagged, 1 figure(s)"
-    ]
 
 
 def test_event_stage_skips_empty_run(initialized_runtime, caplog):

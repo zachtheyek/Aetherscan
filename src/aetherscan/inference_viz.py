@@ -1534,18 +1534,6 @@ def write_candidate_event_list() -> tuple[Path, Path, Path] | None:
     )
     if paths is None:
         logger.info("Viz: no candidates recorded; skipping candidate event list")
-        return None
-
-    count = flagged = figures = 0
-    with paths[0].open(newline="", encoding="utf-8") as file:
-        for row in csv.DictReader(file):
-            count += 1
-            flagged += int(row["n_interference_flags"]) > 0
-            figures += bool(row["figure"])
-    logger.info(
-        f"Candidate event list saved to {paths[0].parent}: "
-        f"{count} event(s), {flagged} flagged, {figures} figure(s)"
-    )
     return paths
 
 

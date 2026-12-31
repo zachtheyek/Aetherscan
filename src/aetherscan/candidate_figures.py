@@ -31,7 +31,7 @@ from pathlib import Path
 import numpy as np
 from matplotlib.figure import Figure
 
-from aetherscan.candidate_events import _representative_key
+from aetherscan.candidate_events import representative_key
 from aetherscan.db.db import preferred_cadence_id
 from aetherscan.manager.manager import (
     block_shutdown_retry_for_children,
@@ -373,7 +373,7 @@ def event_display_members(event: dict) -> list[dict]:
     others = nsmallest(
         _MAX_EVENT_COLUMNS - 1,
         (member for member in members if member is not representative),
-        key=_representative_key,
+        key=representative_key,
     )
     return sorted([representative, *others], key=lambda member: member["start_channel"])
 
@@ -448,6 +448,18 @@ def _load_event_member_pixels(
         return None
 
 
+def _event_frequency_range_mhz(member: dict) -> tuple[float, float] | None:
+    """Prefer the resolved geometry for event borders, then try the header."""
+    metadata = _load_sidecar_cached(cadence_metadata_path(member["npy_path"]))
+    if metadata and isinstance(metadata.get("geometry"), dict):
+        bounds = stamp_frequency_range_mhz(
+            {**metadata, "header": metadata["geometry"]}, member["snippet_index"]
+        )
+        if bounds is not None:
+            return bounds
+    return candidate_frequency_range_mhz(member)
+
+
 def render_event_figure(
     event: dict,
     tag: str,
@@ -488,13 +500,7 @@ def render_event_figure(
                         OBS_ROW_LABELS[obs], fontsize=8, rotation=0, ha="right", va="center"
                     )
         else:
-            frequency_range = candidate_frequency_range_mhz({**member, "npy_path": npy_path})
-            if frequency_range is None:
-                metadata = _load_sidecar_cached(cadence_metadata_path(npy_path))
-                if metadata and isinstance(metadata.get("geometry"), dict):
-                    frequency_range = stamp_frequency_range_mhz(
-                        {**metadata, "header": metadata["geometry"]}, index
-                    )
+            frequency_range = _event_frequency_range_mhz({**member, "npy_path": npy_path})
             draw_cadence_strip(
                 axes, snippet, label_rows=column == 0, freq_range_mhz=frequency_range
             )
@@ -541,6 +547,8 @@ def render_event_figures(
     stamp_dir: str | Path | None = None,
 ) -> list[tuple[str, str | None]]:
     """Render event figures with the same pool sizing and fallback as candidate figures."""
+    if not events:
+        return []
     tasks = [(event, tag, plots_dir, normalization, stamp_dir) for event in events]
     n_workers = min(_MAX_RENDER_WORKERS, len(tasks), n_workers or (os.cpu_count() or 1))
     if n_workers <= 1 or len(tasks) < _MIN_ROWS_FOR_POOL:

@@ -184,14 +184,15 @@ representative's pixels are required to render the figure.
 The waterfalls use the run's display normalization. A readable run configuration
 without `data.normalization` uses the legacy transform. Pruned stamps render from
 the `.candidates.npz` sidecars. The standalone command warns and uses the current
-configuration's normalization when the snapshot is missing or unreadable.
+configuration's normalization when the snapshot is missing or unreadable, or
+when `data.normalization` is present and is not a non-empty string.
 
 Figures go in `events/candidate_event_{event_id}_{display_tag}.png` under the
 report directory. The CSV and JSON record a relative `figure` path for each
-successful render. A shared identifier gets no figure, even when explicitly
-requested, and the report emits one warning with the count of shared
-identifiers and the first in sorted order. The JSON is the authority on which
-figures belong to the current list. PNGs from earlier lists remain on disk.
+successful render. The report skips selected events whose identifier is shared
+and emits one warning with their identifier count and up to five shared
+identifiers in sorted order. The JSON is the authority on which figures belong
+to the current list. PNGs from earlier lists remain on disk.
 
 ## At the end of a run
 
