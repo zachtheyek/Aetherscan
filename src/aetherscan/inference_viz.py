@@ -1523,6 +1523,9 @@ def write_candidate_triage_report() -> str | None:
 def write_candidate_event_list() -> tuple[Path, Path, Path] | None:
     """Publish the ranked event reports and figures from the flushed run database."""
     config = get_config()
+    if config is None:
+        raise ValueError("get_config() returned None")
+
     db = get_db()
     if db is None:
         logger.info("Viz: no database instance; skipping candidate event list")
