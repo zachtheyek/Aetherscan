@@ -135,7 +135,9 @@ to the directory cannot take part in the write-ahead log.
   endpoints must be finite and positive, with `LO < HI`. The pipeline's
   `--report-exclude-frequency-range` option and `utils/candidate_rfi_report.py`
   use the same rule. Without an override, the report uses the run's
-  configuration snapshot when available.
+  configuration snapshot when available. A malformed range in the snapshot
+  is reported in the log and the report then filters nothing: the JSON shows
+  the source `config_snapshot` with no ranges, as for a snapshot without any.
   The JSON parameters record the range source, ranges, allocation table,
   recurrence window, and target threshold.
 - The JSON's `flags` list carries the values behind each flag and links to the

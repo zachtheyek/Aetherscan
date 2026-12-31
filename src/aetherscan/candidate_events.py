@@ -587,6 +587,8 @@ def _maximum_counts(bounds: list[_Range], identities: list[str]) -> Iterator[int
 
 
 def _set_group_id(extents: list[_Extent], low: float, high: float) -> None:
+    # NOTE: Two named targets is also the recurrence flag's floor (min_targets >= 2), so a
+    # flagged event's group is always published. Raise one only together with the other.
     if len({extent.target for extent in extents if extent.target}) < 2:
         return
     digest = hashlib.sha256(json.dumps([repr(low), repr(high)]).encode()).hexdigest()[:12]
@@ -790,7 +792,7 @@ def _annotate_interference(
     return len(events) - len(extents)
 
 
-def _interference_parameters(window: float, min_targets: int) -> None:
+def _check_interference_parameters(window: float, min_targets: int) -> None:
     if not math.isfinite(window) or window <= 0:
         raise ValueError("--recurrence-window-mhz must be positive and finite")
     if min_targets < 2:
@@ -809,7 +811,7 @@ def build_candidate_events(
     exclusion_ranges: Sequence[Sequence[float]] | None = None,
 ) -> tuple[list[_Row], dict[str, int]]:
     """Build ranked event records and integrity counts for one tag."""
-    _interference_parameters(recurrence_window_mhz, min_targets)
+    _check_interference_parameters(recurrence_window_mhz, min_targets)
     ranges = normalized_frequency_ranges(exclusion_ranges)
     survey, training = survey or {}, training or {}
     counts = {
@@ -980,7 +982,7 @@ def write_candidate_event_report(
     """Write the event CSV, event JSON and stamp CSV for one tag."""
     from aetherscan.config import get_config, init_config  # noqa: PLC0415
 
-    _interference_parameters(recurrence_window_mhz, min_targets)
+    _check_interference_parameters(recurrence_window_mhz, min_targets)
     ranges = normalized_frequency_ranges(exclusion_ranges)
     config = get_config() or init_config()
     output = Path(config.output_path)
