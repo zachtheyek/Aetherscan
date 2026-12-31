@@ -138,6 +138,9 @@ def read_tile_block(context: ProbeContext | TileSource, starts: np.ndarray) -> n
         _write_file_tiles(
             raw[:, observation], span, starts, width, factor, path, context.data_dtypes[path]
         )
+        # Release this file's span before the next file is read: held together, the two
+        # would add a second span to the reading peak.
+        del span
     return raw
 
 

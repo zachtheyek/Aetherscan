@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
 import sys
+import threading
+import time
+from itertools import count
 from multiprocessing import TimeoutError
+from multiprocessing.shared_memory import SharedMemory
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
@@ -43,7 +48,10 @@ def install_inline_tile_pool(monkeypatch, manager):
     """Run the real initializer and task functions with bytearray-backed buffers."""
     buffers = {}
     events = []
-    pool = SimpleNamespace(apply_async=Mock(side_effect=InlineResult))
+    pool = SimpleNamespace(
+        apply_async=Mock(side_effect=InlineResult),
+        _pool=[SimpleNamespace(pid=11), SimpleNamespace(pid=12)],
+    )
 
     def create_shared_memory(size, name):
         events.append("allocate")
@@ -278,15 +286,160 @@ def test_result_notices_shutdown_during_poll(cadence, inline_reader, monkeypatch
     fake.pool.apply_async.assert_not_called()
 
 
+def test_result_raises_when_a_worker_has_exited(cadence, inline_reader):
+    make_reader, fake = inline_reader
+    reader = make_reader(1)
+    block = _submit(reader, cadence, [0])
+    polls = 0
+
+    def timeout(*, timeout):
+        nonlocal polls
+        assert timeout > 0
+        polls += 1
+        if polls == 3:
+            fake.pool._pool[0] = SimpleNamespace(pid=13)
+        assert polls <= 50, "The reader kept waiting after its worker exited"
+        raise TimeoutError
+
+    block.tasks[0] = SimpleNamespace(ready=lambda: False, get=timeout)
+    with pytest.raises(tile_reader.TileWorkerLostError, match=r"\b11\b") as lost:
+        reader.result(block)
+    assert polls == 3
+    with pytest.raises(tile_reader.TileWorkerLostError) as refused:
+        _submit(reader, cadence, [2048])
+    assert str(refused.value) == str(lost.value)
+    reader.release(block)
+    reader.drain()
+    assert polls == 3
+    assert reader._retired[block.slot] is block
+    reader.close()
+    assert fake.events == ["allocate"] * 4 + ["start pool", "close pool"] + ["free"] * 4
+    assert not fake.buffers
+
+
+def test_drain_reports_a_worker_that_exited(cadence, inline_reader):
+    make_reader, fake = inline_reader
+    reader = make_reader(1)
+    block = _submit(reader, cadence, [0])
+
+    pending = Mock(side_effect=[TimeoutError, AssertionError("worker loss should abort the drain")])
+
+    def lose_worker(*, timeout):
+        fake.pool._pool[1] = SimpleNamespace(pid=13)
+        return pending(timeout=timeout)
+
+    block.tasks[:2] = [
+        SimpleNamespace(ready=lambda: True, get=Mock(side_effect=ValueError("bad read"))),
+        SimpleNamespace(ready=lambda: False, get=lose_worker),
+    ]
+    with pytest.raises(ValueError, match="bad read"):
+        reader.result(block)
+    reader.release(block)
+    with pytest.raises(tile_reader.TileWorkerLostError, match=r"\b12\b"):
+        reader.drain()
+    pending.assert_called_once()
+
+
+@pytest.mark.parametrize(("fails_at", "allocated"), [("shared_memory", 2), ("pool", 4)])
+def test_a_failed_start_frees_what_was_created(cadence, monkeypatch, fails_at, allocated):
+    manager = init_manager()
+    fake = install_inline_tile_pool(monkeypatch, manager)
+    error = RuntimeError(f"cannot create {fails_at}")
+    if fails_at == "pool":
+        manager.create_pool.side_effect = error
+    else:
+        allocate = manager.create_shared_memory.side_effect
+
+        def fail_third(size, name):
+            if len(fake.buffers) == 2:
+                raise error
+            return allocate(size, name)
+
+        manager.create_shared_memory.side_effect = fail_third
+
+    with pytest.raises(RuntimeError) as failure:
+        tile_reader.TileBlockReader(cadence.config, block_tiles=2)
+    assert failure.value is error
+    assert fake.events == ["allocate"] * allocated + ["free"] * allocated
+    assert not fake.buffers
+    assert not manager._pools
+    manager.close_pool.assert_not_called()
+
+
+def test_result_reports_worker_seconds_and_main_thread_wait(cadence, inline_reader, monkeypatch):
+    make_reader, fake = inline_reader
+    clock = count(0.0, 1.0)
+    monkeypatch.setattr(tile_reader, "perf_counter", lambda: next(clock))
+    monkeypatch.setattr(tile_reader, "TILE_NORMALIZE_TASK_TILES", 1)
+    reader = make_reader(2)
+    block = _submit(reader, cadence, [0, 2048])
+    _, _, _, timings = reader.result(block)
+    normalize_count = sum(
+        task.args[0] is tile_reader._normalize_tile_range
+        for task in fake.pool.apply_async.call_args_list
+    )
+    assert normalize_count == 2
+    assert timings == {
+        "read_tiles": 6.0,
+        "normalize_tiles": float(normalize_count),
+        "wait_tiles": 2.0,
+    }
+    reader.release(block)
+
+
 def test_real_pool_reads_a_block(cadence):
     manager = init_manager()
     reader = tile_reader.TileBlockReader(cadence.config, block_tiles=2)
+    names = [shm.name for shm in reader._buffers]
     try:
         _assert_reference(reader, cadence, [0, 2048], [True, True])
     finally:
         reader.close()
     assert not manager._pools
     assert not manager._shared_memories
+    for name in names:
+        with pytest.raises(FileNotFoundError):
+            SharedMemory(name=name)
+
+
+def test_real_pool_reports_a_killed_worker(cadence, tmp_path, monkeypatch):
+    fifo = str(tmp_path / "blocked.h5")
+    os.mkfifo(fifo)
+    paths = [fifo, *cadence.h5_paths[1:]]
+    dtypes = {**cadence.data_dtypes, fifo: cadence.data_dtypes[cadence.h5_paths[0]]}
+    kwargs = dict.fromkeys(paths, {})
+    starts = np.array([0, 2048], dtype=np.int64)
+
+    manager = init_manager()
+    reader = tile_reader.TileBlockReader(cadence.config, block_tiles=2)
+    names = [shm.name for shm in reader._buffers]
+    monkeypatch.setattr(manager, "_signal_exit_status", manager._signal_exit_status)
+    guard = threading.Timer(60, setattr, (manager, "_signal_exit_status", 143))
+    try:
+        block = reader.submit(paths, dtypes, kwargs, starts)
+        deadline = time.monotonic() + 30
+        while not all(task.ready() for task in block.tasks[1:]) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert all(task.ready() for task in block.tasks[1:])
+        assert not block.tasks[0].ready()
+        for pid in reader._worker_pids:
+            os.kill(pid, signal.SIGKILL)
+
+        guard.start()
+        with pytest.raises(tile_reader.TileWorkerLostError, match="cannot complete"):
+            reader.result(block)
+        with pytest.raises(tile_reader.TileWorkerLostError):
+            reader.submit(paths, dtypes, kwargs, starts)
+        reader.release(block)
+        reader.drain()
+    finally:
+        guard.cancel()
+        reader.close()
+    assert not manager._pools
+    assert not manager._shared_memories
+    for name in names:
+        with pytest.raises(FileNotFoundError):
+            SharedMemory(name=name)
 
 
 def test_tile_reader_import_without_tensorflow():

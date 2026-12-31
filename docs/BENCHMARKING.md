@@ -119,8 +119,13 @@ are shown at full depth; the leaf component is what the report tool and resource
 
 Tile cadences record one row for each of these three tile stages and for `encode`, `rf`,
 `reference_cloud_snapshot`, and `db_write`. Each row starts at the cadence start, ends at
-that start plus the accumulated duration, and carries the block count in metadata. Worker
-read and normalization times can overlap, so their sum can exceed cadence wall time.
+that start plus the accumulated duration, and carries the block count and `accumulated`
+flag in metadata. Pooled read and normalization rows also carry `worker_time` because
+they sum time across workers and can exceed cadence wall time. The report excludes
+accumulated rows from the timeline, inference wall-clock window, encode utilization
+windows, and attribution of peak RAM to a stage. The tree labels worker-time nodes
+separately. Their durations do not reduce a parent's self time or enter the slowest-stage
+ranking.
 
 A pass with nothing pending and reject rows in the reference-cloud snapshot loads the
 models once in `inference.reference_cloud` if the cloud file is missing or older than the

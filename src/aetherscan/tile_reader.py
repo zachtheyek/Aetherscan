@@ -104,16 +104,8 @@ def _normalize_tile_range(slot: int, lo: int, hi: int) -> tuple[int, np.ndarray,
     return lo, valid, perf_counter() - start
 
 
-def _get_task(task: ApplyResult) -> Any:
-    while True:
-        raise_if_shutdown_requested()
-        try:
-            return task.get(timeout=_POLL_SECONDS)
-        except TimeoutError as e:
-            raise_if_shutdown_requested(e)
-            # A worker can itself raise TimeoutError. Re-raise it once the result is ready.
-            if task.ready():
-                return task.get()
+class TileWorkerLostError(RuntimeError):
+    """A tile pool worker exited and left a block unfinished."""
 
 
 @dataclass
@@ -129,6 +121,7 @@ class TileBlockReader:
     n_slots = TILE_BLOCKS_IN_FLIGHT
 
     def __init__(self, config: Config, block_tiles: int):
+        self._lost: str | None = None
         self.block_tiles = block_tiles
         self._manager = get_manager()
         if self._manager is None:
@@ -177,9 +170,37 @@ class TileBlockReader:
                     settings,
                 ),
             )
+            self._worker_pids = self._pool_pids()
         except BaseException:
             self.close()
             raise
+
+    def _pool_pids(self) -> frozenset[int]:
+        # Pool keeps and replaces its workers in _pool, which ManagedPool also reads.
+        # Take a list snapshot in one step because the pool's own thread edits it.
+        return frozenset(worker.pid for worker in list(self._pool._pool))
+
+    def _wait(self, task: ApplyResult) -> Any:
+        while True:
+            raise_if_shutdown_requested()
+            if self._lost:
+                raise TileWorkerLostError(self._lost)
+            try:
+                return task.get(timeout=_POLL_SECONDS)
+            except TimeoutError as e:
+                raise_if_shutdown_requested(e)
+                # A worker can itself raise TimeoutError. Re-raise it once the result is ready.
+                if task.ready():
+                    return task.get()
+                # The pool replaces a killed worker, but the task it was running never
+                # completes. Abort the pass so another pass can start a fresh pool.
+                gone = self._worker_pids - self._pool_pids()
+                if gone:
+                    pids = ", ".join(str(pid) for pid in sorted(gone))
+                    self._lost = (
+                        f"Tile worker PIDs {pids} exited; a block they were reading cannot complete"
+                    )
+                    raise TileWorkerLostError(self._lost) from None
 
     def submit(
         self,
@@ -188,6 +209,8 @@ class TileBlockReader:
         open_kwargs: Mapping[str, dict],
         starts: np.ndarray,
     ) -> _Block:
+        if self._lost:
+            raise TileWorkerLostError(self._lost)
         slot = next(
             (i for i in range(self.n_slots) if i not in self._blocks and i not in self._retired),
             None,
@@ -206,7 +229,7 @@ class TileBlockReader:
 
     def result(self, handle: _Block) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, float]]:
         start = perf_counter()
-        reads = [_get_task(task) for task in handle.tasks]
+        reads = [self._wait(task) for task in handle.tasks]
         wait_seconds = perf_counter() - start
         read_seconds = sum(seconds for _, seconds in reads)
         handle.tasks.clear()
@@ -216,7 +239,7 @@ class TileBlockReader:
                 self._pool.apply_async(_normalize_tile_range, (handle.slot, lo, hi))
             )
         start = perf_counter()
-        normalized = [_get_task(task) for task in handle.tasks]
+        normalized = [self._wait(task) for task in handle.tasks]
         wait_seconds += perf_counter() - start
         valid = np.empty(handle.size, dtype=bool)
         normalize_seconds = 0.0
@@ -241,11 +264,15 @@ class TileBlockReader:
             self._retired[handle.slot] = handle
 
     def drain(self) -> None:
+        if self._lost:
+            return
         for blocks in (self._retired, self._blocks):
             for block in blocks.values():
                 for task in block.tasks:
                     try:
-                        _get_task(task)
+                        self._wait(task)
+                    except TileWorkerLostError:
+                        raise
                     except Exception as e:
                         raise_if_shutdown_requested(e)
             blocks.clear()

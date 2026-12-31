@@ -67,6 +67,9 @@ number of candidates (#645). An unexpected error during cadence planning records
 as `skipped_preprocessing_error` and the run continues (#646). A cadence scored again after
 its snapshot was saved keeps its first contribution to the reference cloud, also when its
 files changed in between (#647). All three hold for energy detection too.
+Tile normalization starts when the main process asks for a block, after scoring the previous
+one, and with six or fewer workers it waits behind the next block's queued reads (see the
+[tile-grid proposal](docs/INFERENCE_PIPELINE.md#the-tile-grid-proposal-experimental)).
 
 ---
 

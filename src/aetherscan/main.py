@@ -83,7 +83,7 @@ from aetherscan.seeding import (
     legacy_file_coverage_key,
 )
 from aetherscan.tag_guards import TagHeldError, enforce_tag_guards, hold_tag
-from aetherscan.tile_reader import TileBlockReader
+from aetherscan.tile_reader import TileBlockReader, TileWorkerLostError
 from aetherscan.train import (
     ResumeRefusedError,
     load_training_resume_manifest,
@@ -1139,15 +1139,20 @@ def _infer_tile_cadence(
             pipeline.discard_open_cadence()
             raise
         finally:
-            if reader is not None:
-                reader.drain()
-            for name, seconds in stage_totals.items():
-                record_stage(
-                    f"{stage_name}.{name}",
-                    stage_start,
-                    stage_start + seconds,
-                    metadata={"blocks": n_blocks, "accumulated": True},
-                )
+            try:
+                if reader is not None:
+                    reader.drain()
+            finally:
+                for name, seconds in stage_totals.items():
+                    metadata = {"blocks": n_blocks, "accumulated": True}
+                    if reader is not None and name in ("read_tiles", "normalize_tiles"):
+                        metadata["worker_time"] = True
+                    record_stage(
+                        f"{stage_name}.{name}",
+                        stage_start,
+                        stage_start + seconds,
+                        metadata=metadata,
+                    )
 
         if not scored_blocks:
             raise PermanentCadenceInferenceError(
@@ -1583,7 +1588,8 @@ def _run_streaming_csv_inference(
                             # it until the next iteration's rebind would stack an extra
                             # cadence-sized array on peak RAM
                             del cadence_data
-                    except DatabaseWriteError:
+                    except (DatabaseWriteError, TileWorkerLostError):
+                        # Worker loss ends the pass. Retry uses a new pool and the preprocessed row.
                         raise
                     except Exception as e:
                         raise_if_shutdown_requested(e)

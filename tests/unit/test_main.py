@@ -3349,6 +3349,17 @@ def _invalidate_tiles(unit, indices):
             handle["data"][0, 0, start : start + 8] = -1
 
 
+_TILE_STAGE_NAMES = (
+    "read_tiles",
+    "normalize_tiles",
+    "wait_tiles",
+    "encode",
+    "rf",
+    "reference_cloud_snapshot",
+    "db_write",
+)
+
+
 # Whole blocks without a valid tile (first, middle, last), and blocks that keep one valid
 # tile: the candidate tile 3 is then the first valid row of its block but its second tile.
 @pytest.mark.parametrize("invalid", [(), (0, 1), (2, 3), (4, 5), (2,), (0, 5), (1, 2, 4)])
@@ -3464,23 +3475,17 @@ def test_infer_tile_cadence(tile_streaming, monkeypatch, invalid, keep_candidate
     assert summary["n_load_rejected"] == len(invalid)
     assert summary["n_tiles"] == 6 and summary["proposal"] == "tile_grid"
     prefix = f"inference.infer_cadence_{unit.index:03d}"
-    stage_names = (
-        "read_tiles",
-        "normalize_tiles",
-        "wait_tiles",
-        "encode",
-        "rf",
-        "reference_cloud_snapshot",
-        "db_write",
-    )
     assert db.flush()
     stages = db.query_pipeline_stages(tag="test_v1")
     [parent] = [stage for stage in stages if stage["stage"] == prefix]
-    for name in stage_names:
+    for name in _TILE_STAGE_NAMES:
         [stage] = [stage for stage in stages if stage["stage"] == f"{prefix}.{name}"]
         assert stage["start_time"] <= stage["end_time"]
         assert stage["start_time"] == parent["start_time"]
-        assert json.loads(stage["metadata"]) == {"blocks": 3, "accumulated": True}
+        metadata = {"blocks": 3, "accumulated": True}
+        if fake is not None and name in ("read_tiles", "normalize_tiles"):
+            metadata["worker_time"] = True
+        assert json.loads(stage["metadata"]) == metadata
         if name == "wait_tiles" and fake is None:
             assert stage["start_time"] == stage["end_time"]
 
@@ -4035,12 +4040,99 @@ def test_tile_replans_after_observations_change_between_blocks(
     assert metadata["h5_file_identities"] == new_identities
 
 
+def test_tile_streaming_records_accumulated_stage_durations(tile_streaming, monkeypatch):
+    db, strategy, make_preprocessor, _, fake = tile_streaming
+    preprocessor = make_preprocessor()
+    [unit] = preprocessor.plan_cadences()
+    timings = {"read_tiles": 1.5, "normalize_tiles": 2.5, "wait_tiles": 0.5}
+    if fake is not None:
+        original = tile_reader.TileBlockReader.result
+
+        def result(reader, block):
+            raw, normalized, valid, _ = original(reader, block)
+            return raw, normalized, valid, timings
+
+        monkeypatch.setattr(tile_reader.TileBlockReader, "result", result)
+
+    _run_streaming_csv_inference(preprocessor, strategy)
+    assert db.flush()
+    prefix = f"inference.infer_cadence_{unit.index:03d}."
+    stages = db.query_pipeline_stages(
+        tag="test_v1", stage=[f"{prefix}{name}" for name in _TILE_STAGE_NAMES]
+    )
+    assert sorted(row["stage"] for row in stages) == sorted(
+        f"{prefix}{name}" for name in _TILE_STAGE_NAMES
+    )
+    n_blocks = 3
+    for row in stages:
+        name = row["stage"].removeprefix(prefix)
+        metadata = {"blocks": n_blocks, "accumulated": True}
+        if fake is not None and name in ("read_tiles", "normalize_tiles"):
+            metadata["worker_time"] = True
+        assert json.loads(row["metadata"]) == metadata
+        if fake is not None and name in timings:
+            assert row["duration_s"] == pytest.approx(n_blocks * timings[name])
+        elif name == "wait_tiles":
+            assert row["duration_s"] == 0
+        else:
+            assert row["duration_s"] > 0
+
+
+@pytest.mark.parametrize("tile_streaming", [2], ids=["pooled"], indirect=True)
+def test_tile_streaming_passes_each_files_chunk_cache_keywords(tile_streaming, monkeypatch):
+    _, strategy, make_preprocessor, _, fake = tile_streaming
+    preprocessor = make_preprocessor()
+    [unit] = preprocessor.plan_cadences()
+    paths = unit.group.h5_paths
+    keywords = {path: {"rdcc_nbytes": 4096 + i} for i, path in enumerate(paths)}
+    cache = Mock(side_effect=lambda path, time_bins: keywords[path])
+    monkeypatch.setattr(main, "_chunk_cache_kwargs", cache)
+
+    _run_streaming_csv_inference(preprocessor, strategy)
+
+    assert cache.call_args_list == [call(path, get_config().data.time_bins) for path in paths]
+    reads = [
+        (args[2], args[4])
+        for fn, args in (task.args for task in fake.pool.apply_async.call_args_list)
+        if fn is tile_reader._read_tile_file
+    ]
+    assert reads == list(keywords.items()) * 3
+
+
+@pytest.mark.parametrize("tile_streaming", [2], ids=["pooled"], indirect=True)
+def test_tile_streaming_ends_the_pass_when_a_worker_is_lost(tile_streaming, monkeypatch):
+    db, strategy, make_preprocessor, _, fake = tile_streaming
+    preprocessor = make_preprocessor(("A", "B"))
+    first, second = preprocessor.plan_cadences()
+    lose_worker = Mock(side_effect=tile_reader.TileWorkerLostError("worker exited"))
+    discard = Mock()
+    monkeypatch.setattr(tile_reader.TileBlockReader, "result", lose_worker)
+    monkeypatch.setattr(InferencePipeline, "discard_open_cadence", discard)
+
+    with pytest.raises(tile_reader.TileWorkerLostError, match="worker exited"):
+        _run_streaming_csv_inference(preprocessor, strategy)
+
+    assert db.flush()
+    assert not db.query_inference_cadences(tag="test_v1", status="inferred")
+    assert not db.query_inference_cadences(tag="test_v1", status="failed")
+    preprocessed = db.query_inference_cadences(tag="test_v1", status="preprocessed")
+    assert {row["npy_path"] for row in preprocessed} == {first.npy_path, second.npy_path}
+    lose_worker.assert_called_once()
+    discard.assert_called_once()
+    reads = {
+        args[2]
+        for fn, args in (task.args for task in fake.pool.apply_async.call_args_list)
+        if fn is tile_reader._read_tile_file
+    }
+    assert reads == set(first.group.h5_paths)
+    assert fake.events == ["allocate"] * 4 + ["start pool", "close pool"] + ["free"] * 4
+
+
+@pytest.mark.parametrize("tile_streaming", [2], ids=["pooled"], indirect=True)
 def test_tile_streaming_drains_a_failed_worker_and_scores_the_next_cadence(
     tile_streaming, monkeypatch
 ):
     db, strategy, make_preprocessor, _, fake = tile_streaming
-    if fake is None:
-        return  # This test exercises the worker failure and pooled read-ahead.
     preprocessor = make_preprocessor(("A", "B"))
     first, second = preprocessor.plan_cadences()
     bad_path = first.group.h5_paths[0]
@@ -4110,6 +4202,8 @@ def test_tile_streaming_drains_a_failed_worker_and_scores_the_next_cadence(
 @pytest.mark.parametrize("tile_streaming", [2], ids=["pooled"], indirect=True)
 def test_tile_streaming_unwinds_if_shutdown_is_requested_while_waiting(tile_streaming, monkeypatch):
     db, strategy, make_preprocessor, _, fake = tile_streaming
+    preprocessor = make_preprocessor()
+    [unit] = preprocessor.plan_cadences()
     manager = get_manager()
     real_result = tile_reader.TileBlockReader.result
     readers = []
@@ -4131,11 +4225,18 @@ def test_tile_streaming_unwinds_if_shutdown_is_requested_while_waiting(tile_stre
     monkeypatch.setattr(InferencePipeline, "run_inference", scorer)
     try:
         with pytest.raises(main.ShutdownRequested) as error:
-            _run_streaming_csv_inference(make_preprocessor(), strategy)
+            _run_streaming_csv_inference(preprocessor, strategy)
         assert error.value.args == (143,)
         get.assert_called_once()
         scorer.assert_not_called()
         assert not db.query_inference_cadences(tag="test_v1", status="failed")
+        assert db.flush()
+        prefix = f"inference.infer_cadence_{unit.index:03d}"
+        expected_names = sorted(f"{prefix}.{name}" for name in _TILE_STAGE_NAMES)
+        stages = db.query_pipeline_stages(tag="test_v1", stage=[prefix, *expected_names])
+        assert sorted(row["stage"] for row in stages) == [prefix, *expected_names]
+        [parent] = [row for row in stages if row["stage"] == prefix]
+        assert json.loads(parent["metadata"])["status"] == "failed"
         assert "close pool" not in fake.events  # The runtime owns teardown on shutdown.
     finally:
         for reader in readers:

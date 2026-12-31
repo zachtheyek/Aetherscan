@@ -582,14 +582,19 @@ process, reading and normalization run sequentially in the main process with loc
 
 The shared memory is two slots × (raw block + normalized block), or
 `2 × block_tiles × observations × time_bins × (stored_width + model_width) × 4` bytes.
-At the default downsampled width this is about 4.03 GB. At native width with five GPUs,
-1,280 tiles require about 2.01 GB raw plus 0.25 GB normalized per slot, or 4.53 GB total.
-Each reading worker also holds one span and, during downsampling, its padded copy and
-averaged result. At the default 2,048-channel stride, the span is 16 × 10,487,808 native
-samples, about 0.67 GB for float32 or 1.34 GB for float64. A same-size padded copy and a
-one-eighth-size averaged result bring that to about 1.43 GB or 2.85 GB per reading worker,
-plus its HDF5 chunk cache. A normalization task processes at most 256 tiles and has its own
-validity and normalization scratch space.
+At the default downsampled width this is about 4.03 GB. At native width with five GPUs, 1,280
+tiles require about 2.01 GB raw plus 0.25 GB normalized per slot, or 4.53 GB total. Each
+reading worker also holds one file's span and an averaged result one-eighth as large. At the
+default 2,048-channel stride, the span is 16 × 10,487,808 native samples, about 0.67 GB for
+float32 or 1.34 GB for float64. Measured in the release container (scikit-image 0.25.2), a read
+task peaks at 0.79 GB for a float32 file and 1.56 GB for a float64 file, its HDF5 chunk cache
+of 16 to 32 MiB included; the cache follows the file's chunk layout and can be up to 512 MiB.
+At most twelve read tasks are in flight (two blocks of six files), so up to
+`min(manager.n_processes, 12)` workers read at once: about 9.5 GB for float32 files or 19 GB
+for float64 files, plus the shared memory. Tile mode skips the RAM preflight. A normalization
+task processes at most 256 tiles and has its own validity and normalization scratch space. With
+one process there is no pool and no shared memory, and the reading peak, block included, is 1.8
+GB for float32 files and 2.5 GB for float64 files.
 
 Three things last for the whole cadence and are not in those figures. The per-tile scores and
 latents: about 230 bytes per tile, 0.2 GB for the largest production unit (851,967 tiles),
@@ -603,7 +608,10 @@ file-read and tile-copy times. `normalize_tiles` is the sum of normalization tas
 `wait_tiles` measures the time the main process spends waiting for those results and is
 zero with one process. The first two stages sum worker time when pooled, so their durations
 can exceed elapsed cadence time. `encode`, `rf`, `reference_cloud_snapshot`, and `db_write`
-also accumulate across the cadence. Each of these rows includes the block count.
+also accumulate across the cadence. All seven rows include `blocks` and `accumulated`
+in their metadata. The pooled `read_tiles` and `normalize_tiles` rows also carry
+`worker_time`. If a timed cadence fails or is interrupted, these rows hold the sums
+recorded up to that point, and the cadence's own stage row carries the failure.
 
 About its blocks, the log has one INFO line per cadence (its tiles, blocks and block size);
 the per-block progress lines are at DEBUG.
@@ -626,13 +634,23 @@ way.
 Once the comparison has passed, inference completes the reference-cloud contribution and
 saves its snapshot, then publishes candidate pixels and commits the candidate rows and
 manifest together. A failure while preparing or scoring a block, a changed file, or a
-snapshot that cannot be saved drains the outstanding tasks and restores the reservoir to its
-state before this cadence, including its coverage, and no candidate pixels or results are
-published for that attempt. After a successful snapshot
+snapshot that cannot be saved restores the reservoir to its state before this cadence,
+including its coverage, and no candidate pixels or results are published for that attempt.
+For an ordinary block failure the reader drains outstanding tasks. After a successful snapshot
 save, the snapshot and any candidate file already published survive later errors: a retry
 replays the scoring, and the reference cloud keeps the first attempt's rows. If the files
 changed between those two attempts, these are the rows of the earlier files (#647; the same
 holds for energy detection).
+
+If a pool worker exits, the pool replaces it, but the old task's result never becomes ready.
+The reader checks for missing worker PIDs while waiting for a result, then ends the pass
+without waiting for other tasks. The cadence stays preprocessed, and a retry starts a fresh
+pool.
+
+The main process queues a block's normalization when it asks for that block. Normalization
+therefore does not overlap scoring of the previous block. The pool runs tasks in queue order,
+so with six or fewer processes a block's normalization waits behind the next block's reads
+when a next block was queued.
 
 The figure suite leaves out the five figures that show energy detection's output (the
 statistic's distribution, the hit spectrum, the bandpass flattening, the stamp gallery and

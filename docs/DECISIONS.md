@@ -260,7 +260,7 @@ not `energy_detection`, whatever the default becomes.**
 **1.9 Tile pool workers read and normalize blocks into shared memory owned by the main
 process. Two blocks can be in flight within a cadence, and a tile cadence writes one row
 per stage.**
-- Decided: 2026-12-31, assistant. One point was settled on a question of the implementing
+- Decided: 2027-01-01, assistant. One point was settled on a question of the implementing
   worker: a pool worker is given its settings and buffers explicitly and relies on nothing
   it would inherit from a forked parent, so the same code is correct where pools are spawned.
 - Instead of: returning pixel arrays through the pool's pipes, a memory-mapped scratch file
@@ -268,11 +268,16 @@ per stage.**
   attaching to shared memory for each task.
 - Why: passing arrays through pipes serializes and copies blocks that can be about 1 GiB.
   Scratch files add file lifecycle and dirty-page writeback to transient data. Threads share
-  the interpreter and would compete with the encoder feed for execution time. Forking new
-  pools while prefetch threads run risks inheriting locks, and attaching for each task repeats
-  work that a worker can do once at startup. Workers open their own HDF5 files because handles
-  are unsafe to share across forks. The main process writes accumulated timing rows because
-  only its database queue has a writer thread.
+  the interpreter and would compete with the encoder feed for execution time. Forking new pools
+  while prefetch threads run risks inheriting locks, and attaching for each task repeats work
+  that a worker can do once at startup. Workers open their own HDF5 files because handles are
+  unsafe to share across forks. The main process writes accumulated timing rows because only
+  its database queue has a writer thread. One row per stage per cadence replaces the first
+  version's roughly six new `pipeline_stages` rows per block (entry 1.8). A worker that exits
+  ends the pass because its task can never complete and the reader cannot distinguish that task
+  from the other pending tasks. At the default tile geometry a read task peaks at 0.79 GB for a
+  float32 file and 1.56 GB for a float64 file (measured in the release container), so twelve
+  concurrent readers hold about 9.5 GB or 19 GB beside 4.03 GB of shared memory.
 - Where: #451, this pull request.
 - Status: pending.
 

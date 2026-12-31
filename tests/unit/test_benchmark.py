@@ -430,3 +430,87 @@ class TestReportEndToEnd:
         assert "Benchmark report for tag 'test_v1'" in captured
         assert "Suggestions:" in captured
         assert os.path.exists(os.path.join(out_dir, "benchmark_report_test_v1.png"))
+
+
+class TestAccumulatedTileSpans:
+    cadence = "inference.infer_cadence_001"
+
+    @pytest.fixture
+    def tile_rows(self):
+        accumulated = {"accumulated": True}
+        worker = {**accumulated, "worker_time": True}
+        return [
+            _row(self.cadence, 0.0, 100.0),
+            _row(f"{self.cadence}.read_tiles", 0.0, 300.0, worker),
+            _row(f"{self.cadence}.normalize_tiles", 0.0, 150.0, worker),
+            _row(f"{self.cadence}.wait_tiles", 0.0, 20.0, accumulated),
+            _row(f"{self.cadence}.encode", 0.0, 50.0, accumulated),
+            _row(f"{self.cadence}.rf", 0.0, 10.0, accumulated),
+        ]
+
+    def test_worker_time_is_labeled_and_excluded_from_self_time_and_ranking(self, tile_rows):
+        root = benchmark_report.build_stage_tree(tile_rows)
+        cadence = root.children["inference"].children["infer_cadence_001"]
+        assert cadence.self_duration == 20.0
+        slowest = {node.name for node in benchmark_report.top_slowest(root)}
+        assert {"wait_tiles", "encode", "rf", cadence.name} <= slowest
+        assert not {"read_tiles", "normalize_tiles"} & slowest
+        marked = [line for line in benchmark_report.format_tree(root) if "(worker time)" in line]
+        assert [line.strip().split(" (worker time)")[0] for line in marked] == [
+            "normalize_tiles",
+            "read_tiles",
+        ]
+
+    @pytest.mark.parametrize("real_encode_window", [False, True])
+    def test_encode_utilization_requires_a_real_window(
+        self, tile_rows, tmp_path, real_encode_window
+    ):
+        if real_encode_window:
+            tile_rows.append(_row(f"{self.cadence}.encode", 50.0, 75.0))
+        resources = [
+            (25.0, "gpu", "GPU:0_utilization", 10.0),
+            (60.0, "gpu", "GPU:0_utilization", 20.0),
+        ]
+        db_path = TestReportSuggestions()._make_db(tmp_path, tile_rows, resources)
+        root = benchmark_report.build_stage_tree(tile_rows)
+        suggestions = benchmark_report.build_suggestions(root, db_path, "test_v1")
+        utilization = [s for s in suggestions if "across encode spans" in s]
+        if real_encode_window:
+            assert len(utilization) == 1 and "20%" in utilization[0]
+        else:
+            assert utilization == []
+
+    def test_ram_peak_names_the_real_cadence_window(self, tile_rows, tmp_path):
+        db_path = TestReportSuggestions()._make_db(
+            tmp_path, tile_rows, [(15.0, "ram", "system_total", 95.0)]
+        )
+        root = benchmark_report.build_stage_tree(tile_rows)
+        [suggestion] = benchmark_report.build_suggestions(root, db_path, "test_v1")
+        assert f"during {self.cadence} —" in suggestion
+
+    def test_wall_clock_uses_real_windows_only(self, tile_rows, tmp_path):
+        preprocess = _row("inference.preprocess_cadence_002", 0.0, 70.0)
+        original = [tile_rows[0], preprocess]
+        rows = [*tile_rows, preprocess]
+        assert benchmark_report.windowed(rows) == original
+        db_path = TestReportSuggestions()._make_db(tmp_path, rows)
+        baseline = benchmark_report.build_stage_tree(original)
+        root = benchmark_report.build_stage_tree(rows)
+        expected = benchmark_report.build_suggestions(baseline, db_path, "test_v1")
+        assert len(expected) == 1 and "70% of the run's wall-clock" in expected[0]
+        assert benchmark_report.build_suggestions(root, db_path, "test_v1") == expected
+
+    def test_timeline_renders_only_real_windows(self, tile_rows, tmp_path, monkeypatch):
+        root = benchmark_report.build_stage_tree(tile_rows)
+        png = tmp_path / "tile_report.png"
+        barh = benchmark_report.plt.Axes.barh
+        bars = []
+
+        def track_bar(ax, y, width, **kwargs):
+            bars.append((y, width))
+            return barh(ax, y, width, **kwargs)
+
+        monkeypatch.setattr(benchmark_report.plt.Axes, "barh", track_bar)
+        benchmark_report.render_report_png(root, tile_rows, "test_v1", str(png))
+        assert png.stat().st_size > 0
+        assert bars == [(0, 100.0 / 60)]

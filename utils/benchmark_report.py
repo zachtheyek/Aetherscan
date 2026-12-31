@@ -51,6 +51,16 @@ _FAMILY_COLORS = {"train": "tab:blue", "inference": "tab:green"}
 # ---------------------------------------------------------------------------
 
 
+def span_metadata(span: dict) -> dict:
+    """Read a span's JSON metadata, or return an empty dict."""
+    return json.loads(metadata) if (metadata := span.get("metadata")) else {}
+
+
+def windowed(spans) -> list[dict]:
+    """Keep spans whose timestamps describe an actual time window."""
+    return [span for span in spans if not span_metadata(span).get("accumulated")]
+
+
 @dataclass
 class StageNode:
     """One node of the stage tree: a dot-name component plus its spans and children."""
@@ -75,11 +85,24 @@ class StageNode:
         return sum(child.total_duration for child in self.children.values())
 
     @property
+    def worker_time(self) -> bool:
+        """Whether all spans on this node sum time spent by workers."""
+        return bool(self.spans) and all(
+            span_metadata(span).get("worker_time") for span in self.spans
+        )
+
+    @property
     def self_duration(self) -> float:
         """Time not covered by child stages: total - sum(child totals), floored at 0
         (children running concurrently with the parent — e.g. producer data generation
         overlapping a round — can sum past the parent's wall-clock)."""
-        return max(0.0, self.total_duration - sum(c.total_duration for c in self.children.values()))
+        return max(
+            0.0,
+            self.total_duration
+            - sum(
+                child.total_duration for child in self.children.values() if not child.worker_time
+            ),
+        )
 
     def sorted_children(self) -> list[StageNode]:
         """Children in chronological order (min span start), grouping nodes last-resort
@@ -138,6 +161,8 @@ def format_tree(root: StageNode) -> list[str]:
     def _walk(node: StageNode, depth: int, parent_total: float):
         pct = 100.0 * node.total_duration / parent_total if parent_total > 0 else 0.0
         label = f"{'  ' * depth}{node.name}"
+        if node.worker_time:
+            label += " (worker time)"
         lines.append(
             f"{label:<48}{len(node.spans):>4}  "
             f"{format_duration(node.total_duration):>10}  {pct:6.1f}%"
@@ -169,7 +194,7 @@ def collect_nodes(root: StageNode) -> list[StageNode]:
 def top_slowest(root: StageNode, k: int = 10) -> list[StageNode]:
     """Top-k nodes ranked by self time (time not attributed to any child stage) — the
     stages where wall-clock actually went, rather than umbrella spans."""
-    nodes = [n for n in collect_nodes(root) if n.spans]
+    nodes = [n for n in collect_nodes(root) if n.spans and not n.worker_time]
     nodes.sort(key=lambda n: n.self_duration, reverse=True)
     return nodes[:k]
 
@@ -309,7 +334,7 @@ def build_suggestions(root: StageNode, db_path: str, tag: str) -> list[str]:
         )
         # Guard against an inference subtree of pure grouping nodes with no measured spans
         # (min/max over an empty sequence would raise); such a run has no wall to compare.
-        spans = list(inference.iter_spans())
+        spans = windowed(inference.iter_spans())
         if spans:
             wall = max(s["end_time"] for s in spans) - min(s["start_time"] for s in spans)
             if wall > 0 and preprocess_total / wall >= PREPROCESS_WALL_FRACTION:
@@ -327,7 +352,7 @@ def build_suggestions(root: StageNode, db_path: str, tag: str) -> list[str]:
             encode = node.children.get("encode")
             if encode is None:
                 continue
-            for span in encode.spans:
+            for span in windowed(encode.spans):
                 mean_util = mean_in_window(gpu_ts, gpu_vals, span["start_time"], span["end_time"])
                 if mean_util is not None:
                     encode_means.append(mean_util)
@@ -345,7 +370,7 @@ def build_suggestions(root: StageNode, db_path: str, tag: str) -> list[str]:
             when = float(ram_ts[int(ram_vals.argmax())])
             holder = None
             for node in collect_nodes(root):
-                for span in node.spans:
+                for span in windowed(node.spans):
                     if span["start_time"] <= when <= span["end_time"] and (
                         holder is None or len(node.full_name) > len(holder)
                     ):
@@ -366,6 +391,7 @@ def build_suggestions(root: StageNode, db_path: str, tag: str) -> list[str]:
 
 def render_report_png(root: StageNode, rows: list[dict], tag: str, output_path: str) -> None:
     """Write the report figure: flame-style stage timeline + top-10-slowest table."""
+    rows = windowed(rows)
     run_start = min(row["start_time"] for row in rows)
     run_end = max(row["end_time"] for row in rows)
 
