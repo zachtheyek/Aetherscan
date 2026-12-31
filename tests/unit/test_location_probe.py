@@ -9,10 +9,12 @@ import runpy
 import subprocess
 import sys
 from collections.abc import Iterator
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import h5py
 import numpy as np
@@ -465,6 +467,44 @@ def test_unknown_bandpass_method_is_refused(synthetic_cadence):
     config.inference.bandpass_method = "median"
     with pytest.raises(ValueError, match="Unknown bandpass_method 'median'"):
         location_probe.select_bandpass_flattener(config, axis)
+
+
+@pytest.mark.parametrize("refuses", [False, True], ids=["passes-through", "propagates-refusal"])
+def test_load_scoring_assets_uses_shared_calibrator_loader(tmp_path, monkeypatch, refuses):
+    from aetherscan import inference, models, seeding  # noqa: PLC0415
+
+    encoder_path, rf_path, config_path = (
+        str(tmp_path / name)
+        for name in ("encoder.keras", "random_forest_test.joblib", "config.json")
+    )
+    for path in (encoder_path, rf_path, config_path):
+        Path(path).touch()
+    config = get_config()
+    config.rf.calibration_active = True
+    strategy = SimpleNamespace(scope=nullcontext, num_replicas_in_sync=1)
+    monkeypatch.setattr(seeding, "seed_tensorflow", Mock())
+    monkeypatch.setattr(inference.tf.keras.models, "load_model", Mock())
+    monkeypatch.setattr(inference, "_derive_encode_model", Mock())
+    monkeypatch.setattr(
+        models, "RandomForestModel", lambda: SimpleNamespace(load=Mock(), model=object())
+    )
+    calibrator = {"method": "sigmoid", "model": SimpleNamespace(predict_proba=Mock())}
+    refusal = ValueError("calibrator refused")
+    load = Mock(return_value=calibrator, side_effect=refusal if refuses else None)
+    monkeypatch.setattr(inference, "load_probability_calibrator", load)
+
+    if refuses:
+        with pytest.raises(ValueError) as refused:
+            location_probe.load_scoring_assets(
+                encoder_path, rf_path, config_path, config, strategy=strategy
+            )
+        assert refused.value is refusal
+    else:
+        assets = location_probe.load_scoring_assets(
+            encoder_path, rf_path, config_path, config, strategy=strategy
+        )
+        assert assets.calibrator is calibrator
+    load.assert_called_once_with(rf_path, config)
 
 
 def test_scoring_seeds_tensorflow_for_the_cadence_before_it_encodes(

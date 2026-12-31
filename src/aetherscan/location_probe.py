@@ -655,9 +655,10 @@ def load_scoring_assets(
 ) -> ScoringAssets:
     """Load the encoder, the forest and its calibrator when active, for the production encode path.
 
-    Raises FileNotFoundError when an artifact file is missing.
+    Raises FileNotFoundError when an artifact file is missing. Raises ValueError when the RF
+    layout disagrees with the config or the calibrator is unreadable, invalid, or has the wrong
+    method for the saved config.
     """
-    import joblib  # noqa: PLC0415
     import tensorflow as tf  # noqa: PLC0415
 
     # Importing the models package registers the serialized Sampling layer before keras load.
@@ -665,6 +666,7 @@ def load_scoring_assets(
     from aetherscan.inference import (  # noqa: PLC0415
         InferencePipeline,
         _derive_encode_model,
+        load_probability_calibrator,
     )
 
     missing = [path for path in (encoder_path, rf_path, config_path) if not os.path.isfile(path)]
@@ -699,22 +701,10 @@ def load_scoring_assets(
     rf_model.load(rf_path)
     _validate_rf_layout(rf_model, config)
 
-    calibrator = None
-    if config.rf.calibration_active:
-        calibrator_path = os.path.join(
-            os.path.dirname(rf_path),
-            os.path.basename(rf_path).replace("random_forest", "rf_calibrator"),
-        )
-        if not os.path.isfile(calibrator_path):
-            raise FileNotFoundError(
-                f"Saved config requires {config.rf.calibration_method!r} calibration, but "
-                f"{calibrator_path} does not exist"
-            )
-        calibrator = joblib.load(calibrator_path)
     return ScoringAssets(
         encoder_runner=encoder_runner,
         rf_model=rf_model,
-        calibrator=calibrator,
+        calibrator=load_probability_calibrator(rf_path, config),
     )
 
 

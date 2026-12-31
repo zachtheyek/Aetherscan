@@ -4,6 +4,8 @@ calibrator. TF-free by design."""
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
@@ -177,11 +179,20 @@ class TestSelectionMetrics:
 
 
 class TestCalibrator:
-    def test_accepts_fitted_calibrator(self):
+    @pytest.mark.parametrize(("method", "min_isotonic"), [("isotonic", 2), ("sigmoid", 3)])
+    def test_accepts_and_applies_fitted_calibrator(self, method, min_isotonic):
         calibrator = fit_probability_calibrator(
-            np.array([0.1, 0.9]), np.array([0, 1]), min_isotonic=2
+            np.array([0.1, 0.9]), np.array([0, 1]), min_isotonic=min_isotonic
         )
+        assert calibrator["method"] == method
         assert is_probability_calibrator(calibrator)
+        raw = np.array([0.1, 0.4, 0.9])
+        model = calibrator["model"]
+        if method == "isotonic":
+            expected = model.predict(raw)
+        else:
+            expected = model.predict_proba(raw.reshape(-1, 1))[:, 1]
+        np.testing.assert_allclose(apply_probability_calibrator(calibrator, raw), expected)
 
     @pytest.mark.parametrize(
         ("obj", "expected"),
@@ -191,12 +202,30 @@ class TestCalibrator:
             ({"model": None}, False),
             (None, False),
             ({"method": "unknown", "model": None}, False),
-            ({"method": "sigmoid", "model": None}, True),
+            ({"method": "isotonic", "model": None}, False),
+            ({"method": "sigmoid", "model": None}, False),
         ],
-        ids=["list", "missing-model", "missing-method", "none", "unknown-method", "sigmoid"],
+        ids=[
+            "list",
+            "missing-model",
+            "missing-method",
+            "none",
+            "unknown-method",
+            "isotonic",
+            "sigmoid",
+        ],
     )
     def test_calibrator_shape(self, obj, expected):
         assert is_probability_calibrator(obj) is expected
+
+    @pytest.mark.parametrize(
+        ("method", "needed", "other"),
+        [("isotonic", "predict", "predict_proba"), ("sigmoid", "predict_proba", "predict")],
+    )
+    @pytest.mark.parametrize("problem", ["other-call-only", "noncallable"])
+    def test_requires_callable_for_method(self, method, needed, other, problem):
+        attrs = {other: float} if problem == "other-call-only" else {needed: 0}
+        assert not is_probability_calibrator({"method": method, "model": SimpleNamespace(**attrs)})
 
     def test_isotonic_when_large_and_improves_ece(self):
         rng = np.random.default_rng(6)

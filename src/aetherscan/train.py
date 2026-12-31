@@ -63,11 +63,13 @@ from aetherscan.latent_gif import (
     umap_fit_pool_skip_message,
 )
 from aetherscan.latent_variants import (
+    INVALID_CALIBRATOR,
     VARIANT_ORDER,
     active_latent_dims,
     apply_probability_calibrator,
     build_variant_features,
     build_z_aug_training_set,
+    calibrator_method_mismatch,
     expected_calibration_error,
     fit_probability_calibrator,
     is_probability_calibrator,
@@ -346,10 +348,6 @@ _TEMPORARY_READ_RETRY = "\nIf the error was temporary, the same command can be r
 # and the other checkpoint options seed or restart from files that are already there.
 _NEW_RUN = (
     "start a new run (launch without --load-tag, --load-dir, --start-round and --restart-tag)"
-)
-_INVALID_CALIBRATOR = (
-    "not a probability calibrator (expected a dictionary with 'method' and 'model' keys "
-    "and a known method)"
 )
 _SHARED_ROUND_CHECKPOINTS = (
     "Round checkpoints are written to checkpoints/, which every run under this model path "
@@ -1338,12 +1336,6 @@ def _exception_detail(error: BaseException) -> str:
     name = type(error).__name__
     message = str(error).strip()
     return f"{name}: {message}" if message else name
-
-
-def _calibrator_method_mismatch(loaded: str, recorded: str | None) -> str | None:
-    if recorded is not None and loaded != recorded:
-        return f"calibrator method '{loaded}' does not match the recorded '{recorded}'"
-    return None
 
 
 def _ndarray_rows(cached: object, key: str) -> int | str:
@@ -4488,8 +4480,8 @@ class TrainingPipeline:
                         return self._refuse_rf_set("missing", path, "Calibrator is missing")
                     calibrator = joblib.load(calibrator_path)
                     if not is_probability_calibrator(calibrator):
-                        return self._refuse_rf_set("unreadable", path, _INVALID_CALIBRATOR)
-                    mismatch = _calibrator_method_mismatch(calibrator["method"], calibration_method)
+                        return self._refuse_rf_set("unreadable", path, INVALID_CALIBRATOR)
+                    mismatch = calibrator_method_mismatch(calibrator["method"], calibration_method)
                     if mismatch is not None:
                         return self._refuse_rf_set("mismatch", path, mismatch)
                 elif artifacts.get("calibrator_sha256") != _file_digest(calibrator_path):
@@ -4607,8 +4599,8 @@ class TrainingPipeline:
                 )
                 raise ResumeRefusedError(f"{refusal}{cause}. {restore_calibrator}") from e
             if not is_probability_calibrator(calibrator):
-                raise ResumeRefusedError(f"{refusal}{_INVALID_CALIBRATOR}. {restore_calibrator}")
-            mismatch = _calibrator_method_mismatch(calibrator["method"], calibration_method)
+                raise ResumeRefusedError(f"{refusal}{INVALID_CALIBRATOR}. {restore_calibrator}")
+            mismatch = calibrator_method_mismatch(calibrator["method"], calibration_method)
             if mismatch is not None:
                 raise ResumeRefusedError(f"{refusal}{mismatch}. {restore_calibrator}")
 

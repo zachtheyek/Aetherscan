@@ -28,8 +28,11 @@ from aetherscan.config import Config, get_config
 from aetherscan.db import get_db, get_machine_name
 from aetherscan.display_tag import display_tag
 from aetherscan.latent_variants import (
+    INVALID_CALIBRATOR,
     apply_probability_calibrator,
     build_variant_features,
+    calibrator_method_mismatch,
+    is_probability_calibrator,
     variant_feature_count,
 )
 from aetherscan.manager.manager import raise_if_shutdown_requested
@@ -575,6 +578,42 @@ def _derive_encode_model(encoder):
         return encoder
 
 
+def load_probability_calibrator(rf_path: str, config: Config) -> dict | None:
+    """
+    The checked probability calibrator of the forest at rf_path, or None when the saved
+    training config records none (#282). Applying it identically at scoring time is
+    mandatory (an unapplied calibrator is a silent train/serve mismatch), so a missing,
+    unreadable or foreign calibrator is a hard error (#628).
+    """
+    if not config.rf.calibration_active:
+        return None
+    calibrator_path = os.path.join(
+        os.path.dirname(rf_path),
+        os.path.basename(rf_path).replace("random_forest", "rf_calibrator"),
+    )
+    recorded_method = config.rf.calibration_method
+    try:
+        calibrator = joblib.load(calibrator_path)
+    except Exception as e:
+        raise_if_shutdown_requested(e)
+        if isinstance(e, FileNotFoundError) and not os.path.exists(calibrator_path):
+            raise FileNotFoundError(
+                f"config records an active probability calibrator "
+                f"({recorded_method}) but {calibrator_path} does not "
+                "exist — refusing to score uncalibrated (train/serve mismatch)"
+            ) from None
+        detail = type(e).__name__
+        if str(e):
+            detail = f"{detail}: {e}"
+        raise ValueError(f"Refusing to score: {calibrator_path}: {detail}") from e
+    if not is_probability_calibrator(calibrator):
+        raise ValueError(f"Refusing to score: {calibrator_path}: {INVALID_CALIBRATOR}")
+    mismatch = calibrator_method_mismatch(calibrator["method"], recorded_method)
+    if mismatch is not None:
+        raise ValueError(f"Refusing to score: {calibrator_path}: {mismatch}")
+    return calibrator
+
+
 class InferencePipeline:
     """Inference pipeline"""
 
@@ -686,22 +725,13 @@ class InferencePipeline:
 
         self._check_rf_feature_layout()
 
-        # Probability calibrator (#282): the saved training config records whether one is
-        # active; applying it identically at inference is mandatory (an unapplied calibrator
-        # is a silent train/serve mismatch), so a missing artifact is a hard error
-        self.calibrator = None
-        if self.config.rf.calibration_active:
+        # Probability calibrator (#282): apply the same calibration used at training time.
+        self.calibrator = load_probability_calibrator(rf_path, self.config)
+        if self.calibrator is not None:
             calibrator_path = os.path.join(
                 os.path.dirname(rf_path),
                 os.path.basename(rf_path).replace("random_forest", "rf_calibrator"),
             )
-            if not os.path.exists(calibrator_path):
-                raise FileNotFoundError(
-                    f"config records an active probability calibrator "
-                    f"({self.config.rf.calibration_method}) but {calibrator_path} does not "
-                    "exist — refusing to score uncalibrated (train/serve mismatch)"
-                )
-            self.calibrator = joblib.load(calibrator_path)
             logger.info(
                 f"Loaded probability calibrator ({self.calibrator['method']}) from "
                 f"{calibrator_path}"

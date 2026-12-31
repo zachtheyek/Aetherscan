@@ -320,7 +320,12 @@ def select_winner(
 # ------------------------------------------------------------------ probability calibration
 
 _ISOTONIC, _SIGMOID = "isotonic", "sigmoid"
-_CALIBRATOR_METHODS = (_ISOTONIC, _SIGMOID)
+_CALIBRATOR_METHODS = {_ISOTONIC: "predict", _SIGMOID: "predict_proba"}
+
+INVALID_CALIBRATOR = (
+    "not a probability calibrator (expected a dictionary with a known 'method' and a 'model' "
+    "that provides that method's scoring call)"
+)
 
 
 def fit_probability_calibrator(probas: np.ndarray, labels: np.ndarray, min_isotonic: int) -> dict:
@@ -345,11 +350,22 @@ def fit_probability_calibrator(probas: np.ndarray, labels: np.ndarray, min_isoto
 
 
 def is_probability_calibrator(obj: object) -> bool:
-    """Check the required keys and method of a persisted probability calibrator."""
+    """Check that a persisted probability calibrator provides its method's scoring call."""
     if not isinstance(obj, dict) or "model" not in obj:
         return False
     method = obj.get("method")
-    return isinstance(method, str) and method in _CALIBRATOR_METHODS
+    return (
+        isinstance(method, str)
+        and method in _CALIBRATOR_METHODS
+        and callable(getattr(obj["model"], _CALIBRATOR_METHODS[method], None))
+    )
+
+
+def calibrator_method_mismatch(loaded: str, recorded: str | None) -> str | None:
+    """Describe a mismatch with the recorded method, when one was recorded."""
+    if recorded is not None and loaded != recorded:
+        return f"calibrator method '{loaded}' does not match the recorded '{recorded}'"
+    return None
 
 
 def apply_probability_calibrator(calibrator: dict | None, probas: np.ndarray) -> np.ndarray:

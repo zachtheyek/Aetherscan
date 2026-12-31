@@ -6094,8 +6094,13 @@ class TestRFTrainingInvalidation:
 
     @pytest.mark.parametrize(
         "payload",
-        [[], {"method": "isotonic"}, {"method": "unknown", "model": None}],
-        ids=["list", "missing-model", "unknown-method"],
+        [
+            [],
+            {"method": "isotonic"},
+            {"method": "unknown", "model": None},
+            {"method": "sigmoid", "model": None},
+        ],
+        ids=["list", "missing-model", "unknown-method", "missing-scoring-call"],
     )
     @pytest.mark.parametrize("with_eval", [True, False], ids=["legacy-eval", "saved-config"])
     def test_wrong_calibrator_shape_refuses_finished_relaunch(self, pipeline, payload, with_eval):
@@ -6108,8 +6113,8 @@ class TestRFTrainingInvalidation:
         _, calibrator, _, _ = self._paths(pipeline)
         joblib.dump(payload, calibrator)
         detail = (
-            "not a probability calibrator (expected a dictionary with 'method' and 'model' keys "
-            "and a known method)"
+            "not a probability calibrator (expected a dictionary with a known 'method' and a "
+            "'model' that provides that method's scoring call)"
         )
 
         assert not pipeline.try_load_rf_for_resume()

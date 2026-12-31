@@ -4,9 +4,13 @@ order preservation, tail padding/truncation, bounded trace shapes), the batched 
 
 from __future__ import annotations
 
+import logging
 import types
+from contextlib import nullcontext
 from pathlib import Path
+from unittest.mock import Mock
 
+import joblib
 import numpy as np
 import pytest
 import tensorflow as tf
@@ -19,13 +23,16 @@ from aetherscan.inference import (
     PermanentCadenceInferenceError,
     ReferenceCloudReservoir,
     _batched_mc_scores,
+    load_probability_calibrator,
     summarize_confidences,
 )
 from aetherscan.latent_variants import (
+    INVALID_CALIBRATOR,
     apply_probability_calibrator,
     build_variant_features,
     fit_probability_calibrator,
 )
+from aetherscan.manager.manager import ResourceManager, ShutdownRequested
 from aetherscan.seeding import reference_cloud_priorities
 
 
@@ -441,6 +448,150 @@ class TestReferenceCloudReservoir:
         assert reservoir.seen == 20
         np.testing.assert_array_equal(mean_rows[:, 0], [3.0, 20.0, 32.0])
         np.testing.assert_allclose(screening_vals, [0.03, 0.2, 0.32], atol=1e-6)
+
+
+@pytest.fixture
+def calibrator_artifacts(tmp_path):
+    config = get_config()
+    config.rf.calibration_active = True
+    config.rf.calibration_method = "sigmoid"
+    rf_path = str(tmp_path / "random_forest_test.joblib")
+    path = tmp_path / "rf_calibrator_test.joblib"
+    fitted = fit_probability_calibrator(np.array([0.1, 0.9]), np.array([0, 1]), min_isotonic=3)
+    return config, rf_path, path, fitted
+
+
+class TestLoadProbabilityCalibrator:
+    def test_inactive_skips_disk_access(self, calibrator_artifacts, monkeypatch):
+        config, rf_path, _, _ = calibrator_artifacts
+        config.rf.calibration_active = False
+        with monkeypatch.context() as patch:
+            exists = Mock()
+            load = Mock()
+            patch.setattr(inference.os.path, "exists", exists)
+            patch.setattr(inference.joblib, "load", load)
+            result = load_probability_calibrator(rf_path, config)
+        assert result is None
+        exists.assert_not_called()
+        load.assert_not_called()
+
+    def test_missing_calibrator(self, calibrator_artifacts):
+        config, rf_path, path, _ = calibrator_artifacts
+        with pytest.raises(FileNotFoundError) as missing:
+            load_probability_calibrator(rf_path, config)
+        assert str(missing.value) == (
+            f"config records an active probability calibrator (sigmoid) but {path} does not "
+            "exist — refusing to score uncalibrated (train/serve mismatch)"
+        )
+
+    def test_truncated_calibrator(self, calibrator_artifacts):
+        config, rf_path, path, fitted = calibrator_artifacts
+        joblib.dump(fitted, path)
+        path.write_bytes(path.read_bytes()[:2])  # Keep the pickle protocol marker only.
+        with pytest.raises(ValueError) as refused:
+            load_probability_calibrator(rf_path, config)
+        assert str(refused.value) == f"Refusing to score: {path}: EOFError"
+        assert isinstance(refused.value.__cause__, EOFError)
+
+    def test_read_error_includes_original_message(self, calibrator_artifacts, monkeypatch):
+        config, rf_path, path, _ = calibrator_artifacts
+        error = OSError("read failed")
+        monkeypatch.setattr(inference.joblib, "load", Mock(side_effect=error))
+        with pytest.raises(ValueError) as refused:
+            load_probability_calibrator(rf_path, config)
+        assert str(refused.value) == f"Refusing to score: {path}: OSError: read failed"
+        assert refused.value.__cause__ is error
+
+    @pytest.mark.parametrize(
+        "payload",
+        [[], {"method": "sigmoid"}, {"method": "sigmoid", "model": None}],
+        ids=["list", "missing-model", "missing-scoring-call"],
+    )
+    def test_refuses_invalid_calibrator(self, calibrator_artifacts, payload):
+        config, rf_path, path, _ = calibrator_artifacts
+        joblib.dump(payload, path)
+        with pytest.raises(ValueError) as refused:
+            load_probability_calibrator(rf_path, config)
+        assert str(refused.value) == f"Refusing to score: {path}: {INVALID_CALIBRATOR}"
+
+    def test_refuses_method_mismatch(self, calibrator_artifacts):
+        config, rf_path, path, fitted = calibrator_artifacts
+        config.rf.calibration_method = "isotonic"
+        joblib.dump(fitted, path)
+        with pytest.raises(ValueError) as refused:
+            load_probability_calibrator(rf_path, config)
+        assert str(refused.value) == (
+            f"Refusing to score: {path}: calibrator method 'sigmoid' does not match the "
+            "recorded 'isotonic'"
+        )
+
+    @pytest.mark.parametrize("recorded", ["sigmoid", None], ids=["matching", "unrecorded"])
+    def test_returns_calibrator(self, calibrator_artifacts, recorded):
+        config, rf_path, path, fitted = calibrator_artifacts
+        config.rf.calibration_method = recorded
+        joblib.dump(fitted, path)
+        loaded = load_probability_calibrator(rf_path, config)
+        assert loaded["method"] == "sigmoid"
+        inputs = np.array([[0.1], [0.9]])
+        np.testing.assert_array_equal(
+            loaded["model"].predict_proba(inputs), fitted["model"].predict_proba(inputs)
+        )
+
+    def test_shutdown_during_load_takes_precedence(self, calibrator_artifacts, monkeypatch):
+        config, rf_path, path, _ = calibrator_artifacts
+        error = OSError("read failed")
+        with monkeypatch.context() as patch:
+
+            def stop_during_load(load_path):
+                assert load_path == str(path)
+                patch.setattr(
+                    ResourceManager, "_instance", types.SimpleNamespace(_signal_exit_status=143)
+                )
+                raise error
+
+            patch.setattr(inference.joblib, "load", stop_during_load)
+            with pytest.raises(ShutdownRequested) as stopped:
+                load_probability_calibrator(rf_path, config)
+        assert stopped.value.args == (143,)
+        assert stopped.value.__cause__ is error
+
+
+@pytest.mark.parametrize("valid", [False, True], ids=["refuses-invalid", "loads-valid"])
+def test_init_models_checks_probability_calibrator(
+    calibrator_artifacts, monkeypatch, caplog, valid
+):
+    config, rf_path, path, fitted = calibrator_artifacts
+    encoder_path = path.with_name("encoder.keras")
+    encoder_path.touch()
+    Path(rf_path).touch()
+    pipeline = InferencePipeline.__new__(InferencePipeline)
+    pipeline.config = config
+    pipeline.strategy = types.SimpleNamespace(scope=nullcontext)
+    monkeypatch.setattr(inference.tf.keras.models, "load_model", Mock())
+    monkeypatch.setattr(inference, "_derive_encode_model", Mock())
+    monkeypatch.setattr(
+        inference, "RandomForestModel", lambda: types.SimpleNamespace(load=Mock(), model=object())
+    )
+
+    joblib.dump(fitted if valid else {"method": "sigmoid", "model": None}, path)
+    if not valid:
+        with pytest.raises(ValueError) as refused:
+            pipeline.init_models(str(encoder_path), rf_path)
+        assert str(refused.value) == f"Refusing to score: {path}: {INVALID_CALIBRATOR}"
+        return
+
+    with caplog.at_level(logging.INFO, logger=inference.__name__):
+        pipeline.init_models(str(encoder_path), rf_path)
+    assert pipeline.calibrator["method"] == "sigmoid"
+    inputs = np.array([[0.1], [0.9]])
+    np.testing.assert_array_equal(
+        pipeline.calibrator["model"].predict_proba(inputs), fitted["model"].predict_proba(inputs)
+    )
+    assert (
+        inference.__name__,
+        logging.INFO,
+        f"Loaded probability calibrator (sigmoid) from {path}",
+    ) in caplog.record_tuples
 
 
 class TestRfFeatureLayoutGuard:
