@@ -105,7 +105,7 @@ def _normalize_tile_range(slot: int, lo: int, hi: int) -> tuple[int, np.ndarray,
 
 
 class TileWorkerLostError(RuntimeError):
-    """A tile pool worker exited and left a block unfinished."""
+    """A tile pool worker exited: a block may never be finished, so the pool is given up."""
 
 
 @dataclass
@@ -192,13 +192,14 @@ class TileBlockReader:
                 # A worker can itself raise TimeoutError. Re-raise it once the result is ready.
                 if task.ready():
                     return task.get()
-                # The pool replaces a killed worker, but the task it was running never
-                # completes. Abort the pass so another pass can start a fresh pool.
+                # The pool replaces a worker that exited, but a task it was running never
+                # completes, and which task that was cannot be known. Abort the pass so
+                # another pass can start a fresh pool.
                 gone = self._worker_pids - self._pool_pids()
                 if gone:
                     pids = ", ".join(str(pid) for pid in sorted(gone))
                     self._lost = (
-                        f"Tile worker PIDs {pids} exited; a block they were reading cannot complete"
+                        f"Tile worker PIDs {pids} exited; a block may have been left unfinished"
                     )
                     raise TileWorkerLostError(self._lost) from None
 

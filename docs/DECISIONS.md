@@ -273,10 +273,11 @@ per stage.**
   that a worker can do once at startup. Workers open their own HDF5 files because handles are
   unsafe to share across forks. The main process writes accumulated timing rows because only
   its database queue has a writer thread. One row per stage per cadence replaces the first
-  version's roughly six new `pipeline_stages` rows per block (entry 1.8). A worker that exits
-  ends the pass because its task can never complete and the reader cannot distinguish that task
-  from the other pending tasks. At the default tile geometry a read task peaks at 0.79 GB for a
-  float32 file and 1.56 GB for a float64 file (measured in the release container), so twelve
+  version's roughly six new `pipeline_stages` rows per block (entry 1.8). A worker's exit,
+  noticed when a wait for a result times out, ends the pass: a task it was running can never
+  complete, and the reader cannot tell that task from the other pending ones, nor whether the
+  worker was running one at all. At the default tile geometry a read task peaks at 0.79 GB for
+  a float32 file and 1.56 GB for a float64 file (measured in the release container), so twelve
   concurrent readers hold about 9.5 GB or 19 GB beside 4.03 GB of shared memory.
 - Where: #451, this pull request.
 - Status: pending.

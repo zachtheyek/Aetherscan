@@ -70,6 +70,11 @@ files changed in between (#647). All three hold for energy detection too.
 Tile normalization starts when the main process asks for a block, after scoring the previous
 one, and with six or fewer workers it waits behind the next block's queued reads (see the
 [tile-grid proposal](docs/INFERENCE_PIPELINE.md#the-tile-grid-proposal-experimental)).
+A tile worker process that exits ends the pass at the next wait that times out, and the next
+attempt starts a new pool. A worker that dies on the same cadence at every attempt therefore
+ends every attempt there, and most of the cadences behind it can stay unscored: leave that
+cadence out of the catalogue. The `multiprocessing` pools of energy detection and data
+generation do not notice a dead worker at all (#642).
 
 ---
 

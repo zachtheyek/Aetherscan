@@ -290,6 +290,7 @@ def test_result_raises_when_a_worker_has_exited(cadence, inline_reader):
     make_reader, fake = inline_reader
     reader = make_reader(1)
     block = _submit(reader, cadence, [0])
+    other = _submit(reader, cadence, [2048])
     polls = 0
 
     def timeout(*, timeout):
@@ -305,8 +306,16 @@ def test_result_raises_when_a_worker_has_exited(cadence, inline_reader):
     with pytest.raises(tile_reader.TileWorkerLostError, match=r"\b11\b") as lost:
         reader.result(block)
     assert polls == 3
+    # The other block's reads all finished, and it is refused all the same: nothing of a
+    # pool that lost a worker is handed out, and no new task is queued on it.
+    queued = fake.pool.apply_async.call_count
     with pytest.raises(tile_reader.TileWorkerLostError) as refused:
-        _submit(reader, cadence, [2048])
+        reader.result(other)
+    assert str(refused.value) == str(lost.value)
+    assert fake.pool.apply_async.call_count == queued
+    reader.release(other)
+    with pytest.raises(tile_reader.TileWorkerLostError) as refused:
+        _submit(reader, cadence, [4096])
     assert str(refused.value) == str(lost.value)
     reader.release(block)
     reader.drain()
@@ -402,38 +411,59 @@ def test_real_pool_reads_a_block(cadence):
             SharedMemory(name=name)
 
 
-def test_real_pool_reports_a_killed_worker(cadence, tmp_path, monkeypatch):
-    fifo = str(tmp_path / "blocked.h5")
-    os.mkfifo(fifo)
-    paths = [fifo, *cadence.h5_paths[1:]]
-    dtypes = {**cadence.data_dtypes, fifo: cadence.data_dtypes[cadence.h5_paths[0]]}
-    kwargs = dict.fromkeys(paths, {})
-    starts = np.array([0, 2048], dtype=np.int64)
+def _announce_and_block(started: str, fifo: str) -> None:
+    """Pool task: say which process runs it, then never return.
 
+    At module level so that a spawned worker can import it by name.
+    """
+    with open(f"{started}.tmp", "w") as handle:
+        handle.write(str(os.getpid()))
+    os.replace(f"{started}.tmp", started)
+    os.open(fifo, os.O_RDONLY)  # Nothing ever opens the pipe for writing: this blocks.
+
+
+def test_real_pool_reports_a_killed_worker(cadence, tmp_path, monkeypatch):
+    fifo = str(tmp_path / "never_written")
+    os.mkfifo(fifo)
+    started = tmp_path / "started"
     manager = init_manager()
-    reader = tile_reader.TileBlockReader(cadence.config, block_tiles=2)
-    names = [shm.name for shm in reader._buffers]
+    # One worker, killed while it is inside a task. (A worker killed while it waits for a
+    # task, or while it sends a result, dies holding one of the pool's queue locks, and
+    # closing the pool then waits out the manager's terminate and join timeouts.)
+    cadence.config.manager.n_processes = 1
+    # If the detection ever regresses, end the wait as a stop request would, not by hanging.
     monkeypatch.setattr(manager, "_signal_exit_status", manager._signal_exit_status)
     guard = threading.Timer(60, setattr, (manager, "_signal_exit_status", 143))
+    reader = tile_reader.TileBlockReader(cadence.config, block_tiles=2)
+    guard.start()
     try:
-        block = reader.submit(paths, dtypes, kwargs, starts)
+        names = [shm.name for shm in reader._buffers]
+        block = _submit(reader, cadence, [0, 2048])
+        # One more task for the block, waited for first: it reports its process and blocks.
+        blocked = reader._pool.apply_async(_announce_and_block, (str(started), fifo))
+        block.tasks.insert(0, blocked)
         deadline = time.monotonic() + 30
-        while not all(task.ready() for task in block.tasks[1:]) and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert all(task.ready() for task in block.tasks[1:])
-        assert not block.tasks[0].ready()
-        for pid in reader._worker_pids:
-            os.kill(pid, signal.SIGKILL)
+        while not started.exists():
+            assert time.monotonic() < deadline, "The worker never started the blocking task"
+            time.sleep(0.02)
+        worker = int(started.read_text())
+        assert reader._worker_pids == {worker}
+        os.kill(worker, signal.SIGKILL)
 
-        guard.start()
-        with pytest.raises(tile_reader.TileWorkerLostError, match="cannot complete"):
+        with pytest.raises(tile_reader.TileWorkerLostError, match=rf"\b{worker}\b"):
             reader.result(block)
+        assert not blocked.ready()
         with pytest.raises(tile_reader.TileWorkerLostError):
-            reader.submit(paths, dtypes, kwargs, starts)
+            _submit(reader, cadence, [4096])
         reader.release(block)
         reader.drain()
+        closing = time.monotonic()
+        reader.close()
+        # The worker held neither queue lock when it died, so the pool closes at once.
+        assert time.monotonic() - closing < cadence.config.manager.pool_terminate_timeout
     finally:
         guard.cancel()
+        guard.join()
         reader.close()
     assert not manager._pools
     assert not manager._shared_memories

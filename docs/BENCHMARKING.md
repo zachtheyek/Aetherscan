@@ -125,7 +125,8 @@ they sum time across workers and can exceed cadence wall time. The report exclud
 accumulated rows from the timeline, inference wall-clock window, encode utilization
 windows, and attribution of peak RAM to a stage. The tree labels worker-time nodes
 separately. Their durations do not reduce a parent's self time or enter the slowest-stage
-ranking.
+ranking. The dashboard leaves accumulated rows out of its stage timeline and its
+wall-clock figure.
 
 A pass with nothing pending and reject rows in the reference-cloud snapshot loads the
 models once in `inference.reference_cloud` if the cloud file is missing or older than the

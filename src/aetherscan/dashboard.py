@@ -245,8 +245,20 @@ def load_stages(conn: sqlite3.Connection, tag: str) -> pd.DataFrame:
         params=(tag,),
     )
     if not df.empty:
+        # A tile cadence's accumulated rows (#451) are sums of seconds, not time windows: they
+        # end at the cadence start plus the sum. The dashboard draws and measures windows.
+        df = df[~df["metadata"].map(_is_accumulated)].reset_index(drop=True)
         df["depth"] = df["stage"].str.split(".").str.len()
     return df
+
+
+def _is_accumulated(metadata: str | None) -> bool:
+    """Whether a pipeline_stages row's JSON metadata marks it as an accumulated sum."""
+    try:
+        parsed = json.loads(metadata or "{}")
+    except (TypeError, ValueError):
+        return False
+    return isinstance(parsed, dict) and parsed.get("accumulated") is True
 
 
 def parse_latent_matrix(snapshots: pd.DataFrame) -> tuple[np.ndarray, list[str]]:

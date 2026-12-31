@@ -461,6 +461,35 @@ class TestAccumulatedTileSpans:
             "read_tiles",
         ]
 
+    def test_a_node_is_worker_time_only_if_every_span_is(self, tile_rows):
+        # A second attempt that read in the main process: the node mixes the two clocks and
+        # is then treated as elapsed time.
+        tile_rows.append(_row(f"{self.cadence}.read_tiles", 0.0, 30.0, {"accumulated": True}))
+        # Only the JSON value true is the mark.
+        text_flag = {"accumulated": True, "worker_time": "yes"}
+        tile_rows.append(_row(f"{self.cadence}.other", 0.0, 5.0, text_flag))
+        root = benchmark_report.build_stage_tree(tile_rows)
+        cadence = root.children["inference"].children["infer_cadence_001"]
+        assert not cadence.children["read_tiles"].worker_time
+        assert not cadence.children["other"].worker_time
+        assert cadence.children["normalize_tiles"].worker_time
+        assert "read_tiles" in {node.name for node in benchmark_report.top_slowest(root)}
+
+    @pytest.mark.parametrize(
+        "metadata", ["not json", "[]", "3", "null", '"text"', 7, '{"accumulated": "false"}']
+    )
+    def test_metadata_that_is_not_an_object_reads_as_none(self, tile_rows, tmp_path, metadata):
+        tile_rows.append({**_row("inference.viz", 100.0, 110.0), "metadata": metadata})
+        if metadata != '{"accumulated": "false"}':
+            assert benchmark_report.span_metadata(tile_rows[-1]) == {}
+        # Only the JSON value true marks a sum: this row is a window like any other.
+        assert tile_rows[-1] in benchmark_report.windowed(tile_rows)
+        root = benchmark_report.build_stage_tree(tile_rows)
+        assert any("viz" in line for line in benchmark_report.format_tree(root))
+        assert "viz" in {node.name for node in benchmark_report.top_slowest(root)}
+        benchmark_report.render_report_png(root, tile_rows, "test_v1", str(tmp_path / "r.png"))
+        assert (tmp_path / "r.png").stat().st_size > 0
+
     @pytest.mark.parametrize("real_encode_window", [False, True])
     def test_encode_utilization_requires_a_real_window(
         self, tile_rows, tmp_path, real_encode_window

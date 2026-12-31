@@ -584,17 +584,18 @@ The shared memory is two slots × (raw block + normalized block), or
 `2 × block_tiles × observations × time_bins × (stored_width + model_width) × 4` bytes.
 At the default downsampled width this is about 4.03 GB. At native width with five GPUs, 1,280
 tiles require about 2.01 GB raw plus 0.25 GB normalized per slot, or 4.53 GB total. Each
-reading worker also holds one file's span and an averaged result one-eighth as large. At the
-default 2,048-channel stride, the span is 16 × 10,487,808 native samples, about 0.67 GB for
-float32 or 1.34 GB for float64. Measured in the release container (scikit-image 0.25.2), a read
-task peaks at 0.79 GB for a float32 file and 1.56 GB for a float64 file, its HDF5 chunk cache
-of 16 to 32 MiB included; the cache follows the file's chunk layout and can be up to 512 MiB.
-At most twelve read tasks are in flight (two blocks of six files), so up to
-`min(manager.n_processes, 12)` workers read at once: about 9.5 GB for float32 files or 19 GB
-for float64 files, plus the shared memory. Tile mode skips the RAM preflight. A normalization
-task processes at most 256 tiles and has its own validity and normalization scratch space. With
-one process there is no pool and no shared memory, and the reading peak, block included, is 1.8
-GB for float32 files and 2.5 GB for float64 files.
+reading worker also holds one file's span and, when tiles are stored at model width, an
+averaged result one-eighth as large. At the default 2,048-channel stride, the span is 16 ×
+10,487,808 native samples, about 0.67 GB for float32 or 1.34 GB for float64. Measured in the
+release container (scikit-image 0.25.2), a read task peaks at 0.79 GB for a float32 file and
+1.56 GB for a float64 file, its HDF5 chunk cache of 16 to 32 MiB included; the cache follows
+the file's chunk layout and can be up to 512 MiB. At most twelve read tasks are in flight (two
+blocks of six files), so up to `min(manager.n_processes, 12)` workers read at once: with twelve
+or more processes, about 9.5 GB for float32 files or 19 GB for float64 files, plus the shared
+memory. Tile mode skips the RAM preflight. A normalization task processes at most 256 tiles and
+has its own validity and normalization scratch space. With one process there is no pool and no
+shared memory, and the reading peak, block included, is 1.8 GB for float32 files and 2.5 GB for
+float64 files.
 
 Three things last for the whole cadence and are not in those figures. The per-tile scores and
 latents: about 230 bytes per tile, 0.2 GB for the largest production unit (851,967 tiles),
@@ -642,10 +643,17 @@ replays the scoring, and the reference cloud keeps the first attempt's rows. If 
 changed between those two attempts, these are the rows of the earlier files (#647; the same
 holds for energy detection).
 
-If a pool worker exits, the pool replaces it, but the old task's result never becomes ready.
-The reader checks for missing worker PIDs while waiting for a result, then ends the pass
-without waiting for other tasks. The cadence stays preprocessed, and a retry starts a fresh
-pool.
+If a pool worker exits (killed for memory, or crashed inside an HDF5 filter), the pool replaces
+it, but a task it was running never becomes ready, and which task that was cannot be known.
+Whenever a wait for a result times out, the reader compares the pool's worker PIDs with those
+recorded at start, and it ends the pass on the first missing one, whether or not that worker
+was running a task. An exit is noticed only at such a wait. The cadence stays preprocessed, and
+the invocation's next attempt starts a fresh pool. Closing the old pool is quick unless the
+worker died holding one of the pool's queue locks (while it waited for a task, or while it sent
+a result); then it takes up to twice `manager.pool_terminate_timeout` (10 s each by default). A
+worker that dies on the same cadence at every attempt ends every attempt there
+(`inference.max_retries`, 3 by default), and the cadence gets no `failed` row: leave such a
+cadence out of the catalogue.
 
 The main process queues a block's normalization when it asks for that block. Normalization
 therefore does not overlap scoring of the previous block. The pool runs tasks in queue order,

@@ -52,13 +52,17 @@ _FAMILY_COLORS = {"train": "tab:blue", "inference": "tab:green"}
 
 
 def span_metadata(span: dict) -> dict:
-    """Read a span's JSON metadata, or return an empty dict."""
-    return json.loads(metadata) if (metadata := span.get("metadata")) else {}
+    """Read a span's JSON metadata; an empty dict when it has none or it is not an object."""
+    try:
+        metadata = json.loads(span.get("metadata") or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return metadata if isinstance(metadata, dict) else {}
 
 
 def windowed(spans) -> list[dict]:
     """Keep spans whose timestamps describe an actual time window."""
-    return [span for span in spans if not span_metadata(span).get("accumulated")]
+    return [span for span in spans if span_metadata(span).get("accumulated") is not True]
 
 
 @dataclass
@@ -88,7 +92,7 @@ class StageNode:
     def worker_time(self) -> bool:
         """Whether all spans on this node sum time spent by workers."""
         return bool(self.spans) and all(
-            span_metadata(span).get("worker_time") for span in self.spans
+            span_metadata(span).get("worker_time") is True for span in self.spans
         )
 
     @property

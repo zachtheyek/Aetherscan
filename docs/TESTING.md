@@ -73,7 +73,7 @@ tests/
 │   ├── test_inference_decision.py   # both rules, float32 cutoff and stamp-keyed MC/reference-cloud stability
 │   ├── test_inference_viz.py        # every figure smoke-tested against tiny synthetic inputs; tile runs' figure selection
 │   ├── test_main.py                 # streaming-loop resume/containment with stubbed stages; tile scoring, sidecar refusals and observation changes
-│   │                               # pooled tile timings, cache keywords, shutdown and worker loss
+│   │                                # pooled tile timings, cache keywords, shutdown, worker loss
 │   ├── test_hf_hub.py               # revision resolution, artifact download, upload staging, card
 │   ├── test_db.py                   # writer thread, flush/supersede sentinels, migrations, queries
 │   ├── test_manager.py              # pool/SHM tracking and cleanup idempotence
@@ -85,7 +85,8 @@ tests/
 │   ├── test_report_refused_actions.py # weekly workflow wiring and reporter tests (script cases use jq and fake gh)
 │   ├── test_monitor.py              # Process cache, resident counters and RSS fallback, RAM-only path, outer guard
 │   ├── test_benchmark.py            # stage_timer nesting/failures, report tree math + suggestions
-│   │                               # accumulated and worker-time rows in the report rules and timeline
+│   │                                # accumulated and worker-time rows in the report's rules
+│   │                                # and timeline; metadata that is not an object
 │   ├── test_bench_common.py         # benchmarks/_common.py default_bench_data_dir: env-var + fallback parity with config.data_path
 │   ├── test_bench_track_vetting.py  # the vetting benchmark's class map and table arithmetic
 │   ├── test_display_tag.py          # display_tag derivation: {command}_{machine}_{datetime} from the DB tag, pure/TF-free
@@ -95,7 +96,8 @@ tests/
 │   ├── test_location_probe.py       # reader parity, dtype validation, lazy imports, CLI diagnostics, model geometry rules
 │   ├── test_tile_grid.py            # tile coverage, block sizing, coalesced reads, and bitwise probe parity
 │   ├── test_tile_reader.py          # pooled tile parity, read-ahead, and shared-buffer cleanup
-│   │                               # lost workers, failed startup, and worker versus wait timings
+│   │                                # lost workers (a fake pool; a real worker killed in a
+│   │                                # task), failed startup, worker and wait timings
 │   ├── test_probe_candidate_location.py # cascade location probe: frequency->bin under both foff
 │   │                                #   signs, stamp clamping, ED window predicate, CSV row contract
 │   ├── test_candidate_events.py     # Native-channel grouping, anchors, ranking, identity
@@ -106,6 +108,7 @@ tests/
 │   ├── test_candidate_triage.py     # report-time frequency exclusion + OOD scoring / review ordering
 │   ├── test_candidate_rfi_report.py # standalone RFI-triage report: coincidence, allocation flags, exclusion parity
 │   ├── test_dashboard.py            # dashboard pure data layer (DB-driven plot data)
+│   │                                # accumulated stage rows left out
 │   ├── test_dashboard_cli.py        # aetherscan-dashboard console entry: exec-argv builder + streamlit-missing guard
 │   ├── test_dashboard_launcher.py   # dashboard launcher argv builder + guard paths
 │   ├── test_logger.py               # StreamToLogger redirect probes + log_path_for_tag / tagged FileHandler
