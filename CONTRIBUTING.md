@@ -365,6 +365,7 @@ git checkout -b feature/my_new_feature
 - Ensure all pre-commit hooks pass
 - Follow the code conventions in `pyproject.toml` (PEP-8 with minor relaxations, enforced via [ruff](https://docs.astral.sh/ruff/))
 - Write tests and update documentation if applicable
+- If the change takes or reverses a design or method decision (a default, a threshold, a rule, a measurement protocol), add or update its entry in [`docs/DECISIONS.md`](docs/DECISIONS.md) in the same pull request
 
 ### 5. Submit a Pull Request
 

@@ -18,11 +18,13 @@ without it, as one "replaces ..." clause.
 - **Where:** the GitHub issues (#NNN) and pull requests (PR #NNN) that hold the evidence, the
   discussion and the implementation.
 - **Status:** in force, pending (decided but not yet implemented or merged), or to be measured.
+  A qualifier may follow ("in force as frozen", "in force (evidence for entry 1.1)").
 
 The evidence for each decision (tables, runs, review threads) lives on the issues and pull
 requests named in the entry, not in this file. The audit that started this work is summarised
 in Discussion #444 and tracked in issue #445; its report is in the repository as
-`docs/audits/2026-12-pre-roadmap-audit.md` ("audit report" below).
+[`docs/audits/2026-12-pre-roadmap-audit.md`](audits/2026-12-pre-roadmap-audit.md) ("audit
+report" below).
 
 **How this file is maintained.** A new decision is added in the same pull request that
 implements it, under the matching heading. A decision that is reversed keeps its entry, gains a
@@ -72,8 +74,9 @@ report setting (option D).**
   normalise, score, and drop, without writing stamp files of everything it scores (only
   candidates are kept, entry 1.3).
 - Where: #451.
-- Status: in force; implementation pending. The default does not move to C before C has been
-  measured against the cascade on validation cadences (see Open measurements).
+- Status: pending (decided; being implemented, entry 1.3). The default does not move to C
+  before C has been measured against the cascade on validation cadences (see Open
+  measurements).
 
 **1.2 Energy detection skips frequencies outside the receiver's range and inside its notch,
 using the same receiver-band table as the report-time flags (entry 4.4).**
@@ -83,8 +86,8 @@ using the same receiver-band table as the report-time flags (entry 4.4).**
   0.5), 2,576 of 5,796 events (44%) lie entirely outside 1100–1900 MHz and 553 (10%) lie in
   the notch. Ma et al. also skipped these frequencies.
 - Where: #632, #451.
-- Status: decided; implementation pending. The skip will be a setting that stays off by
-  default until it has been measured on validation cadences.
+- Status: pending (decided; not yet implemented). The skip will be a setting that stays off
+  by default until it has been measured on validation cadences.
 
 **1.3 The every-tile path (option C of entry 1.1) is designed as follows: tiles on a regular
 grid whose stride is the proposal stage's existing flank offset (half the stamp width with the
@@ -130,12 +133,13 @@ forest's probability on the posterior-mean features exceeds 0.99**
 - Decided: 2026-12-27. The assistant proposed it and the maintainer approved it.
 - Instead of: the previous default, the mean of 32 Monte-Carlo draws (latent samples from the
   encoder's posterior) above 0.99. That rule can still be selected with `--decision-score mc_mean`.
-- Why: under the old default, the v1.2.0 weights recover 0.84% of clean ON-only injections.
-  The deterministic score > 0.99 recovers 78.6% with the same weights. In the audit measurement
-  on held-out target HIP15638 (n = 40,000 per class), the old rule's clean ON-only recall was
-  0.0097, against 0.779 for the deterministic score > 0.99 and 0.966 for > 0.5.
-- Where: #447, #449, PR #504; audit report (docs/audits/2026-12-pre-roadmap-audit.md,
-  section 1.1).
+- Why: two separate audit measurements. In the release comparison on 30,000 matched clean
+  cadences, the v1.2.0 weights recover 0.84% of clean ON-only injections under the old
+  default and 78.6% under the deterministic score > 0.99. On backgrounds of a target the model
+  never saw, HIP15638 (n = 40,000 per class), the old rule's clean ON-only recall was 0.0097,
+  against 0.779 for the deterministic score > 0.99 and 0.966 for > 0.5.
+- Where: #447, #449, PR #504; [audit report](audits/2026-12-pre-roadmap-audit.md), summary
+  and section 1.1.
 - Status: in force. The deterministic rule's real-data row count (16,547) replaces the old
   rule's count (14,776) as the regression reference (entry 8.1).
 
@@ -334,7 +338,12 @@ written before #458 give their geometry through their `header`.**
   detection is several rows. On a real three-cadence run at a loose threshold, 14,776
   candidate stamps become 5,796 events; 3,005 events have one stamp; the extent of an event has
   a median of 11.4 kHz, a 90th percentile of 31 kHz and a maximum of 196 kHz (22 hits), so a
-  chain does not run away on that data.
+  chain does not run away on that data. That run is the regression reference of entry 8.1 as
+  it was made on 2026-12-26, before the deterministic rule became the default (entry 1.4): its
+  14,776 candidate stamps are those of the Monte-Carlo-mean rule at threshold 0.5, and the
+  deterministic rule gives 16,547 on the same cadences. The event figures of this entry and
+  of entries 1.2, 4.2 and 4.4 all come from that candidate set; they describe the list's
+  behaviour on real data, not the current default's candidate count.
 - Where: #489, PR #626.
 - Status: in force.
 
@@ -395,7 +404,7 @@ four sources, not the narrowest in print.**
   0.5), 2,667 events are in range, 2,576 are outside it (44% of 5,796) and 553 are in the
   notch. Of the 4,279 events without an interference flag, 2,576 are outside the receiver's
   range and 454 in the notch; the flags move these 3,030 below the rest.
-- Where: #632, PR #636; the citations are in `docs/CANDIDATE_EVENTS.md`.
+- Where: #632, PR #636; the citations are in [`CANDIDATE_EVENTS.md`](CANDIDATE_EVENTS.md).
 - Status: in force.
 
 ## 5. Candidate vetting
@@ -412,7 +421,7 @@ tested against the highest estimate, and absence and upper limits against the lo
   reference estimate, which was declined.
 - Why: earlier versions failed on noise, OFF dropouts, ripple and gain steps (review history on
   PR #575). On the vetting benchmark matrix (372 scenarios x 500 synthetic cadences,
-  `benchmarks/README.md`), an ON-only call with a limit below the true counterpart occurred in
+  [`benchmarks/README.md`](../benchmarks/README.md)), an ON-only call with a limit below the true counterpart occurred in
   581 of 93,500 counterpart cadences (0.6%), 485 of them for notches of half-width one, which
   the clutter gate does not detect. Upper limits are nominal one-sided 95% bounds; `on_only`
   also requires `upper_limit_thermal` <= 4.5 (`limit_gate`). Measured with a reduced search,
