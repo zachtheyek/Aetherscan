@@ -65,7 +65,7 @@ model's averaging factor. The actual production stamps may use a different avera
 phase or contain only part of the track. Integer samples truncate towards zero and
 saturate at the dataset limits. Floating samples are rounded to the dataset dtype.
 
-## Proposal, scoring, and interactions
+## Cascade proposal, scoring, and interactions
 
 The raw hit flag answers the location probe's pre-merge proposal question. The actual
 proposal flag requires a covering production stamp after the cadence-wide greedy merge.
@@ -83,9 +83,37 @@ channel work. `--workers` defaults to one and processes observation/channel read
 independently. Raw samples are read from the original files and overlays are rendered in
 memory for the current pass.
 
+## On the tile grid
+
+`--proposal tile_grid` measures recovery when production scores the regular grid of
+fully contained tiles. As with cascade stamps, a tile must cover the reference bin to
+count, even when another tile contains part of the signal. A trial is recovered if any
+covering tile is a candidate. With the default half-width stride, two tiles cover an
+interior reference bin and together span the whole injection plate. Turning off overlap
+gives one tile per placed injection. For placed injections, `proposed` is always true
+and the baseline scores the same tiles on clean data.
+
+Placement keeps the reference bin at least one stamp width plus the overlap offset from
+either edge of its coarse channel. Every covering tile stays inside that channel. Each
+pass allows only one injection per coarse channel, so `joint` equals `injected`.
+
+Use each stamp's `reference_offset` to measure recovery by position within the tile.
+With otherwise identical sampling and placement settings, the same seed gives the same
+injections under both proposals, so the runs can be compared trial by trial. In addition
+to the background plates used for placement, each cadence reads only the covering tiles
+on the clean and injected data.
+
+The grid runs no energy detection and computes no bandpass response. Records use JSON
+`null` for the energy-detection fields and `bandpass`. The effective values of
+`--stat-threshold`, `--detection-step-size`, `--spline-order`, `--pfb-taps-per-channel`,
+and `--bandpass-method` have no effect on valid grid results. Those values are part of
+run provenance, so changing any of them requires a fresh output directory.
+`--workers` is unused and omitted from provenance. `--detection-window-size` still
+enters cadence geometry validation, as in production.
+
 ## What a run costs
 
-What is read. The baseline pass reads every coarse channel of the three ON observations
+In cascade mode, the baseline pass reads every coarse channel of the three ON observations
 once. Each injection then reads its own coarse channel of the three ON observations again
 for detection with the overlay, and spans of all six observations for its background plate
 and for each distinct covering stamp it scores. GBT-style files with chunks of shape
@@ -130,7 +158,7 @@ while the machine carried a load of about 22:
   one worker (312 s over 1,536), of which the warm read is 0.065 s, so a cache that cost
   nothing could remove at most that third.
 
-The default grid averages about 1,260 injections per cadence. Each injection costs about
+The default trial grid averages about 1,260 injections per cadence. Each injection costs about
 1.0 s with eight workers and 1.5 s with one (the run above less the PFB response and the
 baseline pass, divided by 168). On top of that each cadence pays its baseline pass, and
 the first cadence of a geometry in a run pays the PFB response, which is kept for the
@@ -142,7 +170,7 @@ about as many injections there as here, and the reads grow with the injections. 
 checkpoint is written per completed cadence, so an interruption costs at most one
 cadence.
 
-Each curve uses the verdict with that injection alone. The tool replaces its channel's
+Each cascade curve uses the verdict with that injection alone. The tool replaces its channel's
 hit lists in the clean cadence and runs the full merge. Separate coarse channels cannot
 interact through DC removal, bandpass correction, or covering stamp pixels. The joint
 pass additionally measures changes caused by merging all of a pass's hit lists together.
@@ -164,12 +192,15 @@ tests exercise staging order and size with synthetic arrays and do not test GPU 
 
 ## Read the outputs
 
-- **`records.jsonl`** contains one measured trial per line. It includes the cadence and
-  reference bin, the draw and both S/N values, the line power, and the isolated, clean
+- **`records.jsonl`** (format version 4) contains one measured trial per line. It includes the
+  cadence and reference bin, the draw and both S/N values, the line power, and the isolated, clean
   baseline, and joint stage values. Attributes distinguish `no_raw_hit`, `absorbed`,
-  `invalid_stamp`, `screened_out`, `failed_decision`, and `candidate`. The S/N cell
+  `invalid_stamp`, `screened_out`, `failed_decision`, and `candidate`. A grid verdict
+  with no covering tile reports `no_tile`. The S/N cell
   denotes the requested value. The signal's `f0_hz` is relative to the recorded
-  `plate_start_bin`. Every stamp has the same keys. Unavailable scores are JSON `null`,
+  `plate_start_bin`. Each stamp's `reference_offset` is its reference bin minus its
+  start bin, in native channels from zero through the stamp width minus one.
+  Every stamp has the same keys. Unavailable scores are JSON `null`,
   and `error` is `null` for a valid stamp. Under the deterministic rule `screened_out`
   and `failed_decision` partition the non-candidates by the screen value, which that
   rule does not use as a gate.
@@ -187,7 +218,7 @@ tests exercise staging order and size with synthetic arrays and do not test GPU 
 - **`checkpoints/`** holds the fingerprinted run manifest and one atomic checkpoint per
   completed cadence. The checkpoint unit is the whole cadence: an interruption or a
   read error partway through one discards that cadence's completed passes, and the
-  resume measures it again from its first injection. A default cadence takes 20 to 40
+  resume measures it again from its first injection. A default cascade cadence takes 20 to 40
   minutes with its files cached and longer on a first read (see "What a run costs"),
   which is worth knowing before a run on a shared node. Read errors are
   reported in the current summary and retried on resume. Re-run the command against

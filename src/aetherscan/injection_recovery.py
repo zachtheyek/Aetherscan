@@ -1,4 +1,4 @@
-"""Measure narrowband injection recovery with the inference cascade."""
+"""Measure narrowband injection recovery with production inference proposals."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import signal
 import tempfile
 from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, replace
 from itertools import pairwise, product
 from typing import TYPE_CHECKING, Any
@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from aetherscan import location_probe as probe
+from aetherscan import tile_grid
 from aetherscan.signal_model import (
     _FWHM_PER_SIGMA,
     _TAIL_SIGMA,
@@ -47,7 +48,7 @@ if TYPE_CHECKING:
         [np.ndarray, list[int], Config, list[str]], tuple[StampScores, np.ndarray]
     ]
 
-VERSION = 3
+VERSION = 4
 ON = (0, 2, 4)
 
 
@@ -281,6 +282,10 @@ def schedule(
     return requests
 
 
+def _no_grid_bandpass(_channel: np.ndarray) -> np.ndarray:
+    raise RuntimeError("The tile grid does not flatten the bandpass")
+
+
 def open_cadence(cadence: Cadence, config: Config) -> tuple[probe.ProbeContext, StampGeometry]:
     import h5py  # noqa: PLC0415
 
@@ -326,7 +331,10 @@ def open_cadence(cadence: Cadence, config: Config) -> tuple[probe.ProbeContext, 
         )
     except ValueError as exc:
         raise InvalidCadenceError(str(exc)) from exc
-    flattener, method, _ = probe.select_bandpass_flattener(config, axis)
+    if settings.proposal == "tile_grid":
+        flattener, method = _no_grid_bandpass, "none"
+    else:
+        flattener, method, _ = probe.select_bandpass_flattener(config, axis)
     reader = CheckedReader(probe.HDF5LocationReader())
     return probe.ProbeContext(paths, axis, config, flattener, method, dtypes, reader), time
 
@@ -596,14 +604,20 @@ def finite(value: float | np.floating) -> float | None:
 
 
 def verdict(
-    raw: probe.ProbeResult, starts: list[int], scores: dict[int, dict[str, Any]]
+    raw: probe.ProbeResult | None,
+    starts: list[int],
+    scores: dict[int, dict[str, Any]],
+    reference: int,
 ) -> dict[str, Any]:
-    stamps = [scores[start] for start in starts]
+    stamps = [{**scores[start], "reference_offset": reference - start} for start in starts]
     candidate = any(stamp["is_candidate"] for stamp in stamps)
+    raw_hit = None if raw is None else raw.ed_would_propose
     if candidate:
         stage = "candidate"
+    elif not starts and raw is None:
+        stage = "no_tile"
     elif not starts:
-        stage = "absorbed" if raw.ed_would_propose else "no_raw_hit"
+        stage = "absorbed" if raw_hit else "no_raw_hit"
     elif not any(stamp["valid"] for stamp in stamps):
         stage = "invalid_stamp"
     elif any(stamp["screen_pass"] for stamp in stamps):
@@ -611,8 +625,8 @@ def verdict(
     else:
         stage = "screened_out"
     return {
-        "raw_hit": raw.ed_would_propose,
-        "proposal_max_k2": finite(raw.proposal_max_k2),
+        "raw_hit": raw_hit,
+        "proposal_max_k2": None if raw is None else finite(raw.proposal_max_k2),
         "proposed": bool(starts),
         "covering_starts": starts,
         "candidate": candidate,
@@ -668,15 +682,50 @@ def measure_pass(
     )
     results = [
         {
-            "injected": verdict(hit, alone, scores),
-            "joint": verdict(hit, joint, scores),
-            "baseline": verdict(clean, baseline, clean_scores),
+            "injected": verdict(hit, alone, scores, item.reference),
+            "joint": verdict(hit, joint, scores, item.reference),
+            "baseline": verdict(clean, baseline, clean_scores, item.reference),
         }
-        for hit, clean, alone, joint, baseline in zip(
-            raw, baseline_raw, isolated_covers, joint_covers, baseline_covers, strict=True
+        for item, hit, clean, alone, joint, baseline in zip(
+            injections,
+            raw,
+            baseline_raw,
+            isolated_covers,
+            joint_covers,
+            baseline_covers,
+            strict=True,
         )
     ]
     return results, joint_starts, injected
+
+
+def measure_grid_pass(
+    context: probe.ProbeContext,
+    grid_starts: list[int],
+    injections: list[Injection],
+    scorer: StampScorer,
+    batch_size: int,
+) -> list[dict[str, Any]]:
+    """Score the tiles covering the pass's references with and without its overlays."""
+    if len({item.channel for item in injections}) != len(injections):
+        raise ValueError("Each injection in a pass must occupy a different coarse channel")
+    overlays = {item.channel: item.render() for item in injections}
+    injected = replace(
+        context,
+        reader=InjectingReader(context.reader, context.h5_paths, overlays.values()),
+        energy_cache={},
+    )
+    width = context.config.inference.stamp_width
+    covers = [covering_starts(grid_starts, item.reference, width) for item in injections]
+    starts = {start for covering in covers for start in covering}
+    clean_scores = stamp_scores(context, starts, scorer, batch_size)
+    scores = stamp_scores(injected, starts, scorer, batch_size)
+    results = []
+    for item, covering in zip(injections, covers, strict=True):
+        recovered = verdict(None, covering, scores, item.reference)
+        baseline = verdict(None, covering, clean_scores, item.reference)
+        results.append({"injected": recovered, "joint": recovered, "baseline": baseline})
+    return results
 
 
 def measure_cadence(
@@ -701,16 +750,28 @@ def measure_cadence(
             placements.append(injection)
     records = []
     if placements:
-        channels = {item.channel for item in placements}
-        with energy_pool(context, workers) as execute:
-            blocks, cache = collect_hits(context, execute, None, channels)
-            context.energy_cache.update(cache)
-            baseline_starts = placed_starts(context, blocks)
+        grid_mode = context.config.inference.proposal == "tile_grid"
+        # The grid needs no hits: no energy-detection pool is started for it.
+        with nullcontext() if grid_mode else energy_pool(context, workers) as execute:
+            if grid_mode:
+                width = context.config.inference.stamp_width
+                stride = tile_grid.tile_stride(context.config)
+                grid_starts = tile_grid.tile_starts(context.axis.nchans, width, stride).tolist()
+            else:
+                channels = {item.channel for item in placements}
+                blocks, cache = collect_hits(context, execute, None, channels)
+                context.energy_cache.update(cache)
+                baseline_starts = placed_starts(context, blocks)
             for pass_index, injections in enumerate(pack_passes(placements, max_channels)):
-                # Keep only the records so the injecting reader dies before the next pass.
-                results = measure_pass(
-                    context, execute, blocks, baseline_starts, injections, scorer, batch_size
-                )[0]
+                if grid_mode:
+                    results = measure_grid_pass(
+                        context, grid_starts, injections, scorer, batch_size
+                    )
+                else:
+                    # Keep only the records so the injecting reader dies before the next pass.
+                    results = measure_pass(
+                        context, execute, blocks, baseline_starts, injections, scorer, batch_size
+                    )[0]
                 for item, result in zip(injections, results, strict=True):
                     records.append(
                         {
@@ -730,7 +791,7 @@ def measure_cadence(
                             "noise_ref": item.noise_ref,
                             "line_power": item.line_power,
                             "geometry": asdict(item.geometry),
-                            "bandpass": context.bandpass_method,
+                            "bandpass": None if grid_mode else context.bandpass_method,
                             **result,
                         }
                     )

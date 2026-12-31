@@ -1,4 +1,4 @@
-"""CPU tests for physical injection, cascade replay, and recovery bookkeeping."""
+"""CPU tests for physical injection, cascade and grid recovery, and bookkeeping."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import pickle
 import runpy
 import shutil
 import signal
+import sys
 import weakref
 from dataclasses import asdict, replace
 from functools import partial
@@ -23,7 +24,8 @@ from scipy.stats import binomtest
 from aetherscan import injection_recovery as recovery
 from aetherscan import location_probe as probe
 from aetherscan import preprocessing as prep
-from aetherscan.config import InferenceConfig, ReproducibilityConfig, get_config
+from aetherscan import tile_grid
+from aetherscan.config import LEGACY_PROPOSAL, InferenceConfig, ReproducibilityConfig, get_config
 from aetherscan.pfb import gen_coarse_channel_response
 from aetherscan.signal_model import InjectionSpec, SignalParams, StampGeometry, render_signal
 
@@ -311,7 +313,7 @@ def test_merge_can_absorb_the_covering_raw_hit(arrays_context):
     starts = recovery.placed_starts(context, hits)
     assert recovery.covering_starts(starts, 800, 512) == []
     assert (
-        recovery.verdict(SimpleNamespace(ed_would_propose=True, proposal_max_k2=5.0), [], {})[
+        recovery.verdict(SimpleNamespace(ed_would_propose=True, proposal_max_k2=5.0), [], {}, 800)[
             "attribution"
         ]
         == "absorbed"
@@ -329,6 +331,218 @@ def test_joint_merge_can_change_proposal_in_another_coarse_channel(arrays_contex
     joint = recovery.placed_starts(context, baseline, {**left, **right})
     assert recovery.covering_starts(isolated, 2816, 512) == [2432]
     assert recovery.covering_starts(joint, 2816, 512) == []
+
+
+def _measure_proposal(context, time, proposal, *, max_channels=2):
+    context.config.inference.proposal = proposal
+    cadence = recovery.Cadence("L", {"target": "SYNTHETIC"}, tuple(context.h5_paths))
+    cell = recovery.Cell("eti", 80, (0, 0), (2, 5))
+    requests = recovery.schedule([cadence], [cell], 4, 42)[cadence.identity]
+    outcome = recovery.measure_cadence(
+        cadence,
+        replace(context, energy_cache={}),
+        time,
+        requests,
+        InjectionSpec(matched_downsample=1),
+        42,
+        1,
+        max_channels,
+        _fake_scorer,
+        4,
+    )
+    assert not outcome["misses"]
+    assert len(outcome["records"]) == len(requests)
+    return outcome["records"]
+
+
+@pytest.mark.parametrize("stride", [2, 4, 8])
+def test_covering_starts_matches_brute_force(stride):
+    nchans, width = 27, 8
+    starts = tile_grid.tile_starts(nchans, width, stride).tolist()
+    for reference in range(nchans):
+        expected = [start for start in starts if start <= reference < start + width]
+        assert recovery.covering_starts(starts, reference, width) == expected
+
+
+@pytest.mark.parametrize(
+    "overlap_search,overlap_fraction,tile_count", [(True, 0.5, 2), (True, 0.25, 4), (False, 0.5, 1)]
+)
+def test_grid_uses_covering_tiles(arrays_context, overlap_search, overlap_fraction, tile_count):
+    context, time = arrays_context
+    settings = context.config.inference
+    settings.overlap_search = overlap_search
+    settings.overlap_fraction = overlap_fraction
+    width = settings.stamp_width
+    grid = tile_grid.tile_starts(context.axis.nchans, width, width // tile_count).tolist()
+    for row in _measure_proposal(context, time, "tile_grid"):
+        reference = row["reference_bin"]
+        starts = [start for start in grid if start <= reference < start + width]
+        assert len(starts) == tile_count
+        for name in ("injected", "joint", "baseline"):
+            assert row[name]["covering_starts"] == starts
+            assert [stamp["reference_offset"] for stamp in row[name]["stamps"]] == [
+                reference - start for start in starts
+            ]
+
+
+def _grid_injection(context, time, reference):
+    width = context.config.inference.stamp_width
+    midpoint = width // 2
+    return recovery.Injection(
+        recovery.Request(recovery.Cell("eti", 80, (0, 0), (1, 1)), 0),
+        reference // context.axis.coarse_channel_width,
+        reference,
+        SignalParams(midpoint * time.df_hz, 0, 1, 80, (1, 0, 1, 0, 1, 0), "eti"),
+        reference - midpoint,
+        2.0,
+        1000.0,
+        replace(time, n_chan=width),
+        midpoint,
+        midpoint + 1,
+    )
+
+
+@pytest.mark.parametrize(
+    "stage,screened,candidate",
+    [
+        ("candidate", True, True),
+        ("invalid_stamp", False, False),
+        ("failed_decision", True, False),
+        ("screened_out", False, False),
+    ],
+)
+def test_grid_verdict_fields(arrays_context, stage, screened, candidate):
+    context, time = arrays_context
+    item = _grid_injection(context, time, 800)
+    if stage == "invalid_stamp":
+        for array in context.reader.arrays.values():
+            array.fill(0)
+        item = replace(item, line_power=0.0)
+
+    def scorer(stamps, starts, config, paths):
+        scores, mc_pass = _fake_scorer(stamps, starts, config, paths)
+        scores.screened[:] = screened
+        scores.candidates[:] = candidate
+        return scores, mc_pass
+
+    (result,) = recovery.measure_grid_pass(context, [0, 512, 1024], [item], scorer, 4)
+    assert result["joint"] == result["injected"]
+    for verdict in result.values():
+        assert verdict["raw_hit"] is None
+        assert verdict["proposal_max_k2"] is None
+        assert verdict["proposed"] is True
+        assert verdict["candidate"] is candidate
+        assert verdict["attribution"] == stage
+
+
+def test_grid_verdict_without_a_covering_tile():
+    verdict = recovery.verdict(None, [], {}, 0)
+    assert verdict["attribution"] == "no_tile"
+    assert verdict["proposed"] is False
+    assert verdict["candidate"] is False
+
+
+def test_grid_scores_clean_baseline(arrays_context, monkeypatch):
+    context, time = arrays_context
+    for array in context.reader.arrays.values():
+        array.fill(2)
+    # Keep native pixel levels for this scorer, while exercising extraction and overlay reads.
+    monkeypatch.setattr(probe, "normalize_stamp", lambda pixels, config: pixels)
+
+    def scorer(stamps, starts, config, paths):
+        scores, mc_pass = _fake_scorer(stamps, starts, config, paths)
+        scores.raw = stamps.max(axis=(1, 2, 3))
+        scores.candidates = scores.raw > 10
+        return scores, mc_pass
+
+    items = [_grid_injection(context, time, reference) for reference in (800, 2848)]
+    results = recovery.measure_grid_pass(context, [512, 768, 2560, 2816], items, scorer, 4)
+    assert len(results) == 2
+    for result in results:
+        assert result["injected"]["candidate"] is True
+        assert result["baseline"]["candidate"] is False
+        assert [stamp["raw_rf_probability"] for stamp in result["baseline"]["stamps"]] == [2, 2]
+        assert all(stamp["raw_rf_probability"] > 10 for stamp in result["injected"]["stamps"])
+
+
+def test_grid_cadence_bypasses_energy_detection(arrays_context, monkeypatch):
+    for name in ("energy_pool", "collect_hits", "placed_starts"):
+        monkeypatch.setattr(recovery, name, Mock(side_effect=AssertionError(name)))
+    records = _measure_proposal(*arrays_context, "tile_grid")
+    assert all(row["injected"]["proposed"] for row in records)
+
+
+def test_same_seed_places_both_proposals_identically(arrays_context):
+    cascade = _measure_proposal(*arrays_context, LEGACY_PROPOSAL)
+    grid = _measure_proposal(*arrays_context, "tile_grid")
+    fields = ("reference_bin", "signal", "line_power", "pass", "coarse_channel")
+    assert [[row[name] for name in fields] for row in grid] == [
+        [row[name] for name in fields] for row in cascade
+    ]
+    for records in (cascade, grid):
+        assert any(row["injected"]["stamps"] for row in records)
+        for row in records:
+            for name in ("injected", "joint", "baseline"):
+                for stamp in row[name]["stamps"]:
+                    assert stamp["reference_offset"] == row["reference_bin"] - stamp["start"]
+
+
+def test_grid_respects_channels_per_pass(arrays_context):
+    cascade = _measure_proposal(*arrays_context, LEGACY_PROPOSAL, max_channels=1)
+    grid = _measure_proposal(*arrays_context, "tile_grid", max_channels=1)
+    assert len({row["coarse_channel"] for row in grid}) == 2
+    grid_passes = [row["pass"] for row in grid]
+    assert len(set(grid_passes)) == len(grid)
+    assert grid_passes == [row["pass"] for row in cascade]
+
+
+def test_grid_pass_scores_shared_tile_once_per_context(arrays_context):
+    context, time = arrays_context
+    items = [_grid_injection(context, time, reference) for reference in (2047, 2048)]
+    scorer = Mock(wraps=_fake_scorer)
+    results = recovery.measure_grid_pass(context, [1536, 1792, 2048], items, scorer, 4)
+    assert [call.args[1] for call in scorer.call_args_list] == [[1536, 1792, 2048]] * 2
+    for result, offset in zip(results, (255, 256), strict=True):
+        for verdict in result.values():
+            (shared,) = [stamp for stamp in verdict["stamps"] if stamp["start"] == 1792]
+            assert shared["reference_offset"] == offset
+
+
+def test_open_grid_cadence_skips_bandpass(arrays_context, tmp_path, monkeypatch):
+    original, time = arrays_context
+    config, axis = original.config, original.axis
+    config.inference.proposal = "tile_grid"
+    config.inference.bandpass_method = "pfb"
+    paths = []
+    for index, (name, pixels) in enumerate(original.reader.arrays.items()):
+        path = tmp_path / f"{name}.h5"
+        with h5py.File(path, "w") as handle:
+            dset = handle.create_dataset("data", data=pixels[:, None, :])
+            dset.attrs.update(
+                fch1=axis.fch1,
+                foff=axis.foff,
+                nchans=axis.nchans,
+                nfpc=axis.coarse_channel_width,
+                tsamp=time.dt_s,
+                tstart=60000 + time.obs_start_s[index] / 86400,
+            )
+        paths.append(str(path))
+    cadence = recovery.Cadence("L", {"target": "SYNTHETIC"}, tuple(paths))
+    select = Mock(side_effect=RuntimeError("bandpass selector called"))
+    monkeypatch.setattr(probe, "select_bandpass_flattener", select)
+
+    context, time = recovery.open_cadence(cadence, config)
+    assert context.bandpass_method == "none"
+    with pytest.raises(RuntimeError, match="tile grid does not flatten the bandpass"):
+        context.bandpass_flatten(np.empty((0, 0)))
+    records = _measure_proposal(context, time, "tile_grid")
+    assert all(row["bandpass"] is None for row in records)
+    select.assert_not_called()
+
+    config.inference.proposal = LEGACY_PROPOSAL
+    with pytest.raises(RuntimeError, match="bandpass selector called"):
+        recovery.open_cadence(cadence, config)
+    select.assert_called_once_with(config, context.axis)
 
 
 def test_results_stable_across_batch_sizes_order_and_resume(arrays_context, tmp_path):
@@ -664,7 +878,7 @@ def test_cli_catalog_exclusions_and_partial_outputs(tmp_path, monkeypatch, array
     manifest = args.output_dir / "checkpoints" / "run.json"
     original_manifest = manifest.read_text(encoding="utf-8")
     stored = json.loads(original_manifest)
-    assert stored["tool_version"] == recovery.VERSION
+    assert stored["tool_version"] == recovery.VERSION == 4
     manifest.write_text(
         recovery.json_line({**stored, "tool_version": recovery.VERSION - 1}), encoding="utf-8"
     )
@@ -674,7 +888,7 @@ def test_cli_catalog_exclusions_and_partial_outputs(tmp_path, monkeypatch, array
 
     def read_without_reusing_checkpoint(path, *args, **kwargs):
         if path.parent == manifest.parent and path != manifest:
-            pytest.fail(f"Resume tried to reuse a checkpoint from another version: {path}")
+            pytest.fail(f"Resume tried to reuse a checkpoint with different run inputs: {path}")
         return read_text(path, *args, **kwargs)
 
     with monkeypatch.context() as patch:
@@ -683,6 +897,13 @@ def test_cli_catalog_exclusions_and_partial_outputs(tmp_path, monkeypatch, array
             cli["run"](args)
     assert records_path.read_bytes() == original_records
     manifest.write_text(original_manifest, encoding="utf-8")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(args, "proposal", "tile_grid")
+        patch.setattr(Path, "read_text", read_without_reusing_checkpoint)
+        with pytest.raises(ValueError, match="Resume inputs differ"):
+            cli["run"](args)
+    assert records_path.read_bytes() == original_records
 
     Path("0_obs0.h5").write_bytes(b"changed completed input")
     with pytest.raises(ValueError, match="Resume inputs differ"):
@@ -835,10 +1056,10 @@ def test_invalid_covering_stamp_attribution(arrays_context):
         data[:, :512] = 0
     scores = recovery.stamp_scores(context, [0, 512], _fake_scorer, batch_size=2)
     raw = SimpleNamespace(ed_would_propose=True, proposal_max_k2=100)
-    invalid = recovery.verdict(raw, [0], scores)
+    invalid = recovery.verdict(raw, [0], scores, 511)
     assert invalid["proposed"] and not invalid["candidate"]
     assert invalid["attribution"] == "invalid_stamp"
-    assert recovery.verdict(raw, [0, 512], scores)["attribution"] != "invalid_stamp"
+    assert recovery.verdict(raw, [0, 512], scores, 512)["attribution"] != "invalid_stamp"
     assert scores[0].keys() == scores[512].keys()
     assert scores[0]["error"] and scores[512]["error"] is None
     for key in (
@@ -851,32 +1072,82 @@ def test_invalid_covering_stamp_attribution(arrays_context):
         assert scores[0][key] is None
 
 
-def _parse_recovery(config_path, *options):
+def _recovery_cli():
     path = Path(__file__).resolve().parents[2] / "utils" / "injection_recovery.py"
-    cli = runpy.run_path(str(path))
-    args = cli["build_parser"]().parse_args(
-        [
-            "--h5-files",
-            "a",
-            "b",
-            "c",
-            "d",
-            "e",
-            "f",
-            "--band",
-            "L",
-            "--output-dir",
-            "recovery",
-            "--encoder-path",
-            "encoder.keras",
-            "--rf-path",
-            "random_forest.joblib",
-            "--config-path",
-            str(config_path),
-            *options,
-        ]
-    )
+    return runpy.run_path(str(path))
+
+
+def _recovery_flags(config_path, *options):
+    return [
+        "--h5-files",
+        "a",
+        "b",
+        "c",
+        "d",
+        "e",
+        "f",
+        "--band",
+        "L",
+        "--output-dir",
+        "recovery",
+        "--encoder-path",
+        "encoder.keras",
+        "--rf-path",
+        "random_forest.joblib",
+        "--config-path",
+        str(config_path),
+        *options,
+    ]
+
+
+def _parse_recovery(config_path, *options):
+    cli = _recovery_cli()
+    args = cli["build_parser"]().parse_args(_recovery_flags(config_path, *options))
     return cli, args
+
+
+@pytest.mark.parametrize(
+    "saved,flags,expected",
+    [
+        (None, (), LEGACY_PROPOSAL),
+        ("tile_grid", (), "tile_grid"),
+        (LEGACY_PROPOSAL, ("--proposal", "tile_grid"), "tile_grid"),
+        ("tile_grid", ("--proposal", LEGACY_PROPOSAL), LEGACY_PROPOSAL),
+    ],
+)
+def test_cli_proposal_override_and_defaults(tmp_path, saved, flags, expected):
+    config = get_config().to_dict()
+    if saved is None:
+        config["inference"].pop("proposal")
+    else:
+        config["inference"]["proposal"] = saved
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    cli, args = _parse_recovery(config_path, *flags)
+    assert cli["configure_inference"](args).inference.proposal == expected
+
+
+def test_cli_rejects_invalid_tile_stride_before_opening_cadence(tmp_path, monkeypatch, capsys):
+    config = get_config()
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps(config.to_dict()), encoding="utf-8")
+    with monkeypatch.context() as patch:
+        patch.setattr(config.inference, "overlap_fraction", 0.3)
+        with pytest.raises(ValueError) as error:
+            tile_grid.tile_stride(config)
+
+    open_cadence = Mock(side_effect=AssertionError("opened a cadence before validating the stride"))
+    monkeypatch.setattr(recovery, "open_cadence", open_cadence)
+    stride = Mock(wraps=tile_grid.tile_stride)
+    monkeypatch.setattr(tile_grid, "tile_stride", stride)
+    flags = _recovery_flags(config_path, "--proposal", "tile_grid", "--overlap-fraction", "0.3")
+    monkeypatch.setattr(sys, "argv", ["injection_recovery.py", *flags])
+    with pytest.raises(SystemExit) as exit_info:
+        _recovery_cli()["main"]()
+    assert exit_info.value.code == 1
+    assert capsys.readouterr().err.endswith(f"injection_recovery.py: {error.value}\n")
+    stride.assert_called_once_with(config)
+    open_cadence.assert_not_called()
 
 
 def test_cli_sampling_seed_leaves_production_stamp_scores_identical(tmp_path, monkeypatch):

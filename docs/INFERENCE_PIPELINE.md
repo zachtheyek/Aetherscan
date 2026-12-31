@@ -673,7 +673,7 @@ centre of its representative tile; see [`CANDIDATE_EVENTS.md`](CANDIDATE_EVENTS.
 
 What this first version does not do yet (#451):
 
-- The location probe and the injection-recovery tool still use the cascade's placements.
+- The location probe still uses the cascade's placements.
 - Frequencies outside the receiver's range and inside its notch are scored like any other
   tile (#632). The event list flags such events at report time.
 
