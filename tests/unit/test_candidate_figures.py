@@ -383,6 +383,35 @@ class TestStampFrequencyRange:
         assert candidate_figures._event_frequency_range_mhz(row) == expected
         assert candidate_frequency_range_mhz(row) == (1400.012, 1400.019)
 
+    @pytest.mark.parametrize(
+        ("frequency_mhz", "expected"),
+        [
+            (1400.016, (1400.012, 1400.019)),
+            (1499.984, (1499.988, 1499.981)),
+            (1450.0, (1499.988, 1499.981)),
+        ],
+        ids=["header-agrees", "geometry-agrees", "neither-agrees"],
+    )
+    def test_event_range_follows_the_grid_that_gives_the_stamp_its_frequency(
+        self, tmp_path, frequency_mhz, expected
+    ):
+        # A sidecar whose two sources disagree: the event list resolves the one whose grid
+        # agrees with the stamp's frequency, and the borders must come from the same one.
+        pixels = tmp_path / "cad.npy"
+        pixels.with_suffix(".json").write_text(
+            json.dumps(
+                {
+                    "header": {"fch1": 1400.0, "foff": 0.001},
+                    "geometry": {"fch1": 1500.0, "foff": -0.001},
+                    "stamp_starts": [12],
+                    "stamp_width": 8,
+                }
+            ),
+            encoding="utf-8",
+        )
+        row = {"npy_path": str(pixels), "snippet_index": 0, "frequency_mhz": frequency_mhz}
+        assert candidate_figures._event_frequency_range_mhz(row) == pytest.approx(expected)
+
 
 class TestCandidateSnippetSidecar:
     """#302: stamp-cache pruning deletes the .npy after scoring; candidate snippets are

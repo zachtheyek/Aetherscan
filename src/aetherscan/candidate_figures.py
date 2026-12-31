@@ -449,15 +449,30 @@ def _load_event_member_pixels(
 
 
 def _event_frequency_range_mhz(member: dict) -> tuple[float, float] | None:
-    """Prefer the resolved geometry for event borders, then try the header."""
+    """Border frequencies of a member's stamp from the grid the event list resolved.
+
+    The sidecar's geometry is tried before its header. When the member has a frequency,
+    the first source that puts the stamp's centre within one channel of it wins, which is
+    how the event list chooses between the two; otherwise the first usable source does.
+    """
     metadata = _load_sidecar_cached(cadence_metadata_path(member["npy_path"]))
+    ranges = []
     if metadata and isinstance(metadata.get("geometry"), dict):
-        bounds = stamp_frequency_range_mhz(
-            {**metadata, "header": metadata["geometry"]}, member["snippet_index"]
+        ranges.append(
+            stamp_frequency_range_mhz(
+                {**metadata, "header": metadata["geometry"]}, member["snippet_index"]
+            )
         )
-        if bounds is not None:
-            return bounds
-    return candidate_frequency_range_mhz(member)
+    ranges.append(candidate_frequency_range_mhz(member))
+    ranges = [bounds for bounds in ranges if bounds is not None]
+    center = member.get("frequency_mhz")
+    if center is not None and ranges:
+        width = int(metadata["stamp_width"])
+        for left, right in ranges:
+            channel = (right - left) / (width - 1) if width > 1 else 0.0
+            if abs(left + channel * (width // 2) - center) <= abs(channel):
+                return left, right
+    return ranges[0] if ranges else None
 
 
 def render_event_figure(
