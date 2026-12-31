@@ -136,12 +136,13 @@ forest's probability on the posterior-mean features exceeds 0.99**
   samples from the encoder's posterior) above 0.99. A stamp had to pass both, so that rule's
   candidates are a subset of the screen's. It can still be selected with
   `--decision-score mc_mean`.
-- Why: two separate audit measurements of clean ON-only recall with the v1.2.0 weights. In
-  the release comparison on 30,000 matched clean cadences: 0.84% under the old default and
-  78.6% under the deterministic score > 0.99. On backgrounds of a target the model never saw,
-  HIP15638 (40,000 cadences per class): 0.97% under the old default, 77.9% under the
-  deterministic score > 0.99, and 96.6% for > 0.5. The two measurements of the deterministic
-  score at 0.99 use different backgrounds and agree within a point.
+- Why: two audit measurements of clean ON-only recall with the v1.2.0 weights, both on
+  backgrounds of a target the model never saw (HIP15638; entry 8.9). In the release
+  comparison, 30,000 clean cadences matched between the two releases in the three S/N ranges
+  their curricula share: 0.84% under the old default and 78.6% under the deterministic score
+  > 0.99. In the held-out synthetic test, 40,000 cadences per class: 0.97% under the old
+  default, 77.9% under the deterministic score > 0.99, and 96.6% for > 0.5. The two samples
+  differ in size and S/N range, and agree within a point on the deterministic score at 0.99.
 - Where: #447, #449, PR #504; [audit report](audits/2026-12-pre-roadmap-audit.md), summary
   and section 1.1.
 - Status: in force. The deterministic rule's real-data row count (16,547) replaces the old
@@ -345,8 +346,8 @@ written before #458 give their geometry through their `header`.**
   chain does not run away on that data. That run, made on 2026-12-26 before the deterministic
   rule became the default (entry 1.4), is the regression reference of entry 8.1: its 14,776
   candidate stamps are those of the previous rule (the screen, then the Monte-Carlo mean)
-  with both cutoffs at 0.5, a subset of the 16,547 that the deterministic rule gives on the
-  same cadences. The event figures of this entry and of entries 1.2, 4.2 and 4.4 all come
+  with the candidate cutoff lowered to 0.5 and the screen at its default 0.5, a subset of the
+  16,547 that the deterministic rule gives on the same cadences. The event figures of this entry and of entries 1.2, 4.2 and 4.4 all come
   from that candidate set; they describe the list's behaviour on real data, not the current
   default's candidate count.
 - Where: #489, PR #626.
@@ -935,7 +936,7 @@ root is not importable there.**
 
 ## Open measurements
 
-These decisions are pending, or their effect has not yet been measured or separated:
+Measurements still owed:
 
 - **Normalisation against generator.** The v2 recipe changed the generator and the
   normalisation (`observation_robust_log`) together. The pilot comparison measured the whole
