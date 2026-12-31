@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 from collections.abc import Iterator
 from typing import TYPE_CHECKING
 
@@ -12,16 +11,18 @@ if TYPE_CHECKING:
     from aetherscan.config import Config
     from aetherscan.location_probe import ProbeContext
 
-logger = logging.getLogger(__name__)
-
 
 def tile_stride(config: Config) -> int:
-    """Return the grid step using the cascade's overlap offset when configured."""
+    """Return the grid step using the cascade's overlap offset when configured.
+
+    An offset of zero channels means no overlap, as it does for the location probe's
+    placements: the step is then the stamp width.
+    """
     settings = config.inference
     width = settings.stamp_width
     fraction = settings.overlap_fraction
     factor = config.data.downsample_factor
-    stride = int(fraction * width) if settings.overlap_search else width
+    stride = (int(fraction * width) or width) if settings.overlap_search else width
     if not 0 < stride <= width or (settings.store_downsampled_stamps and stride % factor):
         raise ValueError(
             f"Invalid tile stride {stride} from inference.stamp_width={width}, "
@@ -40,13 +41,18 @@ def tile_starts(nchans: int, stamp_width: int, stride: int) -> np.ndarray:
     """
     import numpy as np  # noqa: PLC0415
 
+    if stamp_width <= 0 or stride <= 0:
+        raise ValueError(f"stamp_width and stride must be positive, got {stamp_width} and {stride}")
     return np.arange(0, nchans - stamp_width + 1, stride, dtype=np.int64)
 
 
 def tile_blocks(n_tiles: int, block_tiles: int) -> Iterator[range]:
-    """Yield consecutive ranges into the tile grid."""
-    for start in range(0, n_tiles, block_tiles):
-        yield range(start, min(start + block_tiles, n_tiles))
+    """Return consecutive ranges into the tile grid, refusing a block size that covers none."""
+    if block_tiles <= 0:
+        raise ValueError(f"block_tiles must be positive, got {block_tiles}")
+    return (
+        range(start, min(start + block_tiles, n_tiles)) for start in range(0, n_tiles, block_tiles)
+    )
 
 
 def read_tile_block(context: ProbeContext, starts: np.ndarray) -> np.ndarray:
@@ -59,13 +65,8 @@ def read_tile_block(context: ProbeContext, starts: np.ndarray) -> np.ndarray:
     time_bins = config.data.time_bins
     factor = config.data.downsample_factor if config.inference.store_downsampled_stamps else 1
     stored_width = width // factor
-    raw = np.empty(
-        (len(starts), config.data.num_observations, time_bins, stored_width), dtype=np.float32
-    )
-    if not len(starts):
-        return raw
-
-    start, end = int(starts[0]), int(starts[-1]) + width
+    # Refuse before anything is allocated or read, and an empty block like any other.
+    start = int(starts[0]) if len(starts) else 0
     if np.any(np.diff(starts) <= 0):
         raise ValueError("Tile starts must be strictly increasing")
     if width % factor or np.any((starts - start) % factor):
@@ -73,6 +74,13 @@ def read_tile_block(context: ProbeContext, starts: np.ndarray) -> np.ndarray:
             f"Tile starts must share one downsampling phase: the stamp width {width} and every "
             f"start's offset from the first must be divisible by {factor}"
         )
+    raw = np.empty(
+        (len(starts), config.data.num_observations, time_bins, stored_width), dtype=np.float32
+    )
+    if not len(starts):
+        return raw
+
+    end = int(starts[-1]) + width
     offsets = (starts - start) // factor
     for observation, path in enumerate(context.h5_paths):
         (span,) = context.reader.read_span([path], time_bins, start, end)
@@ -91,7 +99,12 @@ def read_tile_block(context: ProbeContext, starts: np.ndarray) -> np.ndarray:
 
 
 def normalize_tile_block(raw: np.ndarray, config: Config) -> tuple[np.ndarray, np.ndarray]:
-    """Return the production-normalized valid tiles and their mask in the input block."""
+    """Normalize a block like production does and say which of its tiles were valid.
+
+    Returns ``(normalized, valid)``. ``valid`` is a mask over the input block. ``normalized``
+    holds the valid tiles only, in order: one entry per True in ``valid``, not one per input
+    tile. The start of ``normalized[i]`` is ``starts[valid][i]``.
+    """
     import numpy as np  # noqa: PLC0415
 
     from aetherscan.preprocessing import (  # noqa: PLC0415

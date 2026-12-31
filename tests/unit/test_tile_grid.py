@@ -35,7 +35,10 @@ def config():
         (True, 0.5, True, 2048),
         (False, 0.5, True, 4096),
         (True, 0.501, True, None),
-        (True, 0.0, True, None),
+        # An offset of zero channels is no overlap, as for the probe's placements.
+        (True, 0.0, True, 4096),
+        (True, 0.0, False, 4096),
+        (True, 0.0001, True, 4096),
         (True, 0.501, False, 2052),
         # 0.3 x 4096 = 1228.8: truncated like the cascade's flank offset, not rounded.
         (True, 0.3, False, 1228),
@@ -81,11 +84,25 @@ def test_tile_starts_empty_for_short_band():
     assert tile_grid.tile_starts(STAMP_WIDTH - 1, STAMP_WIDTH, STAMP_WIDTH // 2).size == 0
 
 
+@pytest.mark.parametrize(("width", "stride"), [(STAMP_WIDTH, 0), (STAMP_WIDTH, -2048), (0, 2048)])
+def test_tile_starts_rejects_a_grid_that_cannot_advance(width, stride):
+    with pytest.raises(ValueError, match="must be positive"):
+        tile_grid.tile_starts(3 * STAMP_WIDTH, width, stride)
+
+
 def test_tile_blocks():
     blocks = list(tile_grid.tile_blocks(11, 4))
     assert all(isinstance(block, range) for block in blocks)
     assert [len(block) for block in blocks] == [4, 4, 3]
     assert [index for block in blocks for index in block] == list(range(11))
+    assert list(tile_grid.tile_blocks(0, 4)) == []
+
+
+@pytest.mark.parametrize("block_tiles", [0, -1])
+def test_tile_blocks_rejects_a_block_size_that_covers_nothing(block_tiles):
+    # At the call, not at the first iteration: a negative step would yield no block at all.
+    with pytest.raises(ValueError, match="block_tiles must be positive"):
+        tile_grid.tile_blocks(11, block_tiles)
 
 
 @pytest.fixture
@@ -146,14 +163,28 @@ def test_read_tile_block_matches_extract_stamp(cadence, overlap, stored):
             np.testing.assert_array_equal(actual_tile.view(np.uint32), expected.view(np.uint32))
 
 
-def test_read_tile_block_rejects_a_width_off_the_downsampling_factor(cadence):
+@pytest.mark.parametrize("starts", [[0, 2048], []], ids=["two", "empty"])
+def test_read_tile_block_rejects_a_width_off_the_downsampling_factor(cadence, starts):
     # The whole span is averaged at once: a width that is not a multiple of the factor would
-    # be padded at the span's end only, unlike a stamp averaged on its own.
+    # be padded at the span's end only, unlike a stamp averaged on its own. An empty block is
+    # refused like any other.
     config = cadence.config
     config.inference.stamp_width = STAMP_WIDTH - 4
     reader = Mock(wraps=cadence.reader)
     with pytest.raises(ValueError, match="one downsampling phase"):
-        tile_grid.read_tile_block(replace(cadence, reader=reader), np.array([0, 2048]))
+        tile_grid.read_tile_block(replace(cadence, reader=reader), np.array(starts, dtype=np.int64))
+    reader.read_span.assert_not_called()
+
+
+@pytest.mark.parametrize("stored", [True, False], ids=["downsampled", "native"])
+def test_read_tile_block_of_no_tiles(cadence, stored):
+    config = cadence.config
+    config.inference.store_downsampled_stamps = stored
+    reader = Mock(wraps=cadence.reader)
+    raw = tile_grid.read_tile_block(replace(cadence, reader=reader), np.array([], dtype=np.int64))
+    width = STAMP_WIDTH // config.data.downsample_factor if stored else STAMP_WIDTH
+    assert raw.shape == (0, config.data.num_observations, config.data.time_bins, width)
+    assert raw.dtype == np.float32
     reader.read_span.assert_not_called()
 
 
