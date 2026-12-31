@@ -24,6 +24,7 @@ background threads, and pyplot's global figure registry is not thread-safe.
 
 from __future__ import annotations
 
+import csv
 import json
 import logging
 import os
@@ -33,12 +34,14 @@ import time
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import numpy as np
 from matplotlib import colormaps
 from matplotlib.figure import Figure
 
 from aetherscan.benchmark import stage_timer
+from aetherscan.candidate_events import write_candidate_event_report
 from aetherscan.candidate_figures import (
     OBS_ROW_LABELS,
     candidate_frequency_range_mhz,
@@ -1426,8 +1429,6 @@ def write_candidate_triage_report() -> str | None:
     ranking only — nothing here gates candidacy: a genuine technosignature is itself OOD
     with respect to synthetic training data.
     """
-    import csv  # noqa: PLC0415  # stdlib; only this report needs it
-
     config = get_config()
     tag = config.checkpoint.save_tag
 
@@ -1517,6 +1518,23 @@ def write_candidate_triage_report() -> str | None:
         f"survey OOD for {n_survey}, training OOD for {n_training})"
     )
     return report_path
+
+
+def write_candidate_event_list() -> tuple[Path, Path, Path] | None:
+    """Publish the ranked event reports and figures from the flushed run database."""
+    config = get_config()
+    db = get_db()
+    if db is None:
+        logger.info("Viz: no database instance; skipping candidate event list")
+        return None
+    db.flush()
+    tag = config.checkpoint.save_tag
+    paths = write_candidate_event_report(
+        tag, figures=config.inference.max_candidate_plots, run_config=config.to_dict()
+    )
+    if paths is None:
+        logger.info("Viz: no candidates recorded; skipping candidate event list")
+    return paths
 
 
 def plot_candidate_uncertainty() -> str | None:
@@ -1910,6 +1928,7 @@ def render_inference_visualizations(
         _viz_safe("candidate_frequency_map", plot_candidate_frequency)
         _viz_safe("candidate_gallery", plot_candidate_gallery)
         _viz_safe("candidate_triage", write_candidate_triage_report)
+        _viz_safe("candidate_events", write_candidate_event_list)
         _viz_safe("candidate_uncertainty", plot_candidate_uncertainty)
         _viz_safe("inference_latent_projection", plot_inference_latent_projection, collector)
         _viz_safe("inference_summary", plot_inference_summary, records, summaries, totals)

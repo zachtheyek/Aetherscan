@@ -8,13 +8,17 @@ from __future__ import annotations
 import csv
 import json
 import os
+from contextlib import contextmanager
+from pathlib import Path
 
 import joblib
 import numpy as np
 import pytest
 
-from aetherscan import inference_viz
+from aetherscan import candidate_events, inference_viz
 from aetherscan.config import get_config
+from aetherscan.db import get_machine_name
+from aetherscan.display_tag import display_tag
 from aetherscan.inference_viz import (
     CONFIDENCE_HIST_EDGES,
     InferenceVizCollector,
@@ -779,6 +783,127 @@ class TestSuiteEntryPoint:
         # The resumed record's missing sidecar would have warned; the two live ones render
         tag_dir = os.path.join(get_config().output_path, "plots", "inference", TAG)
         assert f"ed_stat_distributions_{TAG}.png" in os.listdir(tag_dir)
+
+
+def test_event_stage_flushes_and_matches_standalone(
+    tmp_path, initialized_runtime, monkeypatch, caplog
+):
+    db = initialized_runtime
+    config = get_config()
+    monkeypatch.setattr(config.checkpoint, "save_tag", TAG)
+    monkeypatch.setattr(config.inference, "max_candidate_plots", 1)
+    exclusion_ranges = [[1399.99, 1400.01]]
+    monkeypatch.setattr(config.inference, "report_exclude_frequency_ranges", exclusion_ranges)
+    snapshot = Path(config.output_path) / f"config_{display_tag(TAG, get_machine_name())}.json"
+    assert not snapshot.exists()
+    pixels = tmp_path / "events.npy"
+    np.save(pixels, np.ones((2, 6, 4, 8), dtype=np.float32))
+    db.write_inference_result(str(pixels), 0, 1, 0.99, frequency_mhz=1400, tag=TAG)
+    db.write_inference_result(str(pixels), 1, 1, 0.98, frequency_mhz=1420, tag=TAG)
+    calls = []
+    real_flush = db.flush
+    real_read = candidate_events._load_candidates
+    real_open = Path.open
+
+    def flush(*args, **kwargs):
+        result = real_flush(*args, **kwargs)
+        calls.append("flush")
+        return result
+
+    def read(*args, **kwargs):
+        calls.append("read")
+        return real_read(*args, **kwargs)
+
+    def write(*args, **kwargs):
+        calls.append("write")
+        assert args == (TAG,)
+        assert kwargs == {"figures": 1, "run_config": config.to_dict()}
+        return candidate_events.write_candidate_event_report(*args, **kwargs)
+
+    def open_during_stage(path, mode="r", *args, **kwargs):
+        assert path.suffix != ".csv" or mode == "w", f"Stage read a CSV: {path}"
+        return real_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(db, "flush", flush)
+    monkeypatch.setattr(candidate_events, "_load_candidates", read)
+    monkeypatch.setattr(inference_viz, "write_candidate_event_report", write)
+    with monkeypatch.context() as stage:
+        stage.setattr(Path, "open", open_during_stage)
+        paths = inference_viz.write_candidate_event_list()
+    assert calls == ["flush", "write", "read"]
+    assert paths is not None
+    assert not snapshot.exists()
+    with snapshot.open("w", encoding="utf-8") as file:
+        json.dump(config.to_dict(), file, indent=2)
+    standalone = candidate_events.write_candidate_event_report(
+        TAG, out_dir=tmp_path / "standalone", figures=config.inference.max_candidate_plots
+    )
+    assert standalone is not None
+    assert [path.read_bytes() for path in paths] == [path.read_bytes() for path in standalone]
+    report = json.loads(paths[1].read_text(encoding="utf-8"))
+    assert report["parameters"]["exclusion_ranges_source"] == "run_config"
+    assert report["parameters"]["exclusion_ranges"] == exclusion_ranges
+    unflagged, excluded = report["events"]
+    assert unflagged["frequency_mhz"] == 1420
+    assert unflagged["interference_flags"] == [] and excluded["interference_flags"] == ["exclusion"]
+    assert unflagged["figure"] and excluded["figure"] is None
+    for file in (paths[1], standalone[1]):
+        assert [
+            path.relative_to(file.parent).as_posix() for path in file.parent.glob("events/*.png")
+        ] == [unflagged["figure"]]
+    assert "configuration snapshot not found" not in caplog.text
+
+
+def test_event_stage_skips_empty_run(initialized_runtime, caplog):
+    caplog.set_level("INFO", logger=inference_viz.__name__)
+    assert inference_viz.write_candidate_event_list() is None
+    assert not (Path(get_config().output_path) / "plots").exists()
+    assert [r.message for r in caplog.records if r.name == inference_viz.__name__] == [
+        "Viz: no candidates recorded; skipping candidate event list"
+    ]
+
+
+def test_event_stage_runs_after_triage_and_failure_is_contained(monkeypatch, caplog):
+    def fail():
+        raise ValueError("broken event report")
+
+    def noop(*args):
+        pass
+
+    stages = []
+
+    @contextmanager
+    def timer(name):
+        stages.append(name)
+        yield
+
+    for name in (
+        "plot_ed_stat_distributions",
+        "plot_ed_hit_spectrum",
+        "plot_bandpass_flattening",
+        "plot_stamp_gallery",
+        "plot_preproc_funnel",
+        "plot_confidence_distribution",
+        "plot_candidate_frequency",
+        "plot_candidate_gallery",
+        "write_candidate_triage_report",
+        "plot_candidate_uncertainty",
+        "plot_inference_latent_projection",
+        "plot_inference_summary",
+    ):
+        monkeypatch.setattr(inference_viz, name, noop)
+    monkeypatch.setattr(inference_viz._uploader, "drain", noop)
+    monkeypatch.setattr(inference_viz, "stage_timer", timer)
+    monkeypatch.setattr(inference_viz, "write_candidate_event_list", fail)
+    render_inference_visualizations(InferenceVizCollector(), None, {})
+    index = stages.index("candidate_triage")
+    assert stages[index + 1] == "candidate_events"
+    assert stages[index + 2] == "candidate_uncertainty"
+    assert stages[-1] == "upload_drain"
+    assert (
+        "Inference viz 'candidate_events' failed (run continues without it): broken event report"
+        in caplog.text
+    )
 
 
 class TestCandidateFrequencyMap:

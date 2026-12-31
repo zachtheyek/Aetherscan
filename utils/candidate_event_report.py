@@ -19,6 +19,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--stamp-dir", type=Path, help="Directory holding copied stamp sidecars")
     parser.add_argument("--reference-cloud", type=Path, help="Survey reference cloud NPZ")
     parser.add_argument(
+        "--figures", type=int, default=0, metavar="N", help="Render the first N events"
+    )
+    parser.add_argument(
+        "--event-id",
+        dest="event_ids",
+        action="append",
+        metavar="ID",
+        help="Render the event with this identifier (repeatable)",
+    )
+    parser.add_argument(
         "--recurrence-window-mhz", type=float, help="Recurrence window (default 0.2)"
     )
     parser.add_argument(

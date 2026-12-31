@@ -70,7 +70,7 @@ def plot_worker_pool(
     max_workers: int, *, name: str, initializer: Callable | None = None, initargs: tuple = ()
 ):
     """Run plot jobs in a forkserver executor with bounded shutdown on failure."""
-    manager = get_manager()
+    manager = ResourceManager._instance
     config = manager.config if manager is not None else get_config()
     settings = config.manager if config is not None else ManagerConfig()
     executor = ProcessPoolExecutor(

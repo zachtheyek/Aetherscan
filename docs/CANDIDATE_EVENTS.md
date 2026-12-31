@@ -23,9 +23,10 @@ is missing.
 ## Away from the cluster
 
 Copy the database after inference has stopped and its WAL has been checkpointed.
-Copy the stamp JSON sidecars and the run's reference cloud. The report needs only
-the sidecars from the stamp files. Use `--stamp-dir` to look up each sidecar by
-basename and `--display-tag` to match the original host's artifact names. The
+Copy the stamp JSON sidecars, the run's configuration snapshot, and its reference
+cloud. For figures, also copy the stamp `.npy` files or the `.candidates.npz` files
+kept when stamps were pruned. Use `--stamp-dir` to look up stamp files and sidecars
+by basename and `--display-tag` to match the original host's artifact names. The
 report keeps the database's original paths and rejects duplicate basenames when
 remapping. Use `--reference-cloud` if the copied cloud is outside the output root.
 
@@ -60,11 +61,12 @@ to the directory cannot take part in the write-ahead log.
 - Cadence identity comes from the manifest, then the digest of the ordered sidecar
   `h5_paths`, then the stamp file's basename. These sources appear as
   `manifest`, `sidecar`, and `stamp_file_name`. An ID based on the basename survives
-  a directory move. Renaming that file changes the ID. Singleton IDs cannot distinguish
-  stamps at the same index when one tag scores the same cadence from two cache
-  directories with stamp files of the same name. Stamps of one cadence on two
-  different grids (which one extraction cannot produce) are kept apart, and two such
-  events with the same channel bounds would share an ID.
+  a directory move. Renaming that file changes the ID. An event with geometry has
+  an ID unique within a list. It hashes the cadence identity, the frequency grid
+  (`fch1`, `foff`, and stamp width), and the channel extent (first and exclusive last
+  channel). An event without geometry hashes the cadence identity together with the
+  stamp file's basename and snippet index. For the same cadence, stamps from two
+  directories with the same basename and index share an ID.
 - The representative uses confidence descending, survey OOD distance descending,
   and MC spread ascending with missing spread last. Ties prefer the centre copy
   of its own hit, followed by start channel and snippet index. A report rank starts
@@ -134,12 +136,13 @@ to the directory cannot take part in the write-ahead log.
   `--exclude-frequency-range LO HI` to override the saved ranges. Both
   endpoints must be finite and positive, with `LO < HI`. The pipeline's
   `--report-exclude-frequency-range` option and `utils/candidate_rfi_report.py`
-  use the same rule. Without an override, the report uses the run's
-  configuration snapshot when available. A malformed range in the snapshot
-  is reported in the log and the report then filters nothing: the JSON shows
-  the source `config_snapshot` with no ranges, as for a snapshot without any.
-  The JSON parameters record the range source, ranges, allocation table,
-  recurrence window, and target threshold.
+  use the same rule. The JSON's `exclusion_ranges_source` is `cli` for an explicit
+  override, `run_config` for the run's configuration supplied directly or read
+  from its snapshot, and `none` when neither source is available. A malformed
+  range in the run's configuration is reported in the log and the report then
+  filters nothing: the JSON shows the source `run_config` with no ranges, as for
+  a configuration without any. The JSON parameters also record the ranges,
+  allocation table, recurrence window, and target threshold.
 - The JSON's `flags` list carries the values behind each flag and links to the
   evidence events and detections. Recurrence links use representative stamps.
   Allocation and exclusion use the event's member stamps. Events without a
@@ -158,5 +161,50 @@ to the directory cannot take part in the write-ahead log.
 If publication stops between file replacements, the directory can contain files
 from different runs of the command, and rerunning the command repairs them.
 
-Event schema version 1 reserves the vetting and figure fields. Frequencies are
+Event schema version 1 reserves the vetting fields. Frequencies are
 in MHz, spans are in kHz, and `last_channel` is exclusive.
+
+## Figures
+
+Use `--figures N` to render the first N events by published rank. The default
+is zero. Repeat `--event-id ID` to render specific events at any rank.
+
+Each figure shows up to five stamp columns, with six observation waterfalls
+per column. It includes the marked representative and up to four other stamps
+chosen by the same preference order, then displays them in start-channel order.
+The columns show center frequency and confidence, and the bottom axes show
+border frequencies when the sidecar supplies them. The text panel shows the
+event's ranks, target, anchor and extent, stamp and hit counts, confidence, OOD
+and MC scores, and values behind each interference flag.
+
+If another displayed stamp's pixels are unavailable, its column is left empty
+and marked `pixels unavailable` below its frequency and confidence. The
+representative's pixels are required to render the figure.
+
+The waterfalls use the run's display normalization. A readable run configuration
+without `data.normalization` uses the legacy transform. Pruned stamps render from
+the `.candidates.npz` sidecars. The standalone command warns and uses the current
+configuration's normalization when the snapshot is missing or unreadable, or
+when `data.normalization` is present and is not a non-empty string.
+
+Figures go in `events/candidate_event_{event_id}_{display_tag}.png` under the
+report directory. The CSV and JSON record a relative `figure` path for each
+successful render. The report skips selected events whose identifier is shared
+and emits one warning with their identifier count and up to five shared
+identifiers in sorted order. The JSON is the authority on which figures belong
+to the current list. PNGs from earlier lists remain on disk.
+
+## At the end of a run
+
+The inference visualization suite runs the `candidate_events` stage directly
+after `candidate_triage`. The stage flushes the database and passes the run's
+configuration directly to the report writer because inference saves the
+configuration snapshot after the suite. It requests
+`inference.max_candidate_plots` figures and saves the reports and PNGs locally.
+
+To reproduce the run's three report files byte for byte, run the standalone
+command on the same machine with the same output path and `--figures N` equal to
+the run's `inference.max_candidate_plots`. The display tag includes the machine
+name. Use the same database rows, stamp sidecars, reference cloud, and training
+artifacts. A later inference attempt that adds database rows writes the event
+list again.
