@@ -54,8 +54,9 @@ to the directory cannot take part in the write-ahead log.
   incomplete, or disagrees with the sidecar's recorded stamp frequencies, the
   report checks `header`.
   The JSON counts distinct cadences that used each source. Sidecars written before
-  2026-07-12 lack `merged_hit_frequencies_mhz` and their stamps still group without
-  hit attribution. The JSON counts these cadences in `cadences_without_hit_list`.
+  2026-07-12 lack `merged_hit_frequencies_mhz`. A missing or non-list value still
+  allows stamps to group without hit attribution. The JSON counts these cadences
+  in `cadences_without_hit_list`.
 - Cadence identity comes from the manifest, then the digest of the ordered sidecar
   `h5_paths`, then the stamp file's basename. These sources appear as
   `manifest`, `sidecar`, and `stamp_file_name`. An ID based on the basename survives
@@ -79,8 +80,9 @@ to the directory cannot take part in the write-ahead log.
   between flanks of different hits use the lowest channel and the source
   `flank_hit_ambiguous`. Merged hit channels are recovered by rounding
   `(frequency_mhz - fch1) / foff`, skipping non-finite frequencies. The
-  `n_ed_hits` field adds distinct attributed hit channels and distinct
-  statistics from stamps without attribution.
+  `n_ed_hits` field counts distinct attributed hit channels and adds distinct
+  statistics from stamps without attribution only when no attributed stamp has
+  that statistic.
 - Missing or invalid sidecar data, a geometry mismatch, or a mismatch with the
   database frequency leaves the stamp in a singleton event. The database supplies
   its frequency. For an event without geometry, `freq_lo_mhz` is the database
@@ -95,6 +97,7 @@ to the directory cannot take part in the write-ahead log.
   stamp membership, counts, and the input and ordering parameters.
 - `candidate_event_stamps_{display_tag}.csv` holds one row per source stamp with its
   event ID, rank, representative marker, scores, and energy detection statistic.
+  An empty `is_center_stamp` marker means the stamp has no hit attribution.
 
 If publication stops between file replacements, the directory can contain files
 from different runs of the command, and rerunning the command repairs them.

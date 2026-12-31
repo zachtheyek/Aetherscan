@@ -441,6 +441,22 @@ def test_overlapping_stamps_of_different_widths_stay_separate(tmp_path: Path) ->
     ]
 
 
+def test_groups_keeps_furthest_stop_for_mixed_widths() -> None:
+    wide = events._Grid(24, FCH1, FOFF, 256, "geometry", {})
+    narrow = events._Grid(4, FCH1, FOFF, 256, "geometry", {})
+    stamps = [
+        events._Stamp(
+            row={},
+            member={"start_channel": start, "snippet_index": index, "npy_path": "stamps.npy"},
+            identity="same",
+            identity_source="manifest",
+            grid=grid,
+        )
+        for index, (start, grid) in enumerate(((10, wide), (12, narrow), (24, narrow)))
+    ]
+    assert list(events._groups(stamps[::-1])) == [stamps]
+
+
 def test_anchor_uses_duplicate_start_occurrence(tmp_path: Path) -> None:
     rows = _sidecar(tmp_path / "cadence.npy", starts=[12, 16, 20, 20, 24, 28], hits=[28, 20])
     (later_hit,), _ = events.build_candidate_events(rows[2:3], {})
@@ -524,7 +540,12 @@ def test_overlapping_stamps_of_different_frequency_grids_stay_separate(
 
 def test_nonfinite_hit_frequency_preserves_grouping_and_known_copies(tmp_path: Path) -> None:
     path = tmp_path / "cadence.npy"
-    rows = _sidecar(path, starts=[12, 16, 20, 20, 24, 28, 32, 36, 40], hits=[20, 28, 40])
+    rows = _sidecar(
+        path,
+        starts=[12, 16, 20, 20, 24, 28, 32, 36, 40],
+        hits=[20, 28, 40],
+        stats=[10, 10, 10, 20, 20, 20, 30, 30, 30],
+    )
     metadata = path.with_suffix(".json")
     data = json.loads(metadata.read_text(encoding="utf-8"))
     data["merged_hit_frequencies_mhz"][1] = math.nan
@@ -535,7 +556,7 @@ def test_nonfinite_hit_frequency_preserves_grouping_and_known_copies(tmp_path: P
     assert event["n_stamps"] == 9
     assert [m["snippet_index"] for m in event["members"] if m["is_center_stamp"]] == [1, 7]
     assert event["n_ed_hits"] == 3
-    assert (event["frequency_mhz"], event["anchor_source"]) == (_freq(20), "center_stamp")
+    assert (event["frequency_mhz"], event["anchor_source"]) == (_freq(40), "center_stamp")
     # The missing hit shares this start. The remaining possible copy cannot identify either row.
     (unattributed,), _ = events.build_candidate_events(rows[2:3], {})
     assert (unattributed["frequency_mhz"], unattributed["anchor_source"]) == (

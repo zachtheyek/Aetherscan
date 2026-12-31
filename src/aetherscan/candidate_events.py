@@ -229,9 +229,9 @@ def _read_grid(sidecar: _Row, source: str) -> _Grid | None:
             (overlap or fraction is not None) and not _finite_number(fraction)
         ):
             return None
-        frequencies = sidecar.get("merged_hit_frequencies_mhz", [])
+        frequencies = sidecar.get("merged_hit_frequencies_mhz")
         if not isinstance(frequencies, list):
-            return None
+            frequencies = []
         placements: dict[int, list[tuple[int, bool]]] = defaultdict(list)
         for frequency in frequencies:
             if not _finite_number(frequency):
@@ -338,7 +338,7 @@ def _stamp(
         "snippet_index": key[1],
         "start_channel": start,
         "k2": k2,
-        "is_center_stamp": bool(copy and copy[1]) if grid else None,
+        "is_center_stamp": bool(copy[1]) if copy else None,
         "survey_ood_distance": s_dist if _finite_number(s_dist) else None,
         "survey_ood_percentile": s_pct if _finite_number(s_pct) else None,
         "training_ood_distance": t_dist if _finite_number(t_dist) else None,
@@ -418,12 +418,15 @@ def _event(stamps: list[_Stamp]) -> _Row:
     stats = {member["k2"] for member in members if member["k2"] is not None}
     ed_max = max(stats, default=None)
     hits = set()
+    attributed_stats = set()
     unattributed_stats = set()
     for stamp in stamps:
         if (copy := stamp.copy) is not None:
             hits.add(copy[0])
+            attributed_stats.add(stamp.member["k2"])
         elif (stat := stamp.member["k2"]) is not None:
             unattributed_stats.add(stat)
+    unattributed_stats -= attributed_stats
     if rep.grid is None:
         extent = ["stamp", Path(scores["npy_path"]).name, scores["snippet_index"]]
     else:
@@ -533,6 +536,7 @@ def build_candidate_events(
     events = []
     for path, candidates in by_sidecar.items():
         sidecar = _load_sidecar(path) or {}
+        has_hit_list = isinstance(sidecar.get("merged_hit_frequencies_mhz"), list)
         h5_paths = sidecar.get("h5_paths")
         fallback = (
             _cadence_identity(h5_paths)
@@ -561,7 +565,7 @@ def build_candidate_events(
                 key = (identity, stamp.grid.fch1, stamp.grid.foff, stamp.grid.width)
                 buckets[key].append(stamp)
                 grid_cadences[stamp.grid.source].add(identity)
-                if "merged_hit_frequencies_mhz" not in sidecar:
+                if not has_hit_list:
                     cadences_without_hit_list.add(identity)
     for key in sorted(buckets):
         events.extend(_event(group) for group in _groups(buckets[key]))

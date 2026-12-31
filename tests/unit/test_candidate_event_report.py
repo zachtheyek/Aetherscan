@@ -602,12 +602,20 @@ def test_invalid_sidecar_value_isolates_only_its_stamp(
     assert singleton["members"][0]["k2"] is None
 
 
-def test_sidecar_without_hit_list_groups_without_attribution(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "extra_fields",
+    [{}, {"merged_hit_frequencies_mhz": None}, {"merged_hit_frequencies_mhz": {"hit": 1400.02}}],
+    ids=["absent", "null", "mapping"],
+)
+def test_sidecar_without_hit_list_groups_without_attribution(
+    tmp_path: Path, extra_fields: dict[str, Any]
+) -> None:
     starts = [12, 16, 20]
     npy = _sidecar(tmp_path, "old", starts)
     path = tmp_path / "old.json"
     data = json.loads(path.read_text(encoding="utf-8"))
     del data["merged_hit_frequencies_mhz"]
+    data.update(extra_fields)
     path.write_text(json.dumps(data), encoding="utf-8")
     db = tmp_path / "report.db"
     _db(db, [_row(npy, i, start) for i, start in enumerate(starts)], [])
@@ -621,6 +629,23 @@ def test_sidecar_without_hit_list_groups_without_attribution(tmp_path: Path) -> 
     assert event["n_center_stamps"] == 0
     assert event["anchor_source"] == "stamp_center"
     assert event["frequency_mhz"] == _frequency(starts[0])
+    with paths[2].open(encoding="utf-8", newline="") as file:
+        assert [row["is_center_stamp"] for row in csv.DictReader(file)] == ["", "", ""]
+
+
+def test_stamp_csv_leaves_unattributed_duplicate_starts_empty(tmp_path: Path) -> None:
+    starts = [12, 16, 20, 20]
+    npy = _sidecar(tmp_path, "partial", starts)
+    path = tmp_path / "partial.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["merged_hit_frequencies_mhz"] = [_frequency(16), math.nan]
+    path.write_text(json.dumps(data), encoding="utf-8")
+    db = tmp_path / "report.db"
+    _db(db, [_row(npy, i, start) for i, start in enumerate(starts)], [])
+    paths = write_candidate_event_report(TAG, db_path=db, stamp_dir=tmp_path)
+    assert paths is not None
+    with paths[2].open(encoding="utf-8", newline="") as file:
+        assert [row["is_center_stamp"] for row in csv.DictReader(file)] == ["False", "True", "", ""]
 
 
 @pytest.mark.parametrize(
