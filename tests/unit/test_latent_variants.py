@@ -4,25 +4,34 @@ calibrator. TF-free by design."""
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
+import joblib
 import numpy as np
 import pytest
+from sklearn.exceptions import NotFittedError
+from sklearn.isotonic import IsotonicRegression
+from sklearn.linear_model import LogisticRegression
 
 from aetherscan.latent_variants import (
+    INVALID_CALIBRATOR,
     VARIANT_ORDER,
     active_latent_dims,
     apply_probability_calibrator,
     build_variant_features,
     build_z_aug_training_set,
+    exception_detail,
     expected_calibration_error,
     fit_probability_calibrator,
-    is_probability_calibrator,
     per_cadence_kl,
+    probability_calibrator_problem,
     recall_at_fpr,
     sample_z_flat,
     select_winner,
     variant_feature_count,
     variant_feature_names,
 )
+from aetherscan.manager.manager import ResourceManager, ShutdownRequested
 
 _NUM_OBS = 6
 _LATENT_DIM = 8
@@ -176,12 +185,30 @@ class TestSelectionMetrics:
         assert winner == "z_mean_logvar"
 
 
+def _raise_two_lines(_):
+    raise RuntimeError("first\nsecond")
+
+
 class TestCalibrator:
-    def test_accepts_fitted_calibrator(self):
+    @pytest.mark.parametrize(("method", "min_isotonic"), [("isotonic", 2), ("sigmoid", 3)])
+    @pytest.mark.parametrize("persisted", [False, True], ids=["fresh", "joblib-roundtrip"])
+    def test_accepts_and_applies_fitted_calibrator(self, method, min_isotonic, persisted, tmp_path):
         calibrator = fit_probability_calibrator(
-            np.array([0.1, 0.9]), np.array([0, 1]), min_isotonic=2
+            np.array([0.1, 0.9]), np.array([0, 1]), min_isotonic=min_isotonic
         )
-        assert is_probability_calibrator(calibrator)
+        if persisted:
+            path = tmp_path / "calibrator.joblib"
+            joblib.dump(calibrator, path)
+            calibrator = joblib.load(path)
+        assert calibrator["method"] == method
+        assert probability_calibrator_problem(calibrator) is None
+        raw = np.array([0.1, 0.4, 0.9])
+        model = calibrator["model"]
+        if method == "isotonic":
+            expected = model.predict(raw)
+        else:
+            expected = model.predict_proba(raw.reshape(-1, 1))[:, 1]
+        np.testing.assert_allclose(apply_probability_calibrator(calibrator, raw), expected)
 
     @pytest.mark.parametrize(
         ("obj", "expected"),
@@ -191,12 +218,144 @@ class TestCalibrator:
             ({"model": None}, False),
             (None, False),
             ({"method": "unknown", "model": None}, False),
-            ({"method": "sigmoid", "model": None}, True),
+            ({"method": "isotonic", "model": None}, False),
+            ({"method": "sigmoid", "model": None}, False),
         ],
-        ids=["list", "missing-model", "missing-method", "none", "unknown-method", "sigmoid"],
+        ids=[
+            "list",
+            "missing-model",
+            "missing-method",
+            "none",
+            "unknown-method",
+            "isotonic",
+            "sigmoid",
+        ],
     )
     def test_calibrator_shape(self, obj, expected):
-        assert is_probability_calibrator(obj) is expected
+        assert (probability_calibrator_problem(obj) is None) is expected
+
+    @pytest.mark.parametrize(
+        "payload",
+        [[], {"method": "isotonic"}, {"method": "unknown", "model": None}],
+        ids=["not-a-dict", "missing-model", "unknown-method"],
+    )
+    def test_calibrator_problem_reports_structure(self, payload):
+        assert probability_calibrator_problem(payload) == INVALID_CALIBRATOR
+
+    def test_calibrator_problem_reports_scoring_exception_on_one_line(self):
+        def fail(_):
+            raise RuntimeError("model cannot score\nrefit required")
+
+        calibrator = {"method": "isotonic", "model": SimpleNamespace(predict=fail)}
+        assert probability_calibrator_problem(calibrator) == (
+            "not a usable probability calibrator: its model could not map a probability "
+            "(RuntimeError: model cannot score refit required)"
+        )
+
+    def test_calibrator_problem_reports_not_fitted_error(self):
+        model = LogisticRegression()
+        with pytest.raises(NotFittedError) as failed:
+            model.predict_proba(np.array([[0.5]]))
+
+        calibrator = {"method": "sigmoid", "model": model}
+        assert probability_calibrator_problem(calibrator) == (
+            "not a usable probability calibrator: its model could not map a probability "
+            f"(NotFittedError: {failed.value})"
+        )
+
+    @pytest.mark.parametrize(
+        ("output", "value"),
+        [([np.nan], "nan"), ([1.1], "1.1"), ([0.4, 0.6], "[0.4, 0.6]")],
+        ids=["nan", "above-one", "two-values"],
+    )
+    def test_calibrator_problem_reports_bad_result(self, output, value):
+        calibrator = {"method": "isotonic", "model": SimpleNamespace(predict=lambda _: output)}
+        assert probability_calibrator_problem(calibrator) == (
+            f"not a usable probability calibrator: its model mapped 0.5 to {value}"
+        )
+
+    def test_calibrator_problem_bounds_a_long_result(self):
+        calibrator = {
+            "method": "isotonic",
+            "model": SimpleNamespace(predict=lambda _: [0.5] * 1000),
+        }
+        prefix = "not a usable probability calibrator: its model mapped 0.5 to "
+        problem = probability_calibrator_problem(calibrator)
+        assert problem.startswith(prefix + "[0.5, 0.5")
+        assert len(problem) == len(prefix) + 200
+
+    def test_exception_detail_is_one_line(self):
+        assert exception_detail(ValueError(" first\nsecond ")) == "ValueError: first second"
+        assert exception_detail(KeyError()) == "KeyError"
+        calibrator = {"method": "isotonic", "model": SimpleNamespace(predict=_raise_two_lines)}
+        assert probability_calibrator_problem(calibrator) == (
+            "not a usable probability calibrator: its model could not map a probability "
+            "(RuntimeError: first second)"
+        )
+
+    def test_calibrator_problem_propagates_shutdown(self, monkeypatch):
+        error = RuntimeError("scoring interrupted")
+        with monkeypatch.context() as patch:
+
+            def stop_during_probe(_):
+                patch.setattr(
+                    ResourceManager, "_instance", SimpleNamespace(_signal_exit_status=143)
+                )
+                raise error
+
+            calibrator = {"method": "isotonic", "model": SimpleNamespace(predict=stop_during_probe)}
+            with pytest.raises(ShutdownRequested) as stopped:
+                probability_calibrator_problem(calibrator)
+
+        assert stopped.value.args == (143,)
+        assert stopped.value.__cause__ is error
+
+    def test_refuses_list_method(self):
+        model = SimpleNamespace(predict_proba=lambda _: np.array([[0.5, 0.5]]))
+        assert probability_calibrator_problem({"method": ["isotonic"], "model": model}) is not None
+
+    @pytest.mark.parametrize(
+        ("method", "estimator"),
+        [("isotonic", IsotonicRegression), ("sigmoid", LogisticRegression)],
+    )
+    @pytest.mark.parametrize("is_class", [True, False], ids=["class", "unfitted"])
+    def test_refuses_estimator_that_cannot_score(self, method, estimator, is_class):
+        model = estimator if is_class else estimator()
+        assert probability_calibrator_problem({"method": method, "model": model}) is not None
+
+    @pytest.mark.parametrize(
+        ("method", "needed", "other"),
+        [("isotonic", "predict", "predict_proba"), ("sigmoid", "predict_proba", "predict")],
+    )
+    @pytest.mark.parametrize("problem", ["other-call-only", "noncallable"])
+    def test_requires_callable_for_method(self, method, needed, other, problem):
+        attrs = {other: float} if problem == "other-call-only" else {needed: 0}
+        assert (
+            probability_calibrator_problem({"method": method, "model": SimpleNamespace(**attrs)})
+            is not None
+        )
+
+    @pytest.mark.parametrize("at_lookup", [False, True], ids=["scoring", "attribute-lookup"])
+    def test_refuses_model_that_raises(self, at_lookup):
+        def fail(_):
+            raise RuntimeError("scoring failed")
+
+        class FailingLookup:
+            @property
+            def predict(self):
+                raise RuntimeError("scoring attribute lookup failed")
+
+        model = FailingLookup() if at_lookup else SimpleNamespace(predict=fail)
+        assert probability_calibrator_problem({"method": "isotonic", "model": model}) is not None
+
+    @pytest.mark.parametrize(
+        "result",
+        [[0.4, 0.6], [np.nan], [1.1], [-0.1], object()],
+        ids=["two-values", "nan", "above-one", "below-zero", "not-array-like"],
+    )
+    def test_refuses_bad_probe_result(self, result):
+        model = SimpleNamespace(predict=lambda _: result)
+        assert probability_calibrator_problem({"method": "isotonic", "model": model}) is not None
 
     def test_isotonic_when_large_and_improves_ece(self):
         rng = np.random.default_rng(6)

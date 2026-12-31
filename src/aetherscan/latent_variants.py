@@ -26,6 +26,8 @@ import numpy as np
 from sklearn.isotonic import IsotonicRegression
 from sklearn.linear_model import LogisticRegression
 
+from aetherscan.manager.manager import raise_if_shutdown_requested
+
 logger = logging.getLogger(__name__)
 
 # Variant catalogue, ordered SIMPLE -> COMPLEX (by feature count, deterministic-first among
@@ -322,6 +324,11 @@ def select_winner(
 _ISOTONIC, _SIGMOID = "isotonic", "sigmoid"
 _CALIBRATOR_METHODS = (_ISOTONIC, _SIGMOID)
 
+INVALID_CALIBRATOR = (
+    "not a usable probability calibrator (expected a dictionary with a known 'method' and a "
+    "fitted 'model' that maps a probability)"
+)
+
 
 def fit_probability_calibrator(probas: np.ndarray, labels: np.ndarray, min_isotonic: int) -> dict:
     """
@@ -344,12 +351,49 @@ def fit_probability_calibrator(probas: np.ndarray, labels: np.ndarray, min_isoto
     return {"method": method, "model": model}
 
 
-def is_probability_calibrator(obj: object) -> bool:
-    """Check the required keys and method of a persisted probability calibrator."""
+def exception_detail(error: BaseException) -> str:
+    """The exception's type, and its message when it has one, on one line."""
+    name = type(error).__name__
+    message = " ".join(str(error).splitlines()).strip()
+    return f"{name}: {message}" if message else name
+
+
+def probability_calibrator_problem(obj: object) -> str | None:
+    """Explain why the calibrator cannot be used, or return None if the probe succeeds."""
     if not isinstance(obj, dict) or "model" not in obj:
-        return False
+        return INVALID_CALIBRATOR
     method = obj.get("method")
-    return isinstance(method, str) and method in _CALIBRATOR_METHODS
+    if not isinstance(method, str) or method not in _CALIBRATOR_METHODS:
+        return INVALID_CALIBRATOR
+    try:
+        mapped = apply_probability_calibrator(obj, np.array([0.5]))
+    except Exception as e:
+        raise_if_shutdown_requested(e)
+        return (
+            "not a usable probability calibrator: its model could not map a probability "
+            f"({exception_detail(e)})"
+        )
+
+    try:
+        values = np.asarray(mapped)
+        if values.size == 1:
+            mapped = values.item()
+            if np.isfinite(mapped) and 0 <= mapped <= 1:
+                return None
+    except Exception as e:
+        # NOTE: Not a swallow. A value that cannot be compared is reported below from
+        # `mapped`, not from the error; only a requested shutdown leaves here.
+        raise_if_shutdown_requested(e)
+
+    value = " ".join(repr(mapped).splitlines())[:200]
+    return f"not a usable probability calibrator: its model mapped 0.5 to {value}"
+
+
+def calibrator_method_mismatch(loaded: str, recorded: str | None) -> str | None:
+    """Describe a mismatch with the recorded method, when one was recorded."""
+    if recorded is not None and loaded != recorded:
+        return f"calibrator method '{loaded}' does not match the recorded '{recorded}'"
+    return None
 
 
 def apply_probability_calibrator(calibrator: dict | None, probas: np.ndarray) -> np.ndarray:

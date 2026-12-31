@@ -4,23 +4,28 @@ from __future__ import annotations
 
 import csv
 import errno
+import logging
 import os
 import runpy
 import subprocess
 import sys
 from collections.abc import Iterator
+from contextlib import nullcontext
+from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import h5py
+import joblib
 import numpy as np
 import pytest
 from numpy.typing import NDArray
 
 from aetherscan import location_probe
-from aetherscan.config import get_config
+from aetherscan.config import Config, get_config
 
 _ROOT = Path(__file__).resolve().parents[2]
 
@@ -465,6 +470,69 @@ def test_unknown_bandpass_method_is_refused(synthetic_cadence):
     config.inference.bandpass_method = "median"
     with pytest.raises(ValueError, match="Unknown bandpass_method 'median'"):
         location_probe.select_bandpass_flattener(config, axis)
+
+
+@pytest.mark.parametrize("refuses", [False, True], ids=["passes-through", "propagates-refusal"])
+def test_load_scoring_assets_uses_shared_calibrator_loader(tmp_path, monkeypatch, caplog, refuses):
+    from aetherscan import inference, models, seeding  # noqa: PLC0415
+    from aetherscan.latent_variants import fit_probability_calibrator  # noqa: PLC0415
+
+    encoder_path, rf_path, config_path = (
+        str(tmp_path / name)
+        for name in ("encoder.keras", "random_forest_test.joblib", "config.json")
+    )
+    for path in (encoder_path, rf_path, config_path):
+        Path(path).touch()
+    config = object.__new__(Config)
+    vars(config).update(deepcopy(vars(get_config())))
+    config.rf.calibration_active = True
+    config.rf.calibration_method = "sigmoid"
+    strategy = SimpleNamespace(scope=nullcontext, num_replicas_in_sync=1)
+    monkeypatch.setattr(seeding, "seed_tensorflow", Mock())
+    monkeypatch.setattr(inference.tf.keras.models, "load_model", Mock())
+    monkeypatch.setattr(inference, "_derive_encode_model", Mock())
+    monkeypatch.setattr(
+        models, "RandomForestModel", lambda: SimpleNamespace(load=Mock(), model=object())
+    )
+    load_probability_calibrator = inference.load_probability_calibrator
+    calibrator = None
+
+    def record_calibrator(*args):
+        nonlocal calibrator
+        calibrator = load_probability_calibrator(*args)
+        return calibrator
+
+    refusal = ValueError("calibrator refused")
+    load = Mock(side_effect=refusal if refuses else record_calibrator)
+    monkeypatch.setattr(inference, "load_probability_calibrator", load)
+
+    if refuses:
+        with pytest.raises(ValueError) as refused:
+            location_probe.load_scoring_assets(
+                encoder_path, rf_path, config_path, config, strategy=strategy
+            )
+        assert refused.value is refusal
+    else:
+        path = tmp_path / "rf_calibrator_test.joblib"
+        fitted = fit_probability_calibrator(np.array([0.1, 0.9]), np.array([0, 1]), min_isotonic=3)
+        joblib.dump(fitted, path)
+        with caplog.at_level(logging.INFO, logger=inference.__name__):
+            assets = location_probe.load_scoring_assets(
+                encoder_path, rf_path, config_path, config, strategy=strategy
+            )
+        assert assets.calibrator is calibrator
+        assert (
+            caplog.record_tuples.count(
+                (
+                    inference.__name__,
+                    logging.INFO,
+                    f"Loaded probability calibrator (sigmoid) from {path}",
+                )
+            )
+            == 1
+        )
+    load.assert_called_once_with(rf_path, config)
+    assert load.call_args.args[1] is config
 
 
 def test_scoring_seeds_tensorflow_for_the_cadence_before_it_encodes(
