@@ -17,8 +17,9 @@ without it, as one "replaces ..." clause.
   was recorded with the decision, the entry says "reason recorded on the issue".
 - **Where:** the GitHub issues (#NNN) and pull requests (PR #NNN) that hold the evidence, the
   discussion and the implementation.
-- **Status:** in force, pending (decided but not yet implemented or merged), or to be measured.
-  A qualifier may follow ("in force as frozen", "in force (evidence for entry 1.1)").
+- **Status:** in force, or pending (decided but not yet implemented or merged). A qualifier
+  may follow ("in force as frozen", "in force (evidence for entry 1.1)"). What still has to be
+  measured is said in the entry itself and collected under Open measurements at the end.
 
 The evidence for each decision (tables, runs, review threads) lives on the issues and pull
 requests named in the entry, not in this file. The audit that started this work is summarised
@@ -131,13 +132,16 @@ zero channels means no overlap: the stride is then the stamp width.**
 forest's probability on the posterior-mean features exceeds 0.99**
 (`inference.decision_score = "deterministic"`, `inference.classification_threshold = 0.99`).
 - Decided: 2026-12-27. The assistant proposed it and the maintainer approved it.
-- Instead of: the previous default, the mean of 32 Monte-Carlo draws (latent samples from the
-  encoder's posterior) above 0.99. That rule can still be selected with `--decision-score mc_mean`.
-- Why: two separate audit measurements. In the release comparison on 30,000 matched clean
-  cadences, the v1.2.0 weights recover 0.84% of clean ON-only injections under the old
-  default and 78.6% under the deterministic score > 0.99. On backgrounds of a target the model
-  never saw, HIP15638 (n = 40,000 per class), the old rule's clean ON-only recall was 0.0097,
-  against 0.779 for the deterministic score > 0.99 and 0.966 for > 0.5.
+- Instead of: the previous default: the screen, then the mean of 32 Monte-Carlo draws (latent
+  samples from the encoder's posterior) above 0.99. A stamp had to pass both, so that rule's
+  candidates are a subset of the screen's. It can still be selected with
+  `--decision-score mc_mean`.
+- Why: two separate audit measurements of clean ON-only recall with the v1.2.0 weights. In
+  the release comparison on 30,000 matched clean cadences: 0.84% under the old default and
+  78.6% under the deterministic score > 0.99. On backgrounds of a target the model never saw,
+  HIP15638 (40,000 cadences per class): 0.97% under the old default, 77.9% under the
+  deterministic score > 0.99, and 96.6% for > 0.5. The two measurements of the deterministic
+  score at 0.99 use different backgrounds and agree within a point.
 - Where: #447, #449, PR #504; [audit report](audits/2026-12-pre-roadmap-audit.md), summary
   and section 1.1.
 - Status: in force. The deterministic rule's real-data row count (16,547) replaces the old
@@ -338,12 +342,13 @@ written before #458 give their geometry through their `header`.**
   detection is several rows. On a real three-cadence run at a loose threshold, 14,776
   candidate stamps become 5,796 events; 3,005 events have one stamp; the extent of an event has
   a median of 11.4 kHz, a 90th percentile of 31 kHz and a maximum of 196 kHz (22 hits), so a
-  chain does not run away on that data. That run is the regression reference of entry 8.1 as
-  it was made on 2026-12-26, before the deterministic rule became the default (entry 1.4): its
-  14,776 candidate stamps are those of the Monte-Carlo-mean rule at threshold 0.5, and the
-  deterministic rule gives 16,547 on the same cadences. The event figures of this entry and
-  of entries 1.2, 4.2 and 4.4 all come from that candidate set; they describe the list's
-  behaviour on real data, not the current default's candidate count.
+  chain does not run away on that data. That run, made on 2026-12-26 before the deterministic
+  rule became the default (entry 1.4), is the regression reference of entry 8.1: its 14,776
+  candidate stamps are those of the previous rule (the screen, then the Monte-Carlo mean)
+  with both cutoffs at 0.5, a subset of the 16,547 that the deterministic rule gives on the
+  same cadences. The event figures of this entry and of entries 1.2, 4.2 and 4.4 all come
+  from that candidate set; they describe the list's behaviour on real data, not the current
+  default's candidate count.
 - Where: #489, PR #626.
 - Status: in force.
 
