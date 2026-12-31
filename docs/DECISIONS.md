@@ -207,7 +207,7 @@ are written before the database commit; a tile run's directory always ends in
   completion can be one call after the last part, and with the restore a failed cadence is
   recorded as failed and the next one is scored. In review, a randomised comparison of the
   reservoir against a reference model (4,000 sequences, 83,368 operations) found no mismatch,
-  and both fingerprints of the default configuration and of six others are equal, hex for hex,
+  and both fingerprints of the default configuration and of five others are equal, hex for hex,
   on master and on the change. A block is 1 GiB of stored tiles in whole encoder steps: 5,120
   tiles with the defaults and five GPUs, about 2.4 GB at the reading peak for float32 files and
   about 3.9 GB for float64 files.
