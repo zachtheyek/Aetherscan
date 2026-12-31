@@ -15,12 +15,11 @@ from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from types import SimpleNamespace
 from typing import Any
 
 from aetherscan.candidate_triage import (
     frequency_excluded,
-    report_exclusion_ranges,
+    normalized_frequency_ranges,
     survey_ood_scores,
     training_ood_scores,
 )
@@ -588,6 +587,8 @@ def _maximum_counts(bounds: list[_Range], identities: list[str]) -> Iterator[int
 
 
 def _set_group_id(extents: list[_Extent], low: float, high: float) -> None:
+    if len({extent.target for extent in extents if extent.target}) < 2:
+        return
     digest = hashlib.sha256(json.dumps([repr(low), repr(high)]).encode()).hexdigest()[:12]
     for extent in extents:
         extent.event["recurrence_group"] = f"rg{digest}"
@@ -611,21 +612,21 @@ def _assign_groups(extents: list[_Extent], padded: list[_Range]) -> None:
 def _group_records(events: list[_Row], padding: float) -> list[_Row]:
     members: dict[str, list[_Extent]] = defaultdict(list)
     for event in events:
-        if (extent := _extent(event)) is not None:
-            members[event["recurrence_group"]].append(extent)
+        group = event["recurrence_group"]
+        if group is not None and (extent := _extent(event)) is not None:
+            members[group].append(extent)
     records = []
     for group, extents in members.items():
         targets = sorted({extent.target for extent in extents if extent.target})
-        if len(targets) >= 2:
-            records.append(
-                {
-                    "group_id": group,
-                    "freq_lo_mhz": min(extent.low for extent in extents) - padding,
-                    "freq_hi_mhz": max(extent.high for extent in extents) + padding,
-                    "targets": targets,
-                    "event_ids": sorted(extent.event["event_id"] for extent in extents),
-                }
-            )
+        records.append(
+            {
+                "group_id": group,
+                "freq_lo_mhz": min(extent.low for extent in extents) - padding,
+                "freq_hi_mhz": max(extent.high for extent in extents) + padding,
+                "targets": targets,
+                "event_ids": sorted(extent.event["event_id"] for extent in extents),
+            }
+        )
     return sorted(records, key=lambda group: (group["freq_lo_mhz"], group["group_id"]))
 
 
@@ -657,6 +658,10 @@ def _evidence(
                 position = jumps[position]
                 continue
             gap = max(0, own.low - other.high, other.low - own.high)
+            # NOTE: Evidence deliberately uses the gap, while counts and groups use padded
+            # overlap. Rounding low - w/2 and high + w/2 can make the tests differ in the
+            # last bit. The guide describes the effect. Keep both tests unless a boundary
+            # change is intended.
             if other.target and gap <= window:
                 sampled.append((gap, other.event["event_id"], position))
                 found += 1
@@ -738,6 +743,7 @@ def _annotate_interference(
     for event in events:
         event.update(
             recurs_on_independent_targets=False,
+            recurrence_group=None,
             recurrence_targets=[],
             recurrence_event_ids=[],
             known_allocations=[],
@@ -784,19 +790,11 @@ def _annotate_interference(
     return len(events) - len(extents)
 
 
-def _interference_parameters(
-    window: float, min_targets: int, ranges: Sequence[Sequence[float]] | None
-) -> list[_Range]:
+def _interference_parameters(window: float, min_targets: int) -> None:
     if not math.isfinite(window) or window <= 0:
         raise ValueError("--recurrence-window-mhz must be positive and finite")
     if min_targets < 2:
         raise ValueError("--min-targets must be at least 2")
-    checked = []
-    for low, high in ranges or ():
-        if not math.isfinite(low) or not math.isfinite(high) or low > high:
-            raise ValueError("--exclude-frequency-range requires finite LO <= HI")
-        checked.append((low, high))
-    return sorted(checked)
 
 
 def build_candidate_events(
@@ -811,7 +809,8 @@ def build_candidate_events(
     exclusion_ranges: Sequence[Sequence[float]] | None = None,
 ) -> tuple[list[_Row], dict[str, int]]:
     """Build ranked event records and integrity counts for one tag."""
-    ranges = _interference_parameters(recurrence_window_mhz, min_targets, exclusion_ranges)
+    _interference_parameters(recurrence_window_mhz, min_targets)
+    ranges = normalized_frequency_ranges(exclusion_ranges)
     survey, training = survey or {}, training or {}
     counts = {
         "stamps": len(rows),
@@ -880,7 +879,7 @@ def build_candidate_events(
     events.sort(key=_rank_key)
     for rank, event in enumerate(events):
         event["rank_triage"] = rank
-    events.sort(key=lambda event: event["n_interference_flags"])
+    events.sort(key=lambda event: bool(event["interference_flags"]))
     for rank, event in enumerate(events):
         event["rank"] = rank
     counts["events"] = len(events)
@@ -981,7 +980,8 @@ def write_candidate_event_report(
     """Write the event CSV, event JSON and stamp CSV for one tag."""
     from aetherscan.config import get_config, init_config  # noqa: PLC0415
 
-    ranges = _interference_parameters(recurrence_window_mhz, min_targets, exclusion_ranges)
+    _interference_parameters(recurrence_window_mhz, min_targets)
+    ranges = normalized_frequency_ranges(exclusion_ranges)
     config = get_config() or init_config()
     output = Path(config.output_path)
     rows, identities = _load_candidates(
@@ -1025,13 +1025,11 @@ def write_candidate_event_report(
         exclusion_source = "cli"
     elif snapshot_warning is None:
         exclusion_source = "config_snapshot"
-        ranges = report_exclusion_ranges(
-            SimpleNamespace(
-                inference=SimpleNamespace(
-                    report_exclude_frequency_ranges=inference.get("report_exclude_frequency_ranges")
-                )
-            )
-        )
+        try:
+            ranges = normalized_frequency_ranges(inference.get("report_exclude_frequency_ranges"))
+        except ValueError as exc:
+            logger.error(f"Ignoring malformed report_exclude_frequency_ranges in {snapshot}: {exc}")
+            ranges = []
     else:
         exclusion_source = "none"
     training_config = inference.get("config_path")
@@ -1057,7 +1055,7 @@ def write_candidate_event_report(
         "tag": save_tag,
         "parameters": {
             "link_rule": "same cadence identity, overlapping or abutting native channel ranges",
-            "ranking_key": ["n_interference_flags", *_RANK_KEYS],
+            "ranking_key": ["has_interference_flag", *_RANK_KEYS],
             "recurrence_window_mhz": recurrence_window_mhz,
             "min_targets": min_targets,
             "known_rfi_bands": KNOWN_RFI_BANDS,

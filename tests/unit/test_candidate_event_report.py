@@ -201,6 +201,8 @@ def test_report_is_byte_identical_after_shuffling(tmp_path: Path) -> None:
     }
     assert report["parameters"]["inputs"]["survey_ood_scores"]
     catalogue = report["events"]
+    group_ids = {group["group_id"] for group in report["recurrence_groups"]}
+    assert {event["recurrence_group"] for event in catalogue} - {None} == group_ids
     assert [event["rank_triage"] for event in catalogue] == list(range(6))
     assert [event["cadence_identity"] for event in catalogue] == [
         "x",
@@ -823,6 +825,7 @@ def test_cli_recurrence_acceptance_and_order(tmp_path: Path) -> None:
     assert outputs[0] == outputs[1]
     event_csv, event_json, stamp_csv = outputs[0]
     report = json.loads(event_json)
+    assert report["parameters"]["ranking_key"][0] == "has_interference_flag"
     unique, *shared = report["events"]
     assert [event["rank"] for event in report["events"]] == [0, 1, 2, 3]
     assert [event["rank_triage"] for event in report["events"]] == [3, 0, 1, 2]
@@ -830,6 +833,7 @@ def test_cli_recurrence_acceptance_and_order(tmp_path: Path) -> None:
     assert unique["cadence_identity"] == "a"
     assert unique["member_snippet_indices"] == [2]
     assert unique["interference_flags"] == []
+    assert unique["recurrence_group"] is None
     assert [event["n_stamps"] for event in shared] == [2, 1, 1]
     ids = {event["event_id"] for event in shared}
     (group,) = report["recurrence_groups"]
@@ -875,6 +879,23 @@ def test_cli_recurrence_acceptance_and_order(tmp_path: Path) -> None:
     assert report["parameters"]["exclusion_ranges_source"] == "none"
 
 
+def test_report_leaves_single_target_and_unknown_groups_empty(tmp_path: Path) -> None:
+    rows = []
+    for base, targets in ((1400.0, ("A", " A ", "a")), (1500.0, ("unknown", "?", ""))):
+        for i, target in enumerate(targets):
+            row = _row(f"/cluster/stamps/{base}-{i}.npy", 0, 0)
+            rows.append((*row[:2], base + i * 0.125, *row[3:8], target, row[9]))
+    database = tmp_path / "chains.db"
+    _db(database, rows, [])
+    paths = write_candidate_event_report(TAG, db_path=database, out_dir=tmp_path / "report")
+    assert paths is not None
+    report = json.loads(paths[1].read_text(encoding="utf-8"))
+    assert report["recurrence_groups"] == []
+    assert [event["recurrence_group"] for event in report["events"]] == [None] * len(rows)
+    with paths[0].open(encoding="utf-8", newline="") as stream:
+        assert [row["recurrence_group"] for row in csv.DictReader(stream)] == [""] * len(rows)
+
+
 def test_cli_allocation_at_extent_edge_and_exclusion_sources(tmp_path: Path) -> None:
     path = _sidecar(tmp_path, "edge", [0, 4])
     sidecar = tmp_path / "edge.json"
@@ -897,20 +918,15 @@ def test_cli_allocation_at_extent_edge_and_exclusion_sources(tmp_path: Path) -> 
         encoding="utf-8",
     )
     edge = 1574.4
+    cli_ranges = [(1.0, 2.0), (base - 0.001, base), (edge, edge + 0.001)]
+    cli_args = [
+        arg
+        for low, high in reversed(cli_ranges)
+        for arg in ("--exclude-frequency-range", str(low), str(high))
+    ]
     for source, ranges, overrides in (
         ("config_snapshot", snapshot_ranges, []),
-        (
-            "cli",
-            [(1.0, 2.0), (edge, edge)],
-            [
-                "--exclude-frequency-range",
-                str(edge),
-                str(edge),
-                "--exclude-frequency-range",
-                "1",
-                "2",
-            ],
-        ),
+        ("cli", cli_ranges, cli_args),
     ):
         result = _cli(
             "--save-tag",
@@ -933,6 +949,7 @@ def test_cli_allocation_at_extent_edge_and_exclusion_sources(tmp_path: Path) -> 
             list(band) for band in candidate_events.KNOWN_RFI_BANDS
         ]
         (event,) = report["events"]
+        assert event["freq_lo_mhz"] == base
         assert event["freq_hi_mhz"] == edge
         assert all(center < edge for center in centers)
         assert event["known_allocations"] == ["GPS L1"]
@@ -957,6 +974,36 @@ def test_cli_allocation_at_extent_edge_and_exclusion_sources(tmp_path: Path) -> 
         assert [stamp["excluded_by_report_filter"] for stamp in stamps] == [
             str(frequency_excluded(float(stamp["frequency_mhz"]), ranges)) for stamp in stamps
         ]
+
+
+def test_cli_ignores_and_logs_malformed_snapshot_ranges(tmp_path: Path) -> None:
+    database = tmp_path / "snapshot.db"
+    _db(database, [_row("/cluster/stamps/snapshot.npy", 0, 0)], [])
+    snapshot = tmp_path / f"config_{NAME}.json"
+    snapshot.write_text(
+        json.dumps({"inference": {"report_exclude_frequency_ranges": [[1399, 1401], [2, 2]]}}),
+        encoding="utf-8",
+    )
+    result = _cli(
+        "--save-tag",
+        TAG,
+        "--db-path",
+        str(database),
+        "--out-dir",
+        str(tmp_path / "report"),
+        output=tmp_path,
+    )
+    assert result.returncode == 0, result.stderr
+    assert (
+        f"ERROR Ignoring malformed report_exclude_frequency_ranges in {snapshot}: "
+        "frequency range [2, 2] must have start < end"
+    ) in result.stderr.splitlines()
+    event_json = Path(result.stdout.splitlines()[1])
+    report = json.loads(event_json.read_text(encoding="utf-8"))
+    assert report["parameters"]["exclusion_ranges_source"] == "config_snapshot"
+    assert report["parameters"]["exclusion_ranges"] == []
+    (event,) = report["events"]
+    assert event["excluded_by_report_filter"] is False
 
 
 def test_report_missing_frequency(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
@@ -997,14 +1044,29 @@ def test_report_missing_frequency(tmp_path: Path, caplog: pytest.LogCaptureFixtu
 @pytest.mark.parametrize(
     ("option", "message"),
     [
-        (["--recurrence-window-mhz", value], "must be positive and finite")
+        (["--recurrence-window-mhz", value], "--recurrence-window-mhz must be positive and finite")
         for value in ("0", "-0.1", "inf", "nan")
     ]
     + [
-        (["--min-targets", "1"], "must be at least 2"),
-        (["--exclude-frequency-range", "2", "1"], "requires finite LO <= HI"),
-        (["--exclude-frequency-range", "1", "inf"], "requires finite LO <= HI"),
-        (["--exclude-frequency-range", "nan", "2"], "requires finite LO <= HI"),
+        (["--min-targets", "1"], "--min-targets must be at least 2"),
+        (
+            ["--exclude-frequency-range", "1", "1"],
+            "frequency range [1.0, 1.0] must have start < end",
+        ),
+        (
+            ["--exclude-frequency-range", "2", "1"],
+            "frequency range [2.0, 1.0] must have start < end",
+        ),
+        (
+            ["--exclude-frequency-range", "0", "1"],
+            "frequency range [0.0, 1.0] must be positive MHz values",
+        ),
+        (
+            ["--exclude-frequency-range", "-1", "1"],
+            "frequency range [-1.0, 1.0] must be positive MHz values",
+        ),
+        (["--exclude-frequency-range", "1", "inf"], "frequency range [1.0, inf] must be finite"),
+        (["--exclude-frequency-range", "nan", "2"], "frequency range [nan, 2.0] must be finite"),
     ],
 )
 def test_cli_rejects_invalid_interference_options(
@@ -1022,5 +1084,5 @@ def test_cli_rejects_invalid_interference_options(
         output=tmp_path,
     )
     assert result.returncode == 2
-    assert message in result.stderr
+    assert f"candidate_event_report.py: error: {message}" in result.stderr.splitlines()
     assert not destination.exists()

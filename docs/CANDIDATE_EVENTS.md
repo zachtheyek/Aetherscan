@@ -73,8 +73,10 @@ to the directory cannot take part in the write-ahead log.
   by the event's lower frequency, cadence identity, first channel, and
   representative snippet index. The event ID resolves any remaining ties. Zero
   spread sorts before positive spreads, and missing spread sorts last.
-  The published order (`rank`) sorts by the number of interference flags first,
-  then by the original triage order.
+  The published order (`rank`) has two classes. Events without interference
+  flags come first, and the original triage order applies within each class.
+  A flag is evidence of interference. Using two classes gives correlated
+  flags, such as allocation and exclusion, the same weight as a single flag.
 - The anchor uses members with the largest energy detection statistic. Prefer the
   centre copy (`center_stamp`), then the hit that produced a flank (`flank_hit`),
   then the stamp centre (`stamp_center`). Centre and flank copies follow the
@@ -112,12 +114,15 @@ to the directory cannot take part in the write-ahead log.
 - Padded extents that connect form a recurrence group. The JSON lists groups
   spanning at least two named targets, with their padded limits, all distinct
   named targets, and all member event IDs. Events refer to their group by
-  `recurrence_group`. The counts are exact. The evidence list
+  `recurrence_group`, which is empty unless the group is listed in
+  `recurrence_groups`. The counts are exact. The evidence list
   (`recurrence_event_ids`) samples up to five nearby events on other named
   targets. Each direction checks at most 32 steps and collects at most five
   candidates. When more than 32 other events lie between an event and an
   overlapping event on another target in frequency order, the sample can omit
-  that overlap or be empty. The target sample (`recurrence_targets` on the
+  that overlap or be empty. The evidence walk compares the unpadded gap to
+  the window. Near the boundary, rounding can make the sample omit an event
+  whose padded extent overlaps. The target sample (`recurrence_targets` on the
   event and `targets` on the recurrence flag) lists the sorted distinct names
   from those evidence events and the event itself, up to six names. The sample
   describes the evidence, while the count measures the peak overlap, so it can
@@ -126,8 +131,11 @@ to the directory cannot take part in the write-ahead log.
   extent, including at its edges. **Exclusion** checks the event's extent
   against the report's filter ranges. The stamp CSV marks each stamp by its
   own frequency, following the candidate triage CSV's rule. Repeat
-  `--exclude-frequency-range LO HI` to override the saved ranges. Without an
-  override, the report uses the run's configuration snapshot when available.
+  `--exclude-frequency-range LO HI` to override the saved ranges. Both
+  endpoints must be finite and positive, with `LO < HI`. The pipeline's
+  `--report-exclude-frequency-range` option and `utils/candidate_rfi_report.py`
+  use the same rule. Without an override, the report uses the run's
+  configuration snapshot when available.
   The JSON parameters record the range source, ranges, allocation table,
   recurrence window, and target threshold.
 - The JSON's `flags` list carries the values behind each flag and links to the

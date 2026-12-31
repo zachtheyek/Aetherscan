@@ -819,7 +819,7 @@ def test_recurrence_group_chain_does_not_inflate_counts() -> None:
     assert not any(event["recurs_on_independent_targets"] for event in catalogue)
 
 
-def test_rank_counts_flags_before_original_triage_order(tmp_path: Path) -> None:
+def test_rank_places_unflagged_first_then_preserves_triage_order(tmp_path: Path) -> None:
     rows = [
         _row(tmp_path / f"{i}.npy", 0, frequency)
         for i, frequency in enumerate((1500.0, 1575.0, 1620.0))
@@ -827,15 +827,21 @@ def test_rank_counts_flags_before_original_triage_order(tmp_path: Path) -> None:
     for row, confidence in zip(rows, (0.8, 0.9, 1.0), strict=True):
         row["confidence"] = confidence
     catalogue, _ = events.build_candidate_events(rows, {}, exclusion_ranges=[(1619.0, 1621.0)])
-    assert [event["frequency_mhz"] for event in catalogue] == [1500.0, 1575.0, 1620.0]
-    assert [event["n_interference_flags"] for event in catalogue] == [0, 1, 2]
+    assert [event["frequency_mhz"] for event in catalogue] == [1500.0, 1620.0, 1575.0]
+    assert [event["n_interference_flags"] for event in catalogue] == [0, 2, 1]
     assert [event["rank"] for event in catalogue] == [0, 1, 2]
-    assert [event["rank_triage"] for event in catalogue] == [2, 1, 0]
+    assert [event["rank_triage"] for event in catalogue] == [2, 0, 1]
+
+
+def test_build_candidate_events_rejects_invalid_exclusion_ranges() -> None:
+    with pytest.raises(ValueError) as exc_info:
+        events.build_candidate_events([], {}, exclusion_ranges=[(1.0, 1.0)])
+    assert str(exc_info.value) == "frequency range (1.0, 1.0) must have start < end"
 
 
 def test_interference_flags_are_sorted_with_all_three_kinds() -> None:
     catalogue = _event_records([(1575.0, 1575.0)] * 3, ["A", "B", "C"], ["1", "2", "3"])
-    events._annotate_interference(catalogue, 0.2, 3, [(1575.0, 1575.0)])
+    events._annotate_interference(catalogue, 0.2, 3, [(1575.0, 1575.001)])
 
     for event in catalogue:
         assert event["interference_flags"] == ["allocation", "exclusion", "recurrence"]
