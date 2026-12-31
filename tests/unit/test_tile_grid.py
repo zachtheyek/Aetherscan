@@ -37,6 +37,12 @@ def config():
         (True, 0.501, True, None),
         (True, 0.0, True, None),
         (True, 0.501, False, 2052),
+        # 0.3 x 4096 = 1228.8: truncated like the cascade's flank offset, not rounded.
+        (True, 0.3, False, 1228),
+        # A stride wider than the stamp would leave channels between tiles.
+        (True, 1.5, True, None),
+        (True, 1.5, False, None),
+        (True, 1.0, True, 4096),
     ],
 )
 def test_tile_stride(config, overlap, fraction, stored, expected):
@@ -138,6 +144,17 @@ def test_read_tile_block_matches_extract_stamp(cadence, overlap, stored):
         for actual_tile, start in zip(actual, map(int, block), strict=True):
             expected = location_probe.extract_stamp(cadence, start, start + STAMP_WIDTH)
             np.testing.assert_array_equal(actual_tile.view(np.uint32), expected.view(np.uint32))
+
+
+def test_read_tile_block_rejects_a_width_off_the_downsampling_factor(cadence):
+    # The whole span is averaged at once: a width that is not a multiple of the factor would
+    # be padded at the span's end only, unlike a stamp averaged on its own.
+    config = cadence.config
+    config.inference.stamp_width = STAMP_WIDTH - 4
+    reader = Mock(wraps=cadence.reader)
+    with pytest.raises(ValueError, match="one downsampling phase"):
+        tile_grid.read_tile_block(replace(cadence, reader=reader), np.array([0, 2048]))
+    reader.read_span.assert_not_called()
 
 
 @pytest.mark.parametrize(

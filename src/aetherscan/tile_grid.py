@@ -22,17 +22,22 @@ def tile_stride(config: Config) -> int:
     fraction = settings.overlap_fraction
     factor = config.data.downsample_factor
     stride = int(fraction * width) if settings.overlap_search else width
-    if stride <= 0 or (settings.store_downsampled_stamps and stride % factor):
+    if not 0 < stride <= width or (settings.store_downsampled_stamps and stride % factor):
         raise ValueError(
             f"Invalid tile stride {stride} from inference.stamp_width={width}, "
             f"inference.overlap_fraction={fraction}, and data.downsample_factor={factor}: "
-            "stride must be positive and divisible by the factor for downsampled storage"
+            "stride must be positive, at most the stamp width (a wider stride leaves gaps), "
+            "and divisible by the factor for downsampled storage"
         )
     return stride
 
 
 def tile_starts(nchans: int, stamp_width: int, stride: int) -> np.ndarray:
-    """Return absolute starts of the grid's fully contained tiles."""
+    """Return absolute starts of the grid's fully contained tiles.
+
+    When the band's length is not a multiple of the stride, the channels after the last
+    tile (fewer than one stride) lie in no tile.
+    """
     import numpy as np  # noqa: PLC0415
 
     return np.arange(0, nchans - stamp_width + 1, stride, dtype=np.int64)
