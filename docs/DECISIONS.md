@@ -421,9 +421,9 @@ tested against the highest estimate, and absence and upper limits against the lo
   reference estimate, which was declined.
 - Why: earlier versions failed on noise, OFF dropouts, ripple and gain steps (review history on
   PR #575). On the vetting benchmark matrix (372 scenarios x 500 synthetic cadences,
-  [`benchmarks/README.md`](../benchmarks/README.md)), an ON-only call with a limit below the true counterpart occurred in
-  581 of 93,500 counterpart cadences (0.6%), 485 of them for notches of half-width one, which
-  the clutter gate does not detect. Upper limits are nominal one-sided 95% bounds; `on_only`
+  [`benchmarks/README.md`](../benchmarks/README.md)), an ON-only call with a limit below the
+  true counterpart occurred in 581 of 93,500 counterpart cadences (0.6%), 485 of them for
+  notches of half-width one, which the clutter gate does not detect. Upper limits are nominal one-sided 95% bounds; `on_only`
   also requires `upper_limit_thermal` <= 4.5 (`limit_gate`). Measured with a reduced search,
   not the defaults (#574).
 - Where: #500, PR #575.
