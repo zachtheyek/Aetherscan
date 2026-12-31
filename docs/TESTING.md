@@ -93,6 +93,8 @@ tests/
 │   ├── test_location_probe.py       # reader parity, dtype validation, lazy imports, CLI diagnostics
 │   ├── test_probe_candidate_location.py # cascade location probe: frequency->bin under both foff
 │   │                                #   signs, stamp clamping, ED window predicate, CSV row contract
+│   ├── test_candidate_events.py     # Native-channel grouping, anchors, ranking, and identity
+│   ├── test_candidate_event_report.py # Read-only CLI and deterministic event artifacts
 │   ├── test_candidate_figures.py    # TF-free candidate renderer: pool/serial parity, containment
 │   ├── test_candidate_triage.py     # report-time frequency exclusion + OOD scoring / review ordering
 │   ├── test_candidate_rfi_report.py # standalone RFI-triage report: coincidence, allocation flags, exclusion parity

@@ -115,6 +115,7 @@ src/aetherscan/
 ├── injection_recovery.py # Physical injections and isolated/joint cascade replay
 ├── inference_viz.py     # End-of-run inference visualization suite
 ├── candidate_figures.py # Per-candidate figure renderer (TF-free; forkserver pool; called by inference_viz.py)
+├── candidate_events.py  # Group candidate stamps and write event catalogues
 ├── candidate_triage.py  # Report-time frequency exclusion + OOD review ordering (TF-free; stdlib-only at import)
 ├── normalization.py     # Shared model input transforms and display inversion
 ├── preprocessing.py     # Loading / downsampling / log-normalization + energy detection
@@ -143,6 +144,7 @@ src/aetherscan/
 ├── monitor/monitor.py   # Background resource monitoring (CPU, RAM, GPU)
 └── manager/manager.py   # Resource lifecycle management (pools, shared memory)
 utils/                   # benchmark_report.py, candidate_rfi_report.py,
+                         # candidate_event_report.py (standalone event catalogue),
                          # compile_backgrounds.py, fetch_run_outputs.sh, find_optimal_configs.py,
                          # get_system_info.sh, hf_tag_release.py, injection_recovery.py, kill_pipeline.sh,
                          # perband_report.py, print_cli_help.py,

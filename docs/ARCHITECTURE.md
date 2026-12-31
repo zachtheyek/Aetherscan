@@ -65,6 +65,7 @@ Physical constants ride along in `DataConfig`: `freq_resolution` ≈ 2.79 Hz/bin
 | [`location_probe.py`](../src/aetherscan/location_probe.py) | Preprocessing and scoring for a requested frequency in one cadence. [`utils/probe_candidate_location.py`](../utils/probe_candidate_location.py) is its command line. |
 | [`inference_viz.py`](../src/aetherscan/inference_viz.py)                                                                   | End-of-run inference visualization suite (ED distributions, galleries, candidate uncertainty, latent projection, summary card).                                                                                                                             |
 | [`candidate_figures.py`](../src/aetherscan/candidate_figures.py)                                                          | TF-free process-parallel per-candidate figure renderer (#298): forkserver pool with empty preload, shared cadence-strip/annotation helpers. Called by `inference_viz.py`.                                                                                   |
+| [`candidate_events.py`](../src/aetherscan/candidate_events.py) | Groups candidate stamps by cadence and native channels. Publishes the standalone [event catalogue](CANDIDATE_EVENTS.md). |
 | [`candidate_triage.py`](../src/aetherscan/candidate_triage.py)                                                             | Report-time candidate triage (#404): frequency-exclusion partitioning for tallies/report surfaces and Mahalanobis OOD scores for review ordering. Strictly report-time — it never changes what a snippet scores, what lands in `inference_results`, or what is rendered — which is why `report_exclude_frequency_ranges` sits in `run_state.py`'s fingerprint denylist. See [`INFERENCE_PIPELINE.md`](INFERENCE_PIPELINE.md). |
 | [`latent_variants.py`](../src/aetherscan/latent_variants.py)                                                               | TF-free latent-representation catalogue (#282): the 8-variant feature builders shared by training's RF sweep and inference's feature rebuild, selection metrics (recall@FPR, ECE, bootstrap minimum-margin winner), and the probability calibrator. See [`MODELS.md`](MODELS.md).                                     |
 | [`latent_gif.py`](../src/aetherscan/latent_gif.py)                                                                         | TF-free process-parallel latent-GIF frame renderer (#278): forkserver pool with per-worker figure/artist reuse, byte-identical PNGs across worker counts. Called by `train.py`'s `plot_latent_space_gif`.                             |
@@ -298,8 +299,14 @@ Three roots, set by `AETHERSCAN_{DATA,MODEL,OUTPUT}_PATH` (defaults under
     ├── training/{tag}/*.png            # end-of-training diagnostics (incl. posterior_collapse_{tag}.png
     │                                   #   and latent_variant_selection_{tag}.png)
     │   └── checkpoints/*_round_XX.png  #   per-round diagnostics (archived like model checkpoints)
-    └── inference/{tag}/*.png           # inference viz suite (incl. candidate_uncertainty_{tag}.png)
+    └── inference/{tag}/
+        ├── *.png                      # inference viz suite (incl. candidate_uncertainty_{tag}.png)
+        ├── candidate_events_{tag}.csv
+        ├── candidate_events_{tag}.json
+        └── candidate_event_stamps_{tag}.csv
 ```
+
+In this version, only the standalone candidate event report command writes the three event files.
 
 > In the tree above `{tag}` is shorthand: on disk these filenames carry the machine-scoped display
 > tag (`{command}_{machine}_{datetime}`, see [Tag conventions](#tag-conventions)) while DB rows key

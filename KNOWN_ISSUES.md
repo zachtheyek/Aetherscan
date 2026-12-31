@@ -1653,9 +1653,9 @@ effect of catalog order on the random draws.
 
 ### Workaround
 
-For review, group candidates by cadence and stamp start using `stamp_starts` in the
-cadence's metadata sidecar. If loading rejected any stamp rows, verify the row mapping as
-described in
+For review, use the [candidate event list](docs/CANDIDATE_EVENTS.md) to group overlapping
+and abutting stamps while retaining every source row. If loading rejected any stamp rows,
+verify the row mapping as described in
 [entry 31](#31-a-rejected-stamp-row-can-shift-candidate-snippet-indices).
 Grouping the results leaves the extra scoring trials in the original run.
 
