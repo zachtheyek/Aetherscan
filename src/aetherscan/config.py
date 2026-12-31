@@ -496,6 +496,7 @@ class InferenceConfig:
     per_replica_batch_size: int = 256
     classification_threshold: float = 0.99
     decision_score: str = "deterministic"
+    proposal: str = "energy_detection"
     # The screen selects stamps for MC uncertainty. The legacy mc_mean rule also gates verdicts.
     screening_threshold: float = 0.5
     mc_draws: int = 32
@@ -1001,6 +1002,7 @@ class Config:
                 "per_replica_batch_size": self.inference.per_replica_batch_size,
                 "classification_threshold": self.inference.classification_threshold,
                 "decision_score": self.inference.decision_score,
+                "proposal": self.inference.proposal,
                 "screening_threshold": self.inference.screening_threshold,
                 "mc_draws": self.inference.mc_draws,
                 "reference_cloud_size": self.inference.reference_cloud_size,

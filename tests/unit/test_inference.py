@@ -114,6 +114,14 @@ class TestDistributedEncodeSlicing:
         assert z_mean.shape == (240, 1)
         self._signatures(z_mean, 40)
 
+    @pytest.mark.parametrize("quiet", [False, True])
+    def test_progress_line_follows_quiet(self, quiet, caplog):
+        pipeline = _bare_pipeline(per_replica_batch=16)
+        caplog.set_level(logging.DEBUG, logger=inference.__name__)
+        pipeline._distributed_encode(_make_data(3), quiet=quiet)
+        [record] = [r for r in caplog.records if r.getMessage().startswith("Encoded ")]
+        assert record.levelno == (logging.DEBUG if quiet else logging.INFO)
+
     def test_zero_samples_raises_in_run_inference(self):
         pipeline = _bare_pipeline(per_replica_batch=16)
         pipeline.rf_model = _RecordingRF()
@@ -1151,3 +1159,80 @@ def test_forest_scorer_rejects_multi_output():
     forest = RandomForestClassifier(n_estimators=2).fit(features, features)
     with pytest.raises(TypeError, match="multi-output forest"):
         _predict_forest_proba(forest, features)
+
+
+@pytest.mark.parametrize("quiet", [False, True])
+def test_run_inference_quiet_reaches_the_encoder_only_when_set(
+    snapshot_pipeline, monkeypatch, caplog, quiet
+):
+    calls = []
+
+    def encode(self, data, **kwargs):
+        calls.append(kwargs)
+        mean = data[:, 0, 0, 0].repeat(self.num_observations).reshape(-1, 1)
+        return mean, np.full_like(mean, -1)
+
+    monkeypatch.setattr(InferencePipeline, "_distributed_encode", encode)
+    pipeline = snapshot_pipeline()
+    caplog.set_level(logging.DEBUG, logger=inference.__name__)
+    pipeline.run_inference(_make_data(3), "quiet.npy", cadence_key=2, quiet=quiet)
+    # By default nothing is passed: one-argument replacements of the encoder keep working.
+    assert calls == ([{"quiet": True}] if quiet else [{}])
+    levels = {
+        record.levelno
+        for record in caplog.records
+        if record.getMessage().startswith(("Running inference on", "Running Random Forest"))
+    }
+    assert levels == {logging.DEBUG if quiet else logging.INFO}
+
+
+def test_discard_open_cadence_restores_reservoir(snapshot_pipeline):
+    pipeline = snapshot_pipeline()
+    reservoir = pipeline._reference_reservoir
+    _score_snapshot_cadence(pipeline, 9)
+    before = reservoir.arrays()
+    seen = reservoir.seen
+    pipeline.discard_open_cadence()
+    pipeline.run_inference(_make_data(5), "split.npy", cadence_key=1, completes_cadence=False)
+    assert reservoir.seen == seen + 5
+    pipeline.discard_open_cadence()
+    assert reservoir.seen == seen
+    assert reservoir.covered == {9}
+    for actual, expected in zip(reservoir.arrays(), before, strict=True):
+        np.testing.assert_array_equal(actual, expected)
+    _score_snapshot_cadence(pipeline, 3)
+    assert reservoir.covered == {9, 3}
+    assert reservoir.seen == seen + 4
+
+
+def test_complete_split_cadence_matches_unsplit(snapshot_pipeline):
+    config = get_config()
+    data = _make_data(7)
+    pipeline = snapshot_pipeline()
+    reservoir = pipeline._reference_reservoir
+    for indices in np.array_split(np.arange(len(data)), 3):
+        pipeline.run_inference(
+            data[indices],
+            "split.npy",
+            cadence_key=1,
+            n_file_rows=len(data),
+            snippet_indices=indices,
+            completes_cadence=False,
+        )
+    assert reservoir.covered == set()
+    assert not Path(reservoir.snapshot_path).exists()
+
+    pipeline.complete_split_cadence(1)
+    pipeline.discard_open_cadence()
+    restored_split = ReferenceCloudReservoir.load(config)
+    config.checkpoint.save_tag = "reference_unsplit"
+    unsplit = snapshot_pipeline()
+    unsplit.run_inference(data, "split.npy", cadence_key=1)
+    restored_unsplit = ReferenceCloudReservoir.load(config)
+    for actual in (reservoir, restored_split, restored_unsplit):
+        assert actual.seen == unsplit._reference_reservoir.seen == len(data)
+        assert actual.covered == unsplit._reference_reservoir.covered == {1}
+        for array, expected in zip(
+            actual.arrays(), unsplit._reference_reservoir.arrays(), strict=True
+        ):
+            np.testing.assert_array_equal(array, expected)

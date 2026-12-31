@@ -778,3 +778,19 @@ def test_training_differences_accept_manifest_without_shap_budget():
     del recorded["training"]["shap_time_budget_minutes"]
     assert run_state.config_differences(recorded, current) == []
     assert run_state.config_differences(current, recorded) == []
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [{}, {"decision_score": "mc_mean", "overlap_search": False, "classification_threshold": 0.8}],
+)
+def test_proposal_fingerprints_match_master_by_default(settings):
+    payload = get_config().to_dict()
+    payload["inference"].update(settings)
+    legacy = copy.deepcopy(payload)
+    assert legacy["inference"].pop("proposal") == "energy_detection"
+    for fingerprint in (inference_config_fingerprint, preprocessing_config_fingerprint):
+        assert fingerprint(payload) == fingerprint(legacy)
+    payload["inference"]["proposal"] = "tile_grid"
+    for fingerprint in (inference_config_fingerprint, preprocessing_config_fingerprint):
+        assert fingerprint(payload) != fingerprint(legacy)

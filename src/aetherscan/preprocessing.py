@@ -34,6 +34,7 @@ import numpy as np
 from scipy import interpolate, stats
 from skimage.transform import downscale_local_mean
 
+from aetherscan import tile_grid
 from aetherscan.benchmark import stage_timer
 from aetherscan.config import get_config
 from aetherscan.db import get_db, get_machine_name
@@ -1133,11 +1134,10 @@ class CadenceResult:
     npy_path: str
     h5_paths: list[str]  # Same as in CadenceGroup
     key: tuple  # Same as in CadenceGroup
-    # Number of stamp rows in the .npy (post-dedup, incl. overlap offsets) — the same
-    # quantity the inference_cadences manifest stores as n_stamps. Historical name: this
-    # is NOT the raw energy-detection hit count (metadata's n_raw_hits carries that).
+    # Number of extracted stamp rows or planned tiles, recorded as n_stamps on the
+    # preprocessed manifest row. The raw detection count is metadata's n_raw_hits.
     n_hits: int
-    metadata_path: str  # Sibling .json with hit details
+    metadata_path: str  # Sibling .json with stamp or tile provenance
     # True iff THIS run's _process_cadence wrote the .npy (False on the resume path).
     # Stamp-cache pruning (#302) only ever deletes freshly-extracted stamps, so a run
     # resumed over a handed-over cache can never destroy it.
@@ -2036,13 +2036,19 @@ class DataPreprocessor:
         # (size, mtime). Scores stay tag-scoped in the DB — only the deterministic
         # preprocessing artifacts are shared.
         explicit_output_dir = self.config.inference.preprocess_output_dir
-        ed_fingerprint = preprocessing_config_fingerprint(self.config.to_dict())
-        output_dir = explicit_output_dir or os.path.join(
-            self.config.data_path, "cache", "stamps", f"ed_{ed_fingerprint[:12]}"
-        )
-        os.makedirs(output_dir, exist_ok=True)
-        logger.info(f"Stamp cache directory: {output_dir}")
-        self._sweep_cache_dir_once(output_dir)
+        tile_proposal = self.config.inference.proposal == "tile_grid"
+        if tile_proposal:
+            fingerprint = inference_config_fingerprint(self.config.to_dict())
+            base_dir = explicit_output_dir or os.path.join(self.config.data_path, "cache", "tiles")
+            output_dir = os.path.join(base_dir, f"run_{fingerprint[:12]}")
+        else:
+            ed_fingerprint = preprocessing_config_fingerprint(self.config.to_dict())
+            output_dir = explicit_output_dir or os.path.join(
+                self.config.data_path, "cache", "stamps", f"ed_{ed_fingerprint[:12]}"
+            )
+            os.makedirs(output_dir, exist_ok=True)
+            logger.info(f"Stamp cache directory: {output_dir}")
+            self._sweep_cache_dir_once(output_dir)
 
         group_by_cols = self.config.inference.cadence_group_by_cols
         h5_path_col = self.config.inference.cadence_h5_path_col
@@ -2073,6 +2079,11 @@ class DataPreprocessor:
 
             for group in valid_groups:
                 npy_path = os.path.join(output_dir, self._cadence_npy_filename(group.h5_paths))
+                if tile_proposal and os.path.lexists(npy_path):
+                    raise ValueError(
+                        f"Tile path {npy_path} already exists. The directory holds stamp "
+                        f"files of an energy-detection run."
+                    )
                 # Dedupe by content identity (#412): overlapping catalogs in one run can
                 # list the SAME cadence (same ordered h5 files) more than once. Identical
                 # cadences produce identical stamps and scores, and letting two units share
@@ -2099,6 +2110,10 @@ class DataPreprocessor:
                 planned_npy_paths[npy_path] = group.h5_paths
                 units.append(PendingCadence(group=group, npy_path=npy_path, index=len(units) + 1))
 
+        if tile_proposal:
+            os.makedirs(output_dir, exist_ok=True)
+            logger.info(f"Tile cache directory: {output_dir} (scoped by inference fingerprint)")
+            self._sweep_cache_dir_once(output_dir)
         logger.info(
             f"Planned {len(units)} cadence work unit(s) across {len(inference_files)} CSV(s)"
         )
@@ -2106,14 +2121,17 @@ class DataPreprocessor:
 
     def process_pending_cadence(self, unit: PendingCadence) -> CadenceResult | None:
         """
-        Resume-or-process one cadence work unit. Returns a CadenceResult when a stamp .npy is
-        available (freshly written or already on disk), or None when the cadence produced no
-        hits or failed. Cadence-local failures are logged and skipped. Fatal database
-        failures propagate to the inference command.
+        Resume or process one cadence. Returns a CadenceResult for a fresh or cached
+        stamp file or for a tile grid planned from observation headers. Cadence-local
+        refusals and failures are logged and return None. Fatal database failures
+        propagate to the inference command.
         """
         group, npy_path = unit.group, unit.npy_path
-
-        if os.path.exists(npy_path):
+        config = get_config()
+        if config is None:
+            raise ValueError("get_config() returned None")
+        tile_proposal = config.inference.proposal == "tile_grid"
+        if not tile_proposal and os.path.exists(npy_path):
             # Resume path: rebuild a minimal CadenceResult from the existing file
             metadata_path = self.cadence_metadata_path(npy_path)
             try:
@@ -2153,6 +2171,8 @@ class DataPreprocessor:
             try:
                 # Capture the files before opening their headers for either stamps or a refusal.
                 h5_file_stats = _observation_file_stats(group.h5_paths)
+                if tile_proposal:
+                    return self._plan_tile_cadence(group, npy_path, h5_file_stats=h5_file_stats)
                 return self._process_cadence(group, npy_path, h5_file_stats=h5_file_stats)
             except DatabaseWriteError:
                 raise
@@ -2376,6 +2396,86 @@ class DataPreprocessor:
         if isinstance(obj, (np.integer, np.floating, np.bool_)):
             return obj.item()
         return obj
+
+    def _plan_tile_cadence(
+        self,
+        group: CadenceGroup,
+        npy_path: str,
+        *,
+        h5_file_stats: list[dict[str, int | float]],
+    ) -> CadenceResult:
+        """Publish the tile grid and its provenance without reading or writing pixels."""
+        cadence_start_time = time.time()
+        settings = self.config.inference
+        time_bins = self.config.data.time_bins
+        observations = [read_observation_geometry(path) for path in group.h5_paths]
+        geometry = resolve_cadence_geometry(
+            observations,
+            time_bins=time_bins,
+            bandwidth_mhz=settings.coarse_channel_bandwidth_mhz,
+            width_override=settings.coarse_channel_width,
+            detection_window_size=settings.detection_window_size,
+        )
+        log_cadence_geometry(f"Cadence {group.key}", geometry, group.h5_paths, time_bins)
+
+        stamp_width = settings.stamp_width
+        stride = tile_grid.tile_stride(self.config)
+        starts = tile_grid.tile_starts(geometry.nchans, stamp_width, stride)
+        n_tiles = len(starts)
+        if not n_tiles:
+            raise CadenceSkipError(
+                "no_in_bounds_stamps",
+                f"band has {geometry.nchans} channels for a stamp width of {stamp_width}",
+            )
+        factor = self.config.data.downsample_factor if settings.store_downsampled_stamps else 1
+        metadata = {
+            "key": group.key,
+            "csv_path": group.csv_path,
+            "h5_paths": group.h5_paths,
+            "h5_file_stats": h5_file_stats,
+            "header": observations[0][1],
+            "geometry": {
+                "coarse_channel_width": geometry.coarse_channel_width,
+                "n_coarse_channels": geometry.n_coarse_channels,
+                "nchans": geometry.nchans,
+                "fch1": geometry.fch1,
+                "foff": geometry.foff,
+                "tsamp": geometry.tsamp,
+                "rows_available": geometry.rows_available,
+                "fch1_offsets_mhz": geometry.fch1_offsets_mhz,
+            },
+            "stamp_starts": starts.tolist(),
+            "stamp_width": stamp_width,
+            "stored_width": stamp_width // factor,
+            "downsample_factor_applied": factor,
+            "stamp_frequencies_mhz": [
+                float(geometry.fch1 + geometry.foff * (start + stamp_width // 2))
+                for start in starts
+            ],
+            "overlap_search": settings.overlap_search,
+            "overlap_fraction": settings.overlap_fraction if settings.overlap_search else None,
+            "proposal": "tile_grid",
+            "tile_stride": stride,
+            "n_tiles": n_tiles,
+            "inference_config_fingerprint": inference_config_fingerprint(self.config.to_dict()),
+        }
+        metadata_path = self.cadence_metadata_path(npy_path)
+        with owned_tmp_path(metadata_path) as tmp_metadata_path:
+            with open(tmp_metadata_path, "w") as f:
+                json.dump(self._to_json_safe(metadata), f, separators=(",", ":"))
+            os.replace(tmp_metadata_path, metadata_path)
+
+        self.db.write_inference_cadence(
+            npy_path=npy_path,
+            status="preprocessed",
+            tag=self.config.checkpoint.save_tag,
+            csv_path=group.csv_path,
+            cadence_key=group.key,
+            cadence_identity=self.cadence_identity(group.h5_paths),
+            n_stamps=n_tiles,
+            duration_s=time.time() - cadence_start_time,
+        )
+        return CadenceResult(npy_path, group.h5_paths, group.key, n_tiles, metadata_path)
 
     # NOTE: come back to this later (does a cadence snippet get created if only 1 of the ON observations crosses the threshold, or all 3? should probably be all 3 as of now since models are trained on signals that don't yet drift out of frame?)
     def _process_cadence(

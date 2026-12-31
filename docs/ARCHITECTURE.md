@@ -63,7 +63,7 @@ Physical constants ride along in `DataConfig`: `freq_resolution` ≈ 2.79 Hz/bin
 | [`pfb.py`](../src/aetherscan/pfb.py)                                                                                       | Polyphase-filterbank static passband response (native NumPy port of the bliss reference) used by the default bandpass-flattening method.                                                                                             |
 | [`inference.py`](../src/aetherscan/inference.py)                                                                           | `InferencePipeline`: distributed encoding of snippets, two-pass RF classification (deterministic screen → seeded MC scoring), the reference-cloud reservoir, positives-only result writes. See [`INFERENCE_PIPELINE.md`](INFERENCE_PIPELINE.md).                                                                        |
 | [`location_probe.py`](../src/aetherscan/location_probe.py) | Preprocessing and scoring for a requested frequency in one cadence. [`utils/probe_candidate_location.py`](../utils/probe_candidate_location.py) is its command line. |
-| [`tile_grid.py`](../src/aetherscan/tile_grid.py) | Tile grid, block I/O, and normalization. |
+| [`tile_grid.py`](../src/aetherscan/tile_grid.py) | Regular-grid placement, block sizing and reads for tile inference, and production normalization. |
 | [`inference_viz.py`](../src/aetherscan/inference_viz.py)                                                                   | End-of-run inference visualization suite (ED distributions, galleries, candidate uncertainty, latent projection, summary card).                                                                                                                             |
 | [`candidate_figures.py`](../src/aetherscan/candidate_figures.py) | TF-free candidate and event figures. Renders batches in a forkserver pool with empty preload and shares cadence-strip helpers with the inference visualization suite. |
 | [`candidate_events.py`](../src/aetherscan/candidate_events.py) | Groups candidate stamps by cadence and native channels. Publishes the [event catalogue](CANDIDATE_EVENTS.md) for both inference and the standalone command. |
@@ -267,6 +267,7 @@ Three roots, set by `AETHERSCAN_{DATA,MODEL,OUTPUT}_PATH` (defaults under
     ├── stamps/ed_<fingerprint12>/     # content-addressed per-cadence stamp .npy + metadata
     │                                  #   .json — <sha12-of-ordered-h5-paths>.npy: runs and
     │                                  #   catalogs sharing an ED config reuse each other's stamps
+    ├── tiles/run_<fingerprint12>/   # tile-grid metadata and candidate pixels, scoped by inference config
     └── pfb/pfb_response_*.npy         # content-addressed PFB passband responses (tag-independent)
 
 {model_path}/

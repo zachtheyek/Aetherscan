@@ -52,6 +52,16 @@ Face upload runs after the plots.
 
 ---
 
+## Experimental tile-grid inference has limited downstream support (#451)
+
+`--proposal tile_grid` is a first version, off by default. Tile inference reads blocks in
+the main process, which is slow. The candidate event list reports one event per tile
+candidate without geometry, so neighbouring candidate tiles are not joined. The location
+probe and injection-recovery tool still use energy-detection placements. Tiles outside the
+receiver's frequency range are scored like the rest of the recorded band. Each of these is a
+later part of #451; see
+[the tile-grid proposal](docs/INFERENCE_PIPELINE.md#the-tile-grid-proposal-experimental).
+
 ## 1. CUDA Factory Registration Warnings
 
 ### Symptom

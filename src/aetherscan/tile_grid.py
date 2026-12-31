@@ -2,14 +2,45 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-from typing import TYPE_CHECKING
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     import numpy as np
 
     from aetherscan.config import Config
-    from aetherscan.location_probe import ProbeContext
+    from aetherscan.location_probe import LocationReader, ProbeContext
+
+
+TILE_BLOCK_BYTES = 2**30
+
+
+def _default_reader() -> LocationReader:
+    from aetherscan.location_probe import HDF5LocationReader  # noqa: PLC0415
+
+    return HDF5LocationReader()
+
+
+@dataclass
+class TileSource:
+    """Observation files and the input contract for reading blocks of tiles."""
+
+    h5_paths: list[str]
+    config: Config
+    data_dtypes: Mapping[str, np.dtype[Any]]
+    reader: LocationReader = field(default_factory=_default_reader)
+
+
+def block_tile_count(config: Config, step: int) -> int:
+    """Fit whole encoder steps in the stored tile budget, with at least one step."""
+    if step <= 0:
+        raise ValueError(f"step must be positive, got {step}")
+    width = config.inference.stamp_width
+    if config.inference.store_downsampled_stamps:
+        width //= config.data.downsample_factor
+    tile_bytes = config.data.num_observations * config.data.time_bins * width * 4
+    return max(step, (TILE_BLOCK_BYTES // tile_bytes) // step * step)
 
 
 def tile_stride(config: Config) -> int:
@@ -55,7 +86,7 @@ def tile_blocks(n_tiles: int, block_tiles: int) -> Iterator[range]:
     )
 
 
-def read_tile_block(context: ProbeContext, starts: np.ndarray) -> np.ndarray:
+def read_tile_block(context: ProbeContext | TileSource, starts: np.ndarray) -> np.ndarray:
     """Read a slice of the grid produced with ``tile_stride``, once per file."""
     import numpy as np  # noqa: PLC0415
     from skimage.transform import downscale_local_mean  # noqa: PLC0415
@@ -65,7 +96,8 @@ def read_tile_block(context: ProbeContext, starts: np.ndarray) -> np.ndarray:
     time_bins = config.data.time_bins
     factor = config.data.downsample_factor if config.inference.store_downsampled_stamps else 1
     stored_width = width // factor
-    # Refuse before anything is allocated or read, and an empty block like any other.
+    # Refuse before the block buffer is allocated or anything is read,
+    # and an empty block like any other.
     start = int(starts[0]) if len(starts) else 0
     if np.any(np.diff(starts) <= 0):
         raise ValueError("Tile starts must be strictly increasing")

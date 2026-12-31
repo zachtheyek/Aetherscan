@@ -21,6 +21,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import h5py
 import numpy as np
 import pytest
 from scipy import stats
@@ -55,7 +56,7 @@ from aetherscan.preprocessing import (
     derive_cadence_provenance,
     group_observations_from_csv,
 )
-from aetherscan.run_state import preprocessing_config_fingerprint
+from aetherscan.run_state import inference_config_fingerprint, preprocessing_config_fingerprint
 
 _TESTS_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FIXTURES_DIR = os.path.join(_TESTS_ROOT, "fixtures")
@@ -2899,3 +2900,114 @@ def test_stamp_starts_from_hits_matches_old_inline_placement(
     )
     assert actual == stamp_centers
     assert [tuple(map(type, row)) for row in actual] == [(int, float, float)] * len(stamp_centers)
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_tile_cache_is_scoped_by_inference_fingerprint(
+    tmp_path, initialized_runtime, make_inference_csv, explicit
+):
+    config = get_config()
+    config.data.inference_files = ["subset.csv"]
+    make_inference_csv()
+    config.inference.proposal = "tile_grid"
+    base = Path(config.data_path) / "cache" / "tiles"
+    if explicit:
+        base = tmp_path / "explicit"
+        config.inference.preprocess_output_dir = str(base)
+    preprocessor = DataPreprocessor()
+    [unit] = preprocessor.plan_cadences()
+    tile_path = Path(unit.npy_path)
+    fingerprint = inference_config_fingerprint(config.to_dict())
+    assert tile_path == base / f"run_{fingerprint[:12]}" / preprocessor._cadence_npy_filename(
+        unit.group.h5_paths
+    )
+    config.inference.classification_threshold = 0.7
+    [new_unit] = preprocessor.plan_cadences()
+    assert new_unit.npy_path != unit.npy_path
+
+    tile_path.write_bytes(b"cascade stamp")
+    config.inference.classification_threshold = 0.99
+    with pytest.raises(ValueError, match="holds stamp files of an energy-detection run") as exc:
+        preprocessor.plan_cadences()
+    assert str(tile_path) in str(exc.value)
+    assert list(tile_path.parent.iterdir()) == [tile_path]
+    assert tile_path.read_bytes() == b"cascade stamp"
+
+
+@pytest.mark.parametrize("case", ["grid", "short_band", "grid_mismatch"])
+def test_plan_tile_cadence_sidecar_and_refusals(
+    initialized_runtime, make_inference_csv, make_h5_observation, case
+):
+    db = initialized_runtime
+    config = get_config()
+    config.checkpoint.save_tag = "test_v1"
+    config.data.inference_files = ["subset.csv"]
+    config.inference.proposal = "tile_grid"
+    config.inference.coarse_channel_width = 2048
+    nchans = 2048 if case == "short_band" else 8192
+    paths = [str(make_h5_observation(f"obs{i}.h5", n_chans=nchans)) for i in range(6)]
+    if case == "grid_mismatch":
+        with h5py.File(paths[-1], "r+") as handle:
+            handle["data"].attrs["fch1"] += 0.1
+    keys = dict(
+        zip(config.inference.cadence_group_by_cols, ["A", "S", "L", "1", "1400"], strict=True)
+    )
+    make_inference_csv(groups=[(keys, paths)])
+    preprocessor = DataPreprocessor()
+    [unit] = preprocessor.plan_cadences()
+    result = preprocessor.process_pending_cadence(unit)
+    assert not Path(unit.npy_path).exists()
+    assert db.flush()
+    [row] = db.query_inference_cadences(tag="test_v1")
+    if case != "grid":
+        assert result is None
+        expected = "no_in_bounds_stamps" if case == "short_band" else "grid_mismatch"
+        assert row["status"] == f"skipped_{expected}"
+        assert not Path(preprocessor.cadence_metadata_path(unit.npy_path)).exists()
+        return
+    assert result.n_hits == row["n_stamps"] == 3
+    assert row["status"] == "preprocessed"
+    assert not result.freshly_extracted
+    metadata = json.loads(Path(result.metadata_path).read_text())
+    assert set(metadata) == {
+        "key",
+        "csv_path",
+        "h5_paths",
+        "h5_file_stats",
+        "header",
+        "geometry",
+        "stamp_starts",
+        "stamp_width",
+        "stored_width",
+        "downsample_factor_applied",
+        "stamp_frequencies_mhz",
+        "overlap_search",
+        "overlap_fraction",
+        "proposal",
+        "tile_stride",
+        "n_tiles",
+        "inference_config_fingerprint",
+    }
+    geometry = metadata["geometry"]
+    assert set(geometry) == {
+        "coarse_channel_width",
+        "n_coarse_channels",
+        "nchans",
+        "fch1",
+        "foff",
+        "tsamp",
+        "rows_available",
+        "fch1_offsets_mhz",
+    }
+    assert metadata["proposal"] == "tile_grid"
+    assert metadata["tile_stride"] == 2048
+    assert metadata["stored_width"] == 512
+    assert metadata["downsample_factor_applied"] == 8
+    assert metadata["n_tiles"] == 3
+    assert metadata["inference_config_fingerprint"] == inference_config_fingerprint(
+        config.to_dict()
+    )
+    assert metadata["stamp_starts"] == [0, 2048, 4096]
+    assert metadata["stamp_frequencies_mhz"] == [
+        geometry["fch1"] + geometry["foff"] * (start + 2048) for start in [0, 2048, 4096]
+    ]

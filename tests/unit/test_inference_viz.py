@@ -1383,3 +1383,59 @@ def test_uncertainty_renders_with_no_mc_samples(initialized_runtime):
     config.inference.mc_draws = 0
     initialized_runtime.write_inference_result("one.npy", 0, 1, 0.997, tag=TAG)
     _assert_figure(viz.plot_candidate_uncertainty())
+
+
+def test_tile_visualizations_skip_only_energy_detection_figures(tmp_path, monkeypatch, caplog):
+    config = get_config()
+    config.inference.proposal = "tile_grid"
+    path = tmp_path / "tile.json"
+    path.write_text(
+        json.dumps(
+            {
+                "proposal": "tile_grid",
+                "n_tiles": 2,
+                "stamp_starts": [0, 2048],
+                "stamp_frequencies_mhz": [1400.5, 1400.4],
+                "stored_width": 512,
+            }
+        )
+    )
+    collector = InferenceVizCollector()
+    npy_path = str(path.with_suffix(".npy"))
+    collector.record_skipped(("A",), npy_path, str(path), {"n_stamps": 2, "n_candidates": 1})
+    caplog.set_level("INFO", logger=inference_viz.__name__)
+    [summary] = _build_summaries(collector.records, gallery_top_k=12).values()
+    assert summary.n_stamp_rows == 2
+    assert summary.gallery_reps == []
+    assert summary.hit_hist is None
+    # Storage is what the run kept: nothing yet, then the candidates' pixel file, and never
+    # the size of a stamp file of every tile (which a tile run does not write).
+    assert summary.npy_size_bytes == 0.0
+    kept = path.with_suffix(".candidates.npz")
+    kept.write_bytes(b"x" * 321)
+    [summary] = _build_summaries(collector.records, gallery_top_k=12).values()
+    assert summary.npy_size_bytes == 321.0
+
+    figures = []
+    monkeypatch.setattr(inference_viz, "_viz_safe", lambda name, *args: figures.append(name))
+    render_inference_visualizations(collector, None, {})
+    assert figures == [
+        "confidence_distribution",
+        "candidate_frequency_map",
+        "candidate_gallery",
+        "candidate_triage",
+        "candidate_events",
+        "candidate_uncertainty",
+        "inference_latent_projection",
+        "inference_summary",
+    ]
+    [skip] = [message for message in caplog.messages if "Tile proposal skips" in message]
+    for name in (
+        "ed_stat_distributions",
+        "ed_hit_spectrum",
+        "bandpass_flattening",
+        "stamp_gallery",
+        "preproc_funnel",
+    ):
+        assert name in skip
+    assert not [record for record in caplog.records if record.levelname == "WARNING"]

@@ -317,6 +317,16 @@ class ReferenceCloudReservoir:
         # ever comparing the payload arrays
         self._heap: list[tuple[tuple, int, np.ndarray, np.ndarray, float]] = []
         self._tiebreak = itertools.count()
+        self._open_backup: (
+            tuple[list[tuple[tuple, int, np.ndarray, np.ndarray, float]], int] | None
+        ) = None
+
+    def discard_open_cadence(self) -> None:
+        """Restore the reservoir to before the first part of the open cadence."""
+        if self._open_backup is not None:
+            self._heap, self.seen = self._open_backup
+            self._open_backup = None
+            self._pending_cadence = None
 
     def offer(
         self,
@@ -349,9 +359,12 @@ class ReferenceCloudReservoir:
             )
         if cadence_key in self.covered:
             return False
+        if not completes_cadence and self._pending_cadence is None:
+            self._open_backup = (self._heap.copy(), self.seen)
         self._pending_cadence = None if completes_cadence else cadence_key
         if completes_cadence:
             self.covered.add(cadence_key)
+            self._open_backup = None
         if n_rows == 0:
             return True
         self.seen += n_rows
@@ -808,6 +821,28 @@ class InferencePipeline:
                 "score different columns — refusing to score the wrong latent representation."
             )
 
+    def discard_open_cadence(self) -> None:
+        """Discard the partial reference-cloud contribution of an unfinished cadence."""
+        self._reference_reservoir.discard_open_cadence()
+
+    def complete_split_cadence(self, cadence_key: int) -> None:
+        """Record coverage and save the reference cloud after scoring all parts."""
+        reservoir = self._reference_reservoir
+        if self.config.inference.mc_draws and reservoir.capacity > 0:
+            with stage_timer("reference_cloud_snapshot"):
+                rows = np.empty((0, 0), dtype=np.float32)
+                took = reservoir.offer(
+                    np.empty(0, dtype=np.uint64),
+                    rows,
+                    rows,
+                    np.empty(0, dtype=np.float32),
+                    np.empty((0, 2), dtype=np.uint64),
+                    cadence_key=cadence_key,
+                    completes_cadence=True,
+                )
+                if took:
+                    reservoir.save()
+
     def run_inference(
         self,
         data: np.ndarray,
@@ -824,10 +859,11 @@ class InferencePipeline:
         cadence_key: int | None = None,
         coverage_key: int | None = None,
         completes_cadence: bool = True,
-        stamp_starts: list[int] | None = None,
+        stamp_starts: list[int] | np.ndarray | None = None,
         snippet_indices: np.ndarray | None = None,
         n_file_rows: int | None = None,
         write_buffer: list[tuple[str, tuple]] | None = None,
+        quiet: bool = False,
     ) -> dict:
         """
         Run inference on preprocessed cadence snippets (shape (n, 6, 16, 512)) sourced from
@@ -850,12 +886,11 @@ class InferencePipeline:
         over the scalar frequency_mhz. stamp_starts is also indexed by original row.
         Without cadence_key, real files use the basename-and-size key and in-memory inputs
         use a key derived from the path string. coverage_key defaults to cadence_key.
-        For a cadence scored in parts, set completes_cadence=False on each part before
-        the last. Complete all parts before offering another cadence. Only the completing
-        call records coverage and saves the snapshot. If a split cadence fails before its
-        completing call, the reservoir is left with that cadence open and refuses every other
-        cadence: discard the pipeline (the next pass builds one from the snapshot, which does
-        not hold the open cadence's rows) and replay the cadence from its first part.
+        For a cadence scored in parts, set completes_cadence=False until the final call,
+        or score every part with False and call complete_split_cadence afterwards. Completion
+        records coverage and saves the snapshot. If scoring fails before completion, call
+        discard_open_cadence to restore the reservoir before replaying or scoring another cadence.
+        Set quiet=True to log per-call progress at DEBUG.
 
         Safe to call repeatedly on one pipeline instance (the per-cadence streaming loop does):
         models stay loaded, and per-call dataset state is released in the finally block. The
@@ -873,7 +908,8 @@ class InferencePipeline:
                 raise PermanentCadenceInferenceError(
                     f"Not enough samples (0) to run inference for {npy_path}"
                 )
-            logger.info(f"Running inference on {n_samples} cadence snippets from {npy_path}")
+            log = logger.debug if quiet else logger.info
+            log(f"Running inference on {n_samples} cadence snippets from {npy_path}")
 
             if snippet_indices is None:
                 snippet_indices = np.arange(n_samples)
@@ -924,7 +960,11 @@ class InferencePipeline:
             # _distributed_encode for the fixed batch geometry and padding semantics.
             # Only the real snippets' latent rows come back (padding never leaves encode).
             with stage_timer("encode"):
-                z_mean, z_log_var = self._distributed_encode(data)
+                # Passed only when set: callers and tests replace this method with
+                # one-argument callables.
+                z_mean, z_log_var = self._distributed_encode(
+                    data, **({"quiet": True} if quiet else {})
+                )
 
             # NOTE: no gc.collect() here — `data` is still referenced by the caller
             # (main._infer_cadence holds cadence_data until after run_inference returns),
@@ -934,9 +974,7 @@ class InferencePipeline:
             # point.
             del data
 
-            logger.info(
-                f"Running Random Forest classification ({self.config.inference.decision_score})"
-            )
+            log(f"Running Random Forest classification ({self.config.inference.decision_score})")
             with stage_timer("rf"):
                 mean_flat = prepare_latent_features(z_mean, self.num_observations, dtype=np.float32)
                 logvar_flat = prepare_latent_features(
@@ -987,6 +1025,7 @@ class InferencePipeline:
                     timestamp_observed=timestamp_observed,
                     h5_path=h5_path,
                     write_buffer=write_buffer,
+                    quiet=quiet,
                 )
 
         except Exception as e:
@@ -1014,7 +1053,9 @@ class InferencePipeline:
             "mc_std": scores.mc_std,
         }
 
-    def _distributed_encode(self, data: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def _distributed_encode(
+        self, data: np.ndarray, *, quiet: bool = False
+    ) -> tuple[np.ndarray, np.ndarray]:
         """
         Encode `data` (n_samples, num_obs, time_bins, width) into pre-allocated
         (n_samples * num_observations, latent_dim) arrays of z_mean and z_log_var — the
@@ -1128,7 +1169,8 @@ class InferencePipeline:
             start += real_rows
             n_steps += 1
             if n_steps % 10 == 0 or start >= n_samples:
-                logger.info(f"Encoded {start}/{n_samples} snippets ({n_steps} steps)")
+                log = logger.debug if quiet else logger.info
+                log(f"Encoded {start}/{n_samples} snippets ({n_steps} steps)")
 
             # Refcount-managed numpy arrays and eager tensors: freed on del/rebind. The
             # full gc.collect() that used to run here EVERY STEP (~0.3 s each with TF
@@ -1161,6 +1203,7 @@ class InferencePipeline:
         *,
         snippet_indices: np.ndarray,
         write_buffer: list[tuple[str, tuple]] | None = None,
+        quiet: bool = False,
     ) -> int:
         """Write inference results to database.
 
@@ -1221,10 +1264,11 @@ class InferencePipeline:
                 write_buffer=write_buffer,
             )
 
+        log = logger.debug if quiet else logger.info
         if write_buffer is None:
-            logger.info(f"Wrote {n_candidates} candidates to database")
+            log(f"Wrote {n_candidates} candidates to database")
         else:
-            logger.info(f"Prepared {n_candidates} candidate rows for database commit")
+            log(f"Prepared {n_candidates} candidate rows for database commit")
         return n_candidates
 
     def finalize_reference_cloud(self) -> str | None:

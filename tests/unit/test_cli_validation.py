@@ -2900,6 +2900,7 @@ class TestApplySavedConfigPrecedence:
 
         inference_fields = {f.name for f in dc_fields(InferenceConfig)}
         fingerprinted = inference_fields - _INFERENCE_FINGERPRINT_EXCLUDE_INFERENCE_KEYS
+        assert "proposal" in fingerprinted
         assert (
             fingerprinted
             - {
@@ -3527,3 +3528,39 @@ def test_shap_cli_settings_are_applied():
 def test_shap_cli_validation(flag, value):
     args = _parse(["train", f"--{flag}={value}"])
     assert any(error.cli_flag == f"--{flag}" for error in collect_validation_errors(args, None))
+
+
+def test_proposal_cli_and_saved_config(tmp_path, caplog, capsys):
+    config = get_config()
+    apply_args_to_config(_parse(["inference"]))
+    assert (
+        config.inference.proposal == config.to_dict()["inference"]["proposal"] == "energy_detection"
+    )
+
+    apply_args_to_config(_parse(["inference", "--proposal", "tile_grid"]))
+    saved = config.to_dict()
+    assert config.inference.proposal == saved["inference"]["proposal"] == "tile_grid"
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(saved))
+    apply_args_to_config(_parse(["inference", "--proposal", "energy_detection"]))
+    apply_saved_config(str(path))
+    assert config.inference.proposal == "tile_grid"
+
+    saved["inference"].pop("proposal")
+    path.write_text(json.dumps(saved))
+    caplog.clear()
+    apply_saved_config(str(path))
+    assert config.inference.proposal == "energy_detection"
+    assert "proposal" not in caplog.text
+
+    with pytest.raises(SystemExit) as error:
+        _parse(["inference", "--proposal", "invalid"])
+    assert error.value.code == 2
+    message = capsys.readouterr().err
+    assert "energy_detection" in message and "tile_grid" in message
+
+    errors = collect_validation_errors(
+        argparse.Namespace(command="inference", proposal="invalid"), 1
+    )
+    [error] = [error for error in errors if error.field == "inference.proposal"]
+    assert "energy_detection" in error.message and "tile_grid" in error.message
