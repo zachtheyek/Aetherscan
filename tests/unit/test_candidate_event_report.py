@@ -505,7 +505,9 @@ def test_cli_rejects_invalid_figure_options(tmp_path, event_figure_run, args, me
     assert not result.stdout and not destination.exists()
 
 
-def test_report_is_byte_identical_after_shuffling(tmp_path: Path) -> None:
+def test_report_is_byte_identical_after_shuffling(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
     a = _sidecar(tmp_path, "a", [0, 4, 24])
     b = _sidecar(tmp_path, "b", [0])
     c = _sidecar(tmp_path, "c", [0])
@@ -538,14 +540,25 @@ def test_report_is_byte_identical_after_shuffling(tmp_path: Path) -> None:
     shuffle.shuffle(rows)
     shuffle.shuffle(manifest)
     _db(db2, rows, manifest)
-    first, second = (
+    for database in (db1, db2):
+        with closing(sqlite3.connect(database)) as conn, conn:
+            conn.execute(
+                "UPDATE inference_results SET band = CASE "
+                "WHEN npy_path = ? AND snippet_index = 2 THEN 'C' ELSE 'L' END "
+                "WHERE npy_path != ?",
+                (a, missing),
+            )
+    caplog.set_level("INFO", logger=candidate_events.__name__)
+    first, second, shuffled = (
         write_candidate_event_report(
             TAG, db_path=db, out_dir=tmp_path / name, stamp_dir=tmp_path, reference_cloud=reference
         )
-        for db, name in [(db1, "first"), (db2, "second")]
+        for db, name in [(db1, "first"), (db1, "second"), (db2, "shuffled")]
     )
-    assert first is not None and second is not None
-    assert [path.read_bytes() for path in first] == [path.read_bytes() for path in second]
+    assert first is not None and second is not None and shuffled is not None
+    expected = [path.read_bytes() for path in first]
+    for paths in (second, shuffled):
+        assert [path.read_bytes() for path in paths] == expected
     event_csv, event_json, stamp_csv = first
     assert event_csv.name == f"candidate_events_{NAME}.csv"
     assert event_json.name == f"candidate_events_{NAME}.json"
@@ -553,17 +566,33 @@ def test_report_is_byte_identical_after_shuffling(tmp_path: Path) -> None:
     report = json.loads(event_json.read_text(encoding="utf-8"))
     assert report["schema_version"] == 1
     assert report["tag"] == TAG
+    with event_csv.open(newline="", encoding="utf-8") as file:
+        reader = csv.DictReader(file)
+        fields = reader.fieldnames
+        assert fields is not None
+        assert fields[fields.index("excluded_by_report_filter") + 1] == "receiver_band_status"
+        event_rows = list(reader)
     assert report["counts"] == {
         "geometry_cadences": 3,
         "header_cadences": 0,
         "stamps": 7,
         "events": 6,
         "events_without_frequency": 0,
+        "events_with_unknown_band": 2,
         "sidecar_unusable": 2,
         "frequency_mismatch": 0,
         "geometry_mismatch": 0,
         "cadences_without_hit_list": 0,
     }
+    assert report["parameters"]["receiver_bands"] == {
+        "L": {"range_mhz": [1100, 1900], "notches_mhz": [[1200, 1340]]},
+        "S": {"range_mhz": [1700, 2800], "notches_mhz": [[2300, 2360]]},
+        "C": {"range_mhz": [3900, 8000], "notches_mhz": []},
+        "X": {"range_mhz": [7800, 12300], "notches_mhz": []},
+    }
+    assert report["parameters"]["receiver_bands_source"] == candidate_events.RECEIVER_BANDS_SOURCE
+    message = "Candidate events: receiver band status: 3 in_range, 1 outside, 0 notch, 2 unknown"
+    assert [text for text in caplog.messages if "receiver band status" in text] == [message] * 3
     assert report["parameters"]["inputs"]["survey_ood_scores"]
     catalogue = report["events"]
     geometry_ids = [event["event_id"] for event in catalogue if event["first_channel"] is not None]
@@ -580,8 +609,10 @@ def test_report_is_byte_identical_after_shuffling(tmp_path: Path) -> None:
         "x",
     ]
     assert [event["representative_snippet_index"] for event in catalogue] == [0, 0, 0, 0, 1, 2]
-    with event_csv.open(newline="", encoding="utf-8") as file:
-        event_rows = list(csv.DictReader(file))
+    statuses = ["in_range", "in_range", "in_range", "unknown", "unknown", "outside"]
+    assert [event["receiver_band_status"] for event in catalogue] == statuses
+    assert [row["receiver_band_status"] for row in event_rows] == statuses
+    assert "receiver_range" in catalogue[-1]["interference_flags"]
     assert [row["event_id"] for row in event_rows] == [event["event_id"] for event in catalogue]
     assert set(event_rows[0]) == catalogue[0].keys() - {"members", "flags"}
     assert event_rows[0]["track_drift_hz_s"] == event_rows[0]["figure"] == ""
@@ -1401,6 +1432,8 @@ def test_report_missing_frequency(tmp_path: Path, caplog: pytest.LogCaptureFixtu
     row = _row("/cluster/stamps/missing.npy", 0, 0)
     database = tmp_path / "missing.db"
     _db(database, [(*row[:2], None, *row[3:])], [])
+    with closing(sqlite3.connect(database)) as conn, conn:
+        conn.execute("UPDATE inference_results SET band = 'L'")
     caplog.set_level("INFO", logger=candidate_events.__name__)
     paths = write_candidate_event_report(
         TAG, db_path=database, out_dir=tmp_path / "report", exclusion_ranges=[(1, 2000)]
@@ -1408,9 +1441,11 @@ def test_report_missing_frequency(tmp_path: Path, caplog: pytest.LogCaptureFixtu
     assert paths is not None
     report = json.loads(paths[1].read_text(encoding="utf-8"))
     assert report["counts"]["events_without_frequency"] == 1
+    assert report["counts"]["events_with_unknown_band"] == 1
     assert "1 event(s) without frequency" in caplog.text
     assert report["recurrence_groups"] == []
     (event,) = report["events"]
+    assert event["receiver_band_status"] == "unknown"
     for field in (
         "recurrence_n_targets",
         "recurrence_n_targets_exact",

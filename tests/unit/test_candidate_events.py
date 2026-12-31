@@ -255,6 +255,7 @@ def test_integrity_singletons_and_identity_sources(
         "stamps": 6,
         "events": 5,
         "events_without_frequency": 0,
+        "events_with_unknown_band": 5,
         "sidecar_unusable": 3,
         "frequency_mismatch": 1,
         "geometry_mismatch": 0,
@@ -866,3 +867,140 @@ def test_interference_flags_are_sorted_with_all_three_kinds() -> None:
     for event in catalogue:
         assert event["interference_flags"] == ["allocation", "exclusion", "recurrence"]
         assert [flag["kind"] for flag in event["flags"]] == event["interference_flags"]
+
+
+def test_receiver_band_table() -> None:
+    # Range unions and notch limits from Price et al. (2020), Table 1 and §§2.3, 6,
+    # Lebofsky et al. (2019), Table 6 and Figs. 11–12, Enriquez et al. (2017), and
+    # Ma et al. (2023), Methods. See the citations in docs/CANDIDATE_EVENTS.md.
+    assert events.RECEIVER_BANDS == {
+        "L": {"range_mhz": (1100, 1900), "notches_mhz": ((1200, 1340),)},
+        "S": {"range_mhz": (1700, 2800), "notches_mhz": ((2300, 2360),)},
+        "C": {"range_mhz": (3900, 8000), "notches_mhz": ()},
+        "X": {"range_mhz": (7800, 12300), "notches_mhz": ()},
+    }
+
+
+@pytest.mark.parametrize(
+    ("band", "low", "high", "status"),
+    [
+        ("L", 1450, 1500, "in_range"),
+        ("L", 900, 1000, "outside"),
+        ("L", 1900.001, 1900.01, "outside"),
+        ("L", 1090, 1110, "in_range"),
+        ("L", 1890, 1910, "in_range"),
+        ("L", 1900, 1900.01, "in_range"),
+        ("L", 1099.99, 1100, "in_range"),
+        ("L", 1220, 1260, "notch"),
+        ("L", 1200, 1200.01, "notch"),
+        ("L", 1339.99, 1340, "notch"),
+        ("L", 1199.99, 1200.01, "in_range"),
+        ("L", 1339.99, 1340.01, "in_range"),
+        ("S", 1750, 1760, "in_range"),
+        ("S", 1680, 1690, "outside"),
+        ("S", 2810, 2820, "outside"),
+        ("S", 1690, 1710, "in_range"),
+        ("S", 2790, 2810, "in_range"),
+        ("S", 2300, 2360, "notch"),
+        ("S", 2299, 2301, "in_range"),
+        ("S", 2359, 2361, "in_range"),
+        ("C", 3950, 3950, "in_range"),
+        ("C", 3890, 3895, "outside"),
+        ("C", 8010, 8020, "outside"),
+        ("C", 3890, 3910, "in_range"),
+        ("C", 7990, 8010, "in_range"),
+        ("X", 7900, 7910, "in_range"),
+        ("X", 7780, 7790, "outside"),
+        ("X", 12310, 12320, "outside"),
+        ("X", 7790, 7810, "in_range"),
+        ("X", 12290, 12310, "in_range"),
+        (" l ", 1220, 1220, "notch"),
+        ("L", 1920, 1920, "outside"),
+        ("K", 1220, 1220, "unknown"),
+        ("", 1220, 1220, "unknown"),
+        (None, 1220, 1220, "unknown"),
+    ],
+)
+def test_receiver_band_status(band: str | None, low: float, high: float, status: str) -> None:
+    catalogue = _event_records([(low, high)], ["A"], ["1"])
+    (event,) = catalogue
+    if band is not None:
+        event["band"] = band
+    events._annotate_interference(catalogue, 0.2, 3, [])
+    assert event["receiver_band_status"] == status
+    assert [kind for kind in event["interference_flags"] if kind.startswith("receiver_")] == {
+        "outside": ["receiver_range"],
+        "notch": ["receiver_notch"],
+    }.get(status, [])
+
+
+def test_receiver_flags_share_sorted_interference_evidence() -> None:
+    catalogue = _event_records(
+        [(1227, 1227)] * 3 + [(3800, 3800)], ["A", "B", "C", "D"], ["1", "2", "3", "4"]
+    )
+    notch, *_, outside = catalogue
+    notch["band"] = " l "
+    outside["band"] = "C"
+    notch["members"].append(dict(notch["members"][0], snippet_index=4, start_channel=12))
+
+    events._annotate_interference(catalogue, 0.2, 3, [(1226, 1228)])
+
+    assert notch["interference_flags"] == [
+        "allocation",
+        "exclusion",
+        "receiver_notch",
+        "recurrence",
+    ]
+    assert [flag["kind"] for flag in notch["flags"]] == notch["interference_flags"]
+    assert notch["n_interference_flags"] == 4
+    assert notch["flags"][2] == {
+        "kind": "receiver_notch",
+        "band": "L",
+        "notch_mhz": (1200, 1340),
+        "event_ids": ["ev000"],
+        "detections": [
+            {
+                "npy_path": "1.npy",
+                "snippet_index": 0,
+                "cadence_identity": "1",
+                "start_channel": None,
+            },
+            {"npy_path": "1.npy", "snippet_index": 4, "cadence_identity": "1", "start_channel": 12},
+        ],
+    }
+    assert outside["interference_flags"] == ["receiver_range"]
+    assert outside["n_interference_flags"] == 1
+    assert outside["flags"] == [
+        {
+            "kind": "receiver_range",
+            "band": "C",
+            "range_mhz": (3900, 8000),
+            "event_ids": ["ev003"],
+            "detections": [
+                {
+                    "npy_path": "4.npy",
+                    "snippet_index": 3,
+                    "cadence_identity": "4",
+                    "start_channel": None,
+                }
+            ],
+        }
+    ]
+
+
+def test_receiver_flags_rank_after_all_unflagged_events(tmp_path: Path) -> None:
+    rows = [
+        dict(_row(tmp_path / f"{i}.npy", 0, frequency), band="L", confidence=confidence)
+        for i, (frequency, confidence) in enumerate(
+            [(2000, 0.99), (1250, 0.98), (1450, 0.8), (1500, 0.7)]
+        )
+    ]
+    catalogue, counts = events.build_candidate_events(rows, {})
+    assert [event["rank_triage"] for event in catalogue] == [2, 3, 0, 1]
+    assert [event["interference_flags"] for event in catalogue] == [
+        [],
+        [],
+        ["receiver_range"],
+        ["receiver_notch"],
+    ]
+    assert counts["events_with_unknown_band"] == 0

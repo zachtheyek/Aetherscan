@@ -36,6 +36,22 @@ KNOWN_RFI_BANDS: list[tuple[str, float, float]] = [
     ("Iridium", 1616.0, 1626.5),
 ]
 
+# Range unions and notch limits in MHz from Price et al. 2020 (Table 1, §§2.3, 6),
+# Lebofsky et al. 2019 (Table 6, Figs. 11–12), Enriquez et al. 2017, and Ma et al. 2023
+# (Methods). See the citations in docs/CANDIDATE_EVENTS.md.
+RECEIVER_BANDS = {
+    "L": {"range_mhz": (1100, 1900), "notches_mhz": ((1200, 1340),)},
+    "S": {"range_mhz": (1700, 2800), "notches_mhz": ((2300, 2360),)},
+    "C": {"range_mhz": (3900, 8000), "notches_mhz": ()},
+    "X": {"range_mhz": (7800, 12300), "notches_mhz": ()},
+}
+RECEIVER_BANDS_SOURCE = (
+    "Price et al. 2020, AJ 159, 86 (arXiv:1906.07750); "
+    "Lebofsky et al. 2019, PASP 131, 124505 (arXiv:1906.07391); "
+    "Enriquez et al. 2017, ApJ 849, 104 (arXiv:1709.03491); "
+    "Ma et al. 2023, Nat. Astron. 7, 492 (arXiv:2301.12670)"
+)
+
 _EVENT_FIELDS = [
     "event_id",
     "rank",
@@ -84,6 +100,7 @@ _EVENT_FIELDS = [
     "recurrence_event_ids",
     "known_allocations",
     "excluded_by_report_filter",
+    "receiver_band_status",
     "interference_flags",
     "vetting_status",
     "vetting_tier",
@@ -750,6 +767,7 @@ def _annotate_interference(
             recurrence_event_ids=[],
             known_allocations=[],
             excluded_by_report_filter=False,
+            receiver_band_status="unknown",
             flags=[],
         )
         for member in event["members"]:
@@ -785,6 +803,37 @@ def _annotate_interference(
                         "detections": [_detection(event, member) for member in event["members"]],
                     }
                 )
+        band = (event.get("band") or "").strip().upper()
+        receiver = RECEIVER_BANDS.get(band)
+        if receiver is None:
+            continue
+        bounds = receiver["range_mhz"]
+        low, high = bounds
+        notch = next(
+            (
+                (low, high)
+                for low, high in receiver["notches_mhz"]
+                if low <= extent.low and extent.high <= high
+            ),
+            None,
+        )
+        if extent.high < low or extent.low > high:
+            event["receiver_band_status"] = "outside"
+            flag = {"kind": "receiver_range", "range_mhz": bounds}
+        elif notch is not None:
+            event["receiver_band_status"] = "notch"
+            flag = {"kind": "receiver_notch", "notch_mhz": notch}
+        else:
+            event["receiver_band_status"] = "in_range"
+            continue
+        event["flags"].append(
+            {
+                **flag,
+                "band": band,
+                "event_ids": [event["event_id"]],
+                "detections": [_detection(event, member) for member in event["members"]],
+            }
+        )
     for event in events:
         event["flags"].sort(key=lambda flag: flag["kind"])
         event["interference_flags"] = [flag["kind"] for flag in event["flags"]]
@@ -878,6 +927,8 @@ def build_candidate_events(
         events.extend(_event(group) for group in _groups(buckets[key]))
     missing = _annotate_interference(events, recurrence_window_mhz, min_targets, ranges)
     counts["events_without_frequency"] = missing
+    receiver_statuses = Counter(event["receiver_band_status"] for event in events)
+    counts["events_with_unknown_band"] = receiver_statuses["unknown"]
     events.sort(key=_rank_key)
     for rank, event in enumerate(events):
         event["rank_triage"] = rank
@@ -893,6 +944,11 @@ def build_candidate_events(
         f"{counts['frequency_mismatch']} frequency mismatch(es), "
         f"{counts['geometry_mismatch']} geometry mismatch(es), "
         f"{missing} event(s) without frequency"
+    )
+    logger.info(
+        f"Candidate events: receiver band status: {receiver_statuses['in_range']} in_range, "
+        f"{receiver_statuses['outside']} outside, {receiver_statuses['notch']} notch, "
+        f"{receiver_statuses['unknown']} unknown"
     )
     return events, counts
 
@@ -1125,6 +1181,8 @@ def write_candidate_event_report(
             "recurrence_window_mhz": recurrence_window_mhz,
             "min_targets": min_targets,
             "known_rfi_bands": KNOWN_RFI_BANDS,
+            "receiver_bands": RECEIVER_BANDS,
+            "receiver_bands_source": RECEIVER_BANDS_SOURCE,
             "exclusion_ranges": ranges,
             "exclusion_ranges_source": exclusion_source,
             "inputs": {
