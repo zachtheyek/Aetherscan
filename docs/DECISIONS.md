@@ -340,16 +340,16 @@ written before #458 give their geometry through their `header`.**
 - Instead of: one row per stamp (the triage CSV, which stays); a cap on the length of a chain;
   an ordering shorthand that treated a spread of 0.0 as missing.
 - Why: the proposal stage places overlapping copies of a stamp at half-width offsets, so one
-  detection is several rows. On a real three-cadence run at a loose threshold, 14,776
-  candidate stamps become 5,796 events; 3,005 events have one stamp; the extent of an event has
-  a median of 11.4 kHz, a 90th percentile of 31 kHz and a maximum of 196 kHz (22 hits), so a
-  chain does not run away on that data. That run, made on 2026-12-26 before the deterministic
-  rule became the default (entry 1.4), is the regression reference of entry 8.1: its 14,776
-  candidate stamps are those of the previous rule (the screen, then the Monte-Carlo mean)
-  with the candidate cutoff lowered to 0.5 and the screen at its default 0.5, a subset of the
-  16,547 that the deterministic rule gives on the same cadences. The event figures of this entry and of entries 1.2, 4.2 and 4.4 all come
-  from that candidate set; they describe the list's behaviour on real data, not the current
-  default's candidate count.
+  detection is several rows. On a real three-cadence run at a loose threshold, 14,776 candidate
+  stamps become 5,796 events; 3,005 events have one stamp; the extent of an event has a median
+  of 11.4 kHz, a 90th percentile of 31 kHz and a maximum of 196 kHz (22 hits), so a chain does
+  not run away on that data. That run, made on 2026-12-26 before the deterministic rule became
+  the default (entry 1.4), is the regression reference of entry 8.1: its 14,776 candidate
+  stamps are those of the previous rule (the screen, then the Monte-Carlo mean) with the
+  candidate cutoff lowered to 0.5 and the screen at its default 0.5, a subset of the 16,547
+  that the deterministic rule gives on the same cadences. The event figures of this entry and
+  of entries 1.2, 4.2 and 4.4 all come from that candidate set; they describe the list's
+  behaviour on real data, not the current default's candidate count.
 - Where: #489, PR #626.
 - Status: in force.
 
