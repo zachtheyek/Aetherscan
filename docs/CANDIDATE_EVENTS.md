@@ -207,9 +207,9 @@ The JSON counts `events_with_unknown_band` even when it is zero: the events
 whose catalogue label is missing or not in the table. An event of a known band
 without a frequency also has the status `unknown`, and is counted under
 `events_without_frequency`. The JSON's `parameters` include `receiver_bands`
-with `range_mhz` and `notches_mhz` for each band, and `receiver_bands_source`. The build logs the four status
-counts at INFO level. Receiver flags count toward `n_interference_flags` and
-are listed in `interference_flags`.
+with `range_mhz` and `notches_mhz` for each band, and `receiver_bands_source`.
+The build logs the four status counts at INFO level. Receiver flags count
+toward `n_interference_flags` and are listed in `interference_flags`.
 
 The search this pipeline is modelled on (Ma et al. 2023) left these L-band
 regions out altogether. This pipeline still searches these frequencies (#632).

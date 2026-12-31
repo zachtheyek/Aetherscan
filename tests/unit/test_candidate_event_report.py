@@ -586,10 +586,10 @@ def test_report_is_byte_identical_after_shuffling(
         "cadences_without_hit_list": 0,
     }
     assert report["parameters"]["receiver_bands"] == {
-        "L": {"range_mhz": [1100, 1900], "notches_mhz": [[1200, 1340]]},
-        "S": {"range_mhz": [1700, 2800], "notches_mhz": [[2300, 2360]]},
-        "C": {"range_mhz": [3900, 8000], "notches_mhz": []},
-        "X": {"range_mhz": [7800, 12300], "notches_mhz": []},
+        "L": {"range_mhz": [1100.0, 1900.0], "notches_mhz": [[1200.0, 1340.0]]},
+        "S": {"range_mhz": [1700.0, 2800.0], "notches_mhz": [[2300.0, 2360.0]]},
+        "C": {"range_mhz": [3900.0, 8000.0], "notches_mhz": []},
+        "X": {"range_mhz": [7800.0, 12300.0], "notches_mhz": []},
     }
     assert report["parameters"]["receiver_bands_source"] == candidate_events.RECEIVER_BANDS_SOURCE
     # Written as floats, like the allocation table in the same object.

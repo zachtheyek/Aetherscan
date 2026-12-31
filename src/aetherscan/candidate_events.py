@@ -37,14 +37,14 @@ KNOWN_RFI_BANDS: list[tuple[str, float, float]] = [
 ]
 
 
-# Range unions and notch limits in MHz from Price et al. 2020 (Table 1, §§2.3, 6),
-# Lebofsky et al. 2019 (Table 6, Figs. 11–12), Enriquez et al. 2017, and Ma et al. 2023
-# (Methods). See the citations in docs/CANDIDATE_EVENTS.md.
 class _ReceiverBand(TypedDict):
     range_mhz: tuple[float, float]
     notches_mhz: tuple[tuple[float, float], ...]
 
 
+# Range unions and notch limits in MHz from Price et al. 2020 (Table 1, §§2.3, 6),
+# Lebofsky et al. 2019 (Table 6, Figs. 11–12), Enriquez et al. 2017, and Ma et al. 2023
+# (Methods). See the citations in docs/CANDIDATE_EVENTS.md.
 RECEIVER_BANDS: dict[str, _ReceiverBand] = {
     "L": {"range_mhz": (1100.0, 1900.0), "notches_mhz": ((1200.0, 1340.0),)},
     "S": {"range_mhz": (1700.0, 2800.0), "notches_mhz": ((2300.0, 2360.0),)},
