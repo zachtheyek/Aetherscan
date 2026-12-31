@@ -551,12 +551,13 @@ step. Each encoder step holds the number of replicas times the per-replica infer
 size. With the defaults and five GPUs, 5,120 tiles take 1.01 GB. During reading, one file's
 span at a grid step of 2,048 channels is 16 × 10,487,808 samples. The span takes 0.67 GB in
 float32 or 1.34 GB in float64. Its size scales with the file dtype and the tile width and
-stride. Downsampling uses a padded copy of the same size and an averaged result one-eighth
-as large. Including the tile block, peak read memory is about 2.4 GB for float32 files and
-3.9 GB for float64 files. During normalization, the block, a one-byte-per-sample validity
-mask (0.25 GB), and a copy of the valid tiles (up to 1.01 GB) take about 2.3 GB. One block
-is live at a time. At native width the block holds 1,280 tiles (2.0 GB), with a peak of
-about 3 GB.
+stride. Averaging adds a result one-eighth as large, and one file's span is released before the
+next is read. Including the tile block, the reading peak is 1.8 GB for float32 files and 2.5 GB
+for float64 files. During normalization, the block and what normalization allocates beside it
+take 2.0 GB with the default normalization and 2.2 GB with `observation_robust_log`. One block
+is live at a time. At native width the block holds 1,280 tiles (2.0 GB), and the reading peak
+is 2.4 GB for float32 files and 2.7 GB for float64 files. These peaks were measured in the
+release container (scikit-image 0.25.2).
 
 Three things last for the whole cadence and are not in those figures. The per-tile scores and
 latents: about 230 bytes per tile, 0.2 GB for the largest production unit (851,967 tiles),

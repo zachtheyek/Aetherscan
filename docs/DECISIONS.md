@@ -212,8 +212,8 @@ not `energy_detection`, whatever the default becomes.**
   reservoir against a reference model (4,000 sequences, 83,368 operations) found no mismatch,
   and both fingerprints of the default configuration and of five others are equal, hex for hex,
   on master and on the change. A block is 1 GiB of stored tiles in whole encoder steps: 5,120
-  tiles with the defaults and five GPUs, about 2.4 GB at the reading peak for float32 files and
-  about 3.9 GB for float64 files.
+  tiles with the defaults and five GPUs, 1.8 GB at the reading peak for float32 files and
+  2.5 GB for float64 files (measured in the release container).
 - Where: #451, PR #641; [`INFERENCE_PIPELINE.md`](INFERENCE_PIPELINE.md), section "The
   tile-grid proposal (experimental)".
 - Status: pending (in review as PR #641). It is not merged before a real cadence has been
