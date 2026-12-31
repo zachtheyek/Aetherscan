@@ -177,9 +177,10 @@ border frequencies when the sidecar supplies them. The text panel shows the
 event's ranks, target, anchor and extent, stamp and hit counts, confidence, OOD
 and MC scores, and values behind each interference flag.
 
-The waterfalls use the run's display normalization. Pruned stamps render from
+The waterfalls use the run's display normalization. A readable run configuration
+without `data.normalization` uses the legacy transform. Pruned stamps render from
 the `.candidates.npz` sidecars. The standalone command warns and uses the current
-configuration's normalization when it cannot read the saved normalization.
+configuration's normalization when the snapshot is missing or unreadable.
 
 Figures go in `events/candidate_event_{event_id}_{display_tag}.png` under the
 report directory. The CSV and JSON record a relative `figure` path for each

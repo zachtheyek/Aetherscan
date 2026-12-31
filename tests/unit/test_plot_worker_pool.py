@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import signal
 import threading
 import time
+from concurrent.futures import Future
 from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -359,14 +361,30 @@ def test_cleanup_goes_on_when_stopping_a_plot_pool_fails(manager, tmp_path):
         _kill_leftovers(workers)
 
 
-def test_no_manager_or_config_needed(monkeypatch):
-    assert manager_module.get_manager() is None
+@pytest.mark.parametrize("inline", [False, True], ids=["forkserver", "inline"])
+def test_no_manager_or_config_needed(monkeypatch, caplog, inline):
+    assert manager_module.ResourceManager._instance is None
     monkeypatch.setattr(manager_module, "get_config", lambda: None)
+    if inline:
+        # Exercise the warning path in environments that cannot start a forkserver.
+        def submit(fn, *args):
+            future = Future()
+            future.set_result(fn(*args))
+            return future
+
+        executor = Mock(_processes={})
+        executor.submit.side_effect = submit
+        monkeypatch.setattr(manager_module, "plot_worker_context", lambda: None)
+        monkeypatch.setattr(manager_module, "ProcessPoolExecutor", lambda **_: executor)
+
     workers = []
     try:
         with manager_module.plot_worker_pool(1, name="unregistered") as pool:
             future = pool.submit(abs, -42)
             workers.extend(pool._processes.values())
         assert future.result() == 42
+        assert not [
+            record.message for record in caplog.records if record.levelno >= logging.WARNING
+        ]
     finally:
         _kill_leftovers(workers)

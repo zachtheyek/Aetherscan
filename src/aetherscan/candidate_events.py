@@ -1002,7 +1002,7 @@ def write_candidate_event_report(
     run_config: Mapping[str, Any] | None = None,
 ) -> tuple[Path, Path, Path] | None:
     """Write the event reports and optional figures using the run config or its saved snapshot."""
-    from aetherscan.config import get_config, init_config  # noqa: PLC0415
+    from aetherscan.config import LEGACY_NORMALIZATION, get_config, init_config  # noqa: PLC0415
 
     if figures < 0:
         raise ValueError("--figures must be non-negative")
@@ -1086,8 +1086,10 @@ def write_candidate_event_report(
         from aetherscan.candidate_figures import render_event_figures  # noqa: PLC0415
 
         data = settings.get("data")
-        normalization = data.get("normalization") if isinstance(data, Mapping) else None
-        if not isinstance(normalization, str) or not normalization:
+        if not isinstance(data, Mapping):
+            data = {}
+        normalization = data.get("normalization", LEGACY_NORMALIZATION)
+        if snapshot_warning is not None or not isinstance(normalization, str) or not normalization:
             normalization = config.data.normalization
             notice = f"Using the current configuration's display normalization ({normalization})."
             if snapshot_warning is None:

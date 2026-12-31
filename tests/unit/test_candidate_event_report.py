@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import logging
 import math
 import os
 import random
@@ -23,7 +24,7 @@ import pytest
 from aetherscan import candidate_events
 from aetherscan.candidate_events import write_candidate_event_report
 from aetherscan.candidate_triage import frequency_excluded
-from aetherscan.config import get_config
+from aetherscan.config import LEGACY_NORMALIZATION, get_config
 from aetherscan.display_tag import display_tag
 
 TAG = "inf_20261231_120000"
@@ -224,13 +225,30 @@ def test_report_records_ranked_and_explicit_figures(tmp_path, event_figure_run, 
     assert normalizations == ["cadence_minmax_log"] * 4
 
 
-def test_report_uses_current_display_normalization_without_snapshot(
-    tmp_path, event_figure_run, monkeypatch, caplog
+@pytest.mark.parametrize(
+    ("snapshot_contents", "expected", "warning"),
+    [
+        ('{"data": {}}', LEGACY_NORMALIZATION, None),
+        ('{"data": {"normalization": "cadence_minmax_log"}}', "cadence_minmax_log", None),
+        (None, "observation_robust_log", "configuration snapshot not found"),
+        ("{", "observation_robust_log", "configuration snapshot unreadable"),
+    ],
+    ids=["legacy", "configured", "missing-snapshot", "unreadable-snapshot"],
+)
+def test_report_display_normalization(
+    tmp_path, event_figure_run, monkeypatch, caplog, snapshot_contents, expected, warning
 ):
     from aetherscan import candidate_figures  # noqa: PLC0415
 
     db, output = event_figure_run
-    (output / f"config_{NAME}.json").unlink()
+    monkeypatch.setattr(get_config().data, "normalization", "observation_robust_log")
+    snapshot = output / f"config_{NAME}.json"
+    if snapshot_contents is None:
+        snapshot.unlink()
+    else:
+        snapshot.write_text(snapshot_contents, encoding="utf-8")
+    cloud = output / f"inference_reference_cloud_{NAME}.npz"
+    np.savez(cloud, latent_mean=np.array([[0.0], [0.1], [0.2]]))
     calls = []
 
     def render(events, tag, directory, *, normalization, stamp_dir):
@@ -241,12 +259,17 @@ def test_report_uses_current_display_normalization_without_snapshot(
     write_candidate_event_report(
         TAG, db_path=db, out_dir=tmp_path / "report", stamp_dir=tmp_path, figures=1
     )
-    assert calls == [get_config().data.normalization]
-    warnings = [
-        record.message for record in caplog.records if "configuration snapshot" in record.message
-    ]
-    assert len(warnings) == 1
-    assert "current configuration's display normalization" in warnings[0]
+    assert calls == [expected]
+    warnings = [record.message for record in caplog.records if record.levelno >= logging.WARNING]
+    if warning is None:
+        assert warnings == []
+    else:
+        (message,) = warnings
+        assert warning in message
+        assert (
+            "Using the current configuration's display normalization (observation_robust_log)."
+            in message
+        )
 
 
 def test_report_uses_supplied_run_config_instead_of_snapshot(

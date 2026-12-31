@@ -115,7 +115,8 @@ def test_event_annotation():
         "MC: mean 0.9000 | spread 0.0300",
         "allocation: GPS L1, Band two",
         "exclusion (MHz): 1574.5 to 1575.5, 1575 to 1576",
-        "recurrence: 3 targets | 2 exact | 4 cadences | group rg123 | targets A, B, C",
+        "recurrence: 3 targets | 2 exact | 4 cadences | group rg123",
+        "  targets: A, B, C",
     ]
     missing = _event("cadence.npy", 1)
     missing["mc_mean"] = float("nan")

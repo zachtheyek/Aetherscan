@@ -420,8 +420,9 @@ def event_annotation(event: dict) -> str:
                 f"recurrence: {_event_value(flag.get('recurrence_n_targets'))} targets | "
                 f"{_event_value(flag.get('recurrence_n_targets_exact'))} exact | "
                 f"{_event_value(flag.get('recurrence_n_cadences'))} cadences | "
-                f"group {_event_value(flag.get('recurrence_group'))} | targets {targets}"
+                f"group {_event_value(flag.get('recurrence_group'))}"
             )
+            lines.append(f"  targets: {targets}")
         elif flag["kind"] == "allocation":
             bands = ", ".join(_event_value(band[0]) for band in flag.get("bands") or ())
             lines.append(f"allocation: {bands or 'n/a'}")
