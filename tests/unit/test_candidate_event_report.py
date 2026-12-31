@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import random
+import re
 import socket
 import sqlite3
 import stat
@@ -591,6 +592,8 @@ def test_report_is_byte_identical_after_shuffling(
         "X": {"range_mhz": [7800, 12300], "notches_mhz": []},
     }
     assert report["parameters"]["receiver_bands_source"] == candidate_events.RECEIVER_BANDS_SOURCE
+    # Written as floats, like the allocation table in the same object.
+    assert re.search(r'"range_mhz": \[\s*1100\.0,\s*1900\.0\s*\]', event_json.read_text("utf-8"))
     message = "Candidate events: receiver band status: 3 in_range, 1 outside, 0 notch, 2 unknown"
     assert [text for text in caplog.messages if "receiver band status" in text] == [message] * 3
     assert report["parameters"]["inputs"]["survey_ood_scores"]
@@ -1433,7 +1436,8 @@ def test_report_missing_frequency(tmp_path: Path, caplog: pytest.LogCaptureFixtu
     database = tmp_path / "missing.db"
     _db(database, [(*row[:2], None, *row[3:])], [])
     with closing(sqlite3.connect(database)) as conn, conn:
-        conn.execute("UPDATE inference_results SET band = 'L'")
+        # Spelled as a catalogue might: the count reads the label as the statuses do.
+        conn.execute("UPDATE inference_results SET band = ' l '")
     caplog.set_level("INFO", logger=candidate_events.__name__)
     paths = write_candidate_event_report(
         TAG, db_path=database, out_dir=tmp_path / "report", exclusion_ranges=[(1, 2000)]

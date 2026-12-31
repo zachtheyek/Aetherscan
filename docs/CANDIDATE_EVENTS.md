@@ -162,11 +162,17 @@ to the directory cannot take part in the write-ahead log.
 The range for each band is the union of the printed ranges, so the report flags
 the fewest events where the sources disagree. In GHz, S combines 1.80–2.80 and
 1.7–2.7, C combines 4.0–7.8, 3.9–8.0, and 4.0–8.0, and X combines 7.8–12.3 and
-8.0–11.6. A notch cannot follow that rule, because the sources that disagree
-do so by 10 MHz in both directions. The L notch uses 1.20–1.34 GHz, the value
-of Price, Lebofsky, and Ma (the search this pipeline follows excluded exactly
-that interval). Enriquez gives 1.33 GHz as the upper edge in one place and
-reports no hits up to 1.35 GHz in another, and Price also gives 1.341 GHz.
+8.0–11.6.
+
+A notch works the other way round: the wider the notch, the more events are
+flagged, so the fewest flags would come from the intersection of the printed
+notches. The table does not take the intersection. The L notch is 1.20–1.34 GHz,
+the value of Price, Lebofsky, and Ma: three of the four sources, and exactly the
+interval that the search this pipeline follows excluded. The consequence is
+that an event lying entirely within 1330–1340 MHz is flagged `receiver_notch`,
+although Enriquez's stated notch of 1.20–1.33 GHz would leave it in band.
+Enriquez also reports no hits up to 1.35 GHz, and Price also gives 1.341 GHz.
+The two sources that give an S notch agree on 2.30–2.36 GHz.
 
 - Price et al. (2020), *AJ* 159, 86. Table 1 gives the L and S ranges.
   Section 2.3 gives the L and S notches and the C and X ranges. Section 6 gives
@@ -200,9 +206,8 @@ lists `receiver_band_status` immediately after `excluded_by_report_filter`.
 The JSON counts `events_with_unknown_band` even when it is zero: the events
 whose catalogue label is missing or not in the table. An event of a known band
 without a frequency also has the status `unknown`, and is counted under
-`events_without_frequency`. Its
-`parameters` include `receiver_bands` with `range_mhz` and `notches_mhz`
-for each band, and `receiver_bands_source`. The build logs the four status
+`events_without_frequency`. The JSON's `parameters` include `receiver_bands`
+with `range_mhz` and `notches_mhz` for each band, and `receiver_bands_source`. The build logs the four status
 counts at INFO level. Receiver flags count toward `n_interference_flags` and
 are listed in `interference_flags`.
 

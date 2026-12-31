@@ -432,12 +432,15 @@ def event_annotation(event: dict) -> str:
                 for low, high in flag.get("ranges") or ()
             )
             lines.append(f"exclusion (MHz): {ranges or 'n/a'}")
-        elif flag["kind"] == "receiver_range":
-            low, high = flag["range_mhz"]
-            lines.append(f"receiver range ({flag['band']}): {low:g} to {high:g} MHz, event outside")
-        elif flag["kind"] == "receiver_notch":
-            low, high = flag["notch_mhz"]
-            lines.append(f"receiver notch ({flag['band']}): {low:g} to {high:g} MHz")
+        elif flag["kind"] in ("receiver_range", "receiver_notch"):
+            # Read like the branches above: a report from another writer may lack a value.
+            notch = flag["kind"] == "receiver_notch"
+            low, high = flag.get("notch_mhz" if notch else "range_mhz") or (None, None)
+            lines.append(
+                f"receiver {'notch' if notch else 'range'} ({_event_value(flag.get('band'))}): "
+                f"{_event_value(low, '.12g')} to {_event_value(high, '.12g')} MHz"
+                f"{'' if notch else ', event outside'}"
+            )
     return "\n".join(lines)
 
 

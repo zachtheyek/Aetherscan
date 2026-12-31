@@ -885,6 +885,38 @@ def test_receiver_band_table() -> None:
         range_low, range_high = band["range_mhz"]
         for notch_low, notch_high in band["notches_mhz"]:
             assert range_low <= notch_low < notch_high <= range_high
+    # Floats, like the allocation table beside them in the report's parameters.
+    for band in events.RECEIVER_BANDS.values():
+        for bounds in (band["range_mhz"], *band["notches_mhz"]):
+            assert [type(bound) for bound in bounds] == [float, float]
+
+
+@pytest.mark.parametrize(
+    ("event", "label"),
+    [({"band": " l "}, "L"), ({"band": "C"}, "C"), ({"band": None}, ""), ({}, "")],
+)
+def test_receiver_band_label(event: dict, label: str) -> None:
+    assert events._receiver_band(event) == label
+
+
+def test_receiver_status_with_more_than_one_notch(monkeypatch: pytest.MonkeyPatch) -> None:
+    notches = ((1200.0, 1340.0), (1500.0, 1510.0))
+    monkeypatch.setitem(
+        events.RECEIVER_BANDS, "L", {"range_mhz": (1100.0, 1900.0), "notches_mhz": notches}
+    )
+    for low, high, notch in [(1210, 1220, notches[0]), (1500, 1510, notches[1])]:
+        assert events._receiver_status("L", low, high) == (
+            "notch",
+            {"kind": "receiver_notch", "notch_mhz": notch},
+        )
+    # Between the notches, across one of them, and across both.
+    for low, high in [(1400, 1450), (1490, 1505), (1150, 1600)]:
+        assert events._receiver_status("L", low, high) == ("in_range", None)
+    assert events._receiver_status("L", 1000, 1050) == (
+        "outside",
+        {"kind": "receiver_range", "range_mhz": (1100.0, 1900.0)},
+    )
+    assert events._receiver_status("K", 1210, 1220) == ("unknown", None)
 
 
 @pytest.mark.parametrize(
@@ -902,6 +934,9 @@ def test_receiver_band_table() -> None:
         ("L", 1339.99, 1340, "notch"),
         ("L", 1199.99, 1200.01, "in_range"),
         ("L", 1339.99, 1340.01, "in_range"),
+        # An extent that contains a whole notch is not inside it.
+        ("L", 1150, 1400, "in_range"),
+        ("S", 2250, 2400, "in_range"),
         ("S", 1750, 1760, "in_range"),
         ("S", 1680, 1690, "outside"),
         ("S", 2810, 2820, "outside"),
