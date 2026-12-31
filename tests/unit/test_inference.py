@@ -137,7 +137,9 @@ class TestDistributedEncodeSlicing:
     def test_run_inference_rejects_out_of_range_stamp_indices(self, invalid_index):
         pipeline = _bare_pipeline(per_replica_batch=16)
         pipeline.rf_model = _RecordingRF()
-        pipeline._distributed_encode = lambda data: pytest.fail("Invalid indices reached encoding")
+        pipeline._distributed_encode = lambda data, **_: pytest.fail(
+            "Invalid indices reached encoding"
+        )
         with pytest.raises(
             PermanentCadenceInferenceError, match=r"Original stamp indices must be in \[0, 3\)"
         ):
@@ -151,7 +153,7 @@ class TestDistributedEncodeSlicing:
     def test_run_inference_rejects_duplicate_stamp_indices(self):
         pipeline = _bare_pipeline(per_replica_batch=16)
         pipeline.rf_model = _RecordingRF()
-        pipeline._distributed_encode = lambda data: pytest.fail(
+        pipeline._distributed_encode = lambda data, **_: pytest.fail(
             "Duplicate indices reached encoding"
         )
         with pytest.raises(
@@ -818,7 +820,7 @@ def snapshot_pipeline(monkeypatch):
             screening, screening, screened, screening, screening, screening, screened
         )
 
-    def encode(self, data):
+    def encode(self, data, **_):
         mean = data[:, 0, 0, 0].repeat(self.num_observations).reshape(-1, 1)
         return mean, np.full_like(mean, -1)
 
@@ -1162,9 +1164,7 @@ def test_forest_scorer_rejects_multi_output():
 
 
 @pytest.mark.parametrize("quiet", [False, True])
-def test_run_inference_quiet_reaches_the_encoder_only_when_set(
-    snapshot_pipeline, monkeypatch, caplog, quiet
-):
+def test_run_inference_forwards_quiet_to_the_encoder(snapshot_pipeline, monkeypatch, caplog, quiet):
     calls = []
 
     def encode(self, data, **kwargs):
@@ -1176,8 +1176,7 @@ def test_run_inference_quiet_reaches_the_encoder_only_when_set(
     pipeline = snapshot_pipeline()
     caplog.set_level(logging.DEBUG, logger=inference.__name__)
     pipeline.run_inference(_make_data(3), "quiet.npy", cadence_key=2, quiet=quiet)
-    # By default nothing is passed: one-argument replacements of the encoder keep working.
-    assert calls == ([{"quiet": True}] if quiet else [{}])
+    assert calls == [{"quiet": quiet}]
     levels = {
         record.levelno
         for record in caplog.records

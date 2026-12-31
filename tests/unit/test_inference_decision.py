@@ -27,7 +27,10 @@ def _stub_pipeline(db=None):
     pipeline.config.beta_vae.latent_dim = 1
     pipeline.num_observations, pipeline.latent_dim = 6, 1
     pipeline.encoder = object()
-    pipeline._distributed_encode = lambda x: (x.reshape(-1, 1), np.full_like(x.reshape(-1, 1), -2))
+    pipeline._distributed_encode = lambda x, **_: (
+        x.reshape(-1, 1),
+        np.full_like(x.reshape(-1, 1), -2),
+    )
 
     def predict(features):
         proba = np.clip(0.91 + features[:, 0].astype(np.float64) * 0.1, 0.0, 1.0)
@@ -289,7 +292,7 @@ def test_mc_for_original_stamp_survives_earlier_loader_rejection(tmp_path, stamp
     config.data.downsample_factor = 8
     pipeline = _stub_pipeline()
 
-    def encode(data):
+    def encode(data, **_):
         posterior = data.mean(axis=(2, 3)).reshape(-1, 1)
         return posterior, np.full_like(posterior, -2)
 

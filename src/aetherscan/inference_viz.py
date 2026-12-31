@@ -277,9 +277,9 @@ class InferenceVizCollector:
                 # the whole grid): no figure reads it, and keeping it for every cadence
                 # would make the collector grow with the catalogue.
                 provenance={
-                    key: value
-                    for key, value in provenance.items()
-                    if key != "stamp_frequencies_mhz"
+                    name: value
+                    for name, value in provenance.items()
+                    if name != "stamp_frequencies_mhz"
                 },
                 confidence_hist=confidence_hist,
                 inference_duration_s=duration_s,

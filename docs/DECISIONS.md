@@ -190,7 +190,9 @@ cause.**
 tiles, bounded in bytes, are read and scored one at a time; a cadence scored in parts is
 completed by one explicit call, and a half-scored cadence is restored; the candidates' pixels
 are written before the database commit; a tile run's directory always ends in
-`run_<fingerprint>`; the setting enters the fingerprints only when it is not the default.**
+`run_<fingerprint>`; a stamp file at a planned tile path ends the command; validation requires
+`--inference-files` and a usable grid step; the setting enters the fingerprints only when it is
+not `energy_detection`, whatever the default becomes.**
 - Decided: 2026-12-31, assistant. Two points were settled on questions of the implementing
   worker before any code was written: what survives a failure of the last steps, and a tile run
   and an energy-detection run in one directory.
@@ -202,7 +204,8 @@ are written before the database commit; a tile run's directory always ends in
   wrong pixels, and two tile runs with different thresholds would overwrite each other's
   candidate files); a fixed number of tiles per block (eight times the memory when stamps are
   kept at native width); per-block progress lines at INFO (INFO reaches Slack); a user setting
-  for the block size.
+  for the block size; hashing the proposal against the current default (a later change of
+  default would change every energy-detection fingerprint).
 - Why: the scoring call uses its completion flag only for the reference-cloud reservoir, so
   completion can be one call after the last part, and with the restore a failed cadence is
   recorded as failed and the next one is scored. In review, a randomised comparison of the

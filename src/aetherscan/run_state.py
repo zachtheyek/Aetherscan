@@ -30,7 +30,7 @@ import re
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field
 
-from aetherscan.config import LEGACY_NORMALIZATION, RandomForestConfig
+from aetherscan.config import LEGACY_NORMALIZATION, LEGACY_PROPOSAL, RandomForestConfig
 
 logger = logging.getLogger(__name__)
 
@@ -272,7 +272,7 @@ def _inference_fingerprint_fields(inference: dict, excluded: frozenset[str]) -> 
     return {
         key: value
         for key, value in inference.items()
-        if key not in excluded and (key != "proposal" or value != "energy_detection")
+        if key not in excluded and (key != "proposal" or value != LEGACY_PROPOSAL)
     }
 
 

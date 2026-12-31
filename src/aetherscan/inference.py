@@ -960,11 +960,7 @@ class InferencePipeline:
             # _distributed_encode for the fixed batch geometry and padding semantics.
             # Only the real snippets' latent rows come back (padding never leaves encode).
             with stage_timer("encode"):
-                # Passed only when set: callers and tests replace this method with
-                # one-argument callables.
-                z_mean, z_log_var = self._distributed_encode(
-                    data, **({"quiet": True} if quiet else {})
-                )
+                z_mean, z_log_var = self._distributed_encode(data, quiet=quiet)
 
             # NOTE: no gc.collect() here — `data` is still referenced by the caller
             # (main._infer_cadence holds cadence_data until after run_inference returns),

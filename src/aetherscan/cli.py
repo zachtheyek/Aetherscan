@@ -21,6 +21,7 @@ from typing import Any
 from aetherscan.candidate_triage import normalized_frequency_ranges
 from aetherscan.config import (
     LEGACY_NORMALIZATION,
+    LEGACY_PROPOSAL,
     NORMALIZATION_CHOICES,
     TRANSFORM_VERSIONS,
     BetaVAEConfig,
@@ -33,6 +34,7 @@ from aetherscan.run_state import (
     _INFERENCE_FINGERPRINT_EXCLUDE_INFERENCE_KEYS,
     _INFERENCE_SAVED_CONFIG_DATA_KEYS,
 )
+from aetherscan.tile_grid import grid_stride
 
 logger = logging.getLogger(__name__)
 
@@ -1327,7 +1329,7 @@ def apply_saved_config(config_path: str, *, decision_score_override: str | None 
 
     inference_settings = saved.get("inference")
     if not isinstance(inference_settings, dict) or "proposal" not in inference_settings:
-        config.inference.proposal = InferenceConfig.proposal
+        config.inference.proposal = LEGACY_PROPOSAL
     if not isinstance(inference_settings, dict) or "decision_score" not in inference_settings:
         config.inference.decision_score = InferenceConfig.decision_score
         if decision_score_override is None:
@@ -3424,6 +3426,55 @@ def collect_validation_errors(
                     max_val=1.0,
                 )
             )
+
+        if proposal == "tile_grid":
+            overlap_search = _resolve(args, "overlap_search", config.inference.overlap_search)
+            downsample_factor = _resolve(args, "downsample_factor", config.data.downsample_factor)
+            store_downsampled = _resolve(
+                args, "store_downsampled_stamps", config.inference.store_downsampled_stamps
+            )
+            if (
+                stamp_width is not None
+                and stamp_width > 0
+                and downsample_factor is not None
+                and downsample_factor > 0
+                and overlap_fraction is not None
+                and 0 <= overlap_fraction <= 1
+            ):
+                try:
+                    grid_stride(
+                        stamp_width,
+                        overlap_search,
+                        overlap_fraction,
+                        downsample_factor,
+                        store_downsampled,
+                    )
+                except ValueError as error:
+                    errors.append(
+                        ValidationError(
+                            field="inference.overlap_fraction",
+                            current=overlap_fraction,
+                            message=str(error),
+                            fix_kind="cross_param",
+                        )
+                    )
+
+            expected_obs = _resolve(
+                args, "cadence_expected_obs", config.inference.cadence_expected_obs
+            )
+            num_observations = _resolve(args, "num_observations", config.data.num_observations)
+            if expected_obs != num_observations:
+                errors.append(
+                    ValidationError(
+                        field="inference.cadence_expected_obs",
+                        current=expected_obs,
+                        message=(
+                            f"inference.cadence_expected_obs={expected_obs} must equal "
+                            f"data.num_observations={num_observations}"
+                        ),
+                        fix_kind="cross_param",
+                    )
+                )
 
         # Visualization suite
         stamp_gallery_top_k = _resolve(

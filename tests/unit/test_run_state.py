@@ -13,7 +13,7 @@ from unittest import mock
 import pytest
 
 from aetherscan import run_state, seeding
-from aetherscan.config import NORMALIZATION_CHOICES, TRANSFORM_VERSIONS, get_config
+from aetherscan.config import NORMALIZATION_CHOICES, TRANSFORM_VERSIONS, InferenceConfig, get_config
 from aetherscan.run_state import (
     STAGE_FINAL_SAVE,
     STAGE_HF_UPLOAD,
@@ -794,3 +794,15 @@ def test_proposal_fingerprints_match_master_by_default(settings):
     payload["inference"]["proposal"] = "tile_grid"
     for fingerprint in (inference_config_fingerprint, preprocessing_config_fingerprint):
         assert fingerprint(payload) != fingerprint(legacy)
+
+
+def test_proposal_fingerprints_use_legacy_value_after_default_changes(monkeypatch):
+    monkeypatch.setattr(InferenceConfig, "proposal", "tile_grid")
+    legacy = get_config().to_dict()
+    legacy["inference"].pop("proposal")
+    config = copy.deepcopy(legacy)
+    for fingerprint in (inference_config_fingerprint, preprocessing_config_fingerprint):
+        config["inference"]["proposal"] = "energy_detection"
+        assert fingerprint(config) == fingerprint(legacy)
+        config["inference"]["proposal"] = "tile_grid"
+        assert fingerprint(config) != fingerprint(legacy)

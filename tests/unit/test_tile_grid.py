@@ -301,3 +301,8 @@ def test_tile_source_matches_probe_context(cadence):
     actual = tile_grid.read_tile_block(source, starts)
     expected = tile_grid.read_tile_block(cadence, starts)
     np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
+
+
+def test_block_tile_count_when_one_tile_exceeds_budget(config, monkeypatch):
+    monkeypatch.setattr(tile_grid, "TILE_BLOCK_BYTES", 1)
+    assert tile_grid.block_tile_count(config, step=1280) == 1280

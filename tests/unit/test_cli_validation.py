@@ -40,6 +40,7 @@ from aetherscan.config import (
     BetaVAEConfig,
     Config,
     DataConfig,
+    InferenceConfig,
     TrainingConfig,
     get_config,
 )
@@ -3530,7 +3531,7 @@ def test_shap_cli_validation(flag, value):
     assert any(error.cli_flag == f"--{flag}" for error in collect_validation_errors(args, None))
 
 
-def test_proposal_cli_and_saved_config(tmp_path, caplog, capsys):
+def test_proposal_cli_and_saved_config(tmp_path, caplog, capsys, monkeypatch):
     config = get_config()
     apply_args_to_config(_parse(["inference"]))
     assert (
@@ -3546,6 +3547,7 @@ def test_proposal_cli_and_saved_config(tmp_path, caplog, capsys):
     apply_saved_config(str(path))
     assert config.inference.proposal == "tile_grid"
 
+    monkeypatch.setattr(InferenceConfig, "proposal", "tile_grid")
     saved["inference"].pop("proposal")
     path.write_text(json.dumps(saved))
     caplog.clear()
@@ -3588,3 +3590,64 @@ def test_tile_proposal_needs_a_catalogue(proposal, inference_files, refused):
     assert len(messages) == int(refused)
     if refused:
         assert "--inference-files" in messages[0] and "--test-files" in messages[0]
+
+
+@pytest.mark.parametrize(
+    ("proposal_args", "fraction", "refused"),
+    [
+        (["--proposal", "tile_grid"], 0.3, True),
+        ([], 0.3, False),
+        (["--proposal", "tile_grid"], 0.5, False),
+    ],
+)
+def test_tile_grid_overlap_stride_validation(proposal_args, fraction, refused):
+    args = _parse(
+        [
+            "inference",
+            "--inference-files",
+            "catalog.csv",
+            *proposal_args,
+            "--store-downsampled-stamps",
+            "--overlap-fraction",
+            str(fraction),
+        ]
+    )
+    errors = [
+        error
+        for error in collect_validation_errors(args, 1)
+        if error.field == "inference.overlap_fraction"
+    ]
+    assert len(errors) == int(refused)
+    if refused:
+        [error] = errors
+        assert error.current == fraction
+        assert error.fix_kind == "cross_param"
+        assert "Invalid tile stride 1228" in error.message
+
+
+@pytest.mark.parametrize("proposal", ["tile_grid", "energy_detection"])
+def test_tile_grid_observation_count_validation(proposal):
+    args = _parse(
+        [
+            "inference",
+            "--inference-files",
+            "catalog.csv",
+            "--proposal",
+            proposal,
+            "--cadence-expected-obs",
+            "5",
+        ]
+    )
+    errors = [
+        error
+        for error in collect_validation_errors(args, 1)
+        if error.field == "inference.cadence_expected_obs"
+    ]
+    assert len(errors) == int(proposal == "tile_grid")
+    if proposal == "tile_grid":
+        [error] = errors
+        assert error.current == 5
+        assert error.fix_kind == "cross_param"
+        assert (
+            "inference.cadence_expected_obs=5 must equal data.num_observations=6" in error.message
+        )

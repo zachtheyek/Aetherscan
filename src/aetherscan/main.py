@@ -36,7 +36,7 @@ from aetherscan.cli import (
     setup_argument_parser,
     validate_args,
 )
-from aetherscan.config import get_config, init_config
+from aetherscan.config import Config, get_config, init_config
 from aetherscan.dashboard_launcher import launch_dashboard
 from aetherscan.db import get_db, get_machine_name, init_db
 from aetherscan.db.db import DatabaseCommitOutcomeUnknownError, DatabaseWriteError
@@ -782,7 +782,7 @@ def _check_all_rows_rejected(cadence_data: LoadedInferenceData) -> None:
 def _load_cadence_provenance(
     cadence_result: CadenceResult,
     n_file_rows: int,
-    group_by_cols: list[str],
+    config: Config,
     *,
     grid: bool = False,
 ) -> tuple[list[int] | np.ndarray, dict]:
@@ -801,8 +801,14 @@ def _load_cadence_provenance(
                 or np.any(stamp_starts < 0)
             ):
                 raise ValueError("stamp_starts must be nonnegative fine-channel indices")
+            tile_grid.check_tile_starts(stamp_starts, config)
+            nchans = metadata["geometry"]["nchans"]
+            if type(nchans) is not int:
+                raise ValueError("geometry.nchans must be an integer")
+            if int(stamp_starts[-1]) + config.inference.stamp_width > nchans:
+                raise ValueError("last tile extends beyond the band")
             stamp_starts = stamp_starts.astype(np.int64, copy=False)
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, KeyError, TypeError) as e:
         raise PermanentCadenceInferenceError(
             f"Cadence {cadence_result.key}: stamp sidecar "
             f"{cadence_result.metadata_path} is unusable ({e}). A fresh run can re-extract "
@@ -810,7 +816,7 @@ def _load_cadence_provenance(
         ) from e
     provenance = derive_cadence_provenance(
         key=cadence_result.key,
-        group_by_cols=group_by_cols,
+        group_by_cols=config.inference.cadence_group_by_cols,
         metadata=metadata,
     )
 
@@ -843,7 +849,7 @@ def _infer_cadence(
     _check_all_rows_rejected(cadence_data)
 
     stamp_starts, provenance = _load_cadence_provenance(
-        cadence_result, cadence_data.n_file_rows, config.inference.cadence_group_by_cols
+        cadence_result, cadence_data.n_file_rows, config
     )
 
     stage_start = time.time()
@@ -948,9 +954,7 @@ def _infer_tile_cadence(
         raise ValueError("get_db() returned None")
 
     n_tiles = cadence_result.n_hits
-    starts, provenance = _load_cadence_provenance(
-        cadence_result, n_tiles, config.inference.cadence_group_by_cols, grid=True
-    )
+    starts, provenance = _load_cadence_provenance(cadence_result, n_tiles, config, grid=True)
     npy_path = cadence_result.npy_path
     h5_paths = cadence_result.h5_paths
     cadence_key = cadence_content_key(h5_paths)
@@ -1093,9 +1097,11 @@ def _run_streaming_csv_inference(
         try:
             location_probe.validate_config(config)
             if config.inference.cadence_expected_obs != config.data.num_observations:
-                raise ValueError("cadence_expected_obs must equal data.num_observations")
-            # Here once, not as an error per cadence: the command line accepts fractions
-            # whose step the grid cannot use.
+                raise ValueError(
+                    f"inference.cadence_expected_obs={config.inference.cadence_expected_obs} "
+                    f"must equal data.num_observations={config.data.num_observations}"
+                )
+            # Keep this check for callers that configure inference without the CLI.
             tile_grid.tile_stride(config)
         except ValueError as e:
             raise NonRetryableInferenceError(str(e)) from e
@@ -1220,6 +1226,8 @@ def _run_streaming_csv_inference(
         if reservoir.capacity > 0:
             cadence_key = cadence_content_key(unit.group.h5_paths)
             if cadence_key not in reservoir.covered and cadence_key not in reservoir.known_gaps:
+                # Tiles have no stamp file. Record a gap because rescoring would incur
+                # the full cost of processing the cadence again.
                 if os.path.isfile(unit.npy_path):
                     logger.warning(
                         f"Cadence {unit.group.key} under tag {tag}: completed cadence is missing "

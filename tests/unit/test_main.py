@@ -982,7 +982,7 @@ def test_candidates_keep_stamp_rows_after_validity_filter(tmp_path, initialized_
     kept_rows = [0, 1, 2] if mode == "unfiltered" else [0, 2]
     expected = np.stack([log_norm(stamps[idx]) for idx in kept_rows])
 
-    def encode(data):
+    def encode(data, **_):
         assert mode in {"filtered", "unfiltered"}, "Malformed metadata must fail before encoding"
         np.testing.assert_allclose(data, expected)
         latents = np.zeros((data.shape[0] * 6, 1), dtype=np.float32)
@@ -1156,7 +1156,7 @@ class TestStreamingInferenceNonRetryable:
                     np.save(unit.npy_path, np.zeros((4, 6, 16, 8), dtype=np.float32))
             return cadence
 
-        def fail_if_encoded(data):
+        def fail_if_encoded(data, **_):
             pytest.fail("Mismatched metadata reached the encoder")
 
         config = get_config()
@@ -1419,7 +1419,7 @@ def streaming_reference_snapshot(stubbed_streaming, monkeypatch):
             )
         )
 
-    def encode(pipeline, data):
+    def encode(pipeline, data, **_):
         means = np.zeros((len(data) * pipeline.num_observations, 1), dtype=np.float32)
         return means, means
 
@@ -3501,18 +3501,45 @@ def test_tile_cadence_replays_after_pixel_file_failure(tile_streaming, monkeypat
 
 
 @pytest.mark.parametrize(
-    "starts",
-    [[-4096, 0, 4096, 8192, 12288, 16384], [0.5, 4096, 8192, 12288, 16384, 20480], [0, 4096]],
-    ids=["negative", "not-integers", "too-few"],
+    ("field", "value"),
+    [
+        ("stamp_starts", [-4096, 0, 4096, 8192, 12288, 16384]),
+        ("stamp_starts", [0.5, 4096, 8192, 12288, 16384, 20480]),
+        ("stamp_starts", [0, 4096]),
+        ("stamp_starts", [0, 4096, 8192, 4096, 16384, 20480]),
+        ("stamp_starts", [0, 4096, 4096, 12288, 16384, 20480]),
+        ("stamp_starts", [0, 4096, 8192, 12284, 16380, 20476]),
+        ("stamp_starts", [0, 4096, 8192, 12288, 16384, 24576]),
+        ("geometry", None),
+        ("geometry", []),
+        ("geometry", {"nchans": 24576.0}),
+    ],
+    ids=[
+        "negative",
+        "not-integers",
+        "too-few",
+        "decreasing",
+        "repeated",
+        "wrong-phase",
+        "past-band",
+        "no-geometry",
+        "malformed-geometry",
+        "noninteger-nchans",
+    ],
 )
-def test_tile_cadence_refuses_an_unusable_grid_in_the_sidecar(tile_streaming, monkeypatch, starts):
+def test_tile_cadence_refuses_an_unusable_grid_in_the_sidecar(
+    tile_streaming, monkeypatch, field, value
+):
     _, strategy, make_preprocessor = tile_streaming
     preprocessor = make_preprocessor()
     [unit] = preprocessor.plan_cadences()
     cadence = preprocessor.process_pending_cadence(unit)
     path = Path(cadence.metadata_path)
     metadata = json.loads(path.read_text())
-    metadata["stamp_starts"] = starts
+    if value is None:
+        del metadata[field]
+    else:
+        metadata[field] = value
     path.write_text(json.dumps(metadata))
     pipeline = InferencePipeline(strategy=strategy)
     score = Mock(side_effect=AssertionError("scored"))
@@ -3614,7 +3641,9 @@ def test_tile_streaming_with_the_figure_suite(tile_streaming, monkeypatch, caplo
     _, strategy, make_preprocessor = tile_streaming
     config = get_config()
     config.inference.inference_viz_enabled = True
-    preprocessor = make_preprocessor(("A", "B"))
+    # One cadence, two candidates: below the figures' pool threshold, so nothing here starts
+    # a process pool.
+    preprocessor = make_preprocessor()
     collectors = []
     render = main.render_inference_visualizations
 
@@ -3625,7 +3654,7 @@ def test_tile_streaming_with_the_figure_suite(tile_streaming, monkeypatch, caplo
     monkeypatch.setattr(main, "render_inference_visualizations", capture)
     caplog.set_level(logging.INFO)
     totals = _run_streaming_csv_inference(preprocessor, strategy)
-    assert totals["n_cadences"] == 2 and totals["n_candidates"] == 4
+    assert totals["n_cadences"] == 1 and totals["n_candidates"] == 2
 
     # Nothing of the suite fails or warns on tile sidecars (the test harness has no Slack
     # logger, which is the one warning it produces itself).
@@ -3651,9 +3680,9 @@ def test_tile_streaming_with_the_figure_suite(tile_streaming, monkeypatch, caplo
         "inference_summary_test_v1.png",
     ):
         assert name in written
-    assert len(list((plots / "events").glob("candidate_event_*.png"))) == 4
+    assert len(list((plots / "events").glob("candidate_event_*.png"))) == 2
     # The candidates' figures read their pixels from the kept file: no stamp file exists.
-    assert {f"candidate_{index}_test_v1.png" for index in range(4)} <= written
+    assert {f"candidate_{index}_test_v1.png" for index in range(2)} <= written
     for stem in (
         "ed_stat_distributions",
         "ed_hit_spectrum",
@@ -3665,10 +3694,9 @@ def test_tile_streaming_with_the_figure_suite(tile_streaming, monkeypatch, caplo
 
     # The collector's records do not keep a float per tile.
     [collector] = collectors
-    assert len(collector.records) == 2
-    for record in collector.records:
-        assert "stamp_frequencies_mhz" not in record.provenance
-        assert record.provenance["target"] in ("A", "B")
+    [record] = collector.records
+    assert "stamp_frequencies_mhz" not in record.provenance
+    assert record.provenance["target"] == "A"
 
 
 def test_tile_streaming_refuses_a_stamp_file_at_a_tile_path(tile_streaming):
@@ -3700,9 +3728,13 @@ def test_tile_streaming_failure_does_not_stop_next_cadence(tile_streaming):
     ("section", "field", "value", "message"),
     [
         ("data", "time_bins", 12, "16-time-bin model geometry"),
-        ("inference", "cadence_expected_obs", 5, "cadence_expected_obs must equal"),
-        # A fraction the command line accepts whose step the grid cannot use: refused once
-        # here, not as an error for every cadence.
+        (
+            "inference",
+            "cadence_expected_obs",
+            5,
+            r"cadence_expected_obs=5 must equal data\.num_observations=6",
+        ),
+        # Callers that configure inference in code bypass the CLI checks.
         ("inference", "overlap_fraction", 0.3, "Invalid tile stride 1228"),
     ],
 )

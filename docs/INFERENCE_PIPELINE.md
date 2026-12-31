@@ -509,9 +509,9 @@ Run a catalog with `inference --inference-files catalog.csv --proposal tile_grid
 usual model and run options. A saved configuration that carries the setting restores it, and
 the command line overrides it. The proposal needs the production model geometry (six
 observations of sixteen time bins, a stamp as wide as the model's input) and as many files
-per cadence as the model has observations; otherwise the command refuses to start. It also
-refuses a grid step it cannot use (see below), once and before any cadence is planned, and
-it refuses `--proposal tile_grid` without `--inference-files`: the grid is read from a
+per cadence as the model has observations. Validation refuses an unusable grid step or
+an observation count mismatch before GPU setup. It also requires
+`--inference-files` with `--proposal tile_grid`: the grid is read from a
 catalogue's raw observations, and `--test-files` scores stamp files that already exist. Tiles
 start at fine-channel index zero and advance by
 `--overlap-fraction` times `--stamp-width`, truncated to an integer number of channels.
@@ -538,9 +538,11 @@ A `preprocessed` row counts all planned tiles in `n_stamps`. An `inferred` row c
 scored tiles in `n_stamps` and candidates in `n_candidates`. Its confidence summary reports
 the total `n_tiles` and the invalid tiles as `n_load_rejected`. A failed cadence records
 the planned count and its failure reason. Inference resumes a completed cadence under the
-same configuration. A tag that already holds a completed (`inferred`) cadence from another
-configuration, a changed inference setting or an energy-detection run, trips the existing
-guard for a different inference configuration: use a new `--save-tag` for the changed run.
+same configuration. If a completed tile cadence is missing from the reference-cloud snapshot,
+inference records a known gap and skips rescoring it. A tag that already holds a completed
+(`inferred`) cadence from another configuration, a changed inference setting or an
+energy-detection run, trips the existing guard for a different inference configuration.
+Use a new `--save-tag` for the changed run.
 (A tag that holds only failed or refused cadences from the other configuration is not
 refused; its cadences are scored again.)
 
