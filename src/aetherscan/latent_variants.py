@@ -26,6 +26,8 @@ import numpy as np
 from sklearn.isotonic import IsotonicRegression
 from sklearn.linear_model import LogisticRegression
 
+from aetherscan.manager.manager import raise_if_shutdown_requested
+
 logger = logging.getLogger(__name__)
 
 # Variant catalogue, ordered SIMPLE -> COMPLEX (by feature count, deterministic-first among
@@ -349,18 +351,45 @@ def fit_probability_calibrator(probas: np.ndarray, labels: np.ndarray, min_isoto
     return {"method": method, "model": model}
 
 
-def is_probability_calibrator(obj: object) -> bool:
-    """Check that a persisted probability calibrator can map a probe probability."""
+def exception_detail(error: BaseException) -> str:
+    """The exception's type, and its message when it has one."""
+    name = type(error).__name__
+    message = str(error).strip()
+    return f"{name}: {message}" if message else name
+
+
+def probability_calibrator_problem(obj: object) -> str | None:
+    """Explain why the calibrator cannot be used, or return None if the probe succeeds."""
     if not isinstance(obj, dict) or "model" not in obj:
-        return False
+        return INVALID_CALIBRATOR
     method = obj.get("method")
     if not isinstance(method, str) or method not in _CALIBRATOR_METHODS:
-        return False
+        return INVALID_CALIBRATOR
     try:
-        mapped = np.asarray(apply_probability_calibrator(obj, np.array([0.5]))).item()
-        return bool(np.isfinite(mapped) and 0 <= mapped <= 1)
-    except Exception:
-        return False
+        mapped = apply_probability_calibrator(obj, np.array([0.5]))
+    except Exception as e:
+        raise_if_shutdown_requested(e)
+        detail = " ".join(exception_detail(e).splitlines())
+        return (
+            f"not a usable probability calibrator: its model could not map a probability ({detail})"
+        )
+
+    try:
+        values = np.asarray(mapped)
+        if values.size == 1:
+            mapped = values.item()
+            if np.isfinite(mapped) and 0 <= mapped <= 1:
+                return None
+    except Exception as e:
+        raise_if_shutdown_requested(e)
+
+    value = " ".join(repr(mapped).splitlines())
+    return f"not a usable probability calibrator: its model mapped 0.5 to {value}"
+
+
+def is_probability_calibrator(obj: object) -> bool:
+    """Check that a persisted probability calibrator can map a probe probability."""
+    return probability_calibrator_problem(obj) is None
 
 
 def calibrator_method_mismatch(loaded: str, recorded: str | None) -> str | None:

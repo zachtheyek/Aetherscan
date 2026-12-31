@@ -63,7 +63,6 @@ from aetherscan.latent_gif import (
     umap_fit_pool_skip_message,
 )
 from aetherscan.latent_variants import (
-    INVALID_CALIBRATOR,
     VARIANT_ORDER,
     active_latent_dims,
     apply_probability_calibrator,
@@ -72,13 +71,14 @@ from aetherscan.latent_variants import (
     calibrator_method_mismatch,
     expected_calibration_error,
     fit_probability_calibrator,
-    is_probability_calibrator,
     latent_dim_variances,
+    probability_calibrator_problem,
     recall_at_fpr,
     sample_z_flat,
     select_winner,
     variant_feature_names,
 )
+from aetherscan.latent_variants import exception_detail as _exception_detail
 from aetherscan.logger import get_logger
 from aetherscan.manager.manager import raise_if_shutdown_requested, shutdown_requested
 from aetherscan.models import (
@@ -1329,13 +1329,6 @@ def _atomic_joblib_dump(payload: object, path: str) -> None:
     with owned_tmp_path(path) as tmp_path:
         joblib.dump(payload, tmp_path)
         os.replace(tmp_path, path)
-
-
-def _exception_detail(error: BaseException) -> str:
-    """The exception's type, and its message when it has one."""
-    name = type(error).__name__
-    message = str(error).strip()
-    return f"{name}: {message}" if message else name
 
 
 def _ndarray_rows(cached: object, key: str) -> int | str:
@@ -4479,8 +4472,8 @@ class TrainingPipeline:
                     if not os.path.exists(calibrator_path):
                         return self._refuse_rf_set("missing", path, "Calibrator is missing")
                     calibrator = joblib.load(calibrator_path)
-                    if not is_probability_calibrator(calibrator):
-                        return self._refuse_rf_set("unreadable", path, INVALID_CALIBRATOR)
+                    if (problem := probability_calibrator_problem(calibrator)) is not None:
+                        return self._refuse_rf_set("unreadable", path, problem)
                     mismatch = calibrator_method_mismatch(calibrator["method"], calibration_method)
                     if mismatch is not None:
                         return self._refuse_rf_set("mismatch", path, mismatch)
@@ -4598,8 +4591,8 @@ class TrainingPipeline:
                     else _exception_detail(e)
                 )
                 raise ResumeRefusedError(f"{refusal}{cause}. {restore_calibrator}") from e
-            if not is_probability_calibrator(calibrator):
-                raise ResumeRefusedError(f"{refusal}{INVALID_CALIBRATOR}. {restore_calibrator}")
+            if (problem := probability_calibrator_problem(calibrator)) is not None:
+                raise ResumeRefusedError(f"{refusal}{problem}. {restore_calibrator}")
             mismatch = calibrator_method_mismatch(calibrator["method"], calibration_method)
             if mismatch is not None:
                 raise ResumeRefusedError(f"{refusal}{mismatch}. {restore_calibrator}")

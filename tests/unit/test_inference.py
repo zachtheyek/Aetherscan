@@ -516,7 +516,7 @@ class TestLoadProbabilityCalibrator:
 
     def test_read_error_includes_original_message(self, calibrator_artifacts, monkeypatch):
         config, rf_path, path, _ = calibrator_artifacts
-        error = OSError("read failed")
+        error = OSError(" read failed ")
         monkeypatch.setattr(inference.joblib, "load", Mock(side_effect=error))
         with pytest.raises(ValueError) as refused:
             load_probability_calibrator(rf_path, config)
@@ -524,16 +524,37 @@ class TestLoadProbabilityCalibrator:
         assert refused.value.__cause__ is error
 
     @pytest.mark.parametrize(
-        "payload",
-        [[], {"method": "sigmoid"}, {"method": "sigmoid", "model": None}],
+        ("payload", "problem"),
+        [
+            ([], INVALID_CALIBRATOR),
+            ({"method": "sigmoid"}, INVALID_CALIBRATOR),
+            (
+                {"method": "sigmoid", "model": None},
+                "not a usable probability calibrator: its model could not map a probability "
+                "(AttributeError: 'NoneType' object has no attribute 'predict_proba')",
+            ),
+        ],
         ids=["list", "missing-model", "missing-scoring-call"],
     )
-    def test_refuses_invalid_calibrator(self, calibrator_artifacts, payload):
+    def test_refuses_invalid_calibrator(self, calibrator_artifacts, payload, problem):
         config, rf_path, path, _ = calibrator_artifacts
         joblib.dump(payload, path)
         with pytest.raises(ValueError) as refused:
             load_probability_calibrator(rf_path, config)
-        assert str(refused.value) == f"Refusing to score: {path}: {INVALID_CALIBRATOR}"
+        assert str(refused.value) == f"Refusing to score: {path}: {problem}"
+
+    def test_reports_calibrator_probe_failure(self, calibrator_artifacts, monkeypatch):
+        config, rf_path, path, fitted = calibrator_artifacts
+        joblib.dump(fitted, path)
+        error = RuntimeError("model cannot score")
+        monkeypatch.setattr(type(fitted["model"]), "predict_proba", Mock(side_effect=error))
+
+        with pytest.raises(ValueError) as refused:
+            load_probability_calibrator(rf_path, config)
+        assert str(refused.value) == (
+            f"Refusing to score: {path}: not a usable probability calibrator: "
+            "its model could not map a probability (RuntimeError: model cannot score)"
+        )
 
     def test_refuses_method_mismatch(self, calibrator_artifacts):
         config, rf_path, path, fitted = calibrator_artifacts
@@ -606,7 +627,11 @@ def test_init_models_checks_probability_calibrator(
     if not valid:
         with pytest.raises(ValueError) as refused:
             pipeline.init_models(str(encoder_path), rf_path)
-        assert str(refused.value) == f"Refusing to score: {path}: {INVALID_CALIBRATOR}"
+        assert str(refused.value) == (
+            f"Refusing to score: {path}: not a usable probability calibrator: "
+            "its model could not map a probability "
+            "(AttributeError: 'NoneType' object has no attribute 'predict_proba')"
+        )
         return
 
     with caplog.at_level(logging.INFO, logger=inference.__name__):

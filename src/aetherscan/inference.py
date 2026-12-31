@@ -28,11 +28,11 @@ from aetherscan.config import Config, get_config
 from aetherscan.db import get_db, get_machine_name
 from aetherscan.display_tag import display_tag
 from aetherscan.latent_variants import (
-    INVALID_CALIBRATOR,
     apply_probability_calibrator,
     build_variant_features,
     calibrator_method_mismatch,
-    is_probability_calibrator,
+    exception_detail,
+    probability_calibrator_problem,
     variant_feature_count,
 )
 from aetherscan.manager.manager import raise_if_shutdown_requested
@@ -602,12 +602,9 @@ def load_probability_calibrator(rf_path: str, config: Config) -> dict | None:
                 f"({recorded_method}) but {calibrator_path} does not "
                 "exist — refusing to score uncalibrated (train/serve mismatch)"
             ) from None
-        detail = type(e).__name__
-        if str(e):
-            detail = f"{detail}: {e}"
-        raise ValueError(f"Refusing to score: {calibrator_path}: {detail}") from e
-    if not is_probability_calibrator(calibrator):
-        raise ValueError(f"Refusing to score: {calibrator_path}: {INVALID_CALIBRATOR}")
+        raise ValueError(f"Refusing to score: {calibrator_path}: {exception_detail(e)}") from e
+    if (problem := probability_calibrator_problem(calibrator)) is not None:
+        raise ValueError(f"Refusing to score: {calibrator_path}: {problem}")
     mismatch = calibrator_method_mismatch(calibrator["method"], recorded_method)
     if mismatch is not None:
         raise ValueError(f"Refusing to score: {calibrator_path}: {mismatch}")

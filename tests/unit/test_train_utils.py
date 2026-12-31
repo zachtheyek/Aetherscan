@@ -36,6 +36,7 @@ from aetherscan.config import RandomForestConfig, get_config
 from aetherscan.db import get_db, get_machine_name
 from aetherscan.db.db import Database, DatabaseWriteError
 from aetherscan.display_tag import display_tag
+from aetherscan.latent_variants import probability_calibrator_problem
 from aetherscan.manager.manager import ResourceManager, ShutdownRequested
 from aetherscan.normalization import normalize
 from aetherscan.round_data import RoundDataPaths, load_round_arrays, validate_done_manifest
@@ -6114,10 +6115,8 @@ class TestRFTrainingInvalidation:
         )
         _, calibrator, _, _ = self._paths(pipeline)
         joblib.dump(payload, calibrator)
-        detail = (
-            "not a usable probability calibrator (expected a dictionary with a known 'method' "
-            "and a fitted 'model' that maps a probability)"
-        )
+        detail = probability_calibrator_problem(payload)
+        assert detail is not None
 
         assert not pipeline.try_load_rf_for_resume()
         if with_eval:
@@ -6127,6 +6126,30 @@ class TestRFTrainingInvalidation:
         ) as refused:
             pipeline.train_random_forest()
         assert f"{calibrator}: {detail}." in str(refused.value)
+
+    @pytest.mark.parametrize("finished", [False, True], ids=["unfinished", "finished"])
+    def test_relaunch_reports_calibrator_probe_failure(self, pipeline, monkeypatch, finished):
+        self._finished(
+            pipeline, eval_contents=None if finished else self._artifacts(), preload=False
+        )
+        if not finished:
+            self._completed(pipeline, finished=False)
+        _, calibrator, _, _ = self._paths(pipeline)
+        monkeypatch.setattr(
+            IsotonicRegression, "predict", Mock(side_effect=RuntimeError("model cannot score"))
+        )
+        detail = (
+            "not a usable probability calibrator: its model could not map a probability "
+            "(RuntimeError: model cannot score)"
+        )
+
+        assert not pipeline.try_load_rf_for_resume()
+        if finished:
+            with pytest.raises(ResumeRefusedError) as refused:
+                pipeline._reuse_finished_forest(pipeline.run_state.tag)
+            assert f"{calibrator}: {detail}." in str(refused.value)
+        else:
+            assert pipeline._rf_resume_failure == ("unreadable", str(calibrator), detail)
 
     @pytest.mark.parametrize(
         "recorded", ["isotonic", "sigmoid", None], ids=["matching", "mismatch", "unrecorded"]
