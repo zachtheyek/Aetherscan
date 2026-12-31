@@ -168,3 +168,9 @@ class TestReportAndCli:
         before = db.read_bytes()
         candidate_rfi_report.main(["--save-tag", TAG, "--db-path", str(db)])
         assert db.read_bytes() == before
+
+
+def test_package_known_rfi_bands_match_standalone_report() -> None:
+    from aetherscan.candidate_events import KNOWN_RFI_BANDS  # noqa: PLC0415
+
+    assert KNOWN_RFI_BANDS == candidate_rfi_report.KNOWN_RFI_BANDS

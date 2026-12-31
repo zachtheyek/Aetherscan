@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import logging
 import math
 import os
+import random
 import subprocess
 import sys
 from pathlib import Path
@@ -244,6 +246,7 @@ def test_integrity_singletons_and_identity_sources(
     assert counts == {
         "stamps": 6,
         "events": 5,
+        "events_without_frequency": 0,
         "sidecar_unusable": 3,
         "frequency_mismatch": 1,
         "geometry_mismatch": 0,
@@ -582,3 +585,264 @@ def test_ood_lookup_uses_integer_snippet_index(tmp_path: Path) -> None:
     )
     assert event["representative_snippet_index"] == 0
     assert (event["survey_ood_distance"], event["training_ood_distance"]) == (2.0, 4.0)
+
+
+def _oracle_counts(bounds: list[tuple[float, float]], identities: list[str]) -> list[int]:
+    points = {edge for bound in bounds for edge in bound}
+    counts = {
+        point: len(
+            {
+                key
+                for (lo, hi), key in zip(bounds, identities, strict=False)
+                if key and lo <= point <= hi
+            }
+        )
+        for point in points
+    }
+    return [max(count for point, count in counts.items() if lo <= point <= hi) for lo, hi in bounds]
+
+
+def _event_records(
+    bounds: list[tuple[float, float]], targets: list[str], cadences: list[str]
+) -> list[dict[str, Any]]:
+    return [
+        {
+            "event_id": f"ev{i:03}",
+            "target": target,
+            "frequency_mhz": low,
+            "freq_lo_mhz": low,
+            "freq_hi_mhz": high if low != high else None,
+            "cadence_identity": cadence,
+            "npy_path": f"{cadence}.npy",
+            "representative_snippet_index": i,
+            "members": [
+                {
+                    "npy_path": f"{cadence}.npy",
+                    "snippet_index": i,
+                    "start_channel": None,
+                    "frequency_mhz": low,
+                }
+            ],
+        }
+        for i, ((low, high), target, cadence) in enumerate(
+            zip(bounds, targets, cadences, strict=False)
+        )
+    ]
+
+
+def _oracle_evidence(
+    ordered: list[int],
+    i: int,
+    bounds: list[tuple[float, float]],
+    targets: list[str],
+    window: float,
+) -> list[str]:
+    low, high = bounds[i]
+    position = ordered.index(i)
+    sample = []
+    for side in (ordered[:position][::-1], ordered[position + 1 :]):
+        visits = 0
+        collected = 0
+        in_own_run = False
+        for j in side:
+            own_target = targets[j] == targets[i]
+            if in_own_run and own_target:
+                continue
+            in_own_run = own_target
+            visits += 1
+            if visits > 32:
+                break
+            other_low, other_high = bounds[j]
+            gap = max(0, low - other_high, other_low - high)
+            if not own_target and targets[j] and gap <= window:
+                sample.append((gap, f"ev{j:03}"))
+                collected += 1
+                if collected == 5:
+                    break
+    return [event_id for _, event_id in sorted(sample)[:5]]
+
+
+def test_recurrence_counts_and_evidence_match_oracles() -> None:
+    rng = random.Random(489)
+    window = 0.25
+    pad = window / 2
+    for case in range(300):
+        bounds = []
+        for _ in range(rng.randint(2, 32)):
+            start = 1500 + rng.randrange(30) / 8
+            bounds.append((start, start + rng.randrange(7) / 8))
+        # These two point extents meet only at their padded ends.
+        bounds[:2] = [(1500.0, 1500.0), (1500.25, 1500.25)]
+        names = ["Alpha", "Beta"] + [
+            rng.choice((" alpha ", "Beta", "C", "Unknown", "", " ? ")) for _ in bounds[2:]
+        ]
+        if case % 10 == 0:
+            bounds.extend([(1500.125, 1500.125)] * 50)
+            names.extend(["ALPHA"] * 50)
+        normalized = [name.strip().casefold() for name in names]
+        targets = ["" if name in ("unknown", "?") else name for name in normalized]
+        cadences = [str(rng.randrange(14)) for _ in bounds]
+        catalogue = _event_records(bounds, names, cadences)
+        shuffled = rng.sample(catalogue, len(catalogue))
+        events._annotate_interference(shuffled, window, 3, [])
+        padded = [(lo - pad, hi + pad) for lo, hi in bounds]
+        assert [event["recurrence_n_targets"] for event in catalogue] == _oracle_counts(
+            padded, targets
+        )
+        assert [event["recurrence_n_targets_exact"] for event in catalogue] == _oracle_counts(
+            bounds, targets
+        )
+        assert [event["recurrence_n_cadences"] for event in catalogue] == _oracle_counts(
+            padded, cadences
+        )
+        ordered = sorted(range(len(bounds)), key=lambda i: (*bounds[i], catalogue[i]["event_id"]))
+        by_id = {
+            event["event_id"]: target for event, target in zip(catalogue, targets, strict=True)
+        }
+        for i, event in enumerate(catalogue):
+            expected_ids = _oracle_evidence(ordered, i, bounds, targets, window)
+            assert event["recurrence_event_ids"] == expected_ids
+            sample = {targets[i], *(by_id[event_id] for event_id in expected_ids)}
+            assert event["recurrence_targets"] == sorted(sample - {""})
+
+
+def test_recurrence_target_sample_names_detections_beyond_half_window() -> None:
+    bounds = [(1575.0, 1575.0), (1575.18, 1575.18), (1575.19, 1575.19)]
+    catalogue = _event_records(bounds, ["A", "B", "C"], ["1", "2", "3"])
+    events._annotate_interference(catalogue, 0.2, 3, [])
+
+    event = catalogue[0]
+    flag = next(flag for flag in event["flags"] if flag["kind"] == "recurrence")
+    assert event["recurrence_n_targets"] == flag["recurrence_n_targets"] == 3
+    assert event["recurrence_event_ids"] == flag["event_ids"] == ["ev001", "ev002"]
+    assert event["recurrence_targets"] == flag["targets"] == ["a", "b", "c"]
+
+
+def test_crowded_recurrence_group_keeps_the_full_target_list() -> None:
+    targets = [f"target{i:03}" for i in range(300)]
+    names = [*targets, " TARGET000 "]
+    catalogue = _event_records([(1500.0, 1500.0)] * len(names), names, names)
+    events._annotate_interference(catalogue, 0.2, 3, [])
+
+    (group,) = events._group_records(catalogue, 0.1)
+    assert group["targets"] == targets
+    assert group["event_ids"] == sorted(event["event_id"] for event in catalogue)
+    for event in catalogue:
+        assert event["recurrence_group"] == group["group_id"]
+        assert event["recurrence_n_targets"] == len(targets)
+        assert len(event["recurrence_targets"]) == 6
+        (flag,) = event["flags"]
+        assert flag["targets"] == event["recurrence_targets"]
+
+
+def test_recurrence_group_lists_known_targets_only() -> None:
+    names = ["alpha", "beta", "gamma", " Unknown ", "?", ""]
+    catalogue = _event_records([(1500.0, 1500.0)] * len(names), names, names)
+    events._annotate_interference(catalogue, 0.2, 3, [])
+
+    (group,) = events._group_records(catalogue, 0.1)
+    # An event of unknown target belongs to the group and is not a target of it.
+    assert group["targets"] == ["alpha", "beta", "gamma"]
+    assert group["event_ids"] == sorted(event["event_id"] for event in catalogue)
+
+
+def test_evidence_jumps_long_run_but_stops_at_visit_limit() -> None:
+    bounds = [(1500.0, 1500.0)] * 70 + [(1500.125, 1500.125)]
+    catalogue = _event_records(bounds, ["same"] * 70 + ["other"], ["one"] * len(bounds))
+    events._annotate_interference(catalogue, 0.25, 2, [])
+    assert catalogue[0]["recurrence_event_ids"] == ["ev070"]
+
+    bounds = [(1500.0, 1600.0)] + [(1510.0 + i, 1510.0 + i) for i in range(60)]
+    bounds.append((1600.0, 1600.0))
+    names = ["wide"] + ["observer"] * 60 + ["own"]
+    catalogue = _event_records(bounds, names, ["one"] * len(bounds))
+    events._annotate_interference(catalogue, 0.25, 2, [])
+    assert catalogue[-1]["recurrence_n_targets"] == 2
+    assert (
+        catalogue[-1]["recurrence_event_ids"]
+        == _oracle_evidence(list(range(len(bounds))), len(bounds) - 1, bounds, names, 0.25)
+        == []
+    )
+    assert catalogue[-1]["recurrence_targets"] == ["own"]
+
+
+def test_recurrence_across_the_standalone_reports_fixed_bins(tmp_path: Path) -> None:
+    path = Path(__file__).resolve().parents[2] / "utils" / "candidate_rfi_report.py"
+    spec = importlib.util.spec_from_file_location("standalone_candidate_rfi_report", path)
+    assert spec is not None and spec.loader is not None
+    report = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(report)
+    rows = [
+        _row(tmp_path / f"{i}.npy", 0, freq)
+        for i, freq in enumerate((1575.199, 1575.2005, 1575.201))
+    ]
+    for i, row in enumerate(rows):
+        row["target"] = f"target {i}"
+    assert [entry["n_targets"] for entry in report.coincidence_bins(rows, 0.2, 1)] == [2, 1]
+    assert report.coincidence_bins(rows, 0.2, 3) == []
+    catalogue, _ = events.build_candidate_events(rows, {})
+    assert all(event["recurs_on_independent_targets"] for event in catalogue)
+    assert all(event["recurrence_n_targets"] == 3 for event in catalogue)
+    assert all(event["recurrence_n_targets_exact"] == 1 for event in catalogue)
+
+
+def test_target_identity_window_and_threshold(tmp_path: Path) -> None:
+    frequencies = [1500.0, 1500.0, 1500.25, 1500.25]
+    rows = [_row(tmp_path / f"{i}.npy", 0, freq) for i, freq in enumerate(frequencies)]
+    for row, target in zip(rows, (" Straße ", "STRASSE", "b", " Unknown "), strict=True):
+        row["target"] = target
+    for window, threshold, count, flagged in (
+        (0.249, 2, 1, False),
+        (0.25, 2, 2, True),
+        (0.251, 3, 2, False),
+    ):
+        catalogue, _ = events.build_candidate_events(
+            rows, {}, recurrence_window_mhz=window, min_targets=threshold
+        )
+        assert {event["recurrence_n_targets"] for event in catalogue} == {count}
+        assert {event["recurrence_n_targets_exact"] for event in catalogue} == {1}
+        assert {event["recurs_on_independent_targets"] for event in catalogue} == {flagged}
+        assert {event["recurrence_n_cadences"] for event in catalogue} == (
+            {2} if count == 1 else {4}
+        )
+        assert {tuple(event["recurrence_targets"]) for event in catalogue} == (
+            {("strasse",), ("b",)} if count == 1 else {("b", "strasse")}
+        )
+
+
+def test_recurrence_group_chain_does_not_inflate_counts() -> None:
+    bounds = [(1500.0, 1500.0), (1500.25, 1500.25), (1500.5, 1500.5)]
+    catalogue = _event_records(bounds, ["a", "b", "c"], ["1", "2", "3"])
+    events._annotate_interference(catalogue, 0.25, 3, [])
+    assert len({event["recurrence_group"] for event in catalogue}) == 1
+    assert all(event["recurrence_n_targets"] == 2 for event in catalogue)
+    assert not any(event["recurs_on_independent_targets"] for event in catalogue)
+
+
+def test_rank_places_unflagged_first_then_preserves_triage_order(tmp_path: Path) -> None:
+    rows = [
+        _row(tmp_path / f"{i}.npy", 0, frequency)
+        for i, frequency in enumerate((1500.0, 1575.0, 1620.0))
+    ]
+    for row, confidence in zip(rows, (0.8, 0.9, 1.0), strict=True):
+        row["confidence"] = confidence
+    catalogue, _ = events.build_candidate_events(rows, {}, exclusion_ranges=[(1619.0, 1621.0)])
+    assert [event["frequency_mhz"] for event in catalogue] == [1500.0, 1620.0, 1575.0]
+    assert [event["n_interference_flags"] for event in catalogue] == [0, 2, 1]
+    assert [event["rank"] for event in catalogue] == [0, 1, 2]
+    assert [event["rank_triage"] for event in catalogue] == [2, 0, 1]
+
+
+def test_build_candidate_events_rejects_invalid_exclusion_ranges() -> None:
+    with pytest.raises(ValueError) as exc_info:
+        events.build_candidate_events([], {}, exclusion_ranges=[(1.0, 1.0)])
+    assert str(exc_info.value) == "frequency range (1.0, 1.0) must have start < end"
+
+
+def test_interference_flags_are_sorted_with_all_three_kinds() -> None:
+    catalogue = _event_records([(1575.0, 1575.0)] * 3, ["A", "B", "C"], ["1", "2", "3"])
+    events._annotate_interference(catalogue, 0.2, 3, [(1575.0, 1575.001)])
+
+    for event in catalogue:
+        assert event["interference_flags"] == ["allocation", "exclusion", "recurrence"]
+        assert [flag["kind"] for flag in event["flags"]] == event["interference_flags"]

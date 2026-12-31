@@ -18,7 +18,23 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out-dir", type=Path, help="Directory for the event and stamp reports")
     parser.add_argument("--stamp-dir", type=Path, help="Directory holding copied stamp sidecars")
     parser.add_argument("--reference-cloud", type=Path, help="Survey reference cloud NPZ")
+    parser.add_argument(
+        "--recurrence-window-mhz", type=float, help="Recurrence window (default 0.2)"
+    )
+    parser.add_argument(
+        "--min-targets", type=int, help="Targets required for recurrence (default 3)"
+    )
+    parser.add_argument(
+        "--exclude-frequency-range",
+        dest="exclusion_ranges",
+        type=float,
+        nargs=2,
+        action="append",
+        metavar=("LO", "HI"),
+        help="Override the report's exclusion ranges in MHz (repeatable)",
+    )
     args = parser.parse_args(argv)
+    options = {key: value for key, value in vars(args).items() if value is not None}
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
     from aetherscan.candidate_events import (  # noqa: PLC0415
@@ -28,7 +44,7 @@ def main(argv: list[str] | None = None) -> int:
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     try:
-        paths = write_candidate_event_report(**vars(args))
+        paths = write_candidate_event_report(**options)
     except ReportPublishError as exc:
         parser.exit(1, f"{parser.prog}: error: {exc}\n")
     except (OSError, ValueError, sqlite3.Error) as exc:
