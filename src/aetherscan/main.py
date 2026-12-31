@@ -17,6 +17,7 @@ import socket
 import sys
 import threading
 import time
+from collections import deque
 from concurrent.futures import FIRST_COMPLETED, Future, wait
 from pathlib import Path
 
@@ -25,7 +26,7 @@ import tensorflow as tf
 from dotenv import find_dotenv, load_dotenv
 
 from aetherscan import location_probe, tile_grid
-from aetherscan.benchmark import stage_timer
+from aetherscan.benchmark import record_stage, stage_timer
 from aetherscan.candidate_figures import write_candidate_snippet_sidecar, write_candidate_snippets
 from aetherscan.candidate_triage import partition_candidates_by_frequency, report_exclusion_ranges
 from aetherscan.cli import (
@@ -69,6 +70,7 @@ from aetherscan.preprocessing import (
     LoadedInferenceData,
     PendingCadence,
     TileDirectoryError,
+    _chunk_cache_kwargs,
     catalog_stamp_starts,
     derive_cadence_provenance,
     observation_file_identities,
@@ -81,6 +83,7 @@ from aetherscan.seeding import (
     legacy_file_coverage_key,
 )
 from aetherscan.tag_guards import TagHeldError, enforce_tag_guards, hold_tag
+from aetherscan.tile_reader import TileBlockReader
 from aetherscan.train import (
     ResumeRefusedError,
     load_training_resume_manifest,
@@ -998,6 +1001,8 @@ def _infer_tile_cadence(
     unit: PendingCadence,
     cadence_result: CadenceResult,
     config_fingerprint: str,
+    *,
+    reader: TileBlockReader | None = None,
 ) -> dict:
     """Read and score one cadence's regular grid, retaining pixels only for candidates."""
     config = get_config()
@@ -1017,49 +1022,107 @@ def _infer_tile_cadence(
     block_tiles = tile_grid.block_tile_count(
         config, pipeline.num_replicas * pipeline.per_replica_inf_batch_size
     )
+    if reader is not None and reader.block_tiles != block_tiles:
+        # The buffers were sized before the models were loaded, from the strategy's replica
+        # count: a pipeline that steps differently would overrun or waste them.
+        raise RuntimeError(
+            f"Tile buffers hold {reader.block_tiles} tiles a block, but the loaded pipeline "
+            f"needs {block_tiles}"
+        )
     n_blocks = (n_tiles + block_tiles - 1) // block_tiles
     write_buffer: list[tuple[str, tuple]] = []
     scored_blocks: list[dict] = []
     candidate_indices: list[np.ndarray] = []
     candidate_stamps: list[np.ndarray] = []
     n_rejected = 0
-    stage_start = time.time()
-    with stage_timer(f"inference.infer_cadence_{unit.index:03d}"):
+    stage_name = f"inference.infer_cadence_{unit.index:03d}"
+    stage_totals = dict.fromkeys(
+        (
+            "read_tiles",
+            "normalize_tiles",
+            "wait_tiles",
+            "encode",
+            "rf",
+            "reference_cloud_snapshot",
+            "db_write",
+        ),
+        0.0,
+    )
+    with stage_timer(stage_name) as cadence_stage:
+        stage_start = cadence_stage.start_time
         logger.info(
             f"Cadence {cadence_result.key}: scoring {n_tiles} tiles in {n_blocks} "
             f"block(s) of up to {block_tiles} tiles"
         )
         try:
-            source = tile_grid.TileSource(
-                h5_paths, config, location_probe.resolve_data_dtypes(h5_paths)
-            )
+            dtypes = location_probe.resolve_data_dtypes(h5_paths)
+            if reader is None:
+                source = tile_grid.TileSource(h5_paths, config, dtypes)
+            else:
+                open_kwargs = {
+                    path: _chunk_cache_kwargs(path, config.data.time_bins) for path in h5_paths
+                }
+                queued = deque()
+                to_submit = tile_grid.tile_blocks(n_tiles, block_tiles)
+
+                def submit_next():
+                    if (upcoming := next(to_submit, None)) is not None:
+                        queued.append(
+                            reader.submit(
+                                h5_paths,
+                                dtypes,
+                                open_kwargs,
+                                starts[upcoming.start : upcoming.stop],
+                            )
+                        )
+
+                for _ in range(reader.n_slots):
+                    submit_next()
+
             for block in tile_grid.tile_blocks(n_tiles, block_tiles):
-                with stage_timer("read_tiles"):
-                    raw = tile_grid.read_tile_block(source, starts[block.start : block.stop])
-                with stage_timer("normalize_tiles"):
-                    normalized, valid = tile_grid.normalize_tile_block(raw, config)
-                valid_positions = np.flatnonzero(valid)
-                n_rejected += len(block) - len(valid_positions)
-                if len(valid_positions):
-                    indices = (valid_positions + block.start).astype(np.int64, copy=False)
-                    scored = pipeline.run_inference(
-                        data=normalized,
-                        npy_path=npy_path,
-                        snippet_indices=indices,
-                        n_file_rows=n_tiles,
-                        cadence_key=cadence_key,
-                        stamp_starts=starts,
-                        write_buffer=write_buffer,
-                        completes_cadence=False,
-                        quiet=True,
-                        **provenance,
-                    )
-                    scored_blocks.append(scored)
-                    candidates = scored["predictions"] == 1
-                    if candidates.any():
-                        candidate_indices.append(indices[candidates])
-                        candidate_stamps.append(raw[valid_positions[candidates]])
-                del raw, normalized
+                handle = queued.popleft() if reader is not None else None
+                try:
+                    if reader is None:
+                        start = time.perf_counter()
+                        raw = tile_grid.read_tile_block(source, starts[block.start : block.stop])
+                        stage_totals["read_tiles"] += time.perf_counter() - start
+                        start = time.perf_counter()
+                        normalized, valid = tile_grid.normalize_tile_block(raw, config)
+                        stage_totals["normalize_tiles"] += time.perf_counter() - start
+                    else:
+                        raw, normalized, valid, timings = reader.result(handle)
+                        for name, seconds in timings.items():
+                            stage_totals[name] += seconds
+                        if not valid.all():
+                            normalized = normalized[valid]
+                    valid_positions = np.flatnonzero(valid)
+                    n_rejected += len(block) - len(valid_positions)
+                    if len(valid_positions):
+                        indices = (valid_positions + block.start).astype(np.int64, copy=False)
+                        scored = pipeline.run_inference(
+                            data=normalized,
+                            npy_path=npy_path,
+                            snippet_indices=indices,
+                            n_file_rows=n_tiles,
+                            cadence_key=cadence_key,
+                            stamp_starts=starts,
+                            write_buffer=write_buffer,
+                            completes_cadence=False,
+                            quiet=True,
+                            stage_totals=stage_totals,
+                            **provenance,
+                        )
+                        scored_blocks.append(scored)
+                        candidates = scored["predictions"] == 1
+                        if candidates.any():
+                            candidate_indices.append(indices[candidates])
+                            candidate_stamps.append(raw[valid_positions[candidates]])
+                    del raw, normalized
+                finally:
+                    if reader is not None:
+                        reader.release(handle)
+                if reader is not None:
+                    submit_next()
             current_identities = observation_file_identities(h5_paths)
             for path, planned, current in zip(
                 h5_paths, planned_identities, current_identities, strict=True
@@ -1070,11 +1133,21 @@ def _infer_tile_cadence(
                         f"(inode, size, mtime in ns: planned {planned}, now {current})"
                     )
             if scored_blocks:
-                pipeline.complete_split_cadence(cadence_key)
+                pipeline.complete_split_cadence(cadence_key, stage_totals=stage_totals)
         except Exception as e:
             raise_if_shutdown_requested(e)
             pipeline.discard_open_cadence()
             raise
+        finally:
+            if reader is not None:
+                reader.drain()
+            for name, seconds in stage_totals.items():
+                record_stage(
+                    f"{stage_name}.{name}",
+                    stage_start,
+                    stage_start + seconds,
+                    metadata={"blocks": n_blocks, "accumulated": True},
+                )
 
         if not scored_blocks:
             raise PermanentCadenceInferenceError(
@@ -1137,7 +1210,8 @@ def _run_streaming_csv_inference(
                                  COMPLETION order (#401) — scores are keyed on cadence
                                  and stamp content, so results are order-independent
 
-    For tile grids, prefetch plans the grid and the main thread reads and scores blocks.
+    For tile grids, prefetch plans the grid, workers prepare blocks, and the main thread
+    scores them. With one process the main thread also prepares the blocks.
     Cadence failures are recorded as status='failed' in the manifest. The pass processes
     the remaining cadences before reporting any failures. A later pass in the same run
     retries transient failures and skips the entries in permanent_failures. An empty
@@ -1404,6 +1478,7 @@ def _run_streaming_csv_inference(
 
     transient_failures: dict[str, str] = {}
     pipeline = None
+    tile_reader = None
     if pending:
         # Start the persistent energy-detection pool from the main thread BEFORE any
         # background thread exists (forking after threads spin up risks inheriting
@@ -1412,6 +1487,9 @@ def _run_streaming_csv_inference(
             preprocessor.start_energy_detection_pool()
         unwind_error = None
         try:
+            if tile_proposal and config.manager.n_processes > 1:
+                step = strategy.num_replicas_in_sync * config.inference.per_replica_batch_size
+                tile_reader = TileBlockReader(config, tile_grid.block_tile_count(config, step))
             # Prefetch depth (#298 N2) with completion-order consumption (#401): `depth`
             # cadences preprocess+load concurrently ahead of the GPU stage, and the main
             # thread consumes WHICHEVER future finishes first, submitting a replacement
@@ -1475,7 +1553,11 @@ def _run_streaming_csv_inference(
                     try:
                         if tile_proposal:
                             results = _infer_tile_cadence(
-                                pipeline, unit, cadence_result, current_fingerprint
+                                pipeline,
+                                unit,
+                                cadence_result,
+                                current_fingerprint,
+                                reader=tile_reader,
                             )
                         else:
                             if permanent_load_error is not None:
@@ -1592,6 +1674,8 @@ def _run_streaming_csv_inference(
         finally:
             if not isinstance(unwind_error, ShutdownRequested):
                 raise_if_shutdown_requested(unwind_error)
+                if tile_reader is not None:
+                    tile_reader.close()
                 preprocessor.stop_energy_detection_pool()
                 # Release TF dataset/iterator state after the loaded models are done.
                 tf.keras.backend.clear_session()

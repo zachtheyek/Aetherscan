@@ -569,16 +569,27 @@ refused; its cadences are scored again.)
 
 The block size fits whole encoder steps into a 1 GiB stored-tile budget, with at least one
 step. Each encoder step holds the number of replicas times the per-replica inference batch
-size. With the defaults and five GPUs, 5,120 tiles take 1.01 GB. During reading, one file's
-span at a grid step of 2,048 channels is 16 × 10,487,808 samples. The span takes 0.67 GB in
-float32 or 1.34 GB in float64. Its size scales with the file dtype and the tile width and
-stride. Averaging adds a result one-eighth as large, and one file's span is released before the
-next is read. Including the tile block, the reading peak is 1.8 GB for float32 files and 2.5 GB
-for float64 files. During normalization, the block and what normalization allocates beside it
-take 2.0 GB with the default normalization and 2.2 GB with `observation_robust_log`. One block
-is live at a time. At native width the block holds 1,280 tiles (2.0 GB), and the reading peak
-is 2.4 GB for float32 files and 2.7 GB for float64 files. These peaks were measured in the
-release container (scikit-image 0.25.2).
+size. With the defaults and five GPUs, 5,120 stored-downsampled tiles take 1.01 GB.
+
+One persistent pool starts before cadence prefetch and model loading. It reads and normalizes
+tiles into two slots in main-process-owned shared memory. Each slot has a raw float32 block at
+the stored width and a normalized float32 block at the model width. Workers receive their
+settings and buffer names explicitly and do not rely on a forked copy of the parent. Each
+reading worker opens its observation file for the task with an HDF5 chunk cache sized from
+the file's layout. The parent computes that cache size once per file per cadence. The main
+process scores in grid order with up to two blocks in flight within that cadence. With one
+process, reading and normalization run sequentially in the main process with local arrays.
+
+The shared memory is two slots × (raw block + normalized block), or
+`2 × block_tiles × observations × time_bins × (stored_width + model_width) × 4` bytes.
+At the default downsampled width this is about 4.03 GB. At native width with five GPUs,
+1,280 tiles require about 2.01 GB raw plus 0.25 GB normalized per slot, or 4.53 GB total.
+Each reading worker also holds one span and, during downsampling, its padded copy and
+averaged result. At the default 2,048-channel stride, the span is 16 × 10,487,808 native
+samples, about 0.67 GB for float32 or 1.34 GB for float64. A same-size padded copy and a
+one-eighth-size averaged result bring that to about 1.43 GB or 2.85 GB per reading worker,
+plus its HDF5 chunk cache. A normalization task processes at most 256 tiles and has its own
+validity and normalization scratch space.
 
 Three things last for the whole cadence and are not in those figures. The per-tile scores and
 latents: about 230 bytes per tile, 0.2 GB for the largest production unit (851,967 tiles),
@@ -587,13 +598,15 @@ and twice that for a moment when they are joined at the end. The candidates' raw
 1% candidates on the largest unit is about 1.7 GB, and twice that at the peak. The list of
 centre frequencies and the sidecar: about 28 MB and 25 MB for the largest unit.
 
-Every block writes about six rows to the `pipeline_stages` table (reading, normalisation,
-and the scoring call's own stages), against about five rows per cadence for the cascade:
-about 40 rows for a cadence of 32,767 tiles and about 1,000 for the largest unit. The
-per-block rows are what the throughput measurements of the next step need.
+A tile cadence writes one `pipeline_stages` row per stage. `read_tiles` is the sum of
+file-read and tile-copy times. `normalize_tiles` is the sum of normalization task times.
+`wait_tiles` measures the time the main process spends waiting for those results and is
+zero with one process. The first two stages sum worker time when pooled, so their durations
+can exceed elapsed cadence time. `encode`, `rf`, `reference_cloud_snapshot`, and `db_write`
+also accumulate across the cadence. Each of these rows includes the block count.
 
-Each valid block is scored as it is read. About its blocks, the log has one INFO line per
-cadence (its tiles, blocks and block size); the per-block progress lines are at DEBUG.
+About its blocks, the log has one INFO line per cadence (its tiles, blocks and block size);
+the per-block progress lines are at DEBUG.
 
 When a cadence is planned, before any header is read, the planner records each observation
 file's inode number, size and modification time in nanoseconds in the sidecar. After the
@@ -612,9 +625,10 @@ way.
 
 Once the comparison has passed, inference completes the reference-cloud contribution and
 saves its snapshot, then publishes candidate pixels and commits the candidate rows and
-manifest together. A scoring failure, a changed file, or a snapshot that cannot be saved
-restores the reservoir to its state before this cadence, including its coverage, and no
-candidate pixels or results are published for that attempt. After a successful snapshot
+manifest together. A failure while preparing or scoring a block, a changed file, or a
+snapshot that cannot be saved drains the outstanding tasks and restores the reservoir to its
+state before this cadence, including its coverage, and no candidate pixels or results are
+published for that attempt. After a successful snapshot
 save, the snapshot and any candidate file already published survive later errors: a retry
 replays the scoring, and the reference cloud keeps the first attempt's rows. If the files
 changed between those two attempts, these are the rows of the earlier files (#647; the same
@@ -630,8 +644,6 @@ centre of its representative tile; see [`CANDIDATE_EVENTS.md`](CANDIDATE_EVENTS.
 
 What this first version does not do yet (#451):
 
-- Blocks are read in the main process, which is slow. Reading through the worker pool is
-  the next step, with the throughput measurements.
 - The location probe and the injection-recovery tool still use the cascade's placements.
 - Frequencies outside the receiver's range and inside its notch are scored like any other
   tile (#632). The event list flags such events at report time.

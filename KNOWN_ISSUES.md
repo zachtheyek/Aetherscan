@@ -54,11 +54,9 @@ Face upload runs after the plots.
 
 ## Experimental tile-grid inference has limited downstream support (#451)
 
-`--proposal tile_grid` is a first version, off by default. Tile inference reads blocks in
-the main process, which is slow. The location probe and injection-recovery tool still use
-energy-detection placements. Tiles outside the receiver's frequency range are scored like
-the rest of the recorded band. A tile run writes about six stage-timing rows per block of
-tiles, so its `pipeline_stages` table grows about ten times faster than a cascade run's.
+`--proposal tile_grid` is a first version, off by default. The location probe and
+injection-recovery tool still use energy-detection placements. Tiles outside the receiver's
+frequency range are scored like the rest of the recorded band.
 Each of these is a later part of #451; see [the tile-grid
 proposal](docs/INFERENCE_PIPELINE.md#the-tile-grid-proposal-experimental).
 Neighbouring candidate tiles can chain into one event without a span cap: on a band dense

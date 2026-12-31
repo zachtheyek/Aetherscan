@@ -1,0 +1,304 @@
+"""Exercise the tile workers against the sequential reader and normalization reference."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from multiprocessing import TimeoutError
+from types import SimpleNamespace
+from unittest.mock import Mock, call
+
+import h5py
+import numpy as np
+import pytest
+from test_tile_grid import STAMP_WIDTH, make_mixed_tile_cadence
+
+from aetherscan import tile_grid, tile_reader
+from aetherscan.config import LEGACY_NORMALIZATION, Config, get_config
+from aetherscan.manager import init_manager
+from aetherscan.manager.manager import ShutdownRequested
+from aetherscan.normalization import TRANSFORMS
+from aetherscan.preprocessing import _chunk_cache_kwargs
+
+
+class InlineResult:
+    def __init__(self, fn, args):
+        self.value = self.error = None
+        try:
+            self.value = fn(*args)
+        except Exception as e:
+            self.error = e
+
+    def ready(self):
+        return True
+
+    def get(self, timeout=None):
+        if self.error is not None:
+            raise self.error
+        return self.value
+
+
+def install_inline_tile_pool(monkeypatch, manager):
+    """Run the real initializer and task functions with bytearray-backed buffers."""
+    buffers = {}
+    events = []
+    pool = SimpleNamespace(apply_async=Mock(side_effect=InlineResult))
+
+    def create_shared_memory(size, name):
+        events.append("allocate")
+        buffers[name] = SimpleNamespace(name=name, buf=bytearray(size))
+        return buffers[name]
+
+    def create_pool(n_processes, name, initializer, initargs):
+        assert n_processes == 2
+        events.append("start pool")
+        initializer(*initargs)
+        return pool
+
+    def close_pool(closed):
+        assert closed is pool
+        events.append("close pool")
+
+    def close_shared_memory(shm):
+        events.append("free")
+        assert buffers.pop(shm.name) is shm
+
+    monkeypatch.setattr(tile_reader, "_init_plain_worker", Mock())
+    monkeypatch.setattr(tile_reader, "SharedMemory", Mock(side_effect=lambda name: buffers[name]))
+    for name in ("_TILE_SETTINGS", "_TILE_MAPPINGS", "_TILE_RAW", "_TILE_NORMALIZED"):
+        monkeypatch.setattr(tile_reader, name, None, raising=False)
+    monkeypatch.setattr(manager, "create_shared_memory", Mock(side_effect=create_shared_memory))
+    monkeypatch.setattr(manager, "create_pool", Mock(side_effect=create_pool))
+    monkeypatch.setattr(manager, "close_pool", Mock(side_effect=close_pool))
+    monkeypatch.setattr(manager, "close_shared_memory", Mock(side_effect=close_shared_memory))
+    return SimpleNamespace(pool=pool, buffers=buffers, events=events)
+
+
+@pytest.fixture
+def cadence(tmp_path):
+    config = get_config()
+    config.manager.n_processes = 2
+    config.inference.stamp_width = config.data.width_bin = STAMP_WIDTH
+    config.data.downsample_factor = 8
+    return make_mixed_tile_cadence(tmp_path, config)
+
+
+@pytest.fixture
+def inline_reader(cadence, monkeypatch):
+    manager = init_manager()
+    fake = install_inline_tile_pool(monkeypatch, manager)
+    readers = []
+
+    def make_reader(block_tiles):
+        reader = tile_reader.TileBlockReader(cadence.config, block_tiles)
+        readers.append(reader)
+        return reader
+
+    yield make_reader, fake
+    for reader in readers:
+        reader.close()
+
+
+def _submit(reader, cadence, starts, *, dtypes=None, kwargs=None):
+    return reader.submit(
+        cadence.h5_paths,
+        cadence.data_dtypes if dtypes is None else dtypes,
+        {path: {} for path in cadence.h5_paths} if kwargs is None else kwargs,
+        np.array(starts, dtype=np.int64),
+    )
+
+
+def _assert_reference(reader, cadence, starts, expected_valid):
+    block = _submit(reader, cadence, starts)
+    raw, normalized, valid, timings = reader.result(block)
+    reference_raw = tile_grid.read_tile_block(cadence, np.array(starts, dtype=np.int64))
+    reference_norm, reference_valid = tile_grid.normalize_tile_block(reference_raw, cadence.config)
+    np.testing.assert_array_equal(raw.view(np.uint32), reference_raw.view(np.uint32))
+    np.testing.assert_array_equal(valid, reference_valid)
+    np.testing.assert_array_equal(valid, expected_valid)
+    np.testing.assert_array_equal(normalized[valid].view(np.uint32), reference_norm.view(np.uint32))
+    assert set(timings) == {"read_tiles", "normalize_tiles", "wait_tiles"}
+    assert all(seconds >= 0 for seconds in timings.values())
+    reader.release(block)
+
+
+@pytest.mark.parametrize("stored", [True, False], ids=["downsampled", "native"])
+@pytest.mark.parametrize("mode", [LEGACY_NORMALIZATION, *TRANSFORMS])
+def test_tile_reader_matches_reference(cadence, inline_reader, monkeypatch, stored, mode):
+    config = cadence.config
+    config.inference.store_downsampled_stamps = stored
+    config.data.normalization = mode
+    # Exercise a range boundary and reassembly without allocating a 257-tile block.
+    monkeypatch.setattr(tile_reader, "TILE_NORMALIZE_TASK_TILES", 2)
+    make_reader, fake = inline_reader
+    with monkeypatch.context() as worker:
+        worker.setattr(Config, "_instance", None)
+        reader = make_reader(3)
+        _assert_reference(reader, cadence, [0, 2048, 4096], [True, True, True])
+    assert [
+        args
+        for fn, args in (c.args for c in fake.pool.apply_async.call_args_list)
+        if fn is tile_reader._normalize_tile_range
+    ] == [(0, 0, 2), (0, 2, 3)]
+    _assert_reference(reader, cadence, [8192, 10240], [True, True])
+    _assert_reference(reader, cadence, [8192], [True])
+
+    for fault in ("negative", "nonfinite", "zero"):
+        if fault == "zero":
+            for path in cadence.h5_paths:
+                with h5py.File(path, "r+") as handle:
+                    handle["data"][:, 0, STAMP_WIDTH : 2 * STAMP_WIDTH] = 0
+        else:
+            with h5py.File(cadence.h5_paths[0], "r+") as handle:
+                width = config.data.downsample_factor
+                handle["data"][0, 0, STAMP_WIDTH : STAMP_WIDTH + width] = (
+                    -1 if fault == "negative" else np.inf
+                )
+        _assert_reference(reader, cadence, [0, STAMP_WIDTH, 2 * STAMP_WIDTH], [True, False, True])
+        # An invalid tile BEFORE a valid one in the same normalisation task: every tile
+        # keeps its own row of the buffer (the valid ones are not moved up).
+        _assert_reference(reader, cadence, [STAMP_WIDTH, 2 * STAMP_WIDTH], [False, True])
+
+
+def test_opens_each_file_once_with_the_parent_keywords(cadence, inline_reader, monkeypatch):
+    make_reader, _ = inline_reader
+    reader = make_reader(2)
+    # Use a chunked observation large enough to override the default chunk cache.
+    path = cadence.h5_paths[0]
+    with h5py.File(path, "r+") as handle:
+        data = handle["data"][:]
+        del handle["data"]
+        handle.create_dataset("data", data=data, chunks=(1, 1, data.shape[-1]))
+    kwargs = {
+        path: _chunk_cache_kwargs(path, cadence.config.data.time_bins) for path in cadence.h5_paths
+    }
+    assert kwargs[path]["rdcc_nbytes"] > 1024**2
+    opened = Mock(wraps=h5py.File)
+    monkeypatch.setattr(tile_reader.h5py, "File", opened)
+    block = _submit(reader, cadence, [0, 2048], kwargs=kwargs)
+    reader.result(block)
+    assert opened.call_args_list == [call(path, "r", **kwargs[path]) for path in cadence.h5_paths]
+    reader.release(block)
+
+
+@pytest.mark.parametrize("fault", ["short", "dtype"])
+def test_worker_read_errors_name_the_file(cadence, inline_reader, fault):
+    make_reader, _ = inline_reader
+    reader = make_reader(1)
+    dtypes = dict(cadence.data_dtypes)
+    dtypes[cadence.h5_paths[0]] = np.dtype("float64")
+    block = _submit(
+        reader,
+        cadence,
+        [cadence.axis.nchans - 8] if fault == "short" else [0],
+        dtypes=dtypes if fault == "dtype" else None,
+    )
+    with pytest.raises(ValueError, match=f"{cadence.h5_paths[0]}.*{fault}"):
+        reader.result(block)
+    reader.release(block)
+    reader.drain()
+
+
+def test_release_and_drain_after_a_failed_block(cadence, inline_reader):
+    make_reader, fake = inline_reader
+    reader = make_reader(1)
+    bad_dtypes = dict(cadence.data_dtypes)
+    bad_dtypes[cadence.h5_paths[0]] = np.dtype("float64")
+    failed = _submit(reader, cadence, [0], dtypes=bad_dtypes)
+    abandoned = _submit(reader, cadence, [2048])
+    with pytest.raises(RuntimeError, match="No free tile block slot"):
+        _submit(reader, cadence, [4096])
+    with pytest.raises(ValueError, match="dtype"):
+        reader.result(failed)
+    reader.release(failed)
+    replacement = _submit(reader, cadence, [4096])
+    assert replacement.slot == failed.slot
+    pending = Mock()
+    pending.get.return_value = (0, 0)
+    abandoned.tasks[0] = pending
+    reader.drain()
+    pending.get.assert_called_once()
+    _assert_reference(reader, cadence, [4096], [True])
+    reader.close()
+    reader.close()
+    assert fake.events == ["allocate"] * 4 + ["start pool", "close pool"] + ["free"] * 4
+    assert not fake.buffers
+
+
+def test_a_failed_block_keeps_its_slot_until_its_siblings_have_finished(cadence, inline_reader):
+    make_reader, _ = inline_reader
+    reader = make_reader(1)
+    block = _submit(reader, cadence, [0])
+    # The first read failed while a sibling read of the same block is still running: it may
+    # still write into the slot's buffer.
+    failed = SimpleNamespace(ready=lambda: True, get=Mock(side_effect=ValueError("bad read")))
+    running = Mock()
+    running.ready.return_value = False
+    running.get.return_value = (1, 0.0)
+    block.tasks[:2] = [failed, running]
+    with pytest.raises(ValueError, match="bad read"):
+        reader.result(block)
+    reader.release(block)
+    other = _submit(reader, cadence, [2048])
+    assert other.slot != block.slot
+    with pytest.raises(RuntimeError, match="No free tile block slot"):
+        _submit(reader, cadence, [4096])
+    reader.release(other)
+    reader.drain()
+    running.get.assert_called()
+    # After the drain both slots are free again and a block read into either is correct.
+    first = _submit(reader, cadence, [4096])
+    second = _submit(reader, cadence, [6144])
+    assert {first.slot, second.slot} == {0, 1}
+    for handle, start in ((first, 4096), (second, 6144)):
+        raw, _, valid, _ = reader.result(handle)
+        reference = tile_grid.read_tile_block(cadence, np.array([start], dtype=np.int64))
+        np.testing.assert_array_equal(raw.view(np.uint32), reference.view(np.uint32))
+        assert valid.all()
+        reader.release(handle)
+
+
+def test_result_notices_shutdown_during_poll(cadence, inline_reader, monkeypatch):
+    make_reader, fake = inline_reader
+    reader = make_reader(1)
+    block = _submit(reader, cadence, [0])
+    fake.pool.apply_async.reset_mock()
+    manager = reader._manager
+
+    def timeout(*, timeout):
+        assert 0 < timeout <= 0.1
+        monkeypatch.setattr(manager, "_signal_exit_status", 143)
+        raise TimeoutError
+
+    pending = SimpleNamespace(ready=lambda: False, get=timeout)
+    block.tasks[0] = pending
+    with pytest.raises(ShutdownRequested):
+        reader.result(block)
+    fake.pool.apply_async.assert_not_called()
+
+
+def test_real_pool_reads_a_block(cadence):
+    manager = init_manager()
+    reader = tile_reader.TileBlockReader(cadence.config, block_tiles=2)
+    try:
+        _assert_reference(reader, cadence, [0, 2048], [True, True])
+    finally:
+        reader.close()
+    assert not manager._pools
+    assert not manager._shared_memories
+
+
+def test_tile_reader_import_without_tensorflow():
+    process = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; sys.modules['tensorflow'] = None; import aetherscan.tile_reader",
+        ],
+        env={**os.environ, "PYTHONPATH": "src"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert process.returncode == 0, process.stderr

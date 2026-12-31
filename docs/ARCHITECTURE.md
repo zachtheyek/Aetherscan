@@ -64,6 +64,7 @@ Physical constants ride along in `DataConfig`: `freq_resolution` ≈ 2.79 Hz/bin
 | [`inference.py`](../src/aetherscan/inference.py)                                                                           | `InferencePipeline`: distributed encoding of snippets, two-pass RF classification (deterministic screen → seeded MC scoring), the reference-cloud reservoir, positives-only result writes. See [`INFERENCE_PIPELINE.md`](INFERENCE_PIPELINE.md).                                                                        |
 | [`location_probe.py`](../src/aetherscan/location_probe.py) | Preprocessing and scoring for a requested frequency in one cadence. [`utils/probe_candidate_location.py`](../utils/probe_candidate_location.py) is its command line. |
 | [`tile_grid.py`](../src/aetherscan/tile_grid.py) | Regular-grid placement, block sizing and reads for tile inference, and production normalization. |
+| [`tile_reader.py`](../src/aetherscan/tile_reader.py) | Tile worker tasks and bounded read-ahead into shared buffers. |
 | [`inference_viz.py`](../src/aetherscan/inference_viz.py)                                                                   | End-of-run inference visualization suite (ED distributions, galleries, candidate uncertainty, latent projection, summary card).                                                                                                                             |
 | [`candidate_figures.py`](../src/aetherscan/candidate_figures.py) | TF-free candidate and event figures. Renders batches in a forkserver pool with empty preload and shares cadence-strip helpers with the inference visualization suite. |
 | [`candidate_events.py`](../src/aetherscan/candidate_events.py) | Groups candidate stamps by cadence and native channels. Publishes the [event catalogue](CANDIDATE_EVENTS.md) for both inference and the standalone command. |
@@ -119,8 +120,8 @@ exactly like a training cadence.
 
 ## Process & thread topology
 
-The main process owns TensorFlow (and therefore the GPUs). Everything CPU-heavy is pushed into
-worker processes; everything I/O-ish runs on background threads of the main process:
+The main process owns TensorFlow and the GPUs. Worker pools and background threads
+prepare data for it.
 
 - **Main process threads**: the TF runtime (its own thread pool), the DB writer thread
   ([`DATABASE.md`](DATABASE.md)), the `QueueListener` logging thread
@@ -129,15 +130,17 @@ worker processes; everything I/O-ish runs on background threads of the main proc
   (streaming inference), with up to `inference.prefetch_depth` futures in flight (default 4),
   consumed in completion order (#401). See the streaming-loop section of
   [`INFERENCE_PIPELINE.md`](INFERENCE_PIPELINE.md).
-- **Worker pools** (fork-started, plain `multiprocessing.Pool`): background
-  downsampling (training load), energy detection + stamp extraction (one persistent pool per
-  inference run), and signal injection (owned by the producer, below).
+- **Worker pools** (plain `multiprocessing.Pool`, fork-started on Linux): background
+  downsampling (training load) and one persistent pool per streaming inference run for
+  energy detection and stamp extraction or for tile reads and normalization. The producer
+  owns its signal injection pool.
 - **`RoundDataProducer`** (training only): a **spawn**-started process that owns its own
   injection worker pool and generates round _k+1_ while round _k_ trains. Spawn, not fork —
   the TF-laden parent holds locks a forked child could inherit mid-acquisition
   (see the `_MP_CONTEXT` note in [`round_data.py`](../src/aetherscan/round_data.py)).
-- **Shared memory** carries the background plates (training) and load-time chunks; memmapped
-  `.npy` files carry everything bigger. Only the creator ever unlinks shared memory; the
+- **Shared memory** carries the background plates (training), load-time chunks, and the
+  streaming tile reader's raw and normalized blocks. Some large arrays use memmapped
+  `.npy` files. Only the creator ever unlinks shared memory; the
   ResourceManager tracks and cleans up all of it.
 
 The DB writer queue is a _thread_ queue — worker **processes** never write to the DB directly.
