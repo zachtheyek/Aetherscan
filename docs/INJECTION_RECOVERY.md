@@ -195,6 +195,10 @@ scores with the scores returned by inference, and candidates with the inference 
 
 ## Limits
 
+The tool refuses a saved config in which `inference.skip_receiver_regions` is on: it builds the
+whole grid and tests every coarse channel, so it would measure frequencies that such a search
+leaves out (#632).
+
 For `mc_mean`, recovery is conditional on the configured screen, finite draw count,
 and seed. Near the cutoff, another draw count or seed can change a verdict. The binomial
 intervals concern trial outcomes under the chosen run and do not quantify this

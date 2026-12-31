@@ -1312,6 +1312,21 @@ def test_cli_rejects_unusable_grid_overlap_fraction(
     )
 
 
+def test_cli_refuses_a_config_that_skips_receiver_regions(tmp_path):
+    # The tool builds the whole grid and tests every coarse channel: with the setting on it
+    # would measure frequencies the search leaves out, so it says so and stops.
+    config = get_config().to_dict()
+    config["inference"]["skip_receiver_regions"] = True
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    cli, args = _parse_recovery(config_path, "--proposal", "tile_grid")
+    with pytest.raises(ValueError, match="skip_receiver_regions"):
+        cli["configure_inference"](args)
+    config["inference"]["skip_receiver_regions"] = False
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    assert not cli["configure_inference"](args).inference.skip_receiver_regions
+
+
 def test_cli_rejects_invalid_tile_stride_before_opening_cadence(tmp_path, monkeypatch, capsys):
     config = get_config()
     config_path = tmp_path / "config.json"

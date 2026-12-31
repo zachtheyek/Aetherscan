@@ -87,8 +87,8 @@ using the same receiver-band table as the report-time flags (entry 4.4).**
   0.5), 2,576 of 5,796 events (44%) lie entirely outside 1100–1900 MHz and 553 (10%) lie in
   the notch. Ma et al. also skipped these frequencies.
 - Where: #632, #451.
-- Status: pending (decided; not yet implemented). The skip will be a setting that stays off
-  by default until it has been measured on validation cadences.
+- Status: implemented for the tile grid behind `--skip-receiver-regions`, off by default
+  until it has been measured on validation cadences. Energy detection follows in part 2 of #632.
 
 **1.3 The every-tile path (option C of entry 1.1) is designed as follows: tiles on a regular
 grid whose stride is the proposal stage's existing flank offset (half the stamp width with the
@@ -282,6 +282,22 @@ per stage.**
   concurrent readers hold about 9.5 GB or 19 GB beside 4.03 GB of shared memory.
 - Where: #451, this pull request.
 - Status: pending.
+
+**1.10 Receiver-region skipping uses one setting for both proposals and stays off until
+measured. A tile is skipped only when its whole extent lies outside the receiver range or
+inside a notch. Straddlers are searched. An unknown band label skips nothing. Record skips in
+the sidecar and manifest. Tile blocks never span gaps in the kept grid.**
+- Decided: 2026-12-31, assistant.
+- Instead of: separate settings per proposal, skipping tiles that merely touch a skipped
+  region, or recording skipped tiles only in the log.
+- Why: reading the archive bounds a survey's wall time: a cold cadence is read at about 0.8
+  GB/s whatever the reader does (#451, measurement of 2026-12-31). The geometry census reported
+  there finds 18.4% of all tiles in these regions (29.8% of the recorded span at L, 19.3% at S,
+  10.8% at C, 4.3% at X). Straddling tiles may contain usable channels. Breaking blocks at gaps
+  avoids reads across skipped tiles, and recording the counts in the sidecar and manifest
+  preserves the selection.
+- Where: #632, [the tile-grid proposal](INFERENCE_PIPELINE.md#the-tile-grid-proposal-experimental).
+- Status: implemented for the tile grid. Energy detection and measurement remain pending.
 
 ## 2. Training data and normalisation
 
@@ -1059,8 +1075,8 @@ Measurements still owed:
   should be stated as such wherever the v2 result is reported (entry 2.2).
 - **Every-tile path against the threshold path.** Option C becomes the default only after it
   has been measured against the cascade on validation cadences (entries 1.1 and 1.3).
-- **Receiver-band skipping.** Search-time skipping (entry 1.2) is not yet implemented; the
-  report-time flags (entry 4.4) are.
+- **Receiver-band skipping.** The tile-grid setting is available and off by default
+  (entry 1.10). Energy detection (entry 1.2) and measurements remain pending.
 - **Generator v2 as default.** This waits for a full-size training run and for recovery and
   leakage measurements (entry 2.5). Stage 2 at the production budget runs only if stage 1 beats
   the v2 pilot by at least five points (entry 2.6).

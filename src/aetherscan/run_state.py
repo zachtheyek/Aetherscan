@@ -272,7 +272,9 @@ def _inference_fingerprint_fields(inference: dict, excluded: frozenset[str]) -> 
     return {
         key: value
         for key, value in inference.items()
-        if key not in excluded and (key != "proposal" or value != LEGACY_PROPOSAL)
+        if key not in excluded
+        and (key != "proposal" or value != LEGACY_PROPOSAL)
+        and (key != "skip_receiver_regions" or value)
     }
 
 

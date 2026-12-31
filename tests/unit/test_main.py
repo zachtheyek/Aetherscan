@@ -3474,6 +3474,7 @@ def test_infer_tile_cadence(tile_streaming, monkeypatch, invalid, keep_candidate
     summary = json.loads(row["confidence_summary"])
     assert summary["n_load_rejected"] == len(invalid)
     assert summary["n_tiles"] == 6 and summary["proposal"] == "tile_grid"
+    assert "n_grid_tiles" not in summary and "n_skipped_tiles" not in summary
     prefix = f"inference.infer_cadence_{unit.index:03d}"
     assert db.flush()
     stages = db.query_pipeline_stages(tag="test_v1")
@@ -3488,6 +3489,198 @@ def test_infer_tile_cadence(tile_streaming, monkeypatch, invalid, keep_candidate
         assert json.loads(stage["metadata"]) == metadata
         if name == "wait_tiles" and fake is None:
             assert stage["start_time"] == stage["end_time"]
+
+
+@pytest.fixture
+def receiver_region_cadence(tile_streaming):
+    _, _, make_preprocessor, _, _ = tile_streaming
+    config = get_config()
+    config.inference.skip_receiver_regions = True
+    preprocessor = make_preprocessor()
+    [unit] = preprocessor.plan_cadences()
+    for path in unit.group.h5_paths:
+        with h5py.File(path, "r+") as handle:
+            handle["data"].attrs.update(fch1=1148.0, foff=52 / 4096)
+    return unit, preprocessor.process_pending_cadence(unit)
+
+
+def test_infer_tile_cadence_skips_receiver_regions(
+    tile_streaming, receiver_region_cadence, monkeypatch, caplog
+):
+    db, strategy, _, infer_tile, fake = tile_streaming
+    config = get_config()
+    unit, cadence = receiver_region_cadence
+    starts = 4096 * np.array([0, 3, 4, 5])
+    expected_blocks = [[0], [12288, 16384], [20480]]
+    pipeline = InferencePipeline(strategy=strategy)
+    score = Mock(wraps=pipeline.run_inference)
+    monkeypatch.setattr(pipeline, "run_inference", score)
+    read = location_probe.HDF5LocationReader.read_span
+    spans = []
+
+    def read_span(self, paths, time_bins, start, end):
+        spans.append((paths, start, end))
+        return read(self, paths, time_bins, start, end)
+
+    with monkeypatch.context() as spies, caplog.at_level(logging.INFO, logger=main.__name__):
+        if fake is None:
+            spies.setattr(location_probe.HDF5LocationReader, "read_span", read_span)
+        result = infer_tile(pipeline, unit, cadence, inference_config_fingerprint(config.to_dict()))
+
+    calls = [call.kwargs for call in score.call_args_list]
+    np.testing.assert_array_equal(
+        np.concatenate([c["stamp_starts"][c["snippet_indices"]] for c in calls]), starts
+    )
+    np.testing.assert_array_equal(np.concatenate([c["snippet_indices"] for c in calls]), range(4))
+    np.testing.assert_array_equal(result["snippet_indices"], range(4))
+    if fake is None:
+        assert spans == [
+            ([path], block[0], block[-1] + 4096)
+            for block in expected_blocks
+            for path in cadence.h5_paths
+        ]
+    else:
+        reads = [
+            (args[2], args[3].tolist())
+            for fn, args in (task.args for task in fake.pool.apply_async.call_args_list)
+            if fn is tile_reader._read_tile_file
+        ]
+        assert reads == [(path, block) for block in expected_blocks for path in cadence.h5_paths]
+    assert "scoring 4 tiles in 3 block(s)" in caplog.text
+
+    source = tile_grid.TileSource(
+        cadence.h5_paths, config, location_probe.resolve_data_dtypes(cadence.h5_paths)
+    )
+    rows = db.query_inference_result(tag="test_v1")
+    assert sorted(row["snippet_index"] for row in rows) == [0, 1]
+    with np.load(candidate_sidecar_path(cadence.npy_path)) as sidecar:
+        np.testing.assert_array_equal(sidecar["snippet_indices"], [0, 1])
+        raw = np.concatenate([tile_grid.read_tile_block(source, starts[i : i + 1]) for i in (0, 1)])
+        np.testing.assert_array_equal(sidecar["stamps"].view(np.uint32), raw.view(np.uint32))
+    [row] = db.query_inference_cadences(tag="test_v1", status="inferred")
+    summary = json.loads(row["confidence_summary"])
+    assert summary["n_tiles"] == 4
+    assert summary["n_grid_tiles"] == 6
+    assert summary["n_skipped_tiles"] == 2
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        pytest.param("stamp_starts", [0, 1, 2, 3, 4, 5], id="full-grid"),
+        pytest.param("stamp_starts", [0, 4, 5], id="missing-kept-tile"),
+        pytest.param("stamp_starts", [0, 1, 3, 4, 5], id="added-skipped-tile"),
+        pytest.param("receiver_regions", None, id="missing-receiver-record"),
+        pytest.param("receiver_regions", [], id="receiver-not-an-object"),
+        pytest.param("band", "S", id="wrong-band"),
+        pytest.param("known_band", False, id="wrong-known-band"),
+        pytest.param("known_band", 1, id="integer-known-band"),
+        pytest.param("range_mhz", [1101, 1900], id="wrong-range"),
+        pytest.param("notches_mhz", [], id="wrong-notches"),
+        pytest.param("n_grid_tiles", 7, id="wrong-grid-count"),
+        pytest.param("n_grid_tiles", 6.0, id="float-grid-count"),
+        pytest.param("n_skipped_tiles", 1, id="wrong-skipped-count"),
+        pytest.param("n_skipped_tiles", -1, id="negative-skipped-count"),
+        pytest.param("n_skipped_tiles", 2.0, id="float-skipped-count"),
+        pytest.param("n_skipped_tiles", True, id="bool-skipped-count"),
+    ],
+)
+def test_tile_cadence_refuses_invalid_receiver_sidecar(
+    tile_streaming, receiver_region_cadence, monkeypatch, field, value
+):
+    _, strategy, _, infer_tile, _ = tile_streaming
+    unit, cadence = receiver_region_cadence
+    path = Path(cadence.metadata_path)
+    metadata = json.loads(path.read_text())
+    if field == "stamp_starts":
+        starts = [4096 * i for i in value]
+        cadence.n_hits = metadata["n_tiles"] = len(starts)
+        metadata[field] = starts
+        geometry = metadata["geometry"]
+        metadata["stamp_frequencies_mhz"] = [
+            geometry["fch1"] + geometry["foff"] * (start + 2048) for start in starts
+        ]
+    elif field == "receiver_regions" and value is None:
+        del metadata[field]
+    elif field == "receiver_regions":
+        metadata[field] = value
+    else:
+        metadata["receiver_regions"][field] = value
+    path.write_text(json.dumps(metadata))
+    grid = Mock(wraps=tile_grid.tile_starts)
+    monkeypatch.setattr(tile_grid, "tile_starts", grid)
+    pipeline = InferencePipeline(strategy=strategy)
+    score = Mock(side_effect=AssertionError("scored"))
+    monkeypatch.setattr(pipeline, "run_inference", score)
+    invalid = "stamp_starts" if field == "stamp_starts" else "receiver_regions"
+    with pytest.raises(
+        PermanentCadenceInferenceError, match=f"sidecar .* is unusable \\({invalid}"
+    ):
+        infer_tile(pipeline, unit, cadence, "test fingerprint")
+    if field == "n_grid_tiles":
+        grid.assert_not_called()
+    score.assert_not_called()
+
+
+def test_infer_tile_cadence_with_overlapping_tiles(tile_streaming, monkeypatch, caplog):
+    # The production default: tiles half a stamp width apart. A block is then a run of
+    # tiles one grid step apart, not one stamp width apart.
+    db, strategy, make_preprocessor, infer_tile, fake = tile_streaming
+    config = get_config()
+    config.inference.overlap_search = True
+    assert tile_grid.tile_stride(config) == 2048
+    preprocessor = make_preprocessor()
+    [unit] = preprocessor.plan_cadences()
+    cadence = preprocessor.process_pending_cadence(unit)
+    starts = 2048 * np.arange(11)
+    expected_blocks = [starts[i : i + 2].tolist() for i in range(0, 11, 2)]
+    pipeline = InferencePipeline(strategy=strategy)
+    score = Mock(wraps=pipeline.run_inference)
+    monkeypatch.setattr(pipeline, "run_inference", score)
+    read = location_probe.HDF5LocationReader.read_span
+    spans = []
+
+    def read_span(self, paths, time_bins, start, end):
+        spans.append((paths, start, end))
+        return read(self, paths, time_bins, start, end)
+
+    with monkeypatch.context() as spies, caplog.at_level(logging.INFO, logger=main.__name__):
+        if fake is None:
+            spies.setattr(location_probe.HDF5LocationReader, "read_span", read_span)
+        result = infer_tile(pipeline, unit, cadence, inference_config_fingerprint(config.to_dict()))
+
+    assert "scoring 11 tiles in 6 block(s)" in caplog.text
+    calls = [call.kwargs for call in score.call_args_list]
+    np.testing.assert_array_equal(np.concatenate([c["snippet_indices"] for c in calls]), range(11))
+    np.testing.assert_array_equal(calls[0]["stamp_starts"], starts)
+    np.testing.assert_array_equal(result["snippet_indices"], range(11))
+    if fake is None:
+        assert spans == [
+            ([path], block[0], block[-1] + 4096)
+            for block in expected_blocks
+            for path in cadence.h5_paths
+        ]
+    else:
+        reads = [
+            (args[2], args[3].tolist())
+            for fn, args in (task.args for task in fake.pool.apply_async.call_args_list)
+            if fn is tile_reader._read_tile_file
+        ]
+        assert reads == [(path, block) for block in expected_blocks for path in cadence.h5_paths]
+
+    source = tile_grid.TileSource(
+        cadence.h5_paths, config, location_probe.resolve_data_dtypes(cadence.h5_paths)
+    )
+    candidates = sorted(row["snippet_index"] for row in db.query_inference_result(tag="test_v1"))
+    assert candidates
+    with np.load(candidate_sidecar_path(cadence.npy_path)) as sidecar:
+        np.testing.assert_array_equal(sidecar["snippet_indices"], candidates)
+        raw = np.concatenate(
+            [tile_grid.read_tile_block(source, starts[i : i + 1]) for i in candidates]
+        )
+        np.testing.assert_array_equal(sidecar["stamps"].view(np.uint32), raw.view(np.uint32))
+    [row] = db.query_inference_cadences(tag="test_v1", status="inferred")
+    assert json.loads(row["confidence_summary"])["n_tiles"] == 11
 
 
 @pytest.mark.parametrize("failure", ["all_invalid", "scoring", "completion"])
@@ -3619,6 +3812,7 @@ def test_tile_cadence_refuses_buffers_sized_for_another_block(tile_streaming, mo
         ("h5_file_identities", [[1, 2, 3]] * 5),
         ("h5_file_identities", [[1.0, 2, 3]] * 6),
         ("h5_file_identities", [[True, 2, 3]] * 6),
+        ("receiver_regions", tile_grid.receiver_region_record("L", 6, 0)),
     ],
     ids=[
         "negative",
@@ -3646,6 +3840,7 @@ def test_tile_cadence_refuses_buffers_sized_for_another_block(tile_streaming, mo
         "short-identities",
         "float-identities",
         "bool-identities",
+        "unexpected-receiver-record",
     ],
 )
 def test_tile_cadence_refuses_an_unusable_grid_in_the_sidecar(

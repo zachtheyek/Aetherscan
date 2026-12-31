@@ -162,6 +162,12 @@ def _load_config(args: argparse.Namespace) -> Config:
         config.reproducibility.seed = args.seed
 
     validate_config(config)
+    if config.inference.skip_receiver_regions:
+        raise ValueError(
+            "inference.skip_receiver_regions is on in this config, and this tool does not apply it "
+            "yet (#632): it would look at frequencies the search leaves out. Use a config with "
+            "the setting off."
+        )
     return config
 
 

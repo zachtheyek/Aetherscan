@@ -15,6 +15,7 @@ import pytest
 
 from aetherscan import location_probe, tile_grid
 from aetherscan.config import get_config
+from aetherscan.receiver_bands import is_skipped
 
 STAMP_WIDTH = 4096
 COARSE_WIDTH = 7680
@@ -90,19 +91,49 @@ def test_tile_starts_rejects_a_grid_that_cannot_advance(width, stride):
         tile_grid.tile_starts(3 * STAMP_WIDTH, width, stride)
 
 
-def test_tile_blocks():
-    blocks = list(tile_grid.tile_blocks(11, 4))
-    assert all(isinstance(block, range) for block in blocks)
-    assert [len(block) for block in blocks] == [4, 4, 3]
-    assert [index for block in blocks for index in block] == list(range(11))
-    assert list(tile_grid.tile_blocks(0, 4)) == []
+@pytest.mark.parametrize(
+    ("band", "fch1", "foff"),
+    [("L", 1080.0, 5.0), ("S", 2400.0, -5.0), ("C", 3860.0, 5.0), ("K", 1080.0, 5.0)],
+)
+def test_searchable_starts_matches_planner_rule(band, fch1, foff):
+    width = 6
+    starts = tile_grid.tile_starts(60, width, 4).astype(np.int32)
+    kept = []
+    for start in starts:
+        first = fch1 + foff * start
+        last = fch1 + foff * (start + width - 1)
+        if not is_skipped(band, min(first, last), max(first, last)):
+            kept.append(start)
+    assert len(kept) == len(starts) if band == "K" else 0 < len(kept) < len(starts)
+    actual = tile_grid.searchable_starts(starts, fch1, foff, width, band)
+    np.testing.assert_array_equal(actual, kept)
+    assert actual.dtype == starts.dtype
+
+
+@pytest.mark.parametrize("n_tiles", [0, 1, 4, 11, 12])
+@pytest.mark.parametrize("block_tiles", [1, 4, 20])
+def test_tile_blocks_without_gaps(n_tiles, block_tiles):
+    starts = 4 * np.arange(n_tiles)
+    assert list(tile_grid.tile_blocks(starts, block_tiles, 4)) == [
+        range(i, min(i + block_tiles, n_tiles)) for i in range(0, n_tiles, block_tiles)
+    ]
+
+
+def test_tile_blocks_split_at_each_gap():
+    starts = np.array([0, 4, 12, 16, 20, 24, 32, 36, 40, 44, 48])
+    blocks = list(tile_grid.tile_blocks(starts, 4, 4))
+    assert blocks == [range(0, 2), range(2, 6), range(6, 10), range(10, 11)]
+    assert [i for block in blocks for i in block] == list(range(len(starts)))
+    for block in blocks:
+        assert len(block) <= 4
+        assert np.all(np.diff(starts[block.start : block.stop]) == 4)
 
 
 @pytest.mark.parametrize("block_tiles", [0, -1])
 def test_tile_blocks_rejects_a_block_size_that_covers_nothing(block_tiles):
     # At the call, not at the first iteration: a negative step would yield no block at all.
     with pytest.raises(ValueError, match="block_tiles must be positive"):
-        tile_grid.tile_blocks(11, block_tiles)
+        tile_grid.tile_blocks(np.arange(11), block_tiles, 1)
 
 
 @pytest.fixture

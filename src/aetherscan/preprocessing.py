@@ -25,6 +25,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from multiprocessing.pool import Pool
 from multiprocessing.shared_memory import SharedMemory
+from threading import Lock
 
 import h5py
 
@@ -51,6 +52,7 @@ from aetherscan.pfb import (
     equalize_passband,
     gen_coarse_channel_response,
 )
+from aetherscan.receiver_bands import band_label
 from aetherscan.run_state import inference_config_fingerprint, preprocessing_config_fingerprint
 
 logger = logging.getLogger(__name__)
@@ -1192,6 +1194,12 @@ def catalog_stamp_starts(metadata: dict, n_file_rows: int) -> list[int]:
     return starts
 
 
+def _cadence_key_values(key: tuple, group_by_cols: list[str]) -> dict:
+    # strict=False: a malformed key/cols pairing degrades to sparse provenance rather than
+    # aborting the cadence
+    return {str(col).strip().lower(): val for col, val in zip(group_by_cols, key, strict=False)}
+
+
 def derive_cadence_provenance(key: tuple, group_by_cols: list[str], metadata: dict) -> dict:
     """
     Map one cadence's group-by key and stamp metadata JSON onto the observational-provenance
@@ -1204,9 +1212,7 @@ def derive_cadence_provenance(key: tuple, group_by_cols: list[str], metadata: di
     when present), h5_path (first observation of the cadence), and stamp_frequencies_mhz (the
     per-stamp center frequencies, one per snippet row in the .npy).
     """
-    # strict=False: a malformed key/cols pairing degrades to sparse provenance rather than
-    # aborting the cadence
-    key_map = {str(col).strip().lower(): val for col, val in zip(group_by_cols, key, strict=False)}
+    key_map = _cadence_key_values(key, group_by_cols)
 
     raw_cadence_id = key_map.get("cadence id")
     cadence_id = (str(raw_cadence_id).strip() or None) if raw_cadence_id is not None else None
@@ -1453,6 +1459,8 @@ class DataPreprocessor:
         # cadences of a run (see start/stop_energy_detection_pool)
         self._ed_pool: Pool | None = None
         self._swept_cache_dirs: set[str] = set()
+        self._unknown_receiver_bands: set[str] = set()
+        self._unknown_receiver_bands_lock = Lock()
 
         # npy_paths THIS process freshly extracted (#302 disk-leak fix): survives the
         # in-process retry loop because the preprocessor outlives it. A cadence this run
@@ -2226,7 +2234,9 @@ class DataPreprocessor:
                 raise_if_shutdown_requested(skip)
                 reason = skip.reason
                 log = (
-                    logger.info if reason in {"no_hits", "no_in_bounds_stamps"} else logger.warning
+                    logger.info
+                    if reason in {"no_hits", "no_in_bounds_stamps", "no_searchable_tiles"}
+                    else logger.warning
                 )
                 log(f"Cadence {group.key}: skipping ({reason}): {skip}")
             except Exception as e:
@@ -2474,6 +2484,29 @@ class DataPreprocessor:
                 "no_in_bounds_stamps",
                 f"band has {geometry.nchans} channels for a stamp width of {stamp_width}",
             )
+        receiver_regions = None
+        if settings.skip_receiver_regions:
+            band = band_label(
+                _cadence_key_values(group.key, settings.cadence_group_by_cols).get("band")
+            )
+            n_grid_tiles = n_tiles
+            starts = tile_grid.searchable_starts(
+                starts, geometry.fch1, geometry.foff, stamp_width, band
+            )
+            n_tiles = len(starts)
+            n_skipped_tiles = n_grid_tiles - n_tiles
+            receiver_regions = tile_grid.receiver_region_record(band, n_grid_tiles, n_skipped_tiles)
+            if not receiver_regions["known_band"]:
+                with self._unknown_receiver_bands_lock:
+                    if band not in self._unknown_receiver_bands:
+                        self._unknown_receiver_bands.add(band)
+                        logger.info(f"Unknown receiver band {band!r}; no receiver regions skipped")
+            logger.info(
+                f"Cadence {group.key}: skipped {n_skipped_tiles} of {n_grid_tiles} grid tiles "
+                f"for receiver band {band!r}"
+            )
+            if not n_tiles:
+                raise CadenceSkipError("no_searchable_tiles", "no grid tiles remain to search")
         factor = self.config.data.downsample_factor if settings.store_downsampled_stamps else 1
         metadata = {
             "key": group.key,
@@ -2509,6 +2542,8 @@ class DataPreprocessor:
             "n_tiles": n_tiles,
             "inference_config_fingerprint": inference_config_fingerprint(self.config.to_dict()),
         }
+        if receiver_regions is not None:
+            metadata["receiver_regions"] = receiver_regions
         metadata_path = self.cadence_metadata_path(npy_path)
         with owned_tmp_path(metadata_path) as tmp_metadata_path:
             with open(tmp_metadata_path, "w") as f:

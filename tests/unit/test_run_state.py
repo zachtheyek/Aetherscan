@@ -810,6 +810,27 @@ def test_legacy_proposal_names_energy_detection():
     assert PROPOSAL_CHOICES == ("energy_detection", "tile_grid")
 
 
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {},
+        {"proposal": "tile_grid"},
+        {"proposal": "tile_grid", "overlap_search": False, "classification_threshold": 0.8},
+    ],
+)
+def test_skip_receiver_regions_fingerprints(settings):
+    payload = get_config().to_dict()
+    payload["inference"].update(settings)
+    legacy = copy.deepcopy(payload)
+    assert legacy["inference"].pop("skip_receiver_regions") is False
+    fingerprints = (inference_config_fingerprint, preprocessing_config_fingerprint)
+    for fingerprint in fingerprints:
+        assert fingerprint(payload) == fingerprint(legacy)
+    payload["inference"]["skip_receiver_regions"] = True
+    for fingerprint in fingerprints:
+        assert fingerprint(payload) != fingerprint(legacy)
+
+
 def test_proposal_fingerprints_use_legacy_value_after_default_changes(monkeypatch):
     monkeypatch.setattr(InferenceConfig, "proposal", "tile_grid")
     legacy = get_config().to_dict()

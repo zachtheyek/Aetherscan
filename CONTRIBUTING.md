@@ -177,6 +177,7 @@ Aetherscan/
 │   ├── inference.py            # Inference orchestration
 │   ├── tile_grid.py            # Grid placement and block reads for tile inference
 │   ├── tile_reader.py          # Tile workers and bounded read-ahead into shared buffers
+│   ├── receiver_bands.py       # Shared receiver ranges, notch filters, and interval rules
 │   ├── location_probe.py       # Preprocessing and scoring at one cadence frequency
 │   ├── injection_recovery.py   # Physical injections and isolated/joint cascade replay
 │   ├── inference_viz.py        # Inference visualization suite

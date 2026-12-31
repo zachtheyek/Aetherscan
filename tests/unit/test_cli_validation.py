@@ -3568,6 +3568,47 @@ def test_proposal_cli_and_saved_config(tmp_path, caplog, capsys, monkeypatch):
     assert "energy_detection" in error.message and "tile_grid" in error.message
 
 
+def test_skip_receiver_regions_cli_and_saved_config(tmp_path):
+    config = get_config()
+    default_args = _parse(["inference"])
+    assert default_args.skip_receiver_regions is None
+    assert config.inference.skip_receiver_regions is False
+    apply_args_to_config(_parse(["inference", "--skip-receiver-regions"]))
+    saved = config.to_dict()
+    assert saved["inference"]["skip_receiver_regions"] is True
+    apply_args_to_config(_parse(["inference", "--no-skip-receiver-regions"]))
+    assert config.inference.skip_receiver_regions is False
+
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(saved))
+    apply_saved_config(str(path))
+    apply_args_to_config(default_args)
+    assert config.inference.skip_receiver_regions is True
+    del saved["inference"]["skip_receiver_regions"]
+    path.write_text(json.dumps(saved))
+    apply_saved_config(str(path))
+    assert config.inference.skip_receiver_regions is False
+
+
+@pytest.mark.parametrize("proposal_args", [[], ["--proposal", "tile_grid"]])
+def test_skip_receiver_regions_requires_tile_grid(proposal_args):
+    config = get_config()
+    config.inference.skip_receiver_regions = True
+    args = ["inference", "--inference-files", "catalog.csv", *proposal_args]
+    for flags in ([], ["--skip-receiver-regions"], ["--no-skip-receiver-regions"]):
+        errors = [
+            error
+            for error in collect_validation_errors(_parse([*args, *flags]), 1)
+            if error.field == "inference.skip_receiver_regions"
+        ]
+        if not proposal_args and flags != ["--no-skip-receiver-regions"]:
+            [error] = errors
+            assert error.fix_kind == "cross_param"
+            assert "Energy detection" in error.message and "#632" in error.message
+        else:
+            assert errors == []
+
+
 @pytest.mark.parametrize(
     ("proposal", "inference_files", "refused"),
     [

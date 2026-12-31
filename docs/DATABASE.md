@@ -367,8 +367,9 @@ Preprocessing records refusals and empty results as `skipped_<reason>` statuses 
 the existing TEXT column. The input refusal statuses are `skipped_grid_mismatch`,
 `skipped_unresolved_channelisation`, `skipped_short_observation`, and
 `skipped_invalid_observation`. Resume verifies their config fingerprint and file
-provenance. Other skips use `skipped_no_hits`, `skipped_no_in_bounds_stamps`, or
-`skipped_preprocessing_error`. Count the newest live row per `(tag, npy_path)` grouped
+provenance. Other skips use `skipped_no_hits`, `skipped_no_in_bounds_stamps`,
+`skipped_no_searchable_tiles`, or `skipped_preprocessing_error`.
+Count the newest live row per `(tag, npy_path)` grouped
 by `status` for catalog accounting. Historical runs may have skipped cadences with no row.
 
 #### Cadence identifiers and identity

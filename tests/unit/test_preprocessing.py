@@ -36,7 +36,9 @@ from aetherscan.owned_tmp import build_tmp_path, parse_tmp_owner
 from aetherscan.pfb import edge_mid_power_ratio, equalize_passband, gen_coarse_channel_response
 from aetherscan.preprocessing import (
     ED_STAT_HIST_EDGES,
+    CadenceGroup,
     CadenceResult,
+    CadenceSkipError,
     DataPreprocessor,
     InvalidInferenceDataError,
     NoInferenceDataError,
@@ -3066,7 +3068,7 @@ def test_stamp_cache_refuses_a_tile_directory(initialized_runtime, make_inferenc
     assert not (Path(cascade_unit.npy_path).parent / ".tile_grid").exists()
 
 
-@pytest.mark.parametrize("case", ["grid", "short_band", "grid_mismatch"])
+@pytest.mark.parametrize("case", ["grid", "short_band", "short_band_skip", "grid_mismatch"])
 def test_plan_tile_cadence_sidecar_and_refusals(
     initialized_runtime, make_inference_csv, make_h5_observation, case
 ):
@@ -3076,7 +3078,9 @@ def test_plan_tile_cadence_sidecar_and_refusals(
     config.data.inference_files = ["subset.csv"]
     config.inference.proposal = "tile_grid"
     config.inference.coarse_channel_width = 2048
-    nchans = 2048 if case == "short_band" else 8192
+    # A band too narrow for one tile is refused for that reason, whatever is skipped.
+    config.inference.skip_receiver_regions = case == "short_band_skip"
+    nchans = 2048 if case.startswith("short_band") else 8192
     paths = [str(make_h5_observation(f"obs{i}.h5", n_chans=nchans)) for i in range(6)]
     if case == "grid_mismatch":
         with h5py.File(paths[-1], "r+") as handle:
@@ -3093,7 +3097,7 @@ def test_plan_tile_cadence_sidecar_and_refusals(
     [row] = db.query_inference_cadences(tag="test_v1")
     if case != "grid":
         assert result is None
-        expected = "no_in_bounds_stamps" if case == "short_band" else "grid_mismatch"
+        expected = "no_in_bounds_stamps" if case.startswith("short_band") else "grid_mismatch"
         assert row["status"] == f"skipped_{expected}"
         assert not Path(preprocessor.cadence_metadata_path(unit.npy_path)).exists()
         return
@@ -3147,3 +3151,126 @@ def test_plan_tile_cadence_sidecar_and_refusals(
     assert metadata["stamp_frequencies_mhz"] == [
         geometry["fch1"] + geometry["foff"] * (start + 2048) for start in [0, 2048, 4096]
     ]
+
+
+@pytest.fixture
+def receiver_region_planner(initialized_runtime, monkeypatch, tmp_path):
+    config = get_config()
+    config.checkpoint.save_tag = "test_v1"
+    config.inference.proposal = "tile_grid"
+    config.inference.coarse_channel_width = 4096
+    config.inference.cadence_group_by_cols = ["Target", "bAnD"]
+    preprocessor = DataPreprocessor()
+    paths = [f"obs{i}.h5" for i in range(6)]
+    header = {"fch1": 1020.0, "foff": 32 / 4096, "nchans": 32 * 4096}
+    file_stats = [{"size": 1, "mtime_ns": 2} for _ in paths]
+    identities = [[inode, 1, 2] for inode in range(1, len(paths) + 1)]
+    monkeypatch.setattr(preprocessing, "_observation_file_stats", lambda paths: file_stats)
+    monkeypatch.setattr(preprocessing, "observation_file_identities", lambda paths: identities)
+    monkeypatch.setattr(
+        preprocessing,
+        "read_observation_geometry",
+        lambda path: (path, header, (16, 1, header["nchans"])),
+    )
+
+    def unit(target, band, index=1):
+        group = CadenceGroup((target, band), paths, "catalog.csv", len(paths), True)
+        return PendingCadence(group, str(tmp_path / f"{target}.npy"), index)
+
+    return initialized_runtime, config, preprocessor, header, file_stats, identities, unit
+
+
+@pytest.mark.parametrize("direction", [1, -1])
+def test_plan_tile_receiver_regions(receiver_region_planner, direction, caplog):
+    _, config, preprocessor, header, file_stats, identities, make_unit = receiver_region_planner
+    width, stride = 4096, 2048
+    if direction < 0:
+        header["fch1"] += (header["nchans"] - 1) * header["foff"]
+        header["foff"] *= -1
+    unit = make_unit("A", " l ")
+    full = preprocessor._plan_tile_cadence(
+        unit.group, unit.npy_path, h5_file_stats=file_stats, h5_file_identities=identities
+    )
+    before = json.loads(Path(full.metadata_path).read_text())
+    assert "receiver_regions" not in before
+    assert before["h5_file_identities"] == identities
+    full_starts = np.arange(0, header["nchans"] - width + 1, stride)
+    frequencies = header["fch1"] + header["foff"] * np.arange(header["nchans"])
+    low = np.minimum(frequencies[full_starts], frequencies[full_starts + width - 1])
+    high = np.maximum(frequencies[full_starts], frequencies[full_starts + width - 1])
+    for edge in (1100, 1200, 1340, 1900):
+        assert np.any((low < edge) & (high > edge))
+    kept = full_starts[~((high < 1100) | (low > 1900) | ((low >= 1200) & (high <= 1340)))]
+    assert 0 < len(kept) < len(full_starts)
+    assert before["stamp_starts"] == full_starts.tolist()
+
+    config.inference.skip_receiver_regions = True
+    with caplog.at_level(logging.INFO, logger=preprocessing.__name__):
+        result = preprocessor._plan_tile_cadence(
+            unit.group, unit.npy_path, h5_file_stats=file_stats, h5_file_identities=identities
+        )
+    after = json.loads(Path(result.metadata_path).read_text())
+    assert result.n_hits == len(kept)
+    skipped = len(full_starts) - len(kept)
+    assert after == {
+        **before,
+        "stamp_starts": kept.tolist(),
+        "stamp_frequencies_mhz": frequencies[kept + width // 2].tolist(),
+        "n_tiles": len(kept),
+        "inference_config_fingerprint": inference_config_fingerprint(config.to_dict()),
+        "receiver_regions": {
+            "band": "L",
+            "known_band": True,
+            "range_mhz": [1100, 1900],
+            "notches_mhz": [[1200, 1340]],
+            "n_grid_tiles": len(full_starts),
+            "n_skipped_tiles": skipped,
+        },
+    }
+    message = f"skipped {skipped} of {len(full_starts)} grid tiles for receiver band 'L'"
+    assert sum(message in record.message for record in caplog.records) == 1
+
+
+def test_plan_tile_unknown_receiver_band_logged_once(receiver_region_planner, caplog):
+    _, config, preprocessor, header, file_stats, identities, make_unit = receiver_region_planner
+    config.inference.skip_receiver_regions = True
+    header.update(fch1=1220.0, nchans=4096)
+    with caplog.at_level(logging.INFO, logger=preprocessing.__name__):
+        for target, band in [("A", " k "), ("B", "K")]:
+            unit = make_unit(target, band)
+            result = preprocessor._plan_tile_cadence(
+                unit.group, unit.npy_path, h5_file_stats=file_stats, h5_file_identities=identities
+            )
+            sidecar = json.loads(Path(result.metadata_path).read_text())
+            assert sidecar["stamp_starts"] == [0]
+            assert sidecar["receiver_regions"] == {
+                "band": "K",
+                "known_band": False,
+                "range_mhz": None,
+                "notches_mhz": [],
+                "n_grid_tiles": 1,
+                "n_skipped_tiles": 0,
+            }
+    messages = [r.message for r in caplog.records if r.levelno == logging.INFO]
+    assert sum("Unknown receiver band 'K'" in message for message in messages) == 1
+    assert sum("skipped 0 of 1 grid tiles" in message for message in messages) == 2
+
+
+def test_plan_tile_refuses_no_searchable_tiles(receiver_region_planner, caplog):
+    db, config, preprocessor, header, file_stats, identities, make_unit = receiver_region_planner
+    config.inference.skip_receiver_regions = True
+    header.update(fch1=1220.0, nchans=4096)
+    unit = make_unit("A", "L")
+    with pytest.raises(CadenceSkipError) as error:
+        preprocessor._plan_tile_cadence(
+            unit.group, unit.npy_path, h5_file_stats=file_stats, h5_file_identities=identities
+        )
+    assert error.value.reason == "no_searchable_tiles"
+    with caplog.at_level(logging.INFO, logger=preprocessing.__name__):
+        assert preprocessor.process_pending_cadence(unit) is None
+    [record] = [r for r in caplog.records if "skipping (no_searchable_tiles)" in r.message]
+    assert record.levelno == logging.INFO
+    assert db.flush()
+    [row] = db.query_inference_cadences(tag="test_v1")
+    assert row["status"] == "skipped_no_searchable_tiles"
+    assert not Path(preprocessor.cadence_metadata_path(unit.npy_path)).exists()
