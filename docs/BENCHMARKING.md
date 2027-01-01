@@ -279,13 +279,16 @@ generally not the centered one the probe scores. With receiver-region skipping o
 stamp can lie wholly inside a skipped region, which the pipeline never scores, even when an
 offset placement that straddles the edge proposes the location.
 
-The cascade CSV has one row per requested frequency. It reports stamp bounds, ED and
-bandpass diagnostics, raw forest and screening probabilities, Monte Carlo results, and the
-decision score and candidate flag. The final columns, `receiver_band` and
-`in_skipped_region`, are empty with skipping off. The second column describes the bin
-itself and can be true when an ED placement straddles a region edge. `--plot-dir` writes
-one six-panel waterfall per valid stamp. At a band edge the probe clamps the centered stamp,
-which can change the input pixels and scores relative to a production placement.
+The cascade CSV has one row per requested frequency. It reports stamp bounds, ED and bandpass
+diagnostics, raw forest and screening probabilities, Monte Carlo results, and the decision
+score and candidate flag. The final columns, `receiver_band`, `in_skipped_region` and
+`ed_covered`, are empty with skipping off. `in_skipped_region` describes the bin itself and can
+be true when an ED placement straddles a region edge. `ed_covered` says whether a detection
+window that the search evaluates has a kept placement covering the bin, whatever that window's
+statistic: the VERDICT says skipping leaves the location out only when there is none and there
+would be one with skipping off. `--plot-dir` writes one six-panel waterfall per valid stamp. At
+a band edge the probe clamps the centered stamp, which can change the input pixels and scores
+relative to a production placement.
 
 The probe uses the computed PFB response for ED. It warns on stderr when the cached response is
 missing or mismatched and leaves the cache as it is. Computing the response at GBT scale is a
@@ -308,7 +311,10 @@ read or scored gives that frequency an error row, and the other frequencies are 
 A tile the search leaves out is read for information only: whatever fails there marks that tile
 invalid and leaves the searched tiles' result as it is. The location verdict comes from
 injection recovery's attribution on the searched covering tiles alone. The grid can leave a
-tail of channels beyond the last complete tile.
+tail of channels beyond the last complete tile. The run exits with status 0 when at least one
+frequency was resolved and examined and the requested outputs were written: an invalid tile is
+an outcome of the search (the pipeline rejects it and carries on), not a failure of the probe.
+It exits with status 1 when every requested frequency failed.
 
 The grid CSV has one row per covering tile, with `proposal`, `tile_start_bin`,
 `tile_end_bin_exclusive`, `reference_offset`, `tile_searched`, and `tile_valid` in place of

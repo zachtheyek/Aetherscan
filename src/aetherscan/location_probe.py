@@ -100,6 +100,12 @@ class ProbeResult:
     error_traceback: str = ""
     receiver_band: str = ""
     in_skipped_region: bool = False
+    # Cascade only. ed_covered: some detection window that the search evaluates has a kept,
+    # in-bounds placement covering the bin (geometry alone, whatever the window's
+    # statistic). left_out_by_skipping: there is none, and there would be one with
+    # receiver-region skipping off.
+    ed_covered: bool = False
+    left_out_by_skipping: bool = False
 
 
 @dataclass
@@ -482,6 +488,48 @@ def _max_k2_for_proposal(
     return float(np.max(k2[covering]))
 
 
+def _covered_by_an_evaluated_window(
+    channels: Sequence[int],
+    coarse_width: int,
+    window_size: int,
+    step_size: int,
+    absolute_bin: int,
+    stamp_width: int,
+    offsets: list[int],
+    nchans: int,
+    skipped_intervals: Sequence[tuple[int, int]],
+) -> bool:
+    """Whether a detection window that the search evaluates has a kept, in-bounds placement
+    covering the bin. Geometry only: a window whose statistic is undefined still counts,
+    which the proposal statistic cannot tell apart from a window that is not evaluated."""
+    import numpy as np  # noqa: PLC0415
+
+    from aetherscan.preprocessing import (  # noqa: PLC0415
+        detection_window_count,
+        mask_skipped_windows,
+    )
+
+    for channel in channels:
+        evaluated = np.ones(detection_window_count(coarse_width, window_size, step_size))
+        mask_skipped_windows(
+            evaluated, channel * coarse_width, window_size, step_size, skipped_intervals
+        )
+        covered = _max_k2_for_proposal(
+            evaluated,
+            channel,
+            coarse_width,
+            step_size,
+            absolute_bin,
+            stamp_width,
+            offsets,
+            nchans,
+            skipped_intervals,
+        )
+        if math.isfinite(covered):
+            return True
+    return False
+
+
 def extract_stamp(context: ProbeContext, start: int, end: int) -> NDArray[Any]:
     """Read a cadence stamp over [start, end), downsampling when configured."""
     import numpy as np  # noqa: PLC0415
@@ -591,13 +639,16 @@ def prepare_location(
     # in-stamp max over [stamp_start, stamp_end)), so its range is the union of the two —
     # structural rather than leaning on overlap_bins >= 1 to keep the stamp inside the
     # envelope; at every default-config run it is the identical list.
-    scan_channels = [
+    band_channels = [
         channel
         for channel in range(
             max(min(scan_lo + 1, stamp_start), 0) // coarse_width,
             max(scan_hi, stamp_end - 1) // coarse_width + 1,
         )
-        if 0 <= channel < complete_coarse_channels and context.searches_coarse_channel(channel)
+        if 0 <= channel < complete_coarse_channels
+    ]
+    scan_channels = [
+        channel for channel in band_channels if context.searches_coarse_channel(channel)
     ]
     on_max_k2 = []
     proposal_maxima = []
@@ -639,6 +690,23 @@ def prepare_location(
     ed_would_propose = bool(
         math.isfinite(proposal_max_k2) and proposal_max_k2 > config.inference.stat_threshold
     )
+    # Whether the search looks at the location at all is geometry, not statistics: a window
+    # it evaluates whose statistic is undefined is still a window it evaluates.
+    geometry = (
+        coarse_width,
+        config.inference.detection_window_size,
+        config.inference.detection_step_size,
+        absolute_bin,
+        config.inference.stamp_width,
+        placement_offsets,
+        context.axis.nchans,
+    )
+    ed_covered = _covered_by_an_evaluated_window(
+        scan_channels, *geometry, context.skipped_intervals
+    )
+    left_out_by_skipping = not ed_covered and _covered_by_an_evaluated_window(
+        band_channels, *geometry, ()
+    )
 
     # Stamp extraction/normalization failures keep the bin + ED diagnostics already
     # computed above — exactly the row shape the where-did-it-drop-out use case needs.
@@ -676,6 +744,8 @@ def prepare_location(
         normalized_stamp=normalized_stamp,
         receiver_band=context.band,
         in_skipped_region=extent_skipped(context.skipped_intervals, absolute_bin, absolute_bin),
+        ed_covered=ed_covered,
+        left_out_by_skipping=left_out_by_skipping,
     )
 
 

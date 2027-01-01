@@ -182,21 +182,36 @@ def _load_config(args: argparse.Namespace) -> Config:
         )
     if type(settings.skip_receiver_regions) is not bool:
         raise ValueError("inference.skip_receiver_regions must be a boolean")
-    # NOTE: mirrors the tile-grid guard of configure_inference in utils/injection_recovery.py
-    # (that configurator also applies recovery-specific overrides, seed handling and
-    # validation, so it is not shared). This tool has no flag for the fraction: the message
-    # names the setting.
+    # This tool has no flag for the fraction: the messages name the setting.
+    fraction = settings.overlap_fraction
     if settings.proposal == "tile_grid":
-        # A fraction that is given must be valid whether or not the overlap search is on;
-        # a missing one is only an error when it is on (it sets the stride then).
-        fraction = settings.overlap_fraction
-        invalid = type(fraction) not in (int, float) or not 0 <= fraction <= 1
-        if invalid and (settings.overlap_search or fraction is not None):
+        # NOTE: accepts and refuses what configure_inference in utils/injection_recovery.py
+        # does on the tile grid (that configurator also applies recovery-specific overrides,
+        # seed handling and validation, so it is not shared). With the overlap search on the
+        # fraction sets the stride and must be a real number, not a boolean. With it off
+        # the fraction is unused: a missing one is fine, and a given one is refused only
+        # where the pipeline's validation refuses it (a JSON true passes there, as 1).
+        if settings.overlap_search:
+            invalid = type(fraction) not in (int, float) or not 0 <= fraction <= 1
+        else:
+            invalid = fraction is not None and (
+                not isinstance(fraction, (int, float)) or not 0 <= fraction <= 1
+            )
+        if invalid:
             raise ValueError(
                 "inference.overlap_fraction must be a finite number between 0 and 1, "
                 f"got {fraction!r}"
             )
         tile_stride(config)
+    elif settings.overlap_search and (
+        not isinstance(fraction, (int, float)) or not 0 <= fraction <= 1
+    ):
+        # The cascade places its overlap stamps by the fraction. What the pipeline accepts
+        # is accepted here (a JSON true counts as 1 there too); anything else would fail
+        # at every frequency, so it is refused once, here.
+        raise ValueError(
+            f"inference.overlap_fraction must be a number between 0 and 1, got {fraction!r}"
+        )
     return config
 
 
@@ -334,7 +349,7 @@ def _format_number(value: float) -> str:
 
 def _print_rows(headers: list[str], rows: list[list[str]]) -> None:
     widths = [
-        max(len(header), *(len(row[column]) for row in rows))
+        max([len(header), *(len(row[column]) for row in rows)])
         for column, header in enumerate(headers)
     ]
     print("  ".join(header.ljust(widths[index]) for index, header in enumerate(headers)))
@@ -346,7 +361,11 @@ def _print_rows(headers: list[str], rows: list[list[str]]) -> None:
 def _ed_verdict(result: ProbeResult) -> str:
     if result.ed_would_propose:
         return "ED would propose this location"
-    if result.in_skipped_region:
+    if result.left_out_by_skipping:
+        # No window that the search evaluates has a kept placement covering the bin, and
+        # one would with skipping off. (A placement that straddles a region's edge does
+        # cover a bin inside the region: such a location is searched, and simply not
+        # proposed when its statistic is low or undefined.)
         return (
             "inference.skip_receiver_regions leaves this location out of the search "
             f"(band {result.receiver_band})"
@@ -499,6 +518,11 @@ def _csv_row(result: ProbeResult, context: ProbeContext) -> dict[str, Any]:
             if config.inference.skip_receiver_regions and result.absolute_bin >= 0
             else ""
         ),
+        "ed_covered": (
+            result.ed_covered
+            if config.inference.skip_receiver_regions and result.absolute_bin >= 0
+            else ""
+        ),
     }
     if result.status != "ok":
         # Booleans have no honest value where the stage never ran — blank beats a default
@@ -514,6 +538,8 @@ def _csv_row(result: ProbeResult, context: ProbeContext) -> dict[str, Any]:
 
 
 def _write_csv(path: str, rows: list[dict[str, Any]]) -> None:
+    if not rows:
+        return
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
     with destination.open("w", newline="") as handle:
@@ -738,7 +764,8 @@ def _run_grid(args: argparse.Namespace, context: ProbeContext) -> None:
                 continue
             # A tile the search leaves out is read for information only. Whatever happens
             # to it must not change what is reported for the tiles the search reads, so
-            # each is scored on its own after them.
+            # these are scored after them. Each on its own, so that one that cannot be read
+            # does not hide another's score: at the default stride that is two tiles at most.
             try:
                 scores.update(
                     injection_recovery.stamp_scores(
@@ -865,7 +892,7 @@ def _run(
             channel * axis.coarse_channel_width,
             (channel + 1) * axis.coarse_channel_width - 1,
         )
-        for channel in range(axis.nchans // axis.coarse_channel_width)
+        for channel in range(axis.n_coarse_channels)
     ):
         # Every coarse channel is left out, so energy detection never runs. The pipeline
         # stops before it builds a bandpass response for such a cadence; so does the probe
@@ -953,14 +980,22 @@ def _run(
 
     _print_cadence(h5_paths, axis)
     fraction = config.inference.overlap_fraction
+    if fraction is None:
+        fraction_text = "none"
+    else:
+        try:
+            fraction_text = format(fraction, "g")
+        except (TypeError, ValueError, OverflowError):
+            # Unused with the overlap search off, and then whatever the saved file holds:
+            # printing it must not fail a run whose results are already written.
+            fraction_text = repr(fraction)
     print(
         f"Preprocessing: bandpass={bandpass_method}, stamp_width="
         f"{config.inference.stamp_width}, downsample_factor={config.data.downsample_factor}, "
         f"ED window/step={config.inference.detection_window_size}/"
         f"{config.inference.detection_step_size}, stat_threshold="
         f"{config.inference.stat_threshold:g}, overlap_search="
-        f"{config.inference.overlap_search} "
-        f"(fraction {'none' if fraction is None else format(fraction, 'g')})"
+        f"{config.inference.overlap_search} (fraction {fraction_text})"
     )
     print(
         "ED column semantics: 'max k^2' is the in-stamp maximum (what the waterfall shows); "

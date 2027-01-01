@@ -522,10 +522,11 @@ def test_cli_csv_reader_parity(synthetic_cadence, probe_cli, capsys, monkeypatch
     disk_csv = output.read_bytes()
     disk_stdout = capsys.readouterr().out
     rows = list(csv.DictReader(disk_csv.decode().splitlines()))
-    # With skipping off the two new columns are empty and everything else is what the probe
-    # wrote before it knew about skipping or tiles.
-    assert all(list(row)[-2:] == ["receiver_band", "in_skipped_region"] for row in rows)
-    assert all((row.pop("receiver_band"), row.pop("in_skipped_region")) == ("", "") for row in rows)
+    # With skipping off the three appended columns are empty and everything else is what the
+    # probe wrote before it knew about skipping or tiles.
+    added = ["receiver_band", "in_skipped_region", "ed_covered"]
+    assert all(list(row)[-3:] == added for row in rows)
+    assert all([row.pop(column) for column in added] == ["", "", ""] for row in rows)
     _assert_legacy_csv(rows)
     _assert_legacy_stdout(disk_stdout.replace(str(output.parent), "<fixture>"))
     assert [row["status"] for row in rows] == ["ok", "ok", "error"]
@@ -558,6 +559,13 @@ def _run_probe(probe_cli, monkeypatch, frequency, *flags, **settings):
         return list(csv.DictReader(handle))
 
 
+def _window_count(channel, window, step):
+    # As many windows as the pipeline's statistic returns for the channel.
+    from aetherscan.preprocessing import detection_window_count  # noqa: PLC0415
+
+    return detection_window_count(channel.shape[1], window, step)
+
+
 def _notch_frequencies(synthetic_cadence, *, edge):
     _, paths, axis, _, _ = synthetic_cadence
     # In the edge case the first fully notched coarse channel begins at bin 1024.
@@ -578,7 +586,7 @@ def test_cascade_receiver_skipping(synthetic_cadence, probe_cli, monkeypatch, ca
     monkeypatch.setattr(
         preprocessing,
         "_sliding_normality_k2",
-        lambda channel, window, step: np.full((channel.shape[1] - window) // step + 1, 100.0),
+        lambda channel, window, step: np.full(_window_count(channel, window, step), 100.0),
     )
     rows = _run_probe(
         probe_cli,
@@ -592,6 +600,7 @@ def test_cascade_receiver_skipping(synthetic_cadence, probe_cli, monkeypatch, ca
     row = rows[0]
     assert row["receiver_band"] == "L"
     assert row["in_skipped_region"] == "True"
+    assert row["ed_covered"] == str(edge)
     assert row["ed_would_propose"] == str(edge)
     assert np.isfinite(float(row["decision_probability"]))
     verdict = next(
@@ -603,6 +612,154 @@ def test_cascade_receiver_skipping(synthetic_cadence, probe_cli, monkeypatch, ca
     else:
         assert "inference.skip_receiver_regions leaves this location out" in verdict
         assert "(band L); forced scoring says:" in verdict
+
+
+def test_cascade_straddling_placement_below_threshold_is_searched(
+    synthetic_cadence, probe_cli, monkeypatch, capsys
+):
+    """The bin lies in the notch, and a placement that straddles the notch's edge covers it.
+    Its statistic is below the threshold: the location is searched and not proposed, which
+    is not the same as left out of the search."""
+    from aetherscan import preprocessing  # noqa: PLC0415
+
+    fch1, foff = _notch_frequencies(synthetic_cadence, edge=True)
+    monkeypatch.setattr(
+        preprocessing,
+        "_sliding_normality_k2",
+        lambda channel, window, step: np.full(_window_count(channel, window, step), 100.0),
+    )
+    rows = _run_probe(
+        probe_cli,
+        monkeypatch,
+        fch1 + 1030 * foff,
+        "--band",
+        "L",
+        skip_receiver_regions=True,
+        stat_threshold=1000.0,
+    )
+    assert [row["in_skipped_region"] for row in rows] == ["True"]
+    assert [row["ed_covered"] for row in rows] == ["True"]
+    assert [row["ed_would_propose"] for row in rows] == ["False"]
+    assert float(rows[0]["ed_proposal_max_k2"]) == 100.0
+    verdict = next(
+        line for line in capsys.readouterr().out.splitlines() if line.startswith("VERDICT")
+    )
+    assert "ED would not propose this location; forced scoring says:" in verdict
+    assert "skip_receiver_regions" not in verdict
+
+
+@pytest.mark.parametrize(
+    ("intervals", "absolute_bin", "covered"),
+    [
+        # One coarse channel of 1024 bins, detection windows of 256 every 128 bins, stamps
+        # of 64 centred on a window's start. The pipeline makes the windows that start at
+        # 0, 128, ..., 640: not the one at 768, which would end exactly at the last bin.
+        # Bins 370 to 700 skipped. Bin 360's only covering stamp (352 to 415) straddles the
+        # region's edge and is kept, but it belongs to the window at 384, which lies wholly
+        # inside the region and is not evaluated.
+        (((370, 700),), 360, False),
+        # Bins 300 to 700 skipped. The window at 512 reaches past the region and is
+        # evaluated, but its stamp (480 to 543) lies wholly inside the region and is dropped.
+        (((300, 700),), 500, False),
+        # A narrower region: the window at 512 is evaluated and its stamp is kept.
+        (((600, 700),), 500, True),
+        ((), 360, True),
+        ((), 500, True),
+        # Bin 790 could only be covered by a stamp around a window at 768, and there is none.
+        ((), 790, False),
+    ],
+)
+def test_covered_by_an_evaluated_window(intervals, absolute_bin, covered):
+    assert (
+        location_probe._covered_by_an_evaluated_window(
+            [0], 1024, 256, 128, absolute_bin, 64, [0], 1024, intervals
+        )
+        is covered
+    )
+
+
+def test_cascade_undefined_statistic_is_not_left_out(
+    synthetic_cadence, probe_cli, monkeypatch, capsys
+):
+    """A window the search evaluates can have an undefined statistic (a flat window). The
+    location is then searched and not proposed: nothing was left out by skipping."""
+    from aetherscan import preprocessing  # noqa: PLC0415
+
+    fch1, foff = _notch_frequencies(synthetic_cadence, edge=True)
+    monkeypatch.setattr(
+        preprocessing,
+        "_sliding_normality_k2",
+        lambda channel, window, step: np.full(_window_count(channel, window, step), np.nan),
+    )
+    rows = _run_probe(
+        probe_cli,
+        monkeypatch,
+        fch1 + 1030 * foff,
+        "--band",
+        "L",
+        skip_receiver_regions=True,
+    )
+    assert [row["in_skipped_region"] for row in rows] == ["True"]
+    assert [row["ed_covered"] for row in rows] == ["True"]
+    assert [row["ed_would_propose"] for row in rows] == ["False"]
+    assert rows[0]["ed_proposal_max_k2"] == "nan"
+    verdict = next(
+        line for line in capsys.readouterr().out.splitlines() if line.startswith("VERDICT")
+    )
+    assert "ED would not propose this location; forced scoring says:" in verdict
+    assert "skip_receiver_regions" not in verdict
+
+
+def test_cascade_uncovered_either_way_is_not_attributed_to_skipping(
+    synthetic_cadence, probe_cli, monkeypatch, capsys
+):
+    """Every coarse channel of this band lies in the L notch, so nothing is searched. With
+    a detection window as wide as a coarse channel the pipeline makes no window at all, so
+    the location would not be covered with skipping off either: skipping is not what
+    leaves it out, and the VERDICT does not say it is."""
+    fch1, foff = _notch_frequencies(synthetic_cadence, edge=False)
+    rows = _run_probe(
+        probe_cli,
+        monkeypatch,
+        fch1 + 1030 * foff,
+        "--band",
+        "L",
+        skip_receiver_regions=True,
+        detection_window_size=512,
+    )
+    assert [row["in_skipped_region"] for row in rows] == ["True"]
+    assert [row["ed_covered"] for row in rows] == ["False"]
+    assert [row["ed_would_propose"] for row in rows] == ["False"]
+    verdict = next(
+        line for line in capsys.readouterr().out.splitlines() if line.startswith("VERDICT")
+    )
+    assert "ED would not propose this location; forced scoring says:" in verdict
+    assert "skip_receiver_regions" not in verdict
+
+
+@pytest.mark.parametrize("fraction", ["bad", 10**400, [0.5]])
+def test_cascade_header_prints_an_unused_fraction_as_saved(
+    synthetic_cadence, probe_cli, monkeypatch, capsys, fraction
+):
+    _, _, axis, _, _ = synthetic_cadence
+    rows = _run_probe(
+        probe_cli,
+        monkeypatch,
+        axis.fch1 + 700 * axis.foff,
+        overlap_search=False,
+        overlap_fraction=fraction,
+    )
+    assert [row["status"] for row in rows] == ["ok"]
+    assert f"overlap_search=False (fraction {fraction!r})" in capsys.readouterr().out
+
+
+def test_table_writers_tolerate_no_rows(probe_cli, tmp_path, capsys):
+    cli = probe_cli[0]
+    target = tmp_path / "none.csv"
+    cli["_write_csv"](str(target), [])
+    assert not target.exists()
+    cli["_print_rows"](["frequency", "tile"], [])
+    assert capsys.readouterr().out.splitlines() == ["frequency  tile", "---------  ----"]
 
 
 def test_h5_band_requires_receiver_skipping(synthetic_cadence, probe_cli, monkeypatch, capsys):
@@ -772,7 +929,7 @@ def test_catalog_band_is_not_a_receiver_band_with_skipping_off(
     synthetic_cadence, probe_cli, make_inference_csv, monkeypatch
 ):
     """With --catalog the band selects the cadence. It becomes the receiver band only when
-    the setting is on: with it off both receiver columns stay empty."""
+    the setting is on: with it off the appended receiver columns stay empty."""
     _, paths, axis, _, _ = synthetic_cadence
     cli, command = _probe_command(probe_cli, axis.fch1 + 700 * axis.foff)
     key = {"Target": "T", "Session": "s", "Band": "L", "Cadence ID": "0", "Frequency": "1400"}
@@ -790,7 +947,8 @@ def test_catalog_band_is_not_a_receiver_band_with_skipping_off(
     assert cli["main"]() == 0
     with probe_cli[2].open(newline="") as handle:
         rows = list(csv.DictReader(handle))
-    assert [(row["receiver_band"], row["in_skipped_region"]) for row in rows] == [("", "")]
+    assert [row["receiver_band"] for row in rows] == [""]
+    assert [(row["in_skipped_region"], row["ed_covered"]) for row in rows] == [("", "")]
 
 
 def test_grid_unknown_band_keeps_all_tiles(synthetic_cadence, probe_cli, monkeypatch, capsys):
@@ -949,6 +1107,7 @@ def test_cascade_error_row_has_no_skipped_region_flag(synthetic_cadence, probe_c
     )
     assert [row["status"] for row in rows] == ["ok", "error"]
     assert [row["in_skipped_region"] for row in rows] == ["True", ""]
+    assert [row["ed_covered"] for row in rows] == ["False", ""]
     assert [row["receiver_band"] for row in rows] == ["L", "L"]
 
 

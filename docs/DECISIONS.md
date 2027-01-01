@@ -380,13 +380,13 @@ applies the same whole-extent test to coarse channels, detection windows and sta
 - Location probe (2027-01-01, assistant): the probe follows the configured proposal
   (`--proposal` overrides the saved value) and applies the setting in both modes. On the grid
   it lists every tile that contains the requested bin, scores each valid one, and marks the
-  ones the search skips as not searched. The location's outcome is injection recovery's `verdict` on the
-  searched tiles, so the two tools cannot disagree. The cascade CSV gains two final columns
-  (`receiver_band`, `in_skipped_region`), empty with the setting off; the grid has its own
-  layout, one row per covering tile. Instead of: refusing a tile-grid configuration (until now
-  the probe accepted one and analysed it as a cascade); not scoring skipped tiles (the probe
-  has always scored where the search does not look, and says so); one CSV layout for both modes
-  (one row per frequency cannot hold two covering tiles).
+  ones the search skips as not searched. The location's outcome is injection recovery's
+  `verdict` on the searched tiles, so the two tools cannot disagree. The cascade CSV gains
+  three final columns (`receiver_band`, `in_skipped_region`, `ed_covered`), empty with the
+  setting off; the grid has its own layout, one row per covering tile. Instead of: refusing a
+  tile-grid configuration (until now the probe accepted one and analysed it as a cascade); not
+  scoring skipped tiles (the probe has always scored where the search does not look, and says
+  so); one CSV layout for both modes (one row per frequency cannot hold two covering tiles).
 - Status: implemented for both proposals behind the setting, off by default. The
   measurements and the default remain pending. The location probe applies the setting
   in both modes.

@@ -58,23 +58,36 @@ def test_probe_requires_boolean_receiver_skipping(tmp_path, skip):
 
 
 @pytest.mark.parametrize(
-    ("overlap_search", "fraction", "message"),
+    ("proposal", "overlap_search", "fraction", "refused"),
     [
-        (True, None, "inference.overlap_fraction must be a finite number"),
-        (True, "0.5", "inference.overlap_fraction must be a finite number"),
-        (True, 1.01, "inference.overlap_fraction must be a finite number"),
-        (True, 0.0003, "Invalid tile stride"),
-        # A fraction that is given must be valid even when the overlap search is off.
-        (False, 1.25, "inference.overlap_fraction must be a finite number"),
-        (False, -1, "inference.overlap_fraction must be a finite number"),
-        (False, "bad", "inference.overlap_fraction must be a finite number"),
+        ("tile_grid", True, None, True),
+        ("tile_grid", True, "0.5", True),
+        ("tile_grid", True, 1.01, True),
+        ("tile_grid", True, True, True),
+        # On the grid a fraction that is given must be valid even with the overlap off,
+        # by the pipeline's rule then: a JSON boolean passes there, as 0 or 1.
+        ("tile_grid", False, 1.25, True),
+        ("tile_grid", False, -1, True),
+        ("tile_grid", False, "bad", True),
+        ("tile_grid", False, True, False),
+        ("tile_grid", False, False, False),
+        ("tile_grid", False, None, False),
+        # The cascade places by the fraction only with the overlap search on, and accepts
+        # what the pipeline accepts: a JSON true counts as 1 there.
+        ("energy_detection", True, None, True),
+        ("energy_detection", True, "0.5", True),
+        ("energy_detection", True, 1.01, True),
+        ("energy_detection", True, True, False),
+        ("energy_detection", False, 1.25, False),
+        ("energy_detection", False, "bad", False),
+        ("energy_detection", False, None, False),
     ],
 )
-def test_tile_probe_validates_stride_settings(tmp_path, overlap_search, fraction, message):
+def test_probe_validates_overlap_settings(tmp_path, proposal, overlap_search, fraction, refused):
     import json  # noqa: PLC0415
 
     settings = {
-        "proposal": "tile_grid",
+        "proposal": proposal,
         "overlap_search": overlap_search,
         "overlap_fraction": fraction,
     }
@@ -88,7 +101,28 @@ def test_tile_probe_validates_stride_settings(tmp_path, overlap_search, fraction
         seed=None,
         proposal=None,
     )
-    with pytest.raises(ValueError, match=message):
+    if refused:
+        with pytest.raises(ValueError, match="inference.overlap_fraction must be a"):
+            probe._load_config(args)
+    else:
+        assert probe._load_config(args).inference.overlap_fraction == fraction
+
+
+def test_tile_probe_refuses_a_stride_the_downsampling_does_not_divide(tmp_path):
+    import json  # noqa: PLC0415
+
+    settings = {"proposal": "tile_grid", "overlap_search": True, "overlap_fraction": 0.0003}
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps({"inference": settings}))
+    args = SimpleNamespace(
+        config_path=str(config_path),
+        decision_score="deterministic",
+        per_replica_batch_size=None,
+        mc_draws=None,
+        seed=None,
+        proposal=None,
+    )
+    with pytest.raises(ValueError, match="Invalid tile stride"):
         probe._load_config(args)
 
 

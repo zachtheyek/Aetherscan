@@ -515,6 +515,13 @@ def _decimate_for_plot(
     return idx, y[idx]
 
 
+def detection_window_count(width: int, window_size: int, step_size: int) -> int:
+    """Number of detection windows in a coarse channel of `width` fine channels: the
+    historical loop `range(0, width - window_size, step_size)`. A window that would end
+    exactly at the channel's last bin is not one of them."""
+    return len(range(0, width - window_size, step_size))
+
+
 def _sliding_normality_k2(channel: np.ndarray, window_size: int, step_size: int) -> np.ndarray:
     """
     D'Agostino-Pearson normality statistic (k2) for every sliding window across one coarse
@@ -545,7 +552,7 @@ def _sliding_normality_k2(channel: np.ndarray, window_size: int, step_size: int)
     if n < 8:
         # Mirror scipy.stats.skewtest's minimum-sample requirement
         raise ValueError(f"normality test requires >= 8 samples per window, got {n}")
-    n_windows = len(range(0, width - window_size, step_size))
+    n_windows = detection_window_count(width, window_size, step_size)
     if n_windows <= 0:
         return np.empty(0, dtype=np.float64)
 
