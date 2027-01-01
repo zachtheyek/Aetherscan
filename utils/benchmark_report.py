@@ -394,7 +394,10 @@ def build_suggestions(root: StageNode, db_path: str, tag: str) -> list[str]:
 
 
 def render_report_png(root: StageNode, rows: list[dict], tag: str, output_path: str) -> None:
-    """Write the report figure: flame-style stage timeline + top-10-slowest table."""
+    """Write the report figure: flame-style stage timeline + top-10-slowest table.
+
+    Needs at least one row that is a real time window (a run always records some).
+    """
     rows = windowed(rows)
     run_start = min(row["start_time"] for row in rows)
     run_end = max(row["end_time"] for row in rows)
@@ -534,6 +537,14 @@ def main(argv: list[str] | None = None) -> int:
     rows = load_rows(db_path, args.save_tag)
     if not rows:
         print(f"No pipeline_stages rows found for tag {args.save_tag!r} in {db_path}")
+        return 1
+    if not windowed(rows):
+        # Every row is an accumulated sum: there is no time window to report on. A run
+        # records real windows before any of these, so this is a hand-assembled tag.
+        print(
+            f"Tag {args.save_tag!r} in {db_path} has accumulated rows only, and no stage with "
+            f"a real time window: nothing to report"
+        )
         return 1
 
     root = build_stage_tree(rows)

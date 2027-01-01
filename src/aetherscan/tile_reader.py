@@ -71,7 +71,7 @@ def _read_tile_file(
     starts: np.ndarray,
     open_kwargs: dict,
     expected_dtype: str,
-) -> tuple[int, float]:
+) -> float:
     start_time = perf_counter()
     settings = _TILE_SETTINGS
     start = int(starts[0])
@@ -88,7 +88,7 @@ def _read_tile_file(
         path,
         np.dtype(expected_dtype),
     )
-    return observation, perf_counter() - start_time
+    return perf_counter() - start_time
 
 
 def _normalize_tile_range(slot: int, lo: int, hi: int) -> tuple[int, np.ndarray, float]:
@@ -217,6 +217,10 @@ class TileBlockReader:
     ) -> _Block:
         if self._lost:
             raise TileWorkerLostError(self._lost)
+        if len(starts) > self.block_tiles:
+            raise ValueError(
+                f"Block of {len(starts)} tiles exceeds the {self.block_tiles}-tile buffers"
+            )
         slot = next(
             (i for i in range(self.n_slots) if i not in self._blocks and i not in self._retired),
             None,
@@ -237,7 +241,7 @@ class TileBlockReader:
         start = perf_counter()
         reads = [self._wait(task) for task in handle.tasks]
         wait_seconds = perf_counter() - start
-        read_seconds = sum(seconds for _, seconds in reads)
+        read_seconds = sum(reads)
         handle.tasks.clear()
         for lo in range(0, handle.size, TILE_NORMALIZE_TASK_TILES):
             hi = min(lo + TILE_NORMALIZE_TASK_TILES, handle.size)

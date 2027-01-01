@@ -1143,6 +1143,9 @@ def _infer_tile_cadence(
                 if reader is not None:
                     reader.drain()
             finally:
+                # NOTE: all seven rows are recorded for every tile cadence, including zero
+                # durations (reference_cloud_snapshot without Monte-Carlo draws and wait_tiles
+                # on the in-process path), so that a tile cadence always has the same rows.
                 for name, seconds in stage_totals.items():
                     metadata = {"blocks": n_blocks, "accumulated": True}
                     if reader is not None and name in ("read_tiles", "normalize_tiles"):

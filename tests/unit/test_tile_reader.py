@@ -11,6 +11,7 @@ import time
 from itertools import count
 from multiprocessing import TimeoutError
 from multiprocessing.shared_memory import SharedMemory
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
@@ -117,8 +118,7 @@ def _submit(reader, cadence, starts, *, dtypes=None, kwargs=None):
     )
 
 
-def _assert_reference(reader, cadence, starts, expected_valid):
-    block = _submit(reader, cadence, starts)
+def _assert_block_matches_reference(reader, cadence, block, starts, expected_valid):
     raw, normalized, valid, timings = reader.result(block)
     reference_raw = tile_grid.read_tile_block(cadence, np.array(starts, dtype=np.int64))
     reference_norm, reference_valid = tile_grid.normalize_tile_block(reference_raw, cadence.config)
@@ -128,6 +128,11 @@ def _assert_reference(reader, cadence, starts, expected_valid):
     np.testing.assert_array_equal(normalized[valid].view(np.uint32), reference_norm.view(np.uint32))
     assert set(timings) == {"read_tiles", "normalize_tiles", "wait_tiles"}
     assert all(seconds >= 0 for seconds in timings.values())
+
+
+def _assert_reference(reader, cadence, starts, expected_valid):
+    block = _submit(reader, cadence, starts)
+    _assert_block_matches_reference(reader, cadence, block, starts, expected_valid)
     reader.release(block)
 
 
@@ -190,6 +195,17 @@ def test_opens_each_file_once_with_the_parent_keywords(cadence, inline_reader, m
     reader.release(block)
 
 
+def test_submit_rejects_an_overlong_block_before_queuing(cadence, inline_reader):
+    make_reader, fake = inline_reader
+    reader = make_reader(2)
+
+    with pytest.raises(ValueError, match="Block of 3 tiles exceeds the 2-tile buffers"):
+        _submit(reader, cadence, [0, 2048, 4096])
+
+    fake.pool.apply_async.assert_not_called()
+    _assert_reference(reader, cadence, [0, 2048], [True, True])
+
+
 @pytest.mark.parametrize("fault", ["short", "dtype"])
 def test_worker_read_errors_name_the_file(cadence, inline_reader, fault):
     make_reader, _ = inline_reader
@@ -223,7 +239,7 @@ def test_release_and_drain_after_a_failed_block(cadence, inline_reader):
     replacement = _submit(reader, cadence, [4096])
     assert replacement.slot == failed.slot
     pending = Mock()
-    pending.get.return_value = (0, 0)
+    pending.get.return_value = 0.0
     abandoned.tasks[0] = pending
     reader.drain()
     pending.get.assert_called_once()
@@ -243,7 +259,7 @@ def test_a_failed_block_keeps_its_slot_until_its_siblings_have_finished(cadence,
     failed = SimpleNamespace(ready=lambda: True, get=Mock(side_effect=ValueError("bad read")))
     running = Mock()
     running.ready.return_value = False
-    running.get.return_value = (1, 0.0)
+    running.get.return_value = 0.0
     block.tasks[:2] = [failed, running]
     with pytest.raises(ValueError, match="bad read"):
         reader.result(block)
@@ -422,6 +438,7 @@ def test_result_reports_worker_seconds_and_main_thread_wait(cadence, inline_read
     monkeypatch.setattr(tile_reader, "TILE_NORMALIZE_TASK_TILES", 1)
     reader = make_reader(2)
     block = _submit(reader, cadence, [0, 2048])
+    assert [task.get() for task in block.tasks] == [1.0] * len(cadence.h5_paths)
     _, _, _, timings = reader.result(block)
     normalize_count = sum(
         task.args[0] is tile_reader._normalize_tile_range
@@ -443,6 +460,73 @@ def test_real_pool_reads_a_block(cadence):
     try:
         _assert_reference(reader, cadence, [0, 2048], [True, True])
     finally:
+        reader.close()
+    assert not manager._pools
+    assert not manager._shared_memories
+    for name in names:
+        with pytest.raises(FileNotFoundError):
+            SharedMemory(name=name)
+
+
+def _gated_tile_read(args: tuple, started: Path, resume: Path) -> float:
+    """Hold one real read in flight while the other slot is read by the test process."""
+    started.touch()
+    deadline = time.monotonic() + 60
+    while not resume.exists():
+        if time.monotonic() >= deadline:
+            raise TimeoutError("The test did not release the gated tile read")
+        time.sleep(0.01)
+    return tile_reader._read_tile_file(*args)
+
+
+def test_real_pool_reads_two_blocks_and_reuses_the_released_slot(cadence, tmp_path, monkeypatch):
+    starts = [[0, 2048], [4096, 6144], [8192, 10240]]
+    # Only tile 0 covers this pixel. The seeded cadence has distinct data in every tile.
+    with h5py.File(cadence.h5_paths[0], "r+") as handle:
+        handle["data"][0, 0, 0] = np.nan
+    started, resume = tmp_path / "tile_read_started", tmp_path / "tile_read_resume"
+
+    manager = init_manager()
+    monkeypatch.setattr(manager, "_signal_exit_status", manager._signal_exit_status)
+    guard = threading.Timer(60, setattr, (manager, "_signal_exit_status", 143))
+    reader = tile_reader.TileBlockReader(cadence.config, block_tiles=2)
+    names = [shm.name for shm in reader._buffers]
+    guard.start()
+    try:
+        first = _submit(reader, cadence, starts[0])
+        apply_async = reader._pool.apply_async
+
+        def gate_first_read(fn, args):
+            if args[1] == 0:
+                return apply_async(_gated_tile_read, (args, started, resume))
+            return apply_async(fn, args)
+
+        with monkeypatch.context() as gate:
+            gate.setattr(reader._pool, "apply_async", gate_first_read)
+            second = _submit(reader, cadence, starts[1])
+        assert first.slot != second.slot
+        deadline = time.monotonic() + 30
+        while not started.exists():
+            assert time.monotonic() < deadline, "The worker never started the gated read"
+            time.sleep(0.01)
+
+        _assert_block_matches_reference(reader, cadence, first, starts[0], [False, True])
+        assert not second.tasks[0].ready()
+        reader.release(first)
+        resume.touch()
+        third = _submit(reader, cadence, starts[2])
+        assert third.slot == first.slot
+
+        _assert_block_matches_reference(reader, cadence, second, starts[1], [True, True])
+        reader.release(second)
+        # Releasing the second block must leave the third one's slot reserved.
+        assert reader._blocks == {third.slot: third}
+        _assert_block_matches_reference(reader, cadence, third, starts[2], [True, True])
+        reader.release(third)
+    finally:
+        resume.touch()
+        guard.cancel()
+        guard.join()
         reader.close()
     assert not manager._pools
     assert not manager._shared_memories

@@ -554,3 +554,22 @@ class TestAccumulatedTileSpans:
             "Run wall-clock (first stage start -> last stage end): 1m 40s"
             in capsys.readouterr().out.splitlines()
         )
+
+    @pytest.mark.parametrize("worker_only", [False, True], ids=["mixed-clocks", "worker-only"])
+    def test_cli_refuses_a_tag_with_only_accumulated_rows(
+        self, tile_rows, tmp_path, capsys, worker_only
+    ):
+        rows = tile_rows[1:3] if worker_only else tile_rows[1:]
+        db_path = TestReportSuggestions()._make_db(tmp_path, rows)
+
+        # Sums of seconds are not time windows: a message, no traceback, no figure.
+        assert (
+            benchmark_report.main(
+                ["--save-tag", "test_v1", "--db-path", db_path, "--output-dir", str(tmp_path)]
+            )
+            == 1
+        )
+        out = capsys.readouterr().out
+        assert "has accumulated rows only, and no stage with a real time window" in out
+        assert "Run wall-clock" not in out
+        assert not (tmp_path / "benchmark_report_test_v1.png").exists()
