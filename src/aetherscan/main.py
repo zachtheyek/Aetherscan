@@ -1399,6 +1399,10 @@ def _run_streaming_csv_inference(
     if not db.flush():
         db.raise_if_failed()
         raise RuntimeError("Database flush failed before reading the inference manifest")
+    # NOTE: the band report (_log_receiver_skip_summary) relies on the two refusals for lack
+    # of searchable frequency NOT being in this list: every attempt examines such a cadence
+    # again, and preprocessing then marks its unit. Adding one of them here means marking the
+    # unit where the pass adopts the row, or the report undercounts.
     manifest_rows = db.query_inference_cadences(
         tag=tag,
         status=[
