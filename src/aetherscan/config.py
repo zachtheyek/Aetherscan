@@ -11,6 +11,12 @@ from dataclasses import dataclass, field
 from multiprocessing import cpu_count
 
 LEGACY_NORMALIZATION = "legacy_split"
+# Configurations written before the proposal setting used energy detection.
+# Exclude it from hashes even if the default changes, so its stamp caches stay usable.
+# This names what older configurations meant, NOT the default: never edit it to change the
+# default (that is InferenceConfig.proposal).
+LEGACY_PROPOSAL = "energy_detection"
+PROPOSAL_CHOICES = (LEGACY_PROPOSAL, "tile_grid")
 # Keep the version table available to the CLI without importing the numeric transforms.
 TRANSFORM_VERSIONS = {
     LEGACY_NORMALIZATION: 1,
@@ -496,6 +502,8 @@ class InferenceConfig:
     per_replica_batch_size: int = 256
     classification_threshold: float = 0.99
     decision_score: str = "deterministic"
+    # The default equals LEGACY_PROPOSAL today. A change of default is made on this line.
+    proposal: str = "energy_detection"
     # The screen selects stamps for MC uncertainty. The legacy mc_mean rule also gates verdicts.
     screening_threshold: float = 0.5
     mc_draws: int = 32
@@ -1001,6 +1009,7 @@ class Config:
                 "per_replica_batch_size": self.inference.per_replica_batch_size,
                 "classification_threshold": self.inference.classification_threshold,
                 "decision_score": self.inference.decision_score,
+                "proposal": self.inference.proposal,
                 "screening_threshold": self.inference.screening_threshold,
                 "mc_draws": self.inference.mc_draws,
                 "reference_cloud_size": self.inference.reference_cloud_size,

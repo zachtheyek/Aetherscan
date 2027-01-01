@@ -45,6 +45,7 @@ from aetherscan.candidate_events import write_candidate_event_report
 from aetherscan.candidate_figures import (
     OBS_ROW_LABELS,
     candidate_frequency_range_mhz,
+    candidate_sidecar_path,
     draw_cadence_strip,
     load_display_cadence,
     render_candidate_figure,
@@ -272,7 +273,14 @@ class InferenceVizCollector:
                 catalog_index=catalog_index,
                 n_stamps=int(results["n_cadence_snippets"]),
                 n_candidates=int(results["n_candidates"]),
-                provenance=provenance,
+                # Without the per-row frequency list (one float per stamp, or per tile of
+                # the whole grid): no figure reads it, and keeping it for every cadence
+                # would make the collector grow with the catalogue.
+                provenance={
+                    name: value
+                    for name, value in provenance.items()
+                    if name != "stamp_frequencies_mhz"
+                },
                 confidence_hist=confidence_hist,
                 inference_duration_s=duration_s,
             )
@@ -503,8 +511,13 @@ def _reduce_metadata(
     summary.n_raw_hits = int(metadata.get("n_raw_hits") or 0)
     summary.n_merged_hits = int(metadata.get("n_merged_hits") or 0)
     summary.n_stamp_rows = len(metadata.get("stamp_starts") or []) or record.n_stamps
+    stored_path = record.npy_path
+    if metadata.get("proposal") == "tile_grid":
+        # A tile run never writes a stamp file: its storage is the candidates' pixels.
+        stored_path = candidate_sidecar_path(record.npy_path)
+        summary.npy_size_bytes = 0.0
     try:
-        summary.npy_size_bytes = float(os.path.getsize(record.npy_path))
+        summary.npy_size_bytes = float(os.path.getsize(stored_path))
     except OSError:
         # The .npy was pruned after scoring (#302 default) — reconstruct the size the run
         # transiently held from the stored geometry so the funnel/summary storage figures
@@ -514,7 +527,7 @@ def _reduce_metadata(
         stored_width = metadata.get("stored_width")
         time_bins = config.data.time_bins if config is not None else None
         n_obs = len(metadata.get("h5_paths") or []) or 6
-        if stored_width and time_bins:
+        if stored_width and time_bins and stored_path == record.npy_path:
             summary.npy_size_bytes = float(
                 summary.n_stamp_rows * n_obs * int(time_bins) * int(stored_width) * 4 + 128
             )
@@ -1920,13 +1933,21 @@ def render_inference_visualizations(
         summaries = _build_summaries(records, config.inference.stamp_gallery_top_k)
 
     try:
-        _viz_safe("ed_stat_distributions", plot_ed_stat_distributions, records, summaries)
-        _viz_safe("ed_hit_spectrum", plot_ed_hit_spectrum, records, summaries)
-        _viz_safe("bandpass_flattening", plot_bandpass_flattening, preprocessor, records, summaries)
-        _viz_safe(
-            "stamp_gallery", plot_stamp_gallery, records, summaries, collector.gallery_pixels()
-        )
-        _viz_safe("preproc_funnel", plot_preproc_funnel, records, summaries)
+        if config.inference.proposal == "tile_grid":
+            logger.info(
+                "Tile proposal skips ed_stat_distributions, ed_hit_spectrum, bandpass_flattening, "
+                "stamp_gallery, and preproc_funnel."
+            )
+        else:
+            _viz_safe("ed_stat_distributions", plot_ed_stat_distributions, records, summaries)
+            _viz_safe("ed_hit_spectrum", plot_ed_hit_spectrum, records, summaries)
+            _viz_safe(
+                "bandpass_flattening", plot_bandpass_flattening, preprocessor, records, summaries
+            )
+            _viz_safe(
+                "stamp_gallery", plot_stamp_gallery, records, summaries, collector.gallery_pixels()
+            )
+            _viz_safe("preproc_funnel", plot_preproc_funnel, records, summaries)
         _viz_safe("confidence_distribution", plot_confidence_distribution, records)
         _viz_safe("candidate_frequency_map", plot_candidate_frequency)
         _viz_safe("candidate_gallery", plot_candidate_gallery)

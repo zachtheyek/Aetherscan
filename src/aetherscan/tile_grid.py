@@ -2,35 +2,77 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-from typing import TYPE_CHECKING
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     import numpy as np
 
     from aetherscan.config import Config
-    from aetherscan.location_probe import ProbeContext
+    from aetherscan.location_probe import LocationReader, ProbeContext
 
 
-def tile_stride(config: Config) -> int:
-    """Return the grid step using the cascade's overlap offset when configured.
+TILE_BLOCK_BYTES = 2**30
 
-    An offset of zero channels means no overlap, as it does for the location probe's
-    placements: the step is then the stamp width.
-    """
-    settings = config.inference
-    width = settings.stamp_width
-    fraction = settings.overlap_fraction
-    factor = config.data.downsample_factor
-    stride = (int(fraction * width) or width) if settings.overlap_search else width
-    if not 0 < stride <= width or (settings.store_downsampled_stamps and stride % factor):
+
+def _default_reader() -> LocationReader:
+    from aetherscan.location_probe import HDF5LocationReader  # noqa: PLC0415
+
+    return HDF5LocationReader()
+
+
+@dataclass
+class TileSource:
+    """Observation files and the input contract for reading blocks of tiles."""
+
+    h5_paths: list[str]
+    config: Config
+    data_dtypes: Mapping[str, np.dtype[Any]]
+    reader: LocationReader = field(default_factory=_default_reader)
+
+
+def block_tile_count(config: Config, step: int) -> int:
+    """Fit whole encoder steps in the stored tile budget, with at least one step."""
+    if step <= 0:
+        raise ValueError(f"step must be positive, got {step}")
+    width = config.inference.stamp_width
+    if config.inference.store_downsampled_stamps:
+        width //= config.data.downsample_factor
+    tile_bytes = config.data.num_observations * config.data.time_bins * width * 4
+    return max(step, (TILE_BLOCK_BYTES // tile_bytes) // step * step)
+
+
+def grid_stride(
+    stamp_width: int,
+    overlap_search: bool,
+    overlap_fraction: float,
+    downsample_factor: int,
+    store_downsampled: bool,
+) -> int:
+    """Return the grid step, falling back to the stamp width for a zero offset."""
+    stride = (int(overlap_fraction * stamp_width) or stamp_width) if overlap_search else stamp_width
+    if not 0 < stride <= stamp_width or (store_downsampled and stride % downsample_factor):
         raise ValueError(
-            f"Invalid tile stride {stride} from inference.stamp_width={width}, "
-            f"inference.overlap_fraction={fraction}, and data.downsample_factor={factor}: "
+            f"Invalid tile stride {stride} from inference.stamp_width={stamp_width}, "
+            f"inference.overlap_fraction={overlap_fraction}, "
+            f"and data.downsample_factor={downsample_factor}: "
             "stride must be positive, at most the stamp width (a wider stride leaves gaps), "
             "and divisible by the factor for downsampled storage"
         )
     return stride
+
+
+def tile_stride(config: Config) -> int:
+    """Return the grid step using the cascade's overlap offset when configured."""
+    settings = config.inference
+    return grid_stride(
+        settings.stamp_width,
+        settings.overlap_search,
+        settings.overlap_fraction,
+        config.data.downsample_factor,
+        settings.store_downsampled_stamps,
+    )
 
 
 def tile_starts(nchans: int, stamp_width: int, stride: int) -> np.ndarray:
@@ -55,31 +97,42 @@ def tile_blocks(n_tiles: int, block_tiles: int) -> Iterator[range]:
     )
 
 
-def read_tile_block(context: ProbeContext, starts: np.ndarray) -> np.ndarray:
-    """Read a slice of the grid produced with ``tile_stride``, once per file."""
+def check_tile_starts(starts: np.ndarray, config: Config) -> None:
+    """Check the increasing starts and shared downsampling phase needed to read tiles."""
     import numpy as np  # noqa: PLC0415
-    from skimage.transform import downscale_local_mean  # noqa: PLC0415
 
-    config = context.config
     width = config.inference.stamp_width
-    time_bins = config.data.time_bins
     factor = config.data.downsample_factor if config.inference.store_downsampled_stamps else 1
-    stored_width = width // factor
-    # Refuse before anything is allocated or read, and an empty block like any other.
     start = int(starts[0]) if len(starts) else 0
-    if np.any(np.diff(starts) <= 0):
+    if np.any(starts[1:] <= starts[:-1]):
         raise ValueError("Tile starts must be strictly increasing")
     if width % factor or np.any((starts - start) % factor):
         raise ValueError(
             f"Tile starts must share one downsampling phase: the stamp width {width} and every "
             f"start's offset from the first must be divisible by {factor}"
         )
+
+
+def read_tile_block(context: ProbeContext | TileSource, starts: np.ndarray) -> np.ndarray:
+    """Read a slice of the grid produced with ``tile_stride``, once per file."""
+    import numpy as np  # noqa: PLC0415
+    from skimage.transform import downscale_local_mean  # noqa: PLC0415
+
+    config = context.config
+    # Refuse before the block buffer is allocated or anything is read,
+    # and an empty block like any other.
+    check_tile_starts(starts, config)
+    width = config.inference.stamp_width
+    time_bins = config.data.time_bins
+    factor = config.data.downsample_factor if config.inference.store_downsampled_stamps else 1
+    stored_width = width // factor
     raw = np.empty(
         (len(starts), config.data.num_observations, time_bins, stored_width), dtype=np.float32
     )
     if not len(starts):
         return raw
 
+    start = int(starts[0])
     end = int(starts[-1]) + width
     offsets = (starts - start) // factor
     for observation, path in enumerate(context.h5_paths):

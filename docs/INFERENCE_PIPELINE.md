@@ -498,6 +498,143 @@ A full relaunch mints a fresh datetime
 tag, opens a fresh log, and starts clean on the scoring side. Its preprocessing reuses the
 fingerprint-scoped stamp cache automatically (see the output-directory paragraph above).
 
+## The tile-grid proposal (experimental)
+
+The tile-grid proposal scores every fully contained tile on a regular grid over a cadence's
+recorded band. It lets the model consider signals without requiring them to trigger the
+energy detector first. It reads the six observations in blocks and keeps the raw pixels
+for candidates.
+
+Run a catalog with `inference --inference-files catalog.csv --proposal tile_grid` and your
+usual model and run options. A saved configuration that carries the setting restores it, and
+the command line overrides it. After loading the saved configuration and before GPU setup,
+validation checks the configuration: the model's five dimensions are positive integers (six
+observations of sixteen time bins, a stamp as wide as the model's input, a downsample factor
+that divides the stamp width and leaves 512 frequency bins),
+`inference.cadence_expected_obs` equals the observation count, and the grid step is usable.
+Other values of the wrong type in a hand-edited saved configuration are not all reported
+as validation errors (#648). The files of a cadence are counted later, when the cadence is
+planned. Validation also requires
+`--inference-files` with `--proposal tile_grid`: the grid is read from a
+catalogue's raw observations, and `--test-files` scores stamp files that already exist. Tiles
+start at fine-channel index zero and advance by
+`--overlap-fraction` times `--stamp-width`, truncated to an integer number of channels.
+With overlap search off or a zero-channel offset, the step is the stamp width. When stamps
+are stored downsampled (the default) the step must be a multiple of the downsample factor. A band
+whose channel count is not a multiple of the step can leave fewer than one step of channels
+uncovered after the last tile. All 5,587 cadence units of the production stamp cache have
+a channel count divisible by 4,096.
+
+The default artifact directory is `{data_path}/cache/tiles/<tag>/run_<fingerprint>/`, where
+`<tag>` is the run's display tag (the save tag with the machine's name in it, as in the
+names of a run's other files) and `<fingerprint>` is the first 12 hex digits of the
+inference fingerprint. Passing `--preprocess-output-dir X` puts the same
+`<tag>/run_<fingerprint>/` subdirectory under `X`. A tile run requires a save tag that
+consists of ASCII letters, digits, underscores, periods, or hyphens and is neither `.` nor
+`..`. Candidate pixels are scoring results, so each run has its own files even when two runs
+share a fingerprint. Each invocation of `inference` resolves its own tag (the prefix and the
+start time), so a tile directory belongs to one invocation and its retry passes.
+
+Each cadence has a JSON sidecar with the geometry and the full grid. Cadences with candidates
+also have a `.candidates.npz` containing raw pixels indexed by tile number. The `.npy` path
+is the database key and provides the stem for both sidecars. A tile run writes no stamp
+file. It uses its directory only if the directory is new, empty, or carries the `.tile_grid`
+marker that a tile run writes there once it has planned a cadence; it refuses a directory
+that holds anything else, and a stamp file at a planned tile path. An energy-detection run
+given a directory with the
+marker refuses it before it writes anything. Each of these refusals ends the command without
+a retry. The checks run when a run plans its cadences, so two runs started into each other's
+directory at the same moment are not protected.
+
+Before reading tiles, inference checks that the sidecar names the tile proposal and the
+ordered observation files, matches the inference fingerprint, and records the expected
+width, stride, starts, and centre frequencies for its geometry, and one identity per
+observation file. A mismatch fails the cadence permanently.
+
+A tile with a non-finite or negative sample, or without a positive one, is not scored: it
+fails the same validity rule as a stamp, and it is counted as rejected.
+
+A `preprocessed` row counts all planned tiles in `n_stamps`. An `inferred` row counts
+scored tiles in `n_stamps` and candidates in `n_candidates`. Its confidence summary reports
+the total `n_tiles` and the invalid tiles as `n_load_rejected`. A failed cadence records
+the planned count and its failure reason. Inference resumes a completed cadence under the
+same configuration. If a completed tile cadence is missing from the reference-cloud snapshot,
+inference records a known gap and skips rescoring it. A tag that already holds a completed
+(`inferred`) cadence from another configuration, a changed inference setting or an
+energy-detection run, trips the existing guard for a different inference configuration.
+Use a new `--save-tag` for the changed run. The guard compares inference fingerprints, which
+do not cover the forest settings that a model's saved configuration restores (#644).
+(A tag that holds only failed or refused cadences from the other configuration is not
+refused; its cadences are scored again.)
+
+The block size fits whole encoder steps into a 1 GiB stored-tile budget, with at least one
+step. Each encoder step holds the number of replicas times the per-replica inference batch
+size. With the defaults and five GPUs, 5,120 tiles take 1.01 GB. During reading, one file's
+span at a grid step of 2,048 channels is 16 × 10,487,808 samples. The span takes 0.67 GB in
+float32 or 1.34 GB in float64. Its size scales with the file dtype and the tile width and
+stride. Averaging adds a result one-eighth as large, and one file's span is released before the
+next is read. Including the tile block, the reading peak is 1.8 GB for float32 files and 2.5 GB
+for float64 files. During normalization, the block and what normalization allocates beside it
+take 2.0 GB with the default normalization and 2.2 GB with `observation_robust_log`. One block
+is live at a time. At native width the block holds 1,280 tiles (2.0 GB), and the reading peak
+is 2.4 GB for float32 files and 2.7 GB for float64 files. These peaks were measured in the
+release container (scikit-image 0.25.2).
+
+Three things last for the whole cadence and are not in those figures. The per-tile scores and
+latents: about 230 bytes per tile, 0.2 GB for the largest production unit (851,967 tiles),
+and twice that for a moment when they are joined at the end. The candidates' raw pixels:
+196,608 bytes each (1,572,864 at native width), held twice while the file is written, so
+1% candidates on the largest unit is about 1.7 GB, and twice that at the peak. The list of
+centre frequencies and the sidecar: about 28 MB and 25 MB for the largest unit.
+
+Every block writes about six rows to the `pipeline_stages` table (reading, normalisation,
+and the scoring call's own stages), against about five rows per cadence for the cascade:
+about 40 rows for a cadence of 32,767 tiles and about 1,000 for the largest unit. The
+per-block rows are what the throughput measurements of the next step need.
+
+Each valid block is scored as it is read. About its blocks, the log has one INFO line per
+cadence (its tiles, blocks and block size); the per-block progress lines are at DEBUG.
+
+When a cadence is planned, before any header is read, the planner records each observation
+file's inode number, size and modification time in nanoseconds in the sidecar. After the
+last block, inference takes them again. If a file differs, the cadence fails for this pass:
+no candidate pixels and no result rows are published (the sidecar and the cadence's failed
+manifest row remain), the error names the file and both sets of values, and the next pass
+plans the cadence again from the files as they are then. The comparison sees a file replaced
+by another one when the inode number, the size or the modification time differs, so also a
+restored file that kept its size and modification time. It does not see a file rewritten in
+place whose modification time is put back, and neither does the stamp cache's guard, which
+compares size and modification time. Nor does it see a file that is replaced and put back
+while the cadence is being scored: the two ends are compared. It relies on the file system
+reporting the same three
+values for an unchanged file; one that does not would fail unchanged cadences in the same
+way.
+
+Once the comparison has passed, inference completes the reference-cloud contribution and
+saves its snapshot, then publishes candidate pixels and commits the candidate rows and
+manifest together. A scoring failure, a changed file, or a snapshot that cannot be saved
+restores the reservoir to its state before this cadence, including its coverage, and no
+candidate pixels or results are published for that attempt. After a successful snapshot
+save, the snapshot and any candidate file already published survive later errors: a retry
+replays the scoring, and the reference cloud keeps the first attempt's rows. If the files
+changed between those two attempts, these are the rows of the earlier files (#647; the same
+holds for energy detection).
+
+The figure suite leaves out the five figures that show energy detection's output (the
+statistic's distribution, the hit spectrum, the bandpass flattening, the stamp gallery and
+the preprocessing funnel) and says so in one INFO line. The run summary's "stamp storage" is
+the size of the candidates' pixel files, which is all a tile run keeps.
+
+What this first version does not do yet (#451):
+
+- Blocks are read in the main process, which is slow. Reading through the worker pool is
+  the next step, with the throughput measurements.
+- The event list treats each tile candidate as a single-stamp event without geometry, so
+  neighbouring candidate tiles are not joined into one event.
+- The location probe and the injection-recovery tool still use the cascade's placements.
+- Frequencies outside the receiver's range and inside its notch are scored like any other
+  tile (#632). The event list flags such events at report time.
+
 ## The GPU stage: `InferencePipeline.run_inference()`
 
 For one cadence's snippet array `(n, 6, 16, 512)`:

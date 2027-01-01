@@ -129,29 +129,66 @@ class ProbeContext:
             raise ValueError(f"data_dtypes is missing an entry for observation(s): {missing}")
 
 
+def model_geometry_errors(
+    num_observations: int,
+    time_bins: int,
+    stamp_width: int,
+    width_bin: int,
+    downsample_factor: int,
+) -> Iterator[str]:
+    """Yield the reasons the supplied dimensions cannot be used with the model."""
+    dimensions = (
+        ("data.downsample_factor", downsample_factor),
+        ("data.num_observations", num_observations),
+        ("data.time_bins", time_bins),
+        ("inference.stamp_width", stamp_width),
+        ("data.width_bin", width_bin),
+    )
+    valid = [type(value) is int and value > 0 for _, value in dimensions]
+    valid_factor, valid_observations, valid_time, valid_stamp, valid_width = valid
+    for (name, value), is_valid in zip(dimensions, valid, strict=True):
+        if not is_valid:
+            yield f"{name} must be a positive integer, got {value!r}"
+
+    if valid_observations and valid_time and (num_observations != 6 or time_bins != 16):
+        yield (
+            "The production six-observation, 16-time-bin model geometry is required; "
+            f"saved config declares ({num_observations}, {time_bins})"
+        )
+    if valid_stamp and valid_width and stamp_width != width_bin:
+        yield (
+            f"Saved config mismatch: inference.stamp_width={stamp_width} "
+            f"but data.width_bin={width_bin}"
+        )
+    if valid_stamp and valid_factor and stamp_width % downsample_factor:
+        yield (
+            f"stamp_width={stamp_width} is not divisible by downsample_factor={downsample_factor}"
+        )
+    if valid_width and valid_factor:
+        final_width = width_bin // downsample_factor
+        if final_width != 512:
+            yield (
+                f"Saved config produces {final_width} frequency bins, but the deployed encoder "
+                "contract requires 512"
+            )
+
+
 def validate_config(config: Config) -> None:
     """Check the probe model geometry and scoring contract."""
-    if config.data.num_observations != 6 or config.data.time_bins != 16:
-        raise ValueError(
-            "This probe requires the production six-observation, 16-time-bin model geometry; "
-            f"saved config declares ({config.data.num_observations}, {config.data.time_bins})"
-        )
-    if config.inference.stamp_width != config.data.width_bin:
-        raise ValueError(
-            f"Saved config mismatch: inference.stamp_width={config.inference.stamp_width} "
-            f"but data.width_bin={config.data.width_bin}"
-        )
-    if config.inference.stamp_width % config.data.downsample_factor:
-        raise ValueError(
-            f"stamp_width={config.inference.stamp_width} is not divisible by "
-            f"downsample_factor={config.data.downsample_factor}"
-        )
-    final_width = config.data.width_bin // config.data.downsample_factor
-    if final_width != 512:
-        raise ValueError(
-            f"Saved config produces {final_width} frequency bins, but the deployed encoder "
-            "contract requires 512"
-        )
+    # The probe stops at the first rule that is broken; CLI validation reports all of them.
+    message = next(
+        model_geometry_errors(
+            config.data.num_observations,
+            config.data.time_bins,
+            config.inference.stamp_width,
+            config.data.width_bin,
+            config.data.downsample_factor,
+        ),
+        None,
+    )
+    if message is not None:
+        raise ValueError(message)
+
     settings = config.inference
     if settings.decision_score not in ("deterministic", "mc_mean"):
         raise ValueError(f"Unknown decision score {settings.decision_score!r}")

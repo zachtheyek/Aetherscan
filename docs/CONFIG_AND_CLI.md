@@ -190,6 +190,18 @@ warns that candidates at or below the screen are kept without MC spread. With `m
 the screen also gates candidates and at least one draw is required. Both rules compare
 their final score strictly against `--classification-threshold` in float32.
 
+### Inference proposal
+
+`inference --proposal` sets `inference.proposal` to `energy_detection` (the default)
+or `tile_grid` (experimental). Saved configurations without this field use
+`energy_detection`. Only the non-default value contributes to the inference and
+preprocessing fingerprints. `tile_grid` needs `--inference-files` and is refused at
+validation without it. For tile runs, `--preprocess-output-dir X` puts artifacts in
+`X/<display tag>/run_<fingerprint12>/`, scoped to the run (its display tag, which holds
+the machine's name) and to the inference fingerprint.
+See [the tile-grid proposal](INFERENCE_PIPELINE.md#the-tile-grid-proposal-experimental)
+for the grid, artifacts, and resume rules.
+
 ## The CLI surface
 
 `setup_argument_parser()` registers two subparsers (`train`, `inference`) via

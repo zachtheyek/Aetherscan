@@ -121,9 +121,10 @@ zero channels means no overlap: the stride is then the stamp width.**
   181,000 rows a second.
 - Where: #451 (the design, the cost model and the amendment, comments of 2026-12-31); PR #638
   (the tile grid and its reader, whose tiles are bit-identical to the proposal stage's stamps
-  at the same start: 5,872 tiles compared in review, no mismatch).
-- Status: pending: the grid and its reader are merged (PR #638) and nothing calls them yet;
-  the path itself is not merged. To be measured before it can become the default:
+  at the same start: 5,872 tiles compared in review, no mismatch); PR #641 (the path itself,
+  entry 1.8).
+- Status: pending: the grid and its reader are merged (PR #638); the path is in review as
+  PR #641 and stays off by default. To be measured before it can become the default:
   recovery on the grid by S/N and band, candidates and events per cadence, wall time and peak
   memory against the existing path, the encoder's steady-state rate inside the pipeline, and
   whether a tile's scores are identical whatever its neighbours in a batch.
@@ -184,6 +185,76 @@ cause.**
 - Why: review notes. No released model checked contains a calibrator file.
 - Where: #628, PR #631; the retry behaviour is #630.
 - Status: in force.
+
+**1.8 How the tile proposal runs a cadence (`--proposal tile_grid`, off by default): blocks of
+tiles, bounded in bytes, are read and scored one at a time; a cadence scored in parts is
+completed by one explicit call, and a half-scored cadence is restored, also when its snapshot
+cannot be saved; the candidates' pixels are written before the database commit; a tile run
+keeps its files under `<display tag>/run_<fingerprint>` and uses only a directory that is
+new, empty or its own; an energy-detection run refuses a tile run's directory; the sidecar
+must hold the configured grid, and the observation files must be the planned ones when the
+last block has been scored; validation requires `--inference-files`, the model's geometry in
+positive integers and a usable grid step; the setting enters the fingerprints only when it is
+not `energy_detection`, whatever the default becomes.**
+- Decided: 2026-12-31, assistant. Two points were settled on questions of the implementing
+  worker before any code was written: what survives a failure of the last steps, and a tile run
+  and an energy-detection run in one directory. Six points were changed later the same day,
+  after a senior review of the pull request and that reviewer's second pass: the run's tag in
+  the directory and the rule for whose directory it is, the marker that keeps an
+  energy-detection run out, the sidecar checks, the check of the observation files, the
+  restore after a failed snapshot save, and the geometry rules at validation.
+- Instead of: a completing scoring call on the last block with one block of lookahead (two
+  blocks alive, and a special case for a last block without a valid tile); leaving the
+  reference-cloud reservoir refusing every other cadence after a failed part, which is what the
+  split scoring did before (nothing used it); an explicit `--preprocess-output-dir` used as
+  given (a stamp file of an energy-detection run at the same path would give the figures the
+  wrong pixels, and two tile runs with different thresholds would overwrite each other's
+  candidate files); a directory named by the fingerprint alone, which was the first version
+  (see Why); the plain tag in the directory (two machines that resolve the same second's tag
+  on a shared data path would share it; a run's other files carry the display tag); refusing
+  only a stamp file at a planned path (a pruned stamp directory has none left, and its
+  sidecars and pixel files would have been replaced); a sidecar accepted when its starts
+  were increasing, on the grid's phase and inside the band (starts 0, 8 and 4,096 passed
+  where the grid was 0, 2,048 and 4,096); comparing the files by size and modification time
+  only, as the stamp cache does (a restored file keeps both); the change time in that
+  comparison (it also shows a file rewritten in place, but GlusterFS, which holds the
+  archive, takes time attributes from a replica's bricks and cannot make change times match
+  again after a self-heal or a rebalance, as its feature document on consistent time
+  attributes says, so unchanged cadences could fail; tar's "file changed as we read it" on
+  GlusterFS is that); holding the six files open
+  for a whole cadence (the pooled reader that follows opens them per task, in worker
+  processes); dropping
+  the reservoir's backup when the cadence is marked as covered (a snapshot that could not be
+  written then left the failed cadence's rows in the reservoir); a fixed number of tiles per
+  block (eight times the memory when stamps are kept at native width); per-block progress
+  lines at INFO (INFO reaches Slack); a user setting for the block size; hashing the proposal
+  against the current default (a later change of default would change every
+  energy-detection fingerprint).
+- Why: the scoring call uses its completion flag only for the reference-cloud reservoir, so
+  completion can be one call after the last part, and with the restore a failed cadence is
+  recorded as failed and the next one is scored. What a tile run keeps is the outcome of
+  scoring, not of preprocessing: two runs with one fingerprint can select different candidates
+  (unseeded Monte-Carlo draws, a tile at the threshold, a forest setting the fingerprint does
+  not cover, #644), and under the fingerprint alone the second run replaced the pixel file
+  that the first run's rows point to. Scores are kept per tag in the database, so the files
+  that hold their pixels are kept per run too. The stamp cache is different: its files depend
+  only on the data and the energy-detection settings, so runs share them. A cadence's blocks
+  are read one after another, and the files are opened again for each, so the planner records
+  each file's inode number, size and modification time before it opens a header, and the same
+  three are taken again after the last block: a difference fails the cadence for that pass.
+  Each of the later points has a test that fails when the change is taken out. Five findings of
+  the same review are not changed here, because energy detection shares them: #644, #645, #646,
+  #647 and #648. In review, a randomised comparison of the reservoir against a reference model
+  (4,000 sequences, 83,368 operations) found no mismatch, and both fingerprints of the default
+  configuration and of five others are equal, hex for hex, on master and on the change. A block
+  is 1 GiB of stored tiles in whole encoder steps: 5,120 tiles with the defaults and five GPUs,
+  1.8 GB at the reading peak for float32 files and 2.5 GB for float64 files (measured in the
+  release container).
+- Where: #451, PR #641; [`INFERENCE_PIPELINE.md`](INFERENCE_PIPELINE.md), section "The
+  tile-grid proposal (experimental)".
+- Status: pending (in review as PR #641). It is not merged before a real cadence has been
+  scored end to end, twice and against the location probe. Blocks are read in the main process
+  in this first version; the limits are listed in `KNOWN_ISSUES.md`.
 
 ## 2. Training data and normalisation
 

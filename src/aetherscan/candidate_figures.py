@@ -70,10 +70,23 @@ def write_candidate_snippet_sidecar(npy_path: str, snippet_indices) -> str:
     indices = np.asarray(sorted({int(i) for i in snippet_indices}), dtype=np.int64)
     rows = np.array(stamps[indices], dtype=np.float32)
     del stamps
+    return write_candidate_snippets(npy_path, indices, rows)
+
+
+def write_candidate_snippets(npy_path: str, snippet_indices: np.ndarray, stamps: np.ndarray) -> str:
+    """Publish raw float32 candidate stamps under their strictly increasing snippet indices."""
+    snippet_indices = np.asarray(snippet_indices, dtype=np.int64)
+    stamps = np.asarray(stamps, dtype=np.float32)
+    if snippet_indices.shape != (len(stamps),) or np.any(np.diff(snippet_indices) <= 0):
+        raise ValueError(
+            f"Candidate snippets for {npy_path} need one strictly increasing index per stamp "
+            f"({snippet_indices.shape[0] if snippet_indices.ndim else 0} index(es), "
+            f"{len(stamps)} stamp(s))"
+        )
     path = candidate_sidecar_path(npy_path)
     with owned_tmp_path(path) as tmp_path:
         with open(tmp_path, "wb") as f:
-            np.savez(f, snippet_indices=indices, stamps=rows)
+            np.savez(f, snippet_indices=snippet_indices, stamps=stamps)
         os.replace(tmp_path, path)
     return path
 

@@ -114,6 +114,14 @@ class TestDistributedEncodeSlicing:
         assert z_mean.shape == (240, 1)
         self._signatures(z_mean, 40)
 
+    @pytest.mark.parametrize("quiet", [False, True])
+    def test_progress_line_follows_quiet(self, quiet, caplog):
+        pipeline = _bare_pipeline(per_replica_batch=16)
+        caplog.set_level(logging.DEBUG, logger=inference.__name__)
+        pipeline._distributed_encode(_make_data(3), quiet=quiet)
+        [record] = [r for r in caplog.records if r.getMessage().startswith("Encoded ")]
+        assert record.levelno == (logging.DEBUG if quiet else logging.INFO)
+
     def test_zero_samples_raises_in_run_inference(self):
         pipeline = _bare_pipeline(per_replica_batch=16)
         pipeline.rf_model = _RecordingRF()
@@ -129,7 +137,9 @@ class TestDistributedEncodeSlicing:
     def test_run_inference_rejects_out_of_range_stamp_indices(self, invalid_index):
         pipeline = _bare_pipeline(per_replica_batch=16)
         pipeline.rf_model = _RecordingRF()
-        pipeline._distributed_encode = lambda data: pytest.fail("Invalid indices reached encoding")
+        pipeline._distributed_encode = lambda data, **_: pytest.fail(
+            "Invalid indices reached encoding"
+        )
         with pytest.raises(
             PermanentCadenceInferenceError, match=r"Original stamp indices must be in \[0, 3\)"
         ):
@@ -143,7 +153,7 @@ class TestDistributedEncodeSlicing:
     def test_run_inference_rejects_duplicate_stamp_indices(self):
         pipeline = _bare_pipeline(per_replica_batch=16)
         pipeline.rf_model = _RecordingRF()
-        pipeline._distributed_encode = lambda data: pytest.fail(
+        pipeline._distributed_encode = lambda data, **_: pytest.fail(
             "Duplicate indices reached encoding"
         )
         with pytest.raises(
@@ -810,7 +820,7 @@ def snapshot_pipeline(monkeypatch):
             screening, screening, screened, screening, screening, screening, screened
         )
 
-    def encode(self, data):
+    def encode(self, data, **_):
         mean = data[:, 0, 0, 0].repeat(self.num_observations).reshape(-1, 1)
         return mean, np.full_like(mean, -1)
 
@@ -1151,3 +1161,137 @@ def test_forest_scorer_rejects_multi_output():
     forest = RandomForestClassifier(n_estimators=2).fit(features, features)
     with pytest.raises(TypeError, match="multi-output forest"):
         _predict_forest_proba(forest, features)
+
+
+@pytest.mark.parametrize("quiet", [False, True])
+def test_run_inference_forwards_quiet_to_the_encoder(snapshot_pipeline, monkeypatch, caplog, quiet):
+    calls = []
+
+    def encode(self, data, **kwargs):
+        calls.append(kwargs)
+        mean = data[:, 0, 0, 0].repeat(self.num_observations).reshape(-1, 1)
+        return mean, np.full_like(mean, -1)
+
+    monkeypatch.setattr(InferencePipeline, "_distributed_encode", encode)
+    pipeline = snapshot_pipeline()
+    caplog.set_level(logging.DEBUG, logger=inference.__name__)
+    pipeline.run_inference(_make_data(3), "quiet.npy", cadence_key=2, quiet=quiet)
+    assert calls == [{"quiet": quiet}]
+    levels = {
+        record.levelno
+        for record in caplog.records
+        if record.getMessage().startswith(("Running inference on", "Running Random Forest"))
+    }
+    assert levels == {logging.DEBUG if quiet else logging.INFO}
+
+
+def test_discard_open_cadence_restores_reservoir(snapshot_pipeline):
+    pipeline = snapshot_pipeline()
+    reservoir = pipeline._reference_reservoir
+    _score_snapshot_cadence(pipeline, 9)
+    before = reservoir.arrays()
+    seen = reservoir.seen
+    pipeline.discard_open_cadence()
+    pipeline.run_inference(_make_data(5), "split.npy", cadence_key=1, completes_cadence=False)
+    assert reservoir.seen == seen + 5
+    pipeline.discard_open_cadence()
+    assert reservoir.seen == seen
+    assert reservoir.covered == {9}
+    for actual, expected in zip(reservoir.arrays(), before, strict=True):
+        np.testing.assert_array_equal(actual, expected)
+    _score_snapshot_cadence(pipeline, 3)
+    assert reservoir.covered == {9, 3}
+    assert reservoir.seen == seen + 4
+
+
+def test_complete_split_cadence_matches_unsplit(snapshot_pipeline):
+    config = get_config()
+    data = _make_data(7)
+    pipeline = snapshot_pipeline()
+    reservoir = pipeline._reference_reservoir
+    for indices in np.array_split(np.arange(len(data)), 3):
+        pipeline.run_inference(
+            data[indices],
+            "split.npy",
+            cadence_key=1,
+            n_file_rows=len(data),
+            snippet_indices=indices,
+            completes_cadence=False,
+        )
+    assert reservoir.covered == set()
+    assert not Path(reservoir.snapshot_path).exists()
+
+    pipeline.complete_split_cadence(1)
+    pipeline.discard_open_cadence()
+    restored_split = ReferenceCloudReservoir.load(config)
+    config.checkpoint.save_tag = "reference_unsplit"
+    unsplit = snapshot_pipeline()
+    unsplit.run_inference(data, "split.npy", cadence_key=1)
+    restored_unsplit = ReferenceCloudReservoir.load(config)
+    for actual in (reservoir, restored_split, restored_unsplit):
+        assert actual.seen == unsplit._reference_reservoir.seen == len(data)
+        assert actual.covered == unsplit._reference_reservoir.covered == {1}
+        for array, expected in zip(
+            actual.arrays(), unsplit._reference_reservoir.arrays(), strict=True
+        ):
+            np.testing.assert_array_equal(array, expected)
+
+
+def test_failed_split_snapshot_save_discards_its_cadence(snapshot_pipeline, monkeypatch):
+    pipeline = snapshot_pipeline()
+    _score_snapshot_cadence(pipeline, 9)
+    reservoir = pipeline._reference_reservoir
+    before = reservoir.arrays()
+    seen = reservoir.seen
+    snapshot = Path(reservoir.snapshot_path)
+    before_bytes = snapshot.read_bytes()
+
+    pipeline.run_inference(_make_data(5), "split.npy", cadence_key=1, completes_cadence=False)
+    assert reservoir.seen == seen + 5
+    # The failure is inside the real save(), after it has started: the backup must last
+    # until the snapshot has been written.
+    with monkeypatch.context() as patch:
+        patch.setattr(np, "savez", Mock(side_effect=OSError("disk full")))
+        with pytest.raises(OSError, match="disk full"):
+            pipeline.complete_split_cadence(1)
+    assert reservoir.covered == {9, 1}
+    pipeline.discard_open_cadence()
+
+    assert reservoir.seen == seen
+    assert reservoir.covered == {9}
+    for actual, expected in zip(reservoir.arrays(), before, strict=True):
+        np.testing.assert_array_equal(actual, expected)
+    assert snapshot.read_bytes() == before_bytes
+
+    _score_snapshot_cadence(pipeline, 3)
+    restored = ReferenceCloudReservoir.load(get_config())
+    assert restored.seen == seen + 4
+    assert restored.covered == {9, 3}
+    assert 1 not in restored.arrays()[-1][:, 0]
+
+
+@pytest.mark.parametrize("release", ["save", "discard_open_cadence"])
+def test_reservoir_refuses_another_cadence_until_split_snapshot_resolved(tmp_path, release):
+    reservoir = ReferenceCloudReservoir(4)
+    reservoir.snapshot_path = str(tmp_path / "snapshot.npz")
+    keys = np.array([1], dtype=np.uint64)
+    rows = np.ones((1, 2), dtype=np.float32)
+    probas = np.zeros(1, dtype=np.float32)
+    assert reservoir.offer(keys, rows, rows, probas, _reservoir_ids(1, 1), completes_cadence=False)
+    assert reservoir.offer(
+        keys[:0], rows[:0], rows[:0], probas[:0], _reservoir_ids(1, 0), cadence_key=1
+    )
+    before = reservoir.arrays()
+    assert not reservoir.offer(keys, rows, rows, probas, _reservoir_ids(1, 1))
+    with pytest.raises(ValueError, match="Cadence 1 awaits its snapshot"):
+        reservoir.offer(keys, rows, rows, probas, _reservoir_ids(2, 1))
+    assert reservoir.seen == 1
+    assert reservoir.covered == {1}
+    for actual, expected in zip(reservoir.arrays(), before, strict=True):
+        np.testing.assert_array_equal(actual, expected)
+
+    getattr(reservoir, release)()
+    assert reservoir.offer(keys, rows, rows, probas, _reservoir_ids(2, 1))
+    expected_coverage = {1, 2} if release == "save" else {2}
+    assert reservoir.covered == expected_coverage
+    assert reservoir.seen == len(expected_coverage)

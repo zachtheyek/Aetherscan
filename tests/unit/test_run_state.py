@@ -13,7 +13,14 @@ from unittest import mock
 import pytest
 
 from aetherscan import run_state, seeding
-from aetherscan.config import NORMALIZATION_CHOICES, TRANSFORM_VERSIONS, get_config
+from aetherscan.config import (
+    LEGACY_PROPOSAL,
+    NORMALIZATION_CHOICES,
+    PROPOSAL_CHOICES,
+    TRANSFORM_VERSIONS,
+    InferenceConfig,
+    get_config,
+)
 from aetherscan.run_state import (
     STAGE_FINAL_SAVE,
     STAGE_HF_UPLOAD,
@@ -778,3 +785,38 @@ def test_training_differences_accept_manifest_without_shap_budget():
     del recorded["training"]["shap_time_budget_minutes"]
     assert run_state.config_differences(recorded, current) == []
     assert run_state.config_differences(current, recorded) == []
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [{}, {"decision_score": "mc_mean", "overlap_search": False, "classification_threshold": 0.8}],
+)
+def test_proposal_fingerprints_match_master_by_default(settings):
+    payload = get_config().to_dict()
+    payload["inference"].update(settings)
+    legacy = copy.deepcopy(payload)
+    assert legacy["inference"].pop("proposal") == "energy_detection"
+    for fingerprint in (inference_config_fingerprint, preprocessing_config_fingerprint):
+        assert fingerprint(payload) == fingerprint(legacy)
+    payload["inference"]["proposal"] = "tile_grid"
+    for fingerprint in (inference_config_fingerprint, preprocessing_config_fingerprint):
+        assert fingerprint(payload) != fingerprint(legacy)
+
+
+def test_legacy_proposal_names_energy_detection():
+    # The constant says what configurations written before the setting meant. It is not the
+    # default: editing it would change the fingerprint of every energy-detection run.
+    assert LEGACY_PROPOSAL == "energy_detection"
+    assert PROPOSAL_CHOICES == ("energy_detection", "tile_grid")
+
+
+def test_proposal_fingerprints_use_legacy_value_after_default_changes(monkeypatch):
+    monkeypatch.setattr(InferenceConfig, "proposal", "tile_grid")
+    legacy = get_config().to_dict()
+    legacy["inference"].pop("proposal")
+    config = copy.deepcopy(legacy)
+    for fingerprint in (inference_config_fingerprint, preprocessing_config_fingerprint):
+        config["inference"]["proposal"] = "energy_detection"
+        assert fingerprint(config) == fingerprint(legacy)
+        config["inference"]["proposal"] = "tile_grid"
+        assert fingerprint(config) != fingerprint(legacy)

@@ -40,6 +40,7 @@ from aetherscan.config import (
     BetaVAEConfig,
     Config,
     DataConfig,
+    InferenceConfig,
     TrainingConfig,
     get_config,
 )
@@ -2900,6 +2901,7 @@ class TestApplySavedConfigPrecedence:
 
         inference_fields = {f.name for f in dc_fields(InferenceConfig)}
         fingerprinted = inference_fields - _INFERENCE_FINGERPRINT_EXCLUDE_INFERENCE_KEYS
+        assert "proposal" in fingerprinted
         assert (
             fingerprinted
             - {
@@ -3527,3 +3529,216 @@ def test_shap_cli_settings_are_applied():
 def test_shap_cli_validation(flag, value):
     args = _parse(["train", f"--{flag}={value}"])
     assert any(error.cli_flag == f"--{flag}" for error in collect_validation_errors(args, None))
+
+
+def test_proposal_cli_and_saved_config(tmp_path, caplog, capsys, monkeypatch):
+    config = get_config()
+    apply_args_to_config(_parse(["inference"]))
+    assert (
+        config.inference.proposal == config.to_dict()["inference"]["proposal"] == "energy_detection"
+    )
+
+    apply_args_to_config(_parse(["inference", "--proposal", "tile_grid"]))
+    saved = config.to_dict()
+    assert config.inference.proposal == saved["inference"]["proposal"] == "tile_grid"
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(saved))
+    apply_args_to_config(_parse(["inference", "--proposal", "energy_detection"]))
+    apply_saved_config(str(path))
+    assert config.inference.proposal == "tile_grid"
+
+    monkeypatch.setattr(InferenceConfig, "proposal", "tile_grid")
+    saved["inference"].pop("proposal")
+    path.write_text(json.dumps(saved))
+    caplog.clear()
+    apply_saved_config(str(path))
+    assert config.inference.proposal == "energy_detection"
+    assert "proposal" not in caplog.text
+
+    with pytest.raises(SystemExit) as error:
+        _parse(["inference", "--proposal", "invalid"])
+    assert error.value.code == 2
+    message = capsys.readouterr().err
+    assert "energy_detection" in message and "tile_grid" in message
+
+    errors = collect_validation_errors(
+        argparse.Namespace(command="inference", proposal="invalid"), 1
+    )
+    [error] = [error for error in errors if error.field == "inference.proposal"]
+    assert "energy_detection" in error.message and "tile_grid" in error.message
+
+
+@pytest.mark.parametrize(
+    ("proposal", "inference_files", "refused"),
+    [
+        ("tile_grid", None, True),
+        ("tile_grid", ["catalog.csv"], False),
+        ("energy_detection", None, False),
+    ],
+)
+def test_tile_proposal_needs_a_catalogue(proposal, inference_files, refused):
+    # The --test-files path has no tile branch: the setting would be ignored there and
+    # would still change the fingerprints.
+    args = argparse.Namespace(
+        command="inference", proposal=proposal, inference_files=inference_files
+    )
+    messages = [
+        error.message
+        for error in collect_validation_errors(args, 1)
+        if error.field == "inference.proposal"
+    ]
+    assert len(messages) == int(refused)
+    if refused:
+        assert "--inference-files" in messages[0] and "--test-files" in messages[0]
+
+
+@pytest.mark.parametrize(
+    ("proposal_args", "fraction", "refused"),
+    [
+        (["--proposal", "tile_grid"], 0.3, True),
+        ([], 0.3, False),
+        (["--proposal", "tile_grid"], 0.5, False),
+    ],
+)
+def test_tile_grid_overlap_stride_validation(proposal_args, fraction, refused):
+    args = _parse(
+        [
+            "inference",
+            "--inference-files",
+            "catalog.csv",
+            *proposal_args,
+            "--store-downsampled-stamps",
+            "--overlap-fraction",
+            str(fraction),
+        ]
+    )
+    errors = [
+        error
+        for error in collect_validation_errors(args, 1)
+        if error.field == "inference.overlap_fraction"
+    ]
+    assert len(errors) == int(refused)
+    if refused:
+        [error] = errors
+        assert error.current == fraction
+        assert error.fix_kind == "cross_param"
+        assert "Invalid tile stride 1228" in error.message
+
+
+@pytest.mark.parametrize("proposal", ["tile_grid", "energy_detection"])
+def test_tile_grid_observation_count_validation(proposal):
+    args = _parse(
+        [
+            "inference",
+            "--inference-files",
+            "catalog.csv",
+            "--proposal",
+            proposal,
+            "--cadence-expected-obs",
+            "5",
+        ]
+    )
+    errors = [
+        error
+        for error in collect_validation_errors(args, 1)
+        if error.field == "inference.cadence_expected_obs"
+    ]
+    assert len(errors) == int(proposal == "tile_grid")
+    if proposal == "tile_grid":
+        [error] = errors
+        assert error.current == 5
+        assert error.fix_kind == "cross_param"
+        assert (
+            "inference.cadence_expected_obs=5 must equal data.num_observations=6" in error.message
+        )
+
+
+@pytest.mark.parametrize("proposal", ["tile_grid", "energy_detection"])
+@pytest.mark.parametrize(
+    ("data", "inference_settings", "field", "message", "cascade_message"),
+    [
+        ({"num_observations": 5}, {}, "data.num_observations", "six-observation", None),
+        ({"time_bins": 12}, {}, "data.time_bins", "16-time-bin", None),
+        (
+            {"width_bin": 2048},
+            {},
+            "inference.stamp_width",
+            "Saved config mismatch",
+            "--stamp-width (4096) must equal --width-bin (2048)",
+        ),
+        (
+            {"width_bin": 4095},
+            {"stamp_width": 4095},
+            "inference.stamp_width",
+            "stamp_width=4095 is not divisible by downsample_factor=8",
+            "--stamp-width (4095) must be divisible by --downsample-factor (8)",
+        ),
+        (
+            {"downsample_factor": 4},
+            {},
+            "data.width_bin",
+            "1024 frequency bins",
+            None,
+        ),
+        ({"downsample_factor": 0}, {}, "data.downsample_factor", "positive integer", None),
+        ({"downsample_factor": -8}, {}, "data.downsample_factor", "positive integer", None),
+        ({"downsample_factor": 8.0}, {}, "data.downsample_factor", "positive integer", None),
+        ({"downsample_factor": True}, {}, "data.downsample_factor", "positive integer", None),
+    ],
+)
+def test_tile_grid_validates_saved_geometry(
+    tmp_path, proposal, data, inference_settings, field, message, cascade_message
+):
+    path = tmp_path / "saved.json"
+    path.write_text(
+        json.dumps(
+            {
+                "data": data,
+                "inference": {"decision_score": "deterministic", **inference_settings},
+            }
+        )
+    )
+    apply_saved_config(str(path))
+    args = _parse(["inference", "--inference-files", "catalog.csv", "--proposal", proposal])
+    errors = collect_validation_errors(args, 1)
+    if proposal == "tile_grid":
+        matching = [
+            error
+            for error in errors
+            if error.field == "inference.config_path" and message in error.message
+        ]
+        [error] = matching
+        assert error.fix_kind == "cross_param"
+    else:
+        messages = [error.message for error in errors if error.field == field]
+        if cascade_message is None:
+            assert messages == []
+        else:
+            assert len(messages) == 1 and cascade_message in messages[0]
+
+
+@pytest.mark.parametrize("value", [16.0, 6.0, None, True])
+@pytest.mark.parametrize(
+    ("section", "field"),
+    [
+        ("data", "num_observations"),
+        ("data", "time_bins"),
+        ("inference", "stamp_width"),
+        ("data", "width_bin"),
+        ("data", "downsample_factor"),
+    ],
+)
+def test_tile_grid_rejects_noninteger_saved_geometry(tmp_path, section, field, value):
+    path = tmp_path / "saved.json"
+    saved = {"data": {}, "inference": {"decision_score": "deterministic"}}
+    saved[section][field] = value
+    path.write_text(json.dumps(saved))
+    apply_saved_config(str(path))
+    args = _parse(["inference", "--inference-files", "catalog.csv", "--proposal", "tile_grid"])
+    message = f"{section}.{field} must be a positive integer, got {value!r}"
+    [error] = [error for error in collect_validation_errors(args, 1) if error.message == message]
+    assert error.field == "inference.config_path"
+    assert error.fix_kind == "cross_param"
+
+    args.proposal = "energy_detection"
+    assert all(error.message != message for error in collect_validation_errors(args, 1))

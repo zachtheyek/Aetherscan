@@ -24,8 +24,9 @@ import numpy as np
 import tensorflow as tf
 from dotenv import find_dotenv, load_dotenv
 
+from aetherscan import location_probe, tile_grid
 from aetherscan.benchmark import stage_timer
-from aetherscan.candidate_figures import write_candidate_snippet_sidecar
+from aetherscan.candidate_figures import write_candidate_snippet_sidecar, write_candidate_snippets
 from aetherscan.candidate_triage import partition_candidates_by_frequency, report_exclusion_ranges
 from aetherscan.cli import (
     apply_args_to_config,
@@ -35,7 +36,7 @@ from aetherscan.cli import (
     setup_argument_parser,
     validate_args,
 )
-from aetherscan.config import get_config, init_config
+from aetherscan.config import Config, get_config, init_config
 from aetherscan.dashboard_launcher import launch_dashboard
 from aetherscan.db import get_db, get_machine_name, init_db
 from aetherscan.db.db import DatabaseCommitOutcomeUnknownError, DatabaseWriteError
@@ -67,8 +68,10 @@ from aetherscan.preprocessing import (
     InvalidInferenceDataError,
     LoadedInferenceData,
     PendingCadence,
+    TileDirectoryError,
     catalog_stamp_starts,
     derive_cadence_provenance,
+    observation_file_identities,
     refusal_provenance_matches,
 )
 from aetherscan.run_state import inference_config_fingerprint, run_state_path
@@ -667,12 +670,18 @@ def _prefetch_cadence(
     GPU main thread between cadences; here it hides under the prefetch pipeline).
 
     Returns (cadence_result, cadence_data, permanent_load_error). A cadence without stamps
-    returns no result. The inference thread records permanent load failures and retries
-    transient prefetch failures, which return neither data nor a permanent error.
+    returns no result. Tile grids return a plan without loaded data. The inference thread
+    records permanent load failures and retries transient prefetch failures, which return
+    neither data nor a permanent error.
     """
     cadence_result = preprocessor.process_pending_cadence(unit)
     if cadence_result is None:
         return None, None, None
+    config = get_config()
+    if config is None:
+        raise ValueError("get_config() returned None")
+    if config.inference.proposal == "tile_grid":
+        return cadence_result, None, None
     try:
         # The loader already returns float32. Keep its array (like astype(copy=False))
         # to avoid copying gigabytes of stamps in the prefetch thread.
@@ -772,6 +781,102 @@ def _check_all_rows_rejected(cadence_data: LoadedInferenceData) -> None:
         )
 
 
+def _load_cadence_provenance(
+    cadence_result: CadenceResult,
+    n_file_rows: int,
+    config: Config,
+    *,
+    grid: bool = False,
+) -> tuple[list[int] | np.ndarray, dict, list[list[int]]]:
+    identities: list[list[int]] = []
+    # Per-cadence provenance from the group key + metadata JSON
+    try:
+        with open(cadence_result.metadata_path) as f:
+            metadata = json.load(f)
+        if not isinstance(metadata, dict):
+            raise ValueError("expected a JSON object")
+        stamp_starts = catalog_stamp_starts(metadata, n_file_rows)
+        if grid:
+            stamp_starts = np.asarray(stamp_starts)
+            if (
+                not np.issubdtype(stamp_starts.dtype, np.integer)
+                or stamp_starts.shape != (n_file_rows,)
+                or np.any(stamp_starts < 0)
+            ):
+                raise ValueError("stamp_starts must be nonnegative fine-channel indices")
+            # NOTE: the comparison with the exact grid below implies this check's conditions
+            # on the starts, but not the one on the stamp width. It also gives the specific
+            # message first, and it runs before geometry.nchans has been validated.
+            tile_grid.check_tile_starts(stamp_starts, config)
+            nchans = metadata["geometry"]["nchans"]
+            if type(nchans) is not int:
+                raise ValueError("geometry.nchans must be an integer")
+            if int(stamp_starts[-1]) + config.inference.stamp_width > nchans:
+                raise ValueError("last tile extends beyond the band")
+            if metadata["proposal"] != "tile_grid":
+                raise ValueError("proposal must be tile_grid")
+            if metadata["h5_paths"] != cadence_result.h5_paths:
+                raise ValueError("h5_paths do not match the planned observations")
+            identities = metadata["h5_file_identities"]
+            if (
+                not isinstance(identities, list)
+                or len(identities) != len(cadence_result.h5_paths)
+                or any(
+                    not isinstance(identity, list)
+                    or len(identity) != 3
+                    or any(type(value) is not int for value in identity)
+                    for identity in identities
+                )
+            ):
+                raise ValueError("h5_file_identities must contain three integers per observation")
+            if metadata["inference_config_fingerprint"] != inference_config_fingerprint(
+                config.to_dict()
+            ):
+                raise ValueError("inference_config_fingerprint does not match this run")
+            width = config.inference.stamp_width
+            stride = tile_grid.tile_stride(config)
+            if metadata["stamp_width"] != width or metadata["tile_stride"] != stride:
+                raise ValueError("stamp_width or tile_stride does not match the configured grid")
+            if (nchans - width) // stride + 1 != n_file_rows or not np.array_equal(
+                stamp_starts, tile_grid.tile_starts(nchans, width, stride)
+            ):
+                raise ValueError("stamp_starts do not match the configured grid")
+            geometry = metadata["geometry"]
+            fch1, foff = geometry["fch1"], geometry["foff"]
+            frequencies = metadata["stamp_frequencies_mhz"]
+            # NOTE: exact equality with the expression DataPreprocessor._plan_tile_cadence
+            # writes: the two must keep the same order of operations.
+            if (
+                not isinstance(frequencies, list)
+                or len(frequencies) != n_file_rows
+                or any(
+                    frequency != fch1 + foff * (int(start) + width // 2)
+                    for frequency, start in zip(frequencies, stamp_starts, strict=True)
+                )
+            ):
+                raise ValueError("stamp_frequencies_mhz do not match the configured grid")
+            stamp_starts = stamp_starts.astype(np.int64, copy=False)
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        if grid:
+            raise PermanentCadenceInferenceError(
+                f"Cadence {cadence_result.key}: tile sidecar "
+                f"{cadence_result.metadata_path} is unusable ({e}). A new run plans this "
+                f"cadence again."
+            ) from e
+        raise PermanentCadenceInferenceError(
+            f"Cadence {cadence_result.key}: stamp sidecar "
+            f"{cadence_result.metadata_path} is unusable ({e}). A fresh run can re-extract "
+            f"the stamps from this cadence's observations."
+        ) from e
+    provenance = derive_cadence_provenance(
+        key=cadence_result.key,
+        group_by_cols=config.inference.cadence_group_by_cols,
+        metadata=metadata,
+    )
+
+    return stamp_starts, provenance, identities
+
+
 def _infer_cadence(
     pipeline: InferencePipeline,
     unit: PendingCadence,
@@ -794,27 +899,11 @@ def _infer_cadence(
     db = get_db()
     if db is None:
         raise ValueError("get_db() returned None")
-    tag = config.checkpoint.save_tag
 
     _check_all_rows_rejected(cadence_data)
 
-    # Per-cadence provenance from the group key + metadata JSON
-    try:
-        with open(cadence_result.metadata_path) as f:
-            metadata = json.load(f)
-        if not isinstance(metadata, dict):
-            raise ValueError("expected a JSON object")
-        stamp_starts = catalog_stamp_starts(metadata, cadence_data.n_file_rows)
-    except (OSError, ValueError) as e:
-        raise PermanentCadenceInferenceError(
-            f"Cadence {cadence_result.key}: stamp sidecar "
-            f"{cadence_result.metadata_path} is unusable ({e}). A fresh run can re-extract "
-            f"the stamps from this cadence's observations."
-        ) from e
-    provenance = derive_cadence_provenance(
-        key=cadence_result.key,
-        group_by_cols=config.inference.cadence_group_by_cols,
-        metadata=metadata,
+    stamp_starts, provenance, _ = _load_cadence_provenance(
+        cadence_result, cadence_data.n_file_rows, config
     )
 
     stage_start = time.time()
@@ -839,38 +928,181 @@ def _infer_cadence(
 
         duration_s = time.time() - stage_start
 
-        confidence_summary = summarize_confidences(
-            results["proba_true"],
-            config.inference.classification_threshold,
-            config.inference.decision_score,
+        _commit_cadence_inference(
+            db,
+            config,
+            unit,
+            cadence_result,
+            config_fingerprint,
+            results,
+            write_buffer,
+            duration_s,
+            n_rejected,
         )
-        confidence_summary["n_load_rejected"] = n_rejected
-        db.write_inference_cadence(
-            npy_path=cadence_result.npy_path,
-            status="inferred",
-            tag=tag,
-            csv_path=unit.group.csv_path,
-            cadence_key=cadence_result.key,
-            cadence_identity=cadence_result.cadence_identity,
-            n_stamps=results["n_cadence_snippets"],
-            n_candidates=results["n_candidates"],
-            confidence_summary=confidence_summary,
-            duration_s=duration_s,
-            config_fingerprint=config_fingerprint,
-            write_buffer=write_buffer,
+
+    results["provenance"] = provenance
+    results["duration_s"] = duration_s
+    return results
+
+
+def _commit_cadence_inference(
+    db,
+    config,
+    unit: PendingCadence,
+    cadence_result: CadenceResult,
+    config_fingerprint: str,
+    results: dict,
+    write_buffer: list[tuple[str, tuple]],
+    duration_s: float,
+    n_rejected: int,
+) -> None:
+    tag = config.checkpoint.save_tag
+    confidence_summary = summarize_confidences(
+        results["proba_true"],
+        config.inference.classification_threshold,
+        config.inference.decision_score,
+    )
+    confidence_summary["n_load_rejected"] = n_rejected
+    if config.inference.proposal == "tile_grid":
+        confidence_summary.update(proposal="tile_grid", n_tiles=cadence_result.n_hits)
+    db.write_inference_cadence(
+        npy_path=cadence_result.npy_path,
+        status="inferred",
+        tag=tag,
+        csv_path=unit.group.csv_path,
+        cadence_key=cadence_result.key,
+        cadence_identity=cadence_result.cadence_identity,
+        n_stamps=results["n_cadence_snippets"],
+        n_candidates=results["n_candidates"],
+        confidence_summary=confidence_summary,
+        duration_s=duration_s,
+        config_fingerprint=config_fingerprint,
+        write_buffer=write_buffer,
+    )
+    try:
+        committed = db.commit_inference_cadence(
+            write_buffer, tag=tag, npy_path=cadence_result.npy_path
+        )
+    except DatabaseCommitOutcomeUnknownError as error:
+        raise DatabaseCommitOutcomeUnknownError(
+            f"Commit outcome is unknown for cadence {cadence_result.key} "
+            f"({cadence_result.npy_path})"
+        ) from error
+    if not committed:
+        db.raise_if_failed()
+        raise RuntimeError(f"Database write failed for cadence {cadence_result.key}")
+
+
+def _infer_tile_cadence(
+    pipeline: InferencePipeline,
+    unit: PendingCadence,
+    cadence_result: CadenceResult,
+    config_fingerprint: str,
+) -> dict:
+    """Read and score one cadence's regular grid, retaining pixels only for candidates."""
+    config = get_config()
+    if config is None:
+        raise ValueError("get_config() returned None")
+    db = get_db()
+    if db is None:
+        raise ValueError("get_db() returned None")
+
+    n_tiles = cadence_result.n_hits
+    starts, provenance, planned_identities = _load_cadence_provenance(
+        cadence_result, n_tiles, config, grid=True
+    )
+    npy_path = cadence_result.npy_path
+    h5_paths = cadence_result.h5_paths
+    cadence_key = cadence_content_key(h5_paths)
+    block_tiles = tile_grid.block_tile_count(
+        config, pipeline.num_replicas * pipeline.per_replica_inf_batch_size
+    )
+    n_blocks = (n_tiles + block_tiles - 1) // block_tiles
+    write_buffer: list[tuple[str, tuple]] = []
+    scored_blocks: list[dict] = []
+    candidate_indices: list[np.ndarray] = []
+    candidate_stamps: list[np.ndarray] = []
+    n_rejected = 0
+    stage_start = time.time()
+    with stage_timer(f"inference.infer_cadence_{unit.index:03d}"):
+        logger.info(
+            f"Cadence {cadence_result.key}: scoring {n_tiles} tiles in {n_blocks} "
+            f"block(s) of up to {block_tiles} tiles"
         )
         try:
-            committed = db.commit_inference_cadence(
-                write_buffer, tag=tag, npy_path=cadence_result.npy_path
+            source = tile_grid.TileSource(
+                h5_paths, config, location_probe.resolve_data_dtypes(h5_paths)
             )
-        except DatabaseCommitOutcomeUnknownError as error:
-            raise DatabaseCommitOutcomeUnknownError(
-                f"Commit outcome is unknown for cadence {cadence_result.key} "
-                f"({cadence_result.npy_path})"
-            ) from error
-        if not committed:
-            db.raise_if_failed()
-            raise RuntimeError(f"Database write failed for cadence {cadence_result.key}")
+            for block in tile_grid.tile_blocks(n_tiles, block_tiles):
+                with stage_timer("read_tiles"):
+                    raw = tile_grid.read_tile_block(source, starts[block.start : block.stop])
+                with stage_timer("normalize_tiles"):
+                    normalized, valid = tile_grid.normalize_tile_block(raw, config)
+                valid_positions = np.flatnonzero(valid)
+                n_rejected += len(block) - len(valid_positions)
+                if len(valid_positions):
+                    indices = (valid_positions + block.start).astype(np.int64, copy=False)
+                    scored = pipeline.run_inference(
+                        data=normalized,
+                        npy_path=npy_path,
+                        snippet_indices=indices,
+                        n_file_rows=n_tiles,
+                        cadence_key=cadence_key,
+                        stamp_starts=starts,
+                        write_buffer=write_buffer,
+                        completes_cadence=False,
+                        quiet=True,
+                        **provenance,
+                    )
+                    scored_blocks.append(scored)
+                    candidates = scored["predictions"] == 1
+                    if candidates.any():
+                        candidate_indices.append(indices[candidates])
+                        candidate_stamps.append(raw[valid_positions[candidates]])
+                del raw, normalized
+            current_identities = observation_file_identities(h5_paths)
+            for path, planned, current in zip(
+                h5_paths, planned_identities, current_identities, strict=True
+            ):
+                if planned != current:
+                    raise RuntimeError(
+                        f"Observation file {path} changed while the cadence was being scored "
+                        f"(inode, size, mtime in ns: planned {planned}, now {current})"
+                    )
+            if scored_blocks:
+                pipeline.complete_split_cadence(cadence_key)
+        except Exception as e:
+            raise_if_shutdown_requested(e)
+            pipeline.discard_open_cadence()
+            raise
+
+        if not scored_blocks:
+            raise PermanentCadenceInferenceError(
+                f"all {n_tiles} tiles were rejected by the validity filter"
+            )
+        if candidate_indices:
+            write_candidate_snippets(
+                npy_path, np.concatenate(candidate_indices), np.concatenate(candidate_stamps)
+            )
+        counts = ("n_cadence_snippets", "n_processed", "n_candidates")
+        results = {
+            key: sum(block[key] for block in scored_blocks)
+            if key in counts
+            else np.concatenate([block[key] for block in scored_blocks])
+            for key in scored_blocks[0]
+        }
+        duration_s = time.time() - stage_start
+        _commit_cadence_inference(
+            db,
+            config,
+            unit,
+            cadence_result,
+            config_fingerprint,
+            results,
+            write_buffer,
+            duration_s,
+            n_rejected,
+        )
 
     results["provenance"] = provenance
     results["duration_s"] = duration_s
@@ -905,6 +1137,7 @@ def _run_streaming_csv_inference(
                                  COMPLETION order (#401) — scores are keyed on cadence
                                  and stamp content, so results are order-independent
 
+    For tile grids, prefetch plans the grid and the main thread reads and scores blocks.
     Cadence failures are recorded as status='failed' in the manifest. The pass processes
     the remaining cadences before reporting any failures. A later pass in the same run
     retries transient failures and skips the entries in permanent_failures. An empty
@@ -924,7 +1157,32 @@ def _run_streaming_csv_inference(
     if permanent_failures is None:
         permanent_failures = {}
 
-    units = preprocessor.plan_cadences()
+    tile_proposal = config.inference.proposal == "tile_grid"
+    if tile_proposal:
+        try:
+            location_probe.validate_config(config)
+            if config.inference.cadence_expected_obs != config.data.num_observations:
+                raise ValueError(
+                    f"inference.cadence_expected_obs={config.inference.cadence_expected_obs} "
+                    f"must equal data.num_observations={config.data.num_observations}"
+                )
+            # Keep this check for callers that configure inference without the CLI.
+            tile_grid.tile_stride(config)
+        except ValueError as e:
+            raise NonRetryableInferenceError(str(e)) from e
+        except TypeError as e:
+            # A value of the wrong type (a null in a saved configuration) is there on every
+            # attempt too.
+            raise NonRetryableInferenceError(f"Unusable tile-grid setting: {e}") from e
+
+    try:
+        units = preprocessor.plan_cadences()
+    except ValueError as e:
+        if tile_proposal or isinstance(e, TileDirectoryError):
+            # A stamp file at a tile path, or a tile run's marker in a stamp directory, is
+            # there on every attempt.
+            raise NonRetryableInferenceError(str(e)) from e
+        raise
     if not units:
         raise NonRetryableInferenceError(
             "No cadence work units produced from the configured inference CSVs"
@@ -1038,6 +1296,8 @@ def _run_streaming_csv_inference(
         if reservoir.capacity > 0:
             cadence_key = cadence_content_key(unit.group.h5_paths)
             if cadence_key not in reservoir.covered and cadence_key not in reservoir.known_gaps:
+                # Tiles have no stamp file. Record a gap because rescoring would incur
+                # the full cost of processing the cadence again.
                 if os.path.isfile(unit.npy_path):
                     logger.warning(
                         f"Cadence {unit.group.key} under tag {tag}: completed cadence is missing "
@@ -1096,41 +1356,51 @@ def _run_streaming_csv_inference(
         f"({totals['n_skipped']} already inferred, {totals['n_resumed_refusals']} resumed refusals)"
     )
 
-    prune_stamps = _resolve_prune_stamps(config)
-    logger.info(
-        f"Stamp-cache pruning: {'ON' if prune_stamps else 'OFF'} "
-        f"({'explicit' if config.inference.prune_stamps is not None else 'default'}; "
-        f"{'fingerprint-scoped default cache dir' if config.inference.preprocess_output_dir is None else 'explicit --preprocess-output-dir'})"
-    )
-    if not prune_stamps:
-        # Loud on purpose (#399): keeping the cache is the right default for subset-scale
-        # work (re-scores under the same ED config skip preprocessing entirely), but a
-        # full catalog writes ~30-90 TB of stamps — a catalog run without --prune-stamps
-        # dies on disk after a few hundred cadences.
+    if tile_proposal:
+        prune_stamps = False
+        logger.info("The tile proposal keeps candidates only. Stamp-cache pruning does not apply.")
+    else:
+        prune_stamps = _resolve_prune_stamps(config)
+        cache_scope = (
+            "fingerprint-scoped default cache dir"
+            if config.inference.preprocess_output_dir is None
+            else "explicit --preprocess-output-dir"
+        )
         logger.info(
-            "Stamp cache will be RETAINED (~1 GB/cadence average; enables free re-scores "
-            "under the same ED config). Catalog-scale runs should pass --prune-stamps to "
-            "bound disk usage."
+            f"Stamp-cache pruning: {'ON' if prune_stamps else 'OFF'} "
+            f"({'explicit' if config.inference.prune_stamps is not None else 'default'}; "
+            f"{cache_scope})"
         )
+        if not prune_stamps:
+            # Loud on purpose (#399): keeping the cache is the right default for subset-scale
+            # work (re-scores under the same ED config skip preprocessing entirely), but a
+            # full catalog writes ~30-90 TB of stamps — a catalog run without --prune-stamps
+            # dies on disk after a few hundred cadences.
+            logger.info(
+                "Stamp cache will be RETAINED (~1 GB/cadence average; enables free re-scores "
+                "under the same ED config). Catalog-scale runs should pass --prune-stamps to "
+                "bound disk usage."
+            )
 
-    # RAM preflight (#408): warn — never clamp — when the catalog's per-band worst case
-    # exceeds the host budget at the configured depth. psutil is already a hard transitive
-    # dependency (aetherscan.monitor imports it at module level); the local import +
-    # blanket guard exist so a preflight failure of ANY kind degrades to one INFO line —
-    # this estimate must never be able to fail a science run.
-    try:
-        import psutil  # noqa: PLC0415
+        # RAM preflight (#408): warn — never clamp — when the catalog's per-band worst case
+        # exceeds the host budget at the configured depth. psutil is already a hard transitive
+        # dependency (aetherscan.monitor imports it at module level); the local import +
+        # blanket guard exist so a preflight failure of ANY kind degrades to one INFO line —
+        # this estimate must never be able to fail a science run.
+        try:
+            import psutil  # noqa: PLC0415
 
-        preflight_warning = _prefetch_ram_preflight(
-            pending,
-            config.inference.cadence_group_by_cols,
-            max(1, config.inference.prefetch_depth),
-            psutil.virtual_memory().total / 1e9,
-        )
-        if preflight_warning:
-            logger.warning(preflight_warning)
-    except Exception as e:
-        logger.info(f"RAM preflight skipped ({e}); run is unaffected")
+            preflight_warning = _prefetch_ram_preflight(
+                pending,
+                config.inference.cadence_group_by_cols,
+                max(1, config.inference.prefetch_depth),
+                psutil.virtual_memory().total / 1e9,
+            )
+            if preflight_warning:
+                logger.warning(preflight_warning)
+        except Exception as e:
+            raise_if_shutdown_requested(e)
+            logger.info(f"RAM preflight skipped ({e}); run is unaffected")
 
     transient_failures: dict[str, str] = {}
     pipeline = None
@@ -1138,7 +1408,8 @@ def _run_streaming_csv_inference(
         # Start the persistent energy-detection pool from the main thread BEFORE any
         # background thread exists (forking after threads spin up risks inheriting
         # mid-operation locks in the children)
-        preprocessor.start_energy_detection_pool()
+        if not tile_proposal:
+            preprocessor.start_energy_detection_pool()
         unwind_error = None
         try:
             # Prefetch depth (#298 N2) with completion-order consumption (#401): `depth`
@@ -1202,29 +1473,34 @@ def _run_streaming_csv_inference(
 
                     # Record failed cadences and continue with the rest of the catalog.
                     try:
-                        if permanent_load_error is not None:
-                            raise permanent_load_error
-                        if cadence_data is None:
-                            # Retry a failed prefetch load on the inference thread.
-                            with stage_timer(
-                                f"inference.infer_cadence_{unit.index:03d}.load_lognorm"
-                            ):
-                                cadence_data = preprocessor.load_inference_data(
-                                    cadence_result.npy_path, parallel=False
-                                )
-                        results = _infer_cadence(
-                            pipeline,
-                            unit,
-                            cadence_result,
-                            current_fingerprint,
-                            cadence_data=cadence_data,
-                        )
-                        # Release the prefetched array as soon as _infer_cadence returns
-                        # (its own del only clears the callee's reference): with
-                        # prefetch_depth cadences already loading behind this one, holding
-                        # it until the next iteration's rebind would stack an extra
-                        # cadence-sized array on peak RAM
-                        del cadence_data
+                        if tile_proposal:
+                            results = _infer_tile_cadence(
+                                pipeline, unit, cadence_result, current_fingerprint
+                            )
+                        else:
+                            if permanent_load_error is not None:
+                                raise permanent_load_error
+                            if cadence_data is None:
+                                # Retry a failed prefetch load on the inference thread.
+                                with stage_timer(
+                                    f"inference.infer_cadence_{unit.index:03d}.load_lognorm"
+                                ):
+                                    cadence_data = preprocessor.load_inference_data(
+                                        cadence_result.npy_path, parallel=False
+                                    )
+                            results = _infer_cadence(
+                                pipeline,
+                                unit,
+                                cadence_result,
+                                current_fingerprint,
+                                cadence_data=cadence_data,
+                            )
+                            # Release the prefetched array as soon as _infer_cadence returns
+                            # (its own del only clears the callee's reference): with
+                            # prefetch_depth cadences already loading behind this one, holding
+                            # it until the next iteration's rebind would stack an extra
+                            # cadence-sized array on peak RAM
+                            del cadence_data
                     except DatabaseWriteError:
                         raise
                     except Exception as e:

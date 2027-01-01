@@ -21,7 +21,9 @@ from typing import Any
 from aetherscan.candidate_triage import normalized_frequency_ranges
 from aetherscan.config import (
     LEGACY_NORMALIZATION,
+    LEGACY_PROPOSAL,
     NORMALIZATION_CHOICES,
+    PROPOSAL_CHOICES,
     TRANSFORM_VERSIONS,
     BetaVAEConfig,
     DataConfig,
@@ -29,10 +31,12 @@ from aetherscan.config import (
     TrainingConfig,
     get_config,
 )
+from aetherscan.location_probe import model_geometry_errors
 from aetherscan.run_state import (
     _INFERENCE_FINGERPRINT_EXCLUDE_INFERENCE_KEYS,
     _INFERENCE_SAVED_CONFIG_DATA_KEYS,
 )
+from aetherscan.tile_grid import grid_stride
 
 logger = logging.getLogger(__name__)
 
@@ -971,6 +975,16 @@ def _add_inference_flags_to(parser):
         help="Score used for candidate verdicts: deterministic forest probability (default), or the legacy screen followed by Monte-Carlo mean",
     )
     parser.add_argument(
+        "--proposal",
+        choices=PROPOSAL_CHOICES,
+        default=None,
+        help=(
+            "Use energy_detection (default), or score every tile on a regular grid with "
+            "the experimental tile_grid proposal and keep only candidates. The grid step is "
+            "--overlap-fraction times --stamp-width, or the stamp width with overlap search off."
+        ),
+    )
+    parser.add_argument(
         "--screening-threshold",
         type=float,
         default=None,
@@ -1103,13 +1117,29 @@ def _add_inference_flags_to(parser):
         "--overlap-fraction",
         type=float,
         default=None,
-        help="Fractional offset (relative to stamp_width) for overlap-search stamps (default: 0.5)",
+        help=(
+            "Fractional offset (relative to stamp_width) for overlap-search stamps "
+            "(default: 0.5). Also sets the grid step under --proposal tile_grid."
+        ),
     )
     parser.add_argument(
         "--preprocess-output-dir",
         type=str,
         default=None,
-        help="Directory for per-cadence .npy outputs from preprocessing. Default: the content-addressed stamp cache {data_path}/cache/stamps/ed_<hash>/ keyed on the energy-detection config fingerprint, with filenames hashed from each cadence's ordered h5 path list — runs sharing an ED config reuse each other's stamps automatically regardless of catalog name, and any ED-config change resolves to a fresh directory. Pass a directory explicitly to pin/share one location (reuse is still guarded by the sidecar's recorded h5 paths, ED fingerprint, and per-file size/mtime)",
+        help=(
+            "Directory for per-cadence .npy outputs from preprocessing. Default: the "
+            "content-addressed stamp cache {data_path}/cache/stamps/ed_<hash>/ keyed on "
+            "the energy-detection config fingerprint, with filenames hashed from each "
+            "cadence's ordered h5 path list — runs sharing an ED config reuse each "
+            "other's stamps automatically regardless of catalog name, and any ED-config "
+            "change resolves to a fresh directory. Pass a directory explicitly to "
+            "pin/share one location (reuse is still guarded by the sidecar's recorded "
+            "h5 paths, ED fingerprint, and per-file size/mtime). With --proposal tile_grid, "
+            "use <display tag>/run_<inference fingerprint prefix> under the given directory "
+            "or {data_path}/cache/tiles by default. A tile run uses that run subdirectory "
+            "only if it is new, empty, or carries a tile run's .tile_grid marker, and it "
+            "refuses a stamp .npy file at a planned path."
+        ),
     )
 
     parser.add_argument(
@@ -1301,6 +1331,8 @@ def apply_saved_config(config_path: str, *, decision_score_override: str | None 
     config.data.normalization_version = code_version
 
     inference_settings = saved.get("inference")
+    if not isinstance(inference_settings, dict) or "proposal" not in inference_settings:
+        config.inference.proposal = LEGACY_PROPOSAL
     if not isinstance(inference_settings, dict) or "decision_score" not in inference_settings:
         config.inference.decision_score = InferenceConfig.decision_score
         if decision_score_override is None:
@@ -1671,6 +1703,8 @@ def apply_args_to_config(args: argparse.Namespace) -> None:
         config.inference.config_path = args.config_path
     if hasattr(args, "classification_threshold") and args.classification_threshold is not None:
         config.inference.classification_threshold = args.classification_threshold
+    if getattr(args, "proposal", None) is not None:
+        config.inference.proposal = args.proposal
     if getattr(args, "decision_score", None) is not None:
         config.inference.decision_score = args.decision_score
     if hasattr(args, "screening_threshold") and args.screening_threshold is not None:
@@ -3048,6 +3082,33 @@ def collect_validation_errors(
                 )
             )
 
+        proposal = _resolve(args, "proposal", config.inference.proposal)
+        if proposal not in PROPOSAL_CHOICES:
+            errors.append(
+                ValidationError(
+                    field="inference.proposal",
+                    current=proposal,
+                    message=f"--proposal must be energy_detection or tile_grid, got {proposal!r}",
+                    fix_kind="enum",
+                    allowed=PROPOSAL_CHOICES,
+                )
+            )
+        elif proposal == "tile_grid" and inf_files is None:
+            # The --test-files path scores stamp files that exist and has no tile branch:
+            # without this the setting would be ignored and still change the fingerprints.
+            errors.append(
+                ValidationError(
+                    field="inference.proposal",
+                    current=proposal,
+                    message=(
+                        "--proposal tile_grid needs --inference-files: the tile grid is read "
+                        "from a catalogue's raw observations, and --test-files scores stamp "
+                        "files that already exist"
+                    ),
+                    fix_kind="cross_param",
+                )
+            )
+
         decision_score = _resolve(args, "decision_score", config.inference.decision_score)
         if decision_score not in ("deterministic", "mc_mean"):
             errors.append(
@@ -3177,7 +3238,12 @@ def collect_validation_errors(
         if inf_files is not None:
             sw_inf = _resolve(args, "stamp_width", config.inference.stamp_width)
             wb_inf = _resolve(args, "width_bin", config.data.width_bin)
-            if sw_inf is not None and wb_inf is not None and sw_inf != wb_inf:
+            if (
+                proposal != "tile_grid"
+                and sw_inf is not None
+                and wb_inf is not None
+                and sw_inf != wb_inf
+            ):
                 errors.append(
                     ValidationError(
                         field="inference.stamp_width",
@@ -3210,7 +3276,8 @@ def collect_validation_errors(
             )
             df_inf = _resolve(args, "downsample_factor", config.data.downsample_factor)
             if (
-                store_ds
+                proposal != "tile_grid"
+                and store_ds
                 and sw_inf is not None
                 and df_inf is not None
                 and df_inf > 0
@@ -3368,6 +3435,68 @@ def collect_validation_errors(
                     max_val=1.0,
                 )
             )
+
+        if proposal == "tile_grid":
+            overlap_search = _resolve(args, "overlap_search", config.inference.overlap_search)
+            downsample_factor = _resolve(args, "downsample_factor", config.data.downsample_factor)
+            store_downsampled = _resolve(
+                args, "store_downsampled_stamps", config.inference.store_downsampled_stamps
+            )
+            if (
+                stamp_width is not None
+                and stamp_width > 0
+                and type(downsample_factor) is int
+                and downsample_factor > 0
+                and overlap_fraction is not None
+                and 0 <= overlap_fraction <= 1
+            ):
+                try:
+                    grid_stride(
+                        stamp_width,
+                        overlap_search,
+                        overlap_fraction,
+                        downsample_factor,
+                        store_downsampled,
+                    )
+                except ValueError as error:
+                    errors.append(
+                        ValidationError(
+                            field="inference.overlap_fraction",
+                            current=overlap_fraction,
+                            message=str(error),
+                            fix_kind="cross_param",
+                        )
+                    )
+
+            expected_obs = _resolve(
+                args, "cadence_expected_obs", config.inference.cadence_expected_obs
+            )
+            num_observations = _resolve(args, "num_observations", config.data.num_observations)
+            time_bins = _resolve(args, "time_bins", config.data.time_bins)
+            width_bin = _resolve(args, "width_bin", config.data.width_bin)
+            for message in model_geometry_errors(
+                num_observations, time_bins, stamp_width, width_bin, downsample_factor
+            ):
+                errors.append(
+                    ValidationError(
+                        field="inference.config_path",
+                        current=artifact_paths["config_path"],
+                        message=message,
+                        fix_kind="cross_param",
+                    )
+                )
+            if expected_obs != num_observations:
+                errors.append(
+                    ValidationError(
+                        field="inference.cadence_expected_obs",
+                        current=expected_obs,
+                        message=(
+                            f"inference.cadence_expected_obs={expected_obs} must equal "
+                            f"data.num_observations={num_observations}"
+                        ),
+                        fix_kind="cross_param",
+                    )
+                )
 
         # Visualization suite
         stamp_gallery_top_k = _resolve(

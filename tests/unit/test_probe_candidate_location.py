@@ -504,7 +504,10 @@ def test_probe_matches_pipeline_for_same_stamp(tmp_path, rule):
     pipeline.calibrator = None
     pipeline._reference_reservoir = ReferenceCloudReservoir(0)
     pipeline._write_inference_results = lambda **kwargs: int(kwargs["predictions"].sum())
-    pipeline._distributed_encode = lambda x: (x.reshape(-1, 1), np.full_like(x.reshape(-1, 1), -2))
+    pipeline._distributed_encode = lambda x, **_: (
+        x.reshape(-1, 1),
+        np.full_like(x.reshape(-1, 1), -2),
+    )
 
     def predict(features):
         p = np.clip(0.95 + features[:, 0].astype(np.float64) * 0.08, 0, 1)

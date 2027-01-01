@@ -280,3 +280,29 @@ def test_import_without_tensorflow():
         check=False,
     )
     assert process.returncode == 0, process.stderr
+
+
+@pytest.mark.parametrize(
+    ("stored", "step", "expected"), [(True, 1280, 5120), (False, 1280, 1280), (True, 6000, 6000)]
+)
+def test_block_tile_count(config, stored, step, expected):
+    config.inference.store_downsampled_stamps = stored
+    assert tile_grid.block_tile_count(config, step) == expected
+
+
+def test_block_tile_count_refuses_zero_step(config):
+    with pytest.raises(ValueError, match="step must be positive"):
+        tile_grid.block_tile_count(config, 0)
+
+
+def test_tile_source_matches_probe_context(cadence):
+    source = tile_grid.TileSource(cadence.h5_paths, cadence.config, cadence.data_dtypes)
+    starts = np.array([0, 2048])
+    actual = tile_grid.read_tile_block(source, starts)
+    expected = tile_grid.read_tile_block(cadence, starts)
+    np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
+
+
+def test_block_tile_count_when_one_tile_exceeds_budget(config, monkeypatch):
+    monkeypatch.setattr(tile_grid, "TILE_BLOCK_BYTES", 1)
+    assert tile_grid.block_tile_count(config, step=1280) == 1280

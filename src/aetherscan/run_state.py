@@ -30,7 +30,7 @@ import re
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field
 
-from aetherscan.config import LEGACY_NORMALIZATION, RandomForestConfig
+from aetherscan.config import LEGACY_NORMALIZATION, LEGACY_PROPOSAL, RandomForestConfig
 
 logger = logging.getLogger(__name__)
 
@@ -268,6 +268,14 @@ _PREPROCESSING_FINGERPRINT_EXTRA_EXCLUDE_KEYS = frozenset(
 _CADENCE_GRID_POLICY_VERSION = 4
 
 
+def _inference_fingerprint_fields(inference: dict, excluded: frozenset[str]) -> dict:
+    return {
+        key: value
+        for key, value in inference.items()
+        if key not in excluded and (key != "proposal" or value != LEGACY_PROPOSAL)
+    }
+
+
 def preprocessing_config_fingerprint(config_dict: dict) -> str:
     """
     Stable hash of the PREPROCESSING-result-affecting config — everything that changes what
@@ -285,7 +293,7 @@ def preprocessing_config_fingerprint(config_dict: dict) -> str:
     )
     relevant = {
         "cadence_grid_policy_version": _CADENCE_GRID_POLICY_VERSION,
-        "inference": {k: v for k, v in inference.items() if k not in excluded},
+        "inference": _inference_fingerprint_fields(inference, excluded),
         "data": {k: data[k] for k in _PREPROCESSING_FINGERPRINT_DATA_KEYS if k in data},
     }
     canonical = json.dumps(relevant, sort_keys=True, default=str)
@@ -315,11 +323,9 @@ def inference_config_fingerprint(config_dict: dict) -> str:
             for key in ("seed", "tf_deterministic_ops")
             if key in reproducibility
         },
-        "inference": {
-            k: v
-            for k, v in inference.items()
-            if k not in _INFERENCE_FINGERPRINT_EXCLUDE_INFERENCE_KEYS
-        },
+        "inference": _inference_fingerprint_fields(
+            inference, _INFERENCE_FINGERPRINT_EXCLUDE_INFERENCE_KEYS
+        ),
         "data": {
             **{k: data[k] for k in _PREPROCESSING_FINGERPRINT_DATA_KEYS if k in data},
             **_normalization_fingerprint_fields(data),

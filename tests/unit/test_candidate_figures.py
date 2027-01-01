@@ -623,3 +623,31 @@ class TestDrawCadenceStripFreqAxis:
         bottom = axes[-1]
         assert list(bottom.get_xticks()) == []
         assert bottom.get_xlabel() == "Frequency (bin)"
+
+
+def test_write_candidate_snippets_casts_and_round_trips(tmp_path):
+    npy_path = str(tmp_path / "cadence.npy")
+    stamps = np.arange(2 * 6 * 4 * 8, dtype=np.float64).reshape(2, 6, 4, 8)
+    path = candidate_figures.write_candidate_snippets(
+        npy_path, np.array([1, 4], dtype=np.int32), stamps
+    )
+    assert path == candidate_figures.candidate_sidecar_path(npy_path)
+    with np.load(path) as sidecar:
+        assert sidecar["snippet_indices"].dtype == np.int64
+        assert sidecar["stamps"].dtype == np.float32
+        np.testing.assert_array_equal(sidecar["snippet_indices"], [1, 4])
+        np.testing.assert_array_equal(sidecar["stamps"], stamps)
+
+
+@pytest.mark.parametrize(
+    ("indices", "n_stamps"),
+    [([3, 1], 2), ([1, 1], 2), ([1, 2], 3), ([[1, 2]], 2), (5, 1)],
+    ids=["decreasing", "repeated", "too-few", "two-dimensional", "scalar"],
+)
+def test_write_candidate_snippets_refuses_indices_that_do_not_fit(tmp_path, indices, n_stamps):
+    npy_path = str(tmp_path / "cadence.npy")
+    with pytest.raises(ValueError, match="strictly increasing index per stamp"):
+        candidate_figures.write_candidate_snippets(
+            npy_path, np.array(indices), np.zeros((n_stamps, 6, 4, 8))
+        )
+    assert not os.path.exists(candidate_figures.candidate_sidecar_path(npy_path))
