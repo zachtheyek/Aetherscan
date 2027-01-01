@@ -928,6 +928,21 @@ Hz/s). Rows of different width are not pooled as equal power.**
 - Where: audit report, sections 1.3–1.4; #452.
 - Status: in force as the harness definition.
 
+**8.13 Recovery on the tile grid counts the grid tiles that cover the reference bin, with the
+same injections as a cascade run of the same seed.**
+- Decided: 2027-01-01, assistant.
+- Instead of: `--stat-threshold 0` on the cascade (entry 8.5), which places stamps around
+  hits. Running energy detection in grid mode for a "would the cascade have proposed it"
+  column would read every coarse channel. Two runs with one seed give the same comparison.
+- Why: Placement and pass packing are shared across proposals. Both proposals count coverage
+  of the reference bin, so the two runs can be compared trial by trial. The harness uses
+  production's grid starts and scores only the tiles covering a pass's reference bins, once
+  with the overlays and once on clean data. Each tile's own candidate flag and reference
+  offset measure the response by position inside a tile. Grid recovery counts one outcome
+  per trial.
+- Where: #451, this pull request.
+- Status: pending.
+
 ## 9. Tooling, reports and dependencies
 
 **9.1 The resource monitor reads memory from `/proc/<pid>/status` counters:

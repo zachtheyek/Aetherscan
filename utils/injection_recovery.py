@@ -25,6 +25,8 @@ CASCADE_FIELDS = (
 
 
 def build_parser() -> argparse.ArgumentParser:
+    from aetherscan.config import PROPOSAL_CHOICES  # noqa: PLC0415
+
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--catalog", type=Path, help="Inference-format CSV catalog")
@@ -45,6 +47,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--encoder-path", type=Path, required=True)
     parser.add_argument("--rf-path", type=Path, required=True)
     parser.add_argument("--config-path", type=Path, required=True)
+    parser.add_argument(
+        "--proposal",
+        choices=PROPOSAL_CHOICES,
+        help=(
+            "Proposal stage to measure (default: the saved config's; "
+            "a saved config without the setting means energy_detection)"
+        ),
+    )
     parser.add_argument("--decision-score", choices=("deterministic", "mc_mean"))
     parser.add_argument("--mc-draws", type=int)
     parser.add_argument("--stat-threshold", type=float)
@@ -79,7 +89,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--batch-size", type=int, default=64, help="Number of stamps staged per call"
     )
-    parser.add_argument("--workers", type=int, default=1, help="Energy-detection processes")
+    parser.add_argument(
+        "--workers", type=int, default=1, help="Energy-detection processes (unused in tile_grid)"
+    )
     parser.add_argument(
         "--output-dir", type=Path, required=True, help="Output and resume directory"
     )
@@ -268,12 +280,14 @@ def configure_inference(args):
     import numpy as np  # noqa: PLC0415
 
     from aetherscan import location_probe as probe  # noqa: PLC0415
+    from aetherscan import tile_grid  # noqa: PLC0415
     from aetherscan.cli import apply_saved_config, collect_validation_errors  # noqa: PLC0415
     from aetherscan.config import ReproducibilityConfig, get_config, init_config  # noqa: PLC0415
 
     config = get_config() or init_config()
     apply_saved_config(str(args.config_path), decision_score_override=args.decision_score)
     for name in (
+        "proposal",
         "decision_score",
         "mc_draws",
         "stat_threshold",
@@ -294,9 +308,29 @@ def configure_inference(args):
         raise ValueError("--inference-seed must be a non-negative integer")
     config.reproducibility.seed = inference_seed
     probe.validate_config(config)
-    cascade_fields = {f"inference.{name}" for name in CASCADE_FIELDS}
+    # NOTE: a string raises TypeError in the shared validator's range comparison (#648). It
+    # skips None, which raises TypeError in stride calculation. Check type, finiteness
+    # and range before both so invalid fractions get one message.
+    if config.inference.proposal == "tile_grid":
+        fraction = config.inference.overlap_fraction
+        if config.inference.overlap_search and (
+            type(fraction) not in (int, float) or not 0 <= fraction <= 1
+        ):
+            raise ValueError(
+                f"--overlap-fraction must be a finite number between 0 and 1, got {fraction!r}"
+            )
+        tile_grid.tile_stride(config)
+    validation_fields = {f"inference.{name}" for name in CASCADE_FIELDS}
+    validation_fields.add("inference.cadence_expected_obs")
     errors = collect_validation_errors(argparse.Namespace(command="inference"), num_replicas=None)
-    if messages := [error.message for error in errors if error.field in cascade_fields]:
+    # Recovery reads raw observations through its own inputs, so it needs no --inference-files.
+    messages = [
+        error.message
+        for error in errors
+        if error.field in validation_fields
+        or (error.field == "inference.proposal" and error.fix_kind == "enum")
+    ]
+    if messages:
         raise ValueError("\n".join(messages))
     thresholds = (
         config.inference.stat_threshold,
@@ -444,6 +478,9 @@ def run(args):
 
 
 def main() -> int:
+    src = str(Path(__file__).resolve().parents[1] / "src")
+    if src not in sys.path:
+        sys.path.insert(0, src)
     parser = build_parser()
     args = parser.parse_args()
     for key in (
@@ -457,9 +494,6 @@ def main() -> int:
             parser.error(f"--{key.replace('_', '-')} must be positive")
     if args.seed < 0:
         parser.error("--seed must be non-negative")
-    src = str(Path(__file__).resolve().parents[1] / "src")
-    if src not in sys.path:
-        sys.path.insert(0, src)
     try:
         run(args)
     except (ValueError, OSError) as exc:

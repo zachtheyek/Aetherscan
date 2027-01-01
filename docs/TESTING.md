@@ -94,6 +94,8 @@ tests/
 │   ├── test_perband_report.py       # per-band plot: umbrella-vs-child span isolation, catalog
 │   │                                #   join + count-guard skip, per-band stats, non-empty PNG
 │   ├── test_injection_recovery.py   # overlays, recovery replay, S/N, cutoff, resume and intervals
+│   │                                # recovery on the tile grid, the same injections in both,
+│   │                                # number spelling, manifests, refused settings
 │   ├── test_location_probe.py       # reader parity, dtype validation, lazy imports, CLI diagnostics, model geometry rules
 │   ├── test_tile_grid.py            # tile coverage, block sizing, coalesced reads, and bitwise probe parity
 │   ├── test_tile_reader.py          # pooled tile parity, read-ahead, and shared-buffer cleanup

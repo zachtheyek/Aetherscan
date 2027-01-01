@@ -1,4 +1,4 @@
-"""Measure narrowband injection recovery with the inference cascade."""
+"""Measure narrowband injection recovery with production inference proposals."""
 
 from __future__ import annotations
 
@@ -11,7 +11,8 @@ import signal
 import tempfile
 from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from itertools import pairwise, product
 from typing import TYPE_CHECKING, Any
@@ -19,6 +20,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from aetherscan import location_probe as probe
+from aetherscan import tile_grid
 from aetherscan.signal_model import (
     _FWHM_PER_SIGMA,
     _TAIL_SIGMA,
@@ -47,7 +49,7 @@ if TYPE_CHECKING:
         [np.ndarray, list[int], Config, list[str]], tuple[StampScores, np.ndarray]
     ]
 
-VERSION = 3
+VERSION = 4
 ON = (0, 2, 4)
 
 
@@ -220,6 +222,14 @@ class Injection:
         return Overlay(self.plate_start + self.lo, power[:, :, self.lo : self.hi].copy())
 
 
+def _canonical_number(value: float) -> int | float:
+    # NOTE: rng_for hashes cell numbers for each injection, and record grouping uses the
+    # same encoding. Integer-valued numbers must serialize as integers regardless of spelling.
+    # Using float(value) for all numbers would change every draw of the default grid.
+    integer = int(value)
+    return integer if value == integer else float(value)
+
+
 def grid(
     spec: InjectionSpec,
     snrs: Sequence[float],
@@ -251,13 +261,17 @@ def grid(
         or not all(a < b for a, b in pairwise(width_edges))
     ):
         raise ValueError("Width edges must increase over the full FWHM range of the spec")
+    drift_edges = [_canonical_number(value) for value in drift_edges]
     positive = [(math.nextafter(a, b), b) for a, b in pairwise(drift_edges)]
     positive[0] = (positive[0][0], math.nextafter(drift_edges[1], 0))
     if len(positive) > 1:
         positive[1] = (drift_edges[1], positive[1][1])
+    # NOTE: Keep the zero-drift float literals separate from edge canonicalization.
+    # Existing records encode the zero-drift cell as [0.0,0.0].
     drift = [(-high, -low) for low, high in reversed(positive)] + [(0.0, 0.0)] + positive
-    widths = list(pairwise(width_edges))
-    return sorted(Cell(*values) for values in product(kinds, sorted(set(snrs)), drift, widths))
+    widths = pairwise(_canonical_number(value) for value in width_edges)
+    snr_values = sorted({_canonical_number(value) for value in snrs})
+    return sorted(Cell(*values) for values in product(kinds, snr_values, drift, widths))
 
 
 def rng_for(seed: int, *key: object) -> np.random.Generator:
@@ -279,6 +293,10 @@ def schedule(
             for index in range(count):
                 requests[str(order[index % len(order)])].append(Request(cell, index))
     return requests
+
+
+def _no_grid_bandpass(_channel: np.ndarray) -> np.ndarray:
+    raise RuntimeError("The tile grid does not flatten the bandpass")
 
 
 def open_cadence(cadence: Cadence, config: Config) -> tuple[probe.ProbeContext, StampGeometry]:
@@ -326,7 +344,10 @@ def open_cadence(cadence: Cadence, config: Config) -> tuple[probe.ProbeContext, 
         )
     except ValueError as exc:
         raise InvalidCadenceError(str(exc)) from exc
-    flattener, method, _ = probe.select_bandpass_flattener(config, axis)
+    if settings.proposal == "tile_grid":
+        flattener, method = _no_grid_bandpass, "none"
+    else:
+        flattener, method, _ = probe.select_bandpass_flattener(config, axis)
     reader = CheckedReader(probe.HDF5LocationReader())
     return probe.ProbeContext(paths, axis, config, flattener, method, dtypes, reader), time
 
@@ -536,10 +557,11 @@ def placed_starts(
     ]
 
 
-def covering_starts(starts: list[int], reference: int, width: int) -> list[int]:
+def covering_starts(starts: list[int] | np.ndarray, reference: int, width: int) -> list[int]:
     from bisect import bisect_left, bisect_right  # noqa: PLC0415
 
-    return starts[bisect_left(starts, reference - width + 1) : bisect_right(starts, reference)]
+    covering = starts[bisect_left(starts, reference - width + 1) : bisect_right(starts, reference)]
+    return covering.tolist() if isinstance(covering, np.ndarray) else covering
 
 
 def stamp_scores(
@@ -596,14 +618,20 @@ def finite(value: float | np.floating) -> float | None:
 
 
 def verdict(
-    raw: probe.ProbeResult, starts: list[int], scores: dict[int, dict[str, Any]]
+    raw: probe.ProbeResult | None,
+    starts: list[int],
+    scores: dict[int, dict[str, Any]],
+    reference: int,
 ) -> dict[str, Any]:
-    stamps = [scores[start] for start in starts]
+    stamps = [{**scores[start], "reference_offset": reference - start} for start in starts]
     candidate = any(stamp["is_candidate"] for stamp in stamps)
+    raw_hit = None if raw is None else raw.ed_would_propose
     if candidate:
         stage = "candidate"
+    elif not starts and raw is None:
+        stage = "no_tile"
     elif not starts:
-        stage = "absorbed" if raw.ed_would_propose else "no_raw_hit"
+        stage = "absorbed" if raw_hit else "no_raw_hit"
     elif not any(stamp["valid"] for stamp in stamps):
         stage = "invalid_stamp"
     elif any(stamp["screen_pass"] for stamp in stamps):
@@ -611,8 +639,8 @@ def verdict(
     else:
         stage = "screened_out"
     return {
-        "raw_hit": raw.ed_would_propose,
-        "proposal_max_k2": finite(raw.proposal_max_k2),
+        "raw_hit": raw_hit,
+        "proposal_max_k2": None if raw is None else finite(raw.proposal_max_k2),
         "proposed": bool(starts),
         "covering_starts": starts,
         "candidate": candidate,
@@ -668,15 +696,51 @@ def measure_pass(
     )
     results = [
         {
-            "injected": verdict(hit, alone, scores),
-            "joint": verdict(hit, joint, scores),
-            "baseline": verdict(clean, baseline, clean_scores),
+            "injected": verdict(hit, alone, scores, item.reference),
+            "joint": verdict(hit, joint, scores, item.reference),
+            "baseline": verdict(clean, baseline, clean_scores, item.reference),
         }
-        for hit, clean, alone, joint, baseline in zip(
-            raw, baseline_raw, isolated_covers, joint_covers, baseline_covers, strict=True
+        for item, hit, clean, alone, joint, baseline in zip(
+            injections,
+            raw,
+            baseline_raw,
+            isolated_covers,
+            joint_covers,
+            baseline_covers,
+            strict=True,
         )
     ]
     return results, joint_starts, injected
+
+
+def measure_grid_pass(
+    context: probe.ProbeContext,
+    grid_starts: np.ndarray,
+    injections: list[Injection],
+    scorer: StampScorer,
+    batch_size: int,
+) -> list[dict[str, Any]]:
+    """Score the tiles covering the pass's references with and without its overlays."""
+    if len({item.channel for item in injections}) != len(injections):
+        raise ValueError("Each injection in a pass must occupy a different coarse channel")
+    overlays = {item.channel: item.render() for item in injections}
+    injected = replace(
+        context,
+        reader=InjectingReader(context.reader, context.h5_paths, overlays.values()),
+        energy_cache={},
+    )
+    width = context.config.inference.stamp_width
+    covers = [covering_starts(grid_starts, item.reference, width) for item in injections]
+    starts = {start for covering in covers for start in covering}
+    clean_scores = stamp_scores(context, starts, scorer, batch_size)
+    scores = stamp_scores(injected, starts, scorer, batch_size)
+    results = []
+    for item, covering in zip(injections, covers, strict=True):
+        recovered = verdict(None, covering, scores, item.reference)
+        baseline = verdict(None, covering, clean_scores, item.reference)
+        # Equal by construction, and its own object down to the stamps.
+        results.append({"injected": recovered, "joint": deepcopy(recovered), "baseline": baseline})
+    return results
 
 
 def measure_cadence(
@@ -701,16 +765,28 @@ def measure_cadence(
             placements.append(injection)
     records = []
     if placements:
-        channels = {item.channel for item in placements}
-        with energy_pool(context, workers) as execute:
-            blocks, cache = collect_hits(context, execute, None, channels)
-            context.energy_cache.update(cache)
-            baseline_starts = placed_starts(context, blocks)
+        grid_mode = context.config.inference.proposal == "tile_grid"
+        # The grid needs no hits: no energy-detection pool is started for it.
+        with nullcontext() if grid_mode else energy_pool(context, workers) as execute:
+            if grid_mode:
+                width = context.config.inference.stamp_width
+                stride = tile_grid.tile_stride(context.config)
+                grid_starts = tile_grid.tile_starts(context.axis.nchans, width, stride)
+            else:
+                channels = {item.channel for item in placements}
+                blocks, cache = collect_hits(context, execute, None, channels)
+                context.energy_cache.update(cache)
+                baseline_starts = placed_starts(context, blocks)
             for pass_index, injections in enumerate(pack_passes(placements, max_channels)):
-                # Keep only the records so the injecting reader dies before the next pass.
-                results = measure_pass(
-                    context, execute, blocks, baseline_starts, injections, scorer, batch_size
-                )[0]
+                if grid_mode:
+                    results = measure_grid_pass(
+                        context, grid_starts, injections, scorer, batch_size
+                    )
+                else:
+                    # Keep only the records so the injecting reader dies before the next pass.
+                    results = measure_pass(
+                        context, execute, blocks, baseline_starts, injections, scorer, batch_size
+                    )[0]
                 for item, result in zip(injections, results, strict=True):
                     records.append(
                         {
@@ -730,7 +806,7 @@ def measure_cadence(
                             "noise_ref": item.noise_ref,
                             "line_power": item.line_power,
                             "geometry": asdict(item.geometry),
-                            "bandpass": context.bandpass_method,
+                            "bandpass": None if grid_mode else context.bandpass_method,
                             **result,
                         }
                     )
@@ -769,6 +845,8 @@ def checkpointed(
     manifest = directory / "run.json"
     encoded = json_line(provenance)
     previous = manifest.read_text(encoding="utf-8") if manifest.exists() else None
+    if previous is None and any(path.is_file() for path in directory.glob("*.json")):
+        raise ValueError(f"Checkpoints without a run manifest in {directory}")
     if previous is not None and previous != encoded:
         old, new = json.loads(previous), json.loads(encoded)
         old_inputs, new_inputs = old.pop("inputs", {}), new.pop("inputs", {})
@@ -780,7 +858,13 @@ def checkpointed(
             if (directory / f"{cadence.identity}.json").exists()
             for path in cadence.paths
         }
-        if old != new or any(old_inputs.get(p) != new_inputs.get(p) for p in completed_paths):
+        # Record grouping and sampling use the grid's JSON encoding, where 10 and 10.0
+        # differ; everything else is compared by value.
+        if (
+            old != new
+            or json_line(old.get("grid")) != json_line(new.get("grid"))
+            or any(old_inputs.get(p) != new_inputs.get(p) for p in completed_paths)
+        ):
             raise ValueError("Resume inputs differ from the run saved in this output directory")
     if previous != encoded:
         atomic_lines(manifest, [encoded])
