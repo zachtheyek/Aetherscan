@@ -5,11 +5,19 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+from fractions import Fraction
+from itertools import combinations_with_replacement
 
 import pytest
 
 from aetherscan import candidate_events, receiver_bands
-from aetherscan.receiver_bands import band_label, is_skipped, receiver_status
+from aetherscan.receiver_bands import (
+    band_label,
+    extent_skipped,
+    is_skipped,
+    receiver_status,
+    skipped_index_intervals,
+)
 
 
 def test_import_uses_only_stdlib():
@@ -85,3 +93,41 @@ def test_unknown_band_skips_nothing(band):
     bounds = (1220, 1260)
     assert receiver_status(band, *bounds) == ("unknown", None)
     assert not is_skipped(band, *bounds)
+
+
+@pytest.mark.parametrize("band", ["L", "S", "C", "X", "K", ""])
+@pytest.mark.parametrize("direction", [-1, 1])
+@pytest.mark.parametrize("offset", [0, 0.25])
+def test_skipped_intervals_match_scalar_for_every_extent(band, direction, offset):
+    receiver = receiver_bands.RECEIVER_BANDS.get(band, receiver_bands.RECEIVER_BANDS["L"])
+    low, high = receiver["range_mhz"]
+    grids = [(low - 10, 10, int((high - low) / 10) + 3)]
+    for left, right in (receiver["range_mhz"], *receiver["notches_mhz"]):
+        grids.extend((edge - 1, 0.25, 9) for edge in (left, right))
+    for first, step, size in grids:
+        fch1 = first + offset * step + ((size - 1) * step if direction < 0 else 0)
+        foff = direction * step
+        intervals = skipped_index_intervals(band, fch1, foff, size)
+        for a, b in combinations_with_replacement(range(size), 2):
+            bounds = sorted((fch1 + foff * a, fch1 + foff * b))
+            assert extent_skipped(intervals, a, b) == is_skipped(band, *bounds)
+
+
+@pytest.mark.parametrize("band", ["L", "S", "C", "X", "K"])
+@pytest.mark.parametrize("direction", [-1, 1])
+@pytest.mark.parametrize("offset", [Fraction(0), Fraction(1, 4)])
+def test_skipped_intervals_at_large_indices_against_rationals(band, direction, offset):
+    receiver = receiver_bands.RECEIVER_BANDS.get(band, receiver_bands.RECEIVER_BANDS["L"])
+    lower, upper = map(Fraction, receiver["range_mhz"])
+    notches = [tuple(map(Fraction, notch)) for notch in receiver["notches_mhz"]]
+    pivot = 2**31
+    foff = direction * Fraction(1, 2**20)
+    for edge in (lower, upper, *(edge for notch in notches for edge in notch)):
+        fch1 = edge - foff * (pivot + offset)
+        intervals = skipped_index_intervals(band, float(fch1), float(foff), pivot + 5)
+        for a, b in combinations_with_replacement(range(pivot - 4, pivot + 5), 2):
+            low, high = sorted((fch1 + foff * a, fch1 + foff * b))
+            expected = band != "K" and (
+                high < lower or low > upper or any(x <= low <= high <= y for x, y in notches)
+            )
+            assert extent_skipped(intervals, a, b) == expected

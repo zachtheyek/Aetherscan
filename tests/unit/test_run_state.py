@@ -818,7 +818,7 @@ def test_legacy_proposal_names_energy_detection():
         {"proposal": "tile_grid", "overlap_search": False, "classification_threshold": 0.8},
     ],
 )
-def test_skip_receiver_regions_fingerprints(settings):
+def test_skip_receiver_regions_fingerprints(settings, monkeypatch):
     payload = get_config().to_dict()
     payload["inference"].update(settings)
     legacy = copy.deepcopy(payload)
@@ -829,6 +829,17 @@ def test_skip_receiver_regions_fingerprints(settings):
     payload["inference"]["skip_receiver_regions"] = True
     for fingerprint in fingerprints:
         assert fingerprint(payload) != fingerprint(legacy)
+
+    # With the setting on, the receiver table is part of both fingerprints: a revised table
+    # is a changed run. With the setting off it is not hashed.
+    skipping = [fingerprint(payload) for fingerprint in fingerprints]
+    plain = [fingerprint(legacy) for fingerprint in fingerprints]
+    revised = copy.deepcopy(run_state.RECEIVER_BANDS)
+    revised["L"]["notches_mhz"] = ((1200.0, 1341.0),)
+    monkeypatch.setattr(run_state, "RECEIVER_BANDS", revised)
+    assert [fingerprint(legacy) for fingerprint in fingerprints] == plain
+    for fingerprint, before in zip(fingerprints, skipping, strict=True):
+        assert fingerprint(payload) != before
 
 
 def test_proposal_fingerprints_use_legacy_value_after_default_changes(monkeypatch):

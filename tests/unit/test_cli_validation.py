@@ -3618,7 +3618,7 @@ def test_skip_receiver_regions_refuses_nonboolean_saved_values(tmp_path, saved, 
 
 
 @pytest.mark.parametrize("proposal_args", [[], ["--proposal", "tile_grid"]])
-def test_skip_receiver_regions_requires_tile_grid(proposal_args):
+def test_skip_receiver_regions_accepts_either_proposal(proposal_args):
     config = get_config()
     config.inference.skip_receiver_regions = True
     args = ["inference", "--inference-files", "catalog.csv", *proposal_args]
@@ -3628,15 +3628,32 @@ def test_skip_receiver_regions_requires_tile_grid(proposal_args):
             for error in collect_validation_errors(_parse([*args, *flags]), 1)
             if error.field == "inference.skip_receiver_regions"
         ]
-        if not proposal_args and flags != ["--no-skip-receiver-regions"]:
+        assert errors == []
+
+
+@pytest.mark.parametrize("proposal", ["energy_detection", "tile_grid"])
+def test_skip_receiver_regions_needs_a_catalogue(proposal):
+    """--test-files scores stamp files that exist: no band label, and nothing to skip."""
+    config = get_config()
+    config.inference.skip_receiver_regions = True
+    args = ["inference", "--test-files", "stamps.npy", "--proposal", proposal]
+    # The saved value alone, the flag, and the flag that turns the setting off.
+    for flags in ([], ["--skip-receiver-regions"], ["--no-skip-receiver-regions"]):
+        errors = [
+            error
+            for error in collect_validation_errors(_parse([*args, *flags]), 1)
+            if error.field == "inference.skip_receiver_regions"
+        ]
+        if flags == ["--no-skip-receiver-regions"]:
+            assert errors == []
+        else:
             [error] = errors
             assert error.fix_kind == "cross_param"
-            assert "Energy detection" in error.message and "#632" in error.message
-        else:
-            assert errors == []
+            assert "--skip-receiver-regions needs --inference-files" in error.message
 
 
 @pytest.mark.parametrize("source", ["flag", "saved"])
+@pytest.mark.parametrize("proposal", ["energy_detection", "tile_grid"])
 @pytest.mark.parametrize(
     ("columns", "found"),
     [
@@ -3648,12 +3665,12 @@ def test_skip_receiver_regions_requires_tile_grid(proposal_args):
         pytest.param(["Target", "Band", "band"], 2, id="two-band-columns"),
     ],
 )
-def test_skip_receiver_regions_needs_the_band_column(columns, found, source):
+def test_skip_receiver_regions_needs_the_band_column(columns, found, source, proposal):
     """The receiver band is read from the cadence group key: without the band column the
     setting would skip nothing and say nothing, and with two the later would win."""
     config = get_config()
     config.inference.skip_receiver_regions = True
-    args = ["inference", "--inference-files", "catalog.csv", "--proposal", "tile_grid"]
+    args = ["inference", "--inference-files", "catalog.csv", "--proposal", proposal]
     if columns is not None and source == "flag":
         args += ["--cadence-group-by-cols", *columns]
     elif columns is not None:

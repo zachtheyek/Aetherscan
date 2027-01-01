@@ -31,6 +31,7 @@ from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field
 
 from aetherscan.config import LEGACY_NORMALIZATION, LEGACY_PROPOSAL, RandomForestConfig
+from aetherscan.receiver_bands import RECEIVER_BANDS
 
 logger = logging.getLogger(__name__)
 
@@ -269,13 +270,19 @@ _CADENCE_GRID_POLICY_VERSION = 4
 
 
 def _inference_fingerprint_fields(inference: dict, excluded: frozenset[str]) -> dict:
-    return {
+    fields = {
         key: value
         for key, value in inference.items()
         if key not in excluded
         and (key != "proposal" or value != LEGACY_PROPOSAL)
         and (key != "skip_receiver_regions" or value)
     }
+    if "skip_receiver_regions" in fields:
+        # NOTE: with the setting on, the receiver table decides what is searched, so a
+        # revised table is a changed run: its cached stamps and its completed manifest rows
+        # are not reused. With the setting off the table plays no part and is not hashed.
+        fields["receiver_bands_table"] = RECEIVER_BANDS
+    return fields
 
 
 def preprocessing_config_fingerprint(config_dict: dict) -> str:

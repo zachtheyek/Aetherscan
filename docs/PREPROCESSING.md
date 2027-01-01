@@ -40,6 +40,32 @@ shared memory and no block-sized array in the parent at all
 (#301 — the per-channel lines measured 62 % of a run's total, Slack-bound, log volume); an
 explicit `--coarse-channel-log-interval N` restores the historical every-N-channels lines.
 
+### Receiver-region skipping
+
+`--skip-receiver-regions` applies to both proposals and is off by default. Energy detection
+uses the catalogue's band label and the cadence's resolved frequency axis. Each extent is
+closed, from its first fine channel to its last. An extent is skipped when it lies wholly
+outside the receiver range or wholly inside one notch. Straddling extents are kept whole.
+An unknown or missing band skips nothing and produces one warning per label per run.
+
+- Coarse channels are filtered before any sample data is read. Detection tasks for each ON
+  observation, persisted bandpass envelopes, the PFB sanity check, and the diagnostic overlay
+  use the kept channels. If none remain, the status is `skipped_no_searchable_channels`.
+- Detection windows in kept channels are filtered by their full width before thresholding
+  and histogramming. The statistic and hit histograms and hit counts describe the searched
+  windows.
+- Placed stamps, including overlap flanks, are filtered before extraction and scoring.
+
+One reader is not covered: when a sidecar has no persisted bandpass envelopes, the
+post-inference bandpass figure reads a few coarse channels sampled across the whole band.
+
+The sidecar's `receiver_regions` records `band`, `known_band`, `range_mhz`, `notches_mhz`,
+`n_coarse_channels`, and `n_skipped_coarse_channels`. Channel counts are per ON observation.
+The inferred manifest row carries the normalized label and both counts. With skipping
+enabled, the stamp filename hashes the ordered-path identity and the four receiver fields
+(`band`, `known_band`, `range_mhz`, and `notches_mhz`). Stamp reuse and inference also verify
+these fields against the current catalogue and table, and check that the counts are valid.
+
 ### Cadence geometry and time rows
 
 Preprocessing reads the headers and shapes of all six observations before energy detection.

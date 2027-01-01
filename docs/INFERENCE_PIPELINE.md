@@ -73,22 +73,25 @@ from `inference.cadence_h5_path_col` (default `".h5 path"`):
 
 `DataPreprocessor.plan_cadences()` turns the valid groups into `PendingCadence` work units,
 each paired with a deterministic, **content-addressed** output path (#298/#412):
-`{output_dir}/<sha12-of-ordered-h5-paths>.npy` — 12 sha256 hex chars over the cadence's
+`{output_dir}/<sha12>.npy` — normally the first 12 hex digits of the SHA-256 of the
 ordered h5 path list (CSV row order: ABACAD order is scientifically meaningful, so the same
-files listed in a different order are a different cadence and miss). The output directory
+files listed in a different order are a different cadence and miss). With receiver-region
+skipping enabled, the cascade filename instead hashes the ordered-path identity and the
+receiver record (label, known-band flag, range, and notches). The output directory
 default is **ED-fingerprint-scoped and shared by every catalog** —
 `{data_path}/cache/stamps/ed_<fingerprint12>/`, where the fingerprint is
 `run_state.preprocessing_config_fingerprint`: a fail-safe **denylist** hash of the inference
 config minus its scoring/model/viz/retry/batching keys, plus the data-section geometry.
-A cadence's stamps are a pure function of exactly (ordered h5 paths, ED config), and the
-cache key encodes exactly that — the catalog's name appears nowhere in it, so **runs
-sharing an ED config share stamps regardless of catalog name**: a threshold sweep, a
+A cadence's stamp cache key encodes the ordered h5 paths, ED config, and, when skipping is
+enabled, the normalized band label and its table entry. The catalog's name appears nowhere
+in the key, so a threshold sweep, a
 re-inference with new weights, or a renamed/subset/superset catalog over the same files
 skips preprocessing entirely, while any ED-config change lands in a different directory by
 construction (an unknown new config key over-invalidates rather than ever reusing wrong
-stamps). Published `.npy` files can't be stale (atomic per-run-unique tmp → `os.replace`
-publication), and the resume guard additionally verifies each sidecar's `h5_paths`,
-recorded `ed_config_fingerprint`, and per-file `(size, mtime)` before reuse — the last
+stamps). The stamp file and its sidecar are published by separate atomic replacements.
+Receiver-keyed filenames keep different selections from publishing to the same pair.
+The resume guard also verifies the sidecar's `h5_paths`, recorded `ed_config_fingerprint`,
+receiver record when enabled, and per-file `(size, mtime)` before reuse — the last
 warns and re-extracts when an h5 was re-staged or repaired at the same path since
 extraction (#412); size/mtime live only in the sidecar, never in the key, so a benign
 re-stage re-extracts in place without churning keys. Only scores stay tag-scoped (in the
@@ -332,7 +335,15 @@ second start can use the same tag.
 `_run_streaming_csv_inference()` (main.py) is the production driver:
 
 1. **Resume filter.** Require `db.flush()` to succeed so rows queued by an in-process retry
-   are visible, then
+   are visible. With receiver-region skipping enabled, check the recorded receiver bands
+   of inferred rows by cadence identity before comparing paths or fingerprints. A changed
+   label requires a new `--save-tag` even when the path or fingerprint also changed, and so
+   does an inferred row under the current fingerprint that has no readable band or cadence
+   identity. A refusal or failure recorded for a planned cascade cadence under another
+   stamp name in the same directory (its label, the receiver table or the setting has
+   changed since) is marked superseded,
+   because the cadence is planned again under its present path; a path that also holds an
+   inferred row or another cadence's row is left as it is. Then
    every unit with a live `status='inferred'` row in `inference_cadences` for
    `(tag, npy_path)` is skipped outright — **but only if that row's stored
    `config_fingerprint` matches the current run's
@@ -536,7 +547,10 @@ frequency, ordered low to high. The planner skips a tile entirely outside the re
 range or entirely inside one notch. Tiles that straddle an edge are kept. An unknown or
 missing band label keeps the full grid and is logged as a warning once per label per run.
 The planner logs the skipped and full grid counts for each grid it filters. The setting is
-off by default and currently applies only to the tile-grid proposal.
+off by default and applies to both proposals. The cascade applies the same whole-extent
+test to coarse channels, detection windows, and stamps. See
+[receiver-region skipping in preprocessing](PREPROCESSING.md#receiver-region-skipping)
+for the cascade's sidecar, manifest counts, and `skipped_no_searchable_channels` status.
 The event list's report-time flags take an extent one channel further (their last channel is
 exclusive), so at an edge the two rules can differ by that channel: a tile the planner keeps is
 never flagged, and a tile it skips would have been flagged unless only that one channel reaches
@@ -712,8 +726,6 @@ centre of its representative tile; see [`CANDIDATE_EVENTS.md`](CANDIDATE_EVENTS.
 What this first version does not do yet (#451):
 
 - The location probe still uses the cascade's placements.
-- Receiver-region skipping for energy detection follows in a later part of #632. The event
-  list flags events outside the receiver's range and inside its notch at report time.
 
 ## The GPU stage: `InferencePipeline.run_inference()`
 
@@ -886,9 +898,9 @@ One row per (cadence, stage transition), superseding predecessors
 | `skipped_<reason>` | Preprocessing refused the cadence, failed, or yielded no stamps | Input refusals resume when the tag, config fingerprint, and recorded files match. Other skips are retried. |
 
 Each new manifest row with known observation paths carries `cadence_identity`, the full
-SHA-256 digest of the ordered h5 path list used to name the stamp file. The catalogue's
+SHA-256 digest of the ordered h5 path list. The catalogue's
 `cadence_key` is a group label based on the selected columns and values. Inference resume
-uses `(tag, npy_path)`.
+uses `(tag, npy_path)` after checking for receiver-band changes by cadence identity.
 
 Input refusals use `grid_mismatch`, `unresolved_channelisation`, `short_observation`,
 or `invalid_observation`. These four are final on resume only if the inference fingerprint
@@ -898,7 +910,7 @@ or whose older manifest rows lack that snapshot. The resume summary counts reuse
 separately from completed cadences. Deliberate skips record `status="skipped"` in the span
 metadata. Unexpected exceptions record `status="failed"` and remain retryable as
 `skipped_preprocessing_error` in the manifest. Other retryable reasons are `no_hits`,
-`no_in_bounds_stamps`, and `no_searchable_tiles`. See
+`no_in_bounds_stamps`, `no_searchable_tiles`, and `no_searchable_channels`. See
 [Cadence geometry and time rows](PREPROCESSING.md#cadence-geometry-and-time-rows).
 
 The writer commits the `inferred` transition together with candidate rows and supersedes

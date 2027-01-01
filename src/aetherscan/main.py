@@ -72,6 +72,7 @@ from aetherscan.preprocessing import (
     TileDirectoryError,
     _cadence_key_values,
     _chunk_cache_kwargs,
+    cascade_receiver_record_error,
     catalog_stamp_starts,
     derive_cadence_provenance,
     observation_file_identities,
@@ -794,7 +795,7 @@ def _load_cadence_provenance(
     grid: bool = False,
 ) -> tuple[list[int] | np.ndarray, dict, list[list[int]], dict | None]:
     """Read a cadence's sidecar: stamp starts, provenance, planned file identities, and the
-    receiver-region record of a tile cadence planned with receiver-region skipping."""
+    receiver-region record of a cadence prepared with receiver-region skipping."""
     if grid and cadence_result.tile_geometry is None:
         raise ValueError("tile cadence is missing its planned geometry")
     identities: list[list[int]] = []
@@ -901,6 +902,18 @@ def _load_cadence_provenance(
             ):
                 raise ValueError("stamp_frequencies_mhz do not match the configured grid")
             stamp_starts = stamp_starts.astype(np.int64, copy=False)
+        elif config.inference.skip_receiver_regions:
+            band = band_label(
+                _cadence_key_values(cadence_result.key, config.inference.cadence_group_by_cols).get(
+                    "band"
+                )
+            )
+            receiver_regions = metadata.get("receiver_regions")
+            receiver_error = cascade_receiver_record_error(receiver_regions, band)
+            if receiver_error is not None:
+                raise ValueError(receiver_error)
+        elif "receiver_regions" in metadata:
+            raise ValueError("receiver_regions requires receiver-region skipping")
     except (OSError, ValueError, KeyError, TypeError) as e:
         if grid:
             raise PermanentCadenceInferenceError(
@@ -946,7 +959,7 @@ def _infer_cadence(
 
     _check_all_rows_rejected(cadence_data)
 
-    stamp_starts, provenance, _, _ = _load_cadence_provenance(
+    stamp_starts, provenance, _, receiver_regions = _load_cadence_provenance(
         cadence_result, cadence_data.n_file_rows, config
     )
 
@@ -982,6 +995,7 @@ def _infer_cadence(
             write_buffer,
             duration_s,
             n_rejected,
+            receiver_regions=receiver_regions,
         )
 
     results["provenance"] = provenance
@@ -1020,6 +1034,12 @@ def _commit_cadence_inference(
                 n_grid_tiles=receiver_regions["n_grid_tiles"],
                 n_skipped_tiles=receiver_regions["n_skipped_tiles"],
             )
+    elif receiver_regions is not None:
+        confidence_summary.update(
+            receiver_band=receiver_regions["band"],
+            n_coarse_channels=receiver_regions["n_coarse_channels"],
+            n_skipped_coarse_channels=receiver_regions["n_skipped_coarse_channels"],
+        )
     db.write_inference_cadence(
         npy_path=cadence_result.npy_path,
         status="inferred",
@@ -1252,6 +1272,18 @@ def _infer_tile_cadence(
     return results
 
 
+_CADENCE_IDENTITY = re.compile(r"[0-9a-f]{64}")
+
+
+def _recorded_receiver_band(row: dict) -> str | None:
+    try:
+        summary = json.loads(row.get("confidence_summary"))
+    except (TypeError, ValueError):
+        return None
+    recorded = summary.get("receiver_band") if isinstance(summary, dict) else None
+    return recorded if isinstance(recorded, str) else None
+
+
 def _run_streaming_csv_inference(
     preprocessor: DataPreprocessor,
     strategy: tf.distribute.Strategy,
@@ -1355,20 +1387,56 @@ def _run_streaming_csv_inference(
     if not db.flush():
         db.raise_if_failed()
         raise RuntimeError("Database flush failed before reading the inference manifest")
-    final_rows = {
-        row["npy_path"]: row
-        for row in db.query_inference_cadences(
-            tag=tag,
-            status=[
-                "inferred",
-                "skipped_grid_mismatch",
-                "skipped_short_observation",
-                "skipped_unresolved_channelisation",
-                "skipped_invalid_observation",
-            ],
-        )
-    }
+    manifest_rows = db.query_inference_cadences(
+        tag=tag,
+        status=[
+            "inferred",
+            "skipped_grid_mismatch",
+            "skipped_short_observation",
+            "skipped_unresolved_channelisation",
+            "skipped_invalid_observation",
+        ],
+    )
 
+    if config.inference.skip_receiver_regions:
+        # One receiver band per cadence under a tag. A cascade stamp path is keyed by the
+        # band, so a cadence's earlier rows are found by its identity, not by its path.
+        scored_bands: dict[str, set[str]] = {}
+        for row in manifest_rows:
+            if row["status"] != "inferred":
+                continue
+            identity = row.get("cadence_identity")
+            recorded_band = _recorded_receiver_band(row)
+            if (
+                isinstance(identity, str)
+                and _CADENCE_IDENTITY.fullmatch(identity)
+                and recorded_band is not None
+            ):
+                scored_bands.setdefault(identity, set()).add(recorded_band)
+            elif row.get("config_fingerprint") == current_fingerprint:
+                # The fingerprint covers the setting, so this row was scored with it on and
+                # should name its cadence and the band applied. Without both, the rule
+                # above cannot be checked for it.
+                raise NonRetryableInferenceError(
+                    f"Tag {tag} holds a scored cadence that has no readable receiver band or "
+                    f"cadence identity ({row['npy_path']}). Use a new --save-tag with the "
+                    "current catalogue."
+                )
+
+        columns = config.inference.cadence_group_by_cols
+        for unit in units:
+            identity = DataPreprocessor.cadence_identity(unit.group.h5_paths)
+            current_band = band_label(_cadence_key_values(unit.group.key, columns).get("band"))
+            other_bands = scored_bands.get(identity, set()) - {current_band}
+            if other_bands:
+                recorded_band = min(other_bands)
+                raise NonRetryableInferenceError(
+                    f"Cadence {unit.group.key} under tag {tag} was scored under receiver band "
+                    f"{recorded_band!r} and the catalogue now gives {current_band!r}. "
+                    "Use a new --save-tag with the current catalogue."
+                )
+
+    final_rows = {row["npy_path"]: row for row in manifest_rows}
     planned_units = {unit.npy_path: unit for unit in units}
     stale_outside_catalog = sorted(
         path
@@ -1384,6 +1452,51 @@ def _run_streaming_csv_inference(
             f"scored under a different inference config. Example stamp paths are {examples}. "
             "Use a new --save-tag with the changed settings or rerun with the original settings."
         )
+
+    if config.inference.skip_receiver_regions and not tile_proposal:
+        # A cascade stamp file is named after the band as well as the files. A refusal or
+        # failure recorded for a planned cadence under another name in the same directory
+        # (its label, the receiver table or the setting has changed since) is stale: the
+        # cadence is planned again under its present path, and rows are superseded by path,
+        # so the old state is retired here.
+        planned_paths = {
+            DataPreprocessor.cadence_identity(unit.group.h5_paths): unit.npy_path for unit in units
+        }
+        rows_by_path: dict[str, list[dict]] = {}
+        for row in db.query_inference_cadences(
+            tag=tag, columns=["npy_path", "status", "cadence_identity"]
+        ):
+            rows_by_path.setdefault(row["npy_path"], []).append(row)
+        stale_paths = []
+        for path, rows in sorted(rows_by_path.items()):
+            identity = rows[0]["cadence_identity"]
+            planned = planned_paths.get(identity) if isinstance(identity, str) else None
+            # Rows are superseded by path, whatever their status or cadence: a path that
+            # also holds a scored row or another cadence's row is left as it is.
+            if (
+                planned is not None
+                and path != planned
+                and os.path.dirname(path) == os.path.dirname(planned)
+                and all(
+                    row["status"] != "inferred" and row["cadence_identity"] == identity
+                    for row in rows
+                )
+            ):
+                stale_paths.append(path)
+        for path in stale_paths:
+            for table in ("inference_results", "inference_cadences"):
+                if not db.mark_superseded(table, tag, npy_path=path):
+                    db.raise_if_failed()
+                    raise RuntimeError(f"Could not supersede stale manifest rows for {path}")
+            # A permanent failure of an earlier attempt of this command under that path is
+            # stale too: the cadence gets a new outcome under its present path.
+            permanent_failures.pop(path, None)
+        if stale_paths:
+            logger.info(
+                f"Tag {tag}: retired the recorded state of {len(stale_paths)} cadence(s) now "
+                f"planned under another stamp path (the receiver band, the receiver table or "
+                f"the setting changed)"
+            )
 
     reservoir = ReferenceCloudReservoir.load(config)
     if reservoir.capacity > 0 and not reservoir.snapshot_loaded:
@@ -1437,18 +1550,14 @@ def _run_streaming_csv_inference(
                 )
                 pending.append(unit)
             continue
-        if tile_proposal and config.inference.skip_receiver_regions:
+        if config.inference.skip_receiver_regions:
             columns = config.inference.cadence_group_by_cols
             current_band = band_label(_cadence_key_values(unit.group.key, columns).get("band"))
-            try:
-                summary = json.loads(manifest_row.get("confidence_summary"))
-            except (TypeError, ValueError):
-                summary = None
-            recorded_band = summary.get("receiver_band") if isinstance(summary, dict) else None
-            if not isinstance(recorded_band, str) or recorded_band != current_band:
+            recorded_band = _recorded_receiver_band(manifest_row)
+            if recorded_band != current_band:
                 detail = (
                     "has no readable receiver band"
-                    if not isinstance(recorded_band, str)
+                    if recorded_band is None
                     else f"was scored under receiver band {recorded_band!r}"
                 )
                 raise NonRetryableInferenceError(

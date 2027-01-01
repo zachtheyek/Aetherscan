@@ -87,8 +87,8 @@ using the same receiver-band table as the report-time flags (entry 4.4).**
   0.5), 2,576 of 5,796 events (44%) lie entirely outside 1100–1900 MHz and 553 (10%) lie in
   the notch. Ma et al. also skipped these frequencies.
 - Where: #632, #451.
-- Status: implemented for the tile grid behind `--skip-receiver-regions`, off by default
-  until it has been measured on validation cadences. Energy detection follows in part 2 of #632.
+- Status: implemented for both proposals behind `--skip-receiver-regions`, off by default.
+  Measurement on validation cadences and the decision to enable it by default remain pending.
 
 **1.3 The every-tile path (option C of entry 1.1) is designed as follows: tiles on a regular
 grid whose stride is the proposal stage's existing flank offset (half the stamp width with the
@@ -286,7 +286,8 @@ per stage.**
 **1.10 Receiver-region skipping uses one setting for both proposals and stays off until
 measured. A tile is skipped only when its whole extent lies outside the receiver range or
 inside a notch. Straddlers are searched. An unknown band label skips nothing. Record skips in
-the sidecar and manifest. Tile blocks never span gaps in the kept grid.**
+the sidecar and manifest. Tile blocks never span gaps in the kept grid. Energy detection
+applies the same whole-extent test to coarse channels, detection windows and stamps.**
 - Senior review: if skipping is enabled, refuse duplicate ordered files with conflicting
   normalized band labels so catalogue order cannot change what is searched. Compare the
   sidecar geometry with the planner's in-memory values before building the grid, and check
@@ -303,17 +304,50 @@ the sidecar and manifest. Tile blocks never span gaps in the kept grid.**
   would be empty and nothing would be skipped, without an error. Log an unknown band label
   as a warning, not at INFO: for those cadences the setting the operator asked for does
   nothing.
-- Decided: 2026-12-31, assistant.
+- Energy detection (part 2): one rule at every level. The detection stage does not read a
+  coarse channel wholly in a skipped region. A detection window wholly in one is neither a
+  hit nor counted in the statistic's histogram. A stamp wholly in one is not placed.
+  Anything that contains a searchable channel is kept whole. Two points differ from the
+  design posted on #632.
+  That design dropped a hit when its own frequency, its window's first channel, is skipped.
+  A window is judged by its whole extent instead: the searchable channels next to an edge
+  are covered only by windows that straddle it (fewer than one detection step of channels,
+  128 by default), so the first-channel rule would leave them unsearched. The design also
+  kept every stamp placed around a kept hit. With overlap search a flank stamp sits
+  `int(overlap_fraction * stamp_width)` channels from the hit, half a stamp by default,
+  and can lie wholly in a skipped region; it is not placed, so that nothing wholly inside
+  a skipped region is read or scored. The record holds the label, the table values applied
+  and the number of coarse channels left out per ON observation, not counts of windows,
+  hits or stamps: no decision uses those, and the label, the table values and the rule say
+  which part of the band a "no candidate" covers. With skipping enabled, the cascade's
+  stamp file name hashes the label and table entry as well as the ordered paths. The first
+  version compared the sidecar's record alone. Senior review showed that this could pair
+  the wrong stamp file and sidecar if publication was interrupted between them or if two
+  runs with different labels shared the cache. Stamp reuse and scoring still verify the
+  sidecar record. Inference finds a cadence's earlier rows by identity, so a changed label
+  requires a new tag even if other settings or the cache path also changed. With skipping
+  enabled the receiver table itself is part of both configuration fingerprints, so a
+  revised table is a changed run: its cached stamps are not reused, and a tag with rows
+  scored under the earlier table is refused and needs a new `--save-tag`.
+  A run made with the setting on before the table entered the fingerprints (the tile grid
+  of part 1, which has not been in a release) cannot be resumed and needs a new tag.
+- Decided: 2026-12-31, assistant. The rule for energy detection: 2027-01-01, assistant.
+  The cache key and identity-based guard: 2027-01-01, assistant, on the senior review.
 - Instead of: separate settings per proposal, skipping tiles that merely touch a skipped
-  region, or recording skipped tiles only in the log.
+  region, or recording skipped tiles only in the log. For energy detection: judging a
+  window by its first channel, keeping stamps that lie wholly in a skipped region, or
+  relying on sidecar comparison alone when different receiver labels share a cache.
 - Why: reading the archive bounds a survey's wall time: a cold cadence is read at about 0.8
   GB/s whatever the reader does (#451, measurement of 2026-12-31). The geometry census reported
   there finds 18.4% of all tiles in these regions (29.8% of the recorded span at L, 19.3% at S,
   10.8% at C, 4.3% at X). Straddling tiles may contain usable channels. Breaking blocks at gaps
   avoids reads across skipped tiles, and recording the counts in the sidecar and manifest
   preserves the selection.
-- Where: #632, [the tile-grid proposal](INFERENCE_PIPELINE.md#the-tile-grid-proposal-experimental).
-- Status: implemented for the tile grid. Energy detection and measurement remain pending.
+- Where: #632, [the tile-grid proposal](INFERENCE_PIPELINE.md#the-tile-grid-proposal-experimental),
+  [receiver-region skipping in preprocessing](PREPROCESSING.md#receiver-region-skipping).
+- Status: implemented for both proposals behind the setting, off by default. The
+  measurements and the default remain pending. The injection-recovery tool and the location
+  probe do not apply the setting yet and refuse a configuration that has it on.
 
 ## 2. Training data and normalisation
 
@@ -1091,8 +1125,8 @@ Measurements still owed:
   should be stated as such wherever the v2 result is reported (entry 2.2).
 - **Every-tile path against the threshold path.** Option C becomes the default only after it
   has been measured against the cascade on validation cadences (entries 1.1 and 1.3).
-- **Receiver-band skipping.** The tile-grid setting is available and off by default
-  (entry 1.10). Energy detection (entry 1.2) and measurements remain pending.
+- **Receiver-band skipping.** The setting is available for both proposals and off by default
+  (entries 1.2 and 1.10). Measurements remain pending.
 - **Generator v2 as default.** This waits for a full-size training run and for recovery and
   leakage measurements (entry 2.5). Stage 2 at the production budget runs only if stage 1 beats
   the v2 pilot by at least five points (entry 2.6).

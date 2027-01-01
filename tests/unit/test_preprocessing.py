@@ -9,6 +9,7 @@ legacy-vs-downsampled load_inference_data paths."""
 from __future__ import annotations
 
 import functools
+import hashlib
 import json
 import logging
 import math
@@ -27,7 +28,7 @@ import pytest
 from scipy import stats
 from skimage.transform import downscale_local_mean
 
-from aetherscan import backgrounds, preprocessing
+from aetherscan import backgrounds, preprocessing, receiver_bands
 from aetherscan.config import LEGACY_NORMALIZATION, get_config
 from aetherscan.db import get_machine_name
 from aetherscan.display_tag import display_tag
@@ -58,6 +59,7 @@ from aetherscan.preprocessing import (
     derive_cadence_provenance,
     group_observations_from_csv,
 )
+from aetherscan.receiver_bands import is_skipped
 from aetherscan.run_state import inference_config_fingerprint, preprocessing_config_fingerprint
 
 _TESTS_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -1891,11 +1893,12 @@ class TestPlanCadencesOutputDir:
             (("L", "S"), False, False),
         ],
     )
-    def test_duplicate_tile_receiver_bands(
-        self, initialized_runtime, make_inference_csv, bands, skip, refused
+    @pytest.mark.parametrize("proposal", ["energy_detection", "tile_grid"])
+    def test_duplicate_receiver_bands(
+        self, initialized_runtime, make_inference_csv, bands, skip, refused, proposal
     ):
         config = get_config()
-        config.inference.proposal = "tile_grid"
+        config.inference.proposal = proposal
         config.inference.skip_receiver_regions = skip
         config.checkpoint.save_tag = "test_v1"
         config.data.inference_files = ["first.csv", "second.csv"]
@@ -1911,13 +1914,71 @@ class TestPlanCadencesOutputDir:
                 preprocessor.plan_cadences()
             message = str(error.value)
             assert repr(("A", "session", bands[1], "1", "1400")) in message
-            assert preprocessor._cadence_npy_filename(paths) in message
+            record = (
+                receiver_bands.region_record(bands[1]) if proposal == "energy_detection" else None
+            )
+            assert preprocessor._cadence_npy_filename(paths, record) in message
             for band, filename in zip(bands, config.data.inference_files, strict=True):
                 assert f"{band!r} in {config.get_inference_file_path(filename)}" in message
         else:
             [unit] = preprocessor.plan_cadences()
             assert unit.group.key[2] == bands[0]
             assert unit.group.csv_path == config.get_inference_file_path("first.csv")
+
+    @pytest.mark.parametrize(
+        ("proposal", "skip"),
+        [("energy_detection", True), ("energy_detection", False), ("tile_grid", True)],
+    )
+    def test_receiver_stamp_cache_key(
+        self, initialized_runtime, make_inference_csv, monkeypatch, proposal, skip
+    ):
+        config = get_config()
+        config.checkpoint.save_tag = "test_v1"
+        config.inference.proposal = proposal
+        config.inference.skip_receiver_regions = skip
+        paths = [f"/data/obs_{i}.h5" for i in range(6)]
+        identity = hashlib.sha256(json.dumps(paths).encode()).hexdigest()
+
+        def plan(band):
+            config.data.inference_files = ["receiver.csv"]
+            fields = ["A", "session", band, "1", "1400"]
+            key = dict(zip(config.inference.cadence_group_by_cols, fields, strict=True))
+            make_inference_csv("receiver.csv", groups=[(key, paths)])
+            [unit] = DataPreprocessor().plan_cadences()
+            return Path(unit.npy_path)
+
+        def expected(band):
+            record = receiver_bands.region_record(band)
+            key = json.dumps([identity, record], sort_keys=True)
+            return f"{hashlib.sha256(key.encode()).hexdigest()[:12]}.npy"
+
+        first = plan("L")
+        assert plan(" l ") == first
+        other = plan("S")
+        if skip and proposal == "energy_detection":
+            assert first.name == expected("L")
+            assert other.name == expected("S")
+        monkeypatch.setitem(
+            receiver_bands.RECEIVER_BANDS,
+            "L",
+            {**receiver_bands.RECEIVER_BANDS["L"], "notches_mhz": ((1200.0, 1339.0),)},
+        )
+        revised = plan("L")
+        assert DataPreprocessor.cadence_identity(paths) == identity
+        assert first.parent == other.parent
+        if not skip:
+            # Off: neither the label nor the table plays a part.
+            assert first == other == revised
+            assert first.name == f"{identity[:12]}.npy"
+            return
+        # On: the table is part of both fingerprints, so a revised table is a changed run
+        # and its stamps (or tiles) go to another directory.
+        assert revised.parent != first.parent
+        if proposal == "energy_detection":
+            assert revised.name == expected("L")
+            assert len({first.name, other.name, revised.name}) == 3
+        else:
+            assert first.name == other.name == revised.name == f"{identity[:12]}.npy"
 
     def test_same_csv_duplicate_cadences_plan_once(self, initialized_runtime, make_inference_csv):
         # The common real-catalog shape (#417 review note 2): ONE catalog listing the same
@@ -1972,7 +2033,7 @@ class TestPlanCadencesOutputDir:
         )
         config.data.inference_files = ["a.csv", "b.csv"]
         monkeypatch.setattr(
-            DataPreprocessor, "_cadence_npy_filename", staticmethod(lambda h5_paths: "cafe.npy")
+            DataPreprocessor, "_cadence_npy_filename", staticmethod(lambda *_: "cafe.npy")
         )
 
         with pytest.raises(ValueError, match="collision"):
@@ -2677,6 +2738,34 @@ class TestRealSliceEquivalence:
 
 
 class TestEnergyDetectChannelWorker:
+    @pytest.mark.parametrize(("window_size", "step_size"), [(8, 8), (8, 4), (8, 3)])
+    def test_masks_whole_windows_at_any_step(self, make_h5_observation, window_size, step_size):
+        width, channel = 64, 1
+        start = channel * width
+        path = make_h5_observation(n_chans=width * 2)
+        intervals = ((58, 75), (83, 95), (108, 140))
+        expected = [
+            first
+            for first in range(start, start + width - window_size, step_size)
+            if not any(low <= first and first + window_size - 1 <= high for low, high in intervals)
+        ]
+        hits, stat_hist, _ = _energy_detect_channel_worker(
+            (
+                str(path),
+                channel,
+                width,
+                16,
+                np.asarray,
+                window_size,
+                step_size,
+                -1,
+                False,
+                intervals,
+            )
+        )
+        assert [first for first, _, _ in hits] == expected
+        assert stat_hist.sum() == len(expected)
+
     def test_fused_worker_matches_composed_pipeline(self, make_h5_observation):
         """The fused read -> DC spike -> bandpass -> threshold worker must reproduce the
         explicitly composed per-stage pipeline on the same coarse channel."""
@@ -2702,6 +2791,7 @@ class TestEnergyDetectChannelWorker:
                 step_size,
                 stat_threshold,
                 True,  # want_spectrum (#301): the despiked integrated spectrum rides along
+                (),
             )
         )
 
@@ -2753,6 +2843,7 @@ class TestEnergyDetectChannelWorker:
                     32,
                     0.0,
                     False,
+                    (),
                 )
             )
             assert integrated is None  # want_spectrum=False returns no spectrum
@@ -2769,10 +2860,333 @@ class TestEnergyDetectChannelWorker:
         h5_path = make_h5_observation("obs.h5", n_chans=2048)
         bandpass_flatten = functools.partial(_spline_flatten_bandpass, spl_order=4)
         hits, stat_hist, _ = _energy_detect_channel_worker(
-            (str(h5_path), 0, 512, 16, bandpass_flatten, 64, 32, 1e12, False)
+            (str(h5_path), 0, 512, 16, bandpass_flatten, 64, 32, 1e12, False, ())
         )
         assert hits == []
         assert stat_hist.sum() > 0
+
+
+@pytest.fixture
+def receiver_cascade(tmp_path, initialized_runtime, monkeypatch):
+    config = get_config()
+    config.checkpoint.save_tag = "test_v1"
+    settings = config.inference
+    settings.cadence_group_by_cols = ["Target", "Band"]
+    settings.coarse_channel_width = 32
+    settings.detection_window_size = settings.detection_step_size = 8
+    settings.stamp_width = 16
+    settings.stat_threshold = 70
+    settings.overlap_search = True
+    settings.overlap_fraction = 0.5
+    settings.store_downsampled_stamps = False
+    settings.bandpass_method = "pfb"
+    config.manager.n_processes = 1
+
+    # A flat response isolates the notch rule from the instrument's response model.
+    response_path = tmp_path / "response.npy"
+    np.save(response_path, np.ones(32))
+    monkeypatch.setattr(preprocessing, "gen_coarse_channel_response", lambda *_: np.ones(32))
+    monkeypatch.setattr(
+        DataPreprocessor, "_ensure_pfb_response_file", lambda *_: str(response_path)
+    )
+    paths = []
+    rng = np.random.default_rng(7)
+    for obs in range(6):
+        data = rng.normal(10, 0.1, (16, 1, 192)).astype(np.float32)
+        if obs in (0, 2):
+            # Equal signals in the wholly notched and the straddling windows of channel 2.
+            data[0, 0, {0: 67, 2: 85}[obs]] += 100
+        path = tmp_path / f"obs{obs}.h5"
+        with h5py.File(path, "w") as handle:
+            dataset = handle.create_dataset("data", data=data)
+            dataset.attrs.update(fch1=1173.0, foff=2.0, nchans=192, nfpc=32)
+        paths.append(str(path))
+
+    def make_unit(band, target="A"):
+        group = CadenceGroup((target, band), paths, "catalog.csv", 6, True)
+        return PendingCadence(group, str(tmp_path / f"{target}.npy"))
+
+    return config, make_unit
+
+
+@pytest.mark.parametrize(("skipping", "pool"), [(False, False), (True, False), (True, True)])
+def test_cascade_receiver_search(receiver_cascade, monkeypatch, caplog, skipping, pool):
+    config, make_unit = receiver_cascade
+    config.inference.skip_receiver_regions = skipping
+    unit = make_unit("L")
+    preprocessor = DataPreprocessor()
+    tasks, reads, pfb_checks = [], [], []
+    getitem = h5py.Dataset.__getitem__
+
+    def read(dataset, key):
+        reads.append((dataset.file.filename, key[-1].start, key[-1].stop))
+        return getitem(dataset, key)
+
+    def detect(task):
+        tasks.append(task)
+        return _energy_detect_channel_worker(task)
+
+    def async_ratios(worker, tasks):
+        pfb_checks.extend(task[1] for task in tasks)
+        return Mock(get=lambda: list(map(worker, tasks)))
+
+    monkeypatch.setattr(h5py.Dataset, "__getitem__", read)
+    if pool:
+        preprocessor._ed_pool = Mock(imap=map, imap_unordered=map, map_async=async_ratios)
+    else:
+        ratio = preprocessor._flattened_edge_mid_ratio
+
+        def record_ratio(path, ch, response, open_kwargs):
+            pfb_checks.append(ch)
+            return ratio(path, ch, response, open_kwargs)
+
+        monkeypatch.setattr(preprocessor, "_flattened_edge_mid_ratio", record_ratio)
+    monkeypatch.setattr(preprocessing, "_energy_detect_channel_worker", detect)
+    with caplog.at_level(logging.INFO, logger=preprocessing.__name__):
+        result = preprocessor._process_cadence(unit.group, unit.npy_path)
+
+    sidecar = json.loads(Path(result.metadata_path).read_text())
+    channels = [0, 2, 3, 4, 5] if skipping else list(range(6))
+    on_paths = unit.group.h5_paths[::2]
+    assert [(task[0], task[1]) for task in tasks] == [
+        (path, ch) for path in on_paths for ch in channels
+    ]
+    assert [(path, start // 32) for path, start, stop in reads if stop - start == 32] == [
+        (path, ch) for path in on_paths for ch in channels
+    ]
+    assert pfb_checks == channels
+    samples = [0, 3, 5] if skipping else [0, 2, 5]
+    assert [(task[0], task[1]) for task in tasks if task[8]] == [
+        (on_paths[0], ch) for ch in samples
+    ]
+    assert [entry["channel"] for entry in sidecar["bandpass_envelopes"]] == samples
+    assert (
+        np.asarray(sidecar["ed_stat_hist"]["counts_per_on_file"]).sum(axis=1).tolist()
+        == [12 if skipping else 18] * 3
+    )
+    expected_starts = [72, 80] if skipping else [48, 56, 64, 64, 72, 80]
+    assert sidecar["stamp_starts"] == expected_starts
+    assert sidecar["n_raw_hits"] == (1 if skipping else 2)
+    assert sidecar["merged_hit_frequencies_mhz"] == ([1333.0] if skipping else [1301.0, 1333.0])
+    assert sum(sidecar["hit_spectrum_hist"]["raw_counts"]) == sidecar["n_raw_hits"]
+    stamps = np.load(result.npy_path)
+    for obs, path in enumerate(unit.group.h5_paths):
+        with h5py.File(path) as handle:
+            for row, start in enumerate(expected_starts):
+                np.testing.assert_array_equal(
+                    stamps[row, obs], handle["data"][:, 0, start : start + 16]
+                )
+
+    logs = [record.message for record in caplog.records if record.name == preprocessing.__name__]
+    prefix = "Cadence ('A', 'L'): "
+    if skipping:
+        assert all(not is_skipped("L", 1173 + 2 * s, 1173 + 2 * (s + 15)) for s in expected_starts)
+        assert sidecar["receiver_regions"] == {
+            "band": "L",
+            "known_band": True,
+            "range_mhz": [1100, 1900],
+            "notches_mhz": [[1200, 1340]],
+            "n_coarse_channels": 6,
+            "n_skipped_coarse_channels": 1,
+        }
+        assert logs.count(prefix + "skipped 1 of 6 coarse channels for receiver band 'L'") == 1
+        assert sum("Coarse channel 5/5 of ON-source" in message for message in logs) == 3
+    else:
+        assert all(task[9] == () for task in tasks)
+        assert list(sidecar) == [
+            "key",
+            "csv_path",
+            "h5_paths",
+            "h5_file_stats",
+            "header",
+            "geometry",
+            "stamp_starts",
+            "stamp_width",
+            "stored_width",
+            "downsample_factor_applied",
+            "stamp_frequencies_mhz",
+            "stamp_statistics",
+            "stamp_pvalues",
+            "overlap_search",
+            "overlap_fraction",
+            "ed_stat_hist",
+            "n_raw_hits",
+            "n_merged_hits",
+            "hit_spectrum_hist",
+            "merged_hit_frequencies_mhz",
+            "bandpass_envelopes",
+            "ed_config_fingerprint",
+        ]
+        assert logs == [
+            prefix + "n_chans=192, coarse channels=6, coarse channel width=32, ON-source files=3",
+            prefix + "running energy detection on 3 ON-source files x 6 coarse channels",
+            *(
+                f"  Coarse channel {ch}/6 of ON-source {obs}/3"
+                for obs in (1, 2, 3)
+                for ch in (1, 3, 4, 6)
+            ),
+            prefix + "2 raw hits across ON-source files",
+            prefix + "2 hits after deduplication (stamp_width=16)",
+            prefix + f"wrote 6 stamps -> {result.npy_path} (metadata: {result.metadata_path})",
+        ]
+
+
+def test_cascade_drops_a_flank_stamp_that_ends_at_a_notch_edge(receiver_cascade):
+    """A hit in the first searchable window above the notch: its lower flank stamp lies
+    wholly inside the notch, down to the notch's last channel, and is not placed."""
+    config, make_unit = receiver_cascade
+    config.inference.skip_receiver_regions = True
+    unit = make_unit("L")
+    for obs, path in enumerate(unit.group.h5_paths):
+        with h5py.File(path, "r+") as handle:
+            # Channel 95 is at 1340 MHz, the notch's closed upper edge. Channel 96 is searchable.
+            handle["data"].attrs.update(fch1=1150.0)
+            if obs == 4:
+                handle["data"][0, 0, 99] += 100
+    result = DataPreprocessor()._process_cadence(unit.group, unit.npy_path)
+    sidecar = json.loads(Path(result.metadata_path).read_text())
+    assert sidecar["receiver_regions"]["n_skipped_coarse_channels"] == 2
+    assert sidecar["merged_hit_frequencies_mhz"] == [1342.0]
+    # The flank at channels 80 to 95 is wholly inside the notch. 88 to 103 straddles its edge.
+    assert sidecar["stamp_starts"] == [88, 96]
+
+
+def test_cascade_debug_overlay_samples_kept_channels(receiver_cascade, monkeypatch):
+    config, make_unit = receiver_cascade
+    config.inference.skip_receiver_regions = True
+    config.inference.bandpass_debug_plot = True
+    unit = make_unit("L")
+    preprocessor = DataPreprocessor()
+    sampled = []
+    read = preprocessor._read_despiked_channel
+
+    def record(h5_path, channel_index, width):
+        sampled.append(channel_index)
+        return read(h5_path, channel_index, width)
+
+    monkeypatch.setattr(preprocessor, "_read_despiked_channel", record)
+    preprocessor._process_cadence(unit.group, unit.npy_path)
+    # Coarse channel 1 lies wholly inside the notch, so the even sample skips over it.
+    assert sampled == [0, 3, 5]
+
+
+def test_cascade_no_searchable_channels(receiver_cascade, monkeypatch, caplog):
+    config, make_unit = receiver_cascade
+    config.inference.skip_receiver_regions = True
+    config.inference.bandpass_debug_plot = True
+    unit = make_unit("X")
+    preprocessor = DataPreprocessor()
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("No sample data or diagnostics should be read for this cadence")
+
+    monkeypatch.setattr(h5py.Dataset, "__getitem__", unexpected)
+    monkeypatch.setattr(preprocessor, "_plot_bandpass_overlay", unexpected)
+    monkeypatch.setattr(preprocessor, "_start_pfb_response_check", unexpected)
+    monkeypatch.setattr(preprocessing, "_energy_detect_channel_worker", unexpected)
+    with pytest.raises(CadenceSkipError) as exc:
+        preprocessor._process_cadence(unit.group, unit.npy_path)
+    assert exc.value.reason == "no_searchable_channels"
+    with caplog.at_level(logging.INFO, logger=preprocessing.__name__):
+        assert preprocessor.process_pending_cadence(unit) is None
+    assert preprocessor.db.flush()
+    [row] = preprocessor.db.query_inference_cadences(npy_path=unit.npy_path)
+    assert row["status"] == "skipped_no_searchable_channels"
+    [skip_log] = [r for r in caplog.records if "skipping (no_searchable_channels)" in r.message]
+    assert skip_log.levelno == logging.INFO
+
+
+def test_cascade_unknown_receiver_band(receiver_cascade, caplog):
+    config, make_unit = receiver_cascade
+    config.inference.skip_receiver_regions = True
+    preprocessor = DataPreprocessor()
+    for i, (band, label) in enumerate([(" k ", "K"), ("K", "K"), (None, ""), (" ", "")]):
+        unit = make_unit(band, target=f"A{i}")
+        result = preprocessor._process_cadence(unit.group, unit.npy_path)
+        sidecar = json.loads(Path(result.metadata_path).read_text())
+        assert sidecar["stamp_starts"] == [48, 56, 64, 64, 72, 80]
+        assert sidecar["receiver_regions"] == {
+            "band": label,
+            "known_band": False,
+            "range_mhz": None,
+            "notches_mhz": [],
+            "n_coarse_channels": 6,
+            "n_skipped_coarse_channels": 0,
+        }
+    assert [r.message for r in caplog.records if r.levelno == logging.WARNING] == [
+        "Unknown receiver band 'K'; no receiver regions skipped",
+        "Unknown receiver band ''; no receiver regions skipped",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("new_band", "mutation", "reextract"),
+    [
+        ("S", None, True),
+        ("L", None, False),
+        (" l ", None, False),
+        ("L", "missing", True),
+        ("L", "notch", True),
+    ],
+)
+def test_cascade_resume_checks_receiver_record(
+    receiver_cascade, caplog, new_band, mutation, reextract
+):
+    config, make_unit = receiver_cascade
+    config.inference.skip_receiver_regions = True
+    unit = make_unit("L")
+    # Both receiver ranges cover this fixture, so either label yields stamps.
+    for path in unit.group.h5_paths:
+        with h5py.File(path, "r+") as handle:
+            handle["data"].attrs.update(fch1=1750.0, foff=0.5)
+    result = DataPreprocessor()._process_cadence(unit.group, unit.npy_path)
+    metadata_path = Path(result.metadata_path)
+    sidecar = json.loads(metadata_path.read_text())
+    if mutation == "missing":
+        del sidecar["receiver_regions"]
+    elif mutation == "notch":
+        sidecar["receiver_regions"]["notches_mhz"][0][1] -= 1
+    metadata_path.write_text(json.dumps(sidecar))
+
+    resumed = DataPreprocessor().process_pending_cadence(make_unit(new_band))
+    assert resumed is not None
+    assert resumed.freshly_extracted is reextract
+    after = json.loads(metadata_path.read_text())
+    assert after["receiver_regions"]["band"] == new_band.strip().upper()
+    assert ("reprocessing instead of reusing" in caplog.text) is reextract
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("n_coarse_channels", None),
+        ("n_skipped_coarse_channels", None),
+        ("n_coarse_channels", 6.0),
+        ("n_skipped_coarse_channels", True),
+        ("n_skipped_coarse_channels", -1),
+        ("n_skipped_coarse_channels", 6),
+    ],
+)
+def test_cascade_resume_reextracts_invalid_receiver_counts(receiver_cascade, caplog, field, value):
+    config, make_unit = receiver_cascade
+    config.inference.skip_receiver_regions = True
+    unit = make_unit("L")
+    result = DataPreprocessor()._process_cadence(unit.group, unit.npy_path)
+    metadata_path = Path(result.metadata_path)
+    sidecar = json.loads(metadata_path.read_text())
+    record = sidecar["receiver_regions"]
+    expected = record[field]
+    if value is None:
+        del record[field]
+    else:
+        record[field] = value
+    metadata_path.write_text(json.dumps(sidecar))
+
+    resumed = DataPreprocessor().process_pending_cadence(unit)
+    assert resumed is not None and resumed.freshly_extracted
+    restored = json.loads(metadata_path.read_text())["receiver_regions"][field]
+    assert type(restored) is int and restored == expected
+    assert "invalid coarse channel counts" in caplog.text
 
 
 class TestFormatArraySize:

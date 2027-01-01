@@ -205,8 +205,13 @@ for the grid, artifacts, and resume rules.
 `inference --skip-receiver-regions` sets `inference.skip_receiver_regions` to `true`.
 Use `--no-skip-receiver-regions` to set it to `false`. Omitting both flags keeps the saved
 value, which defaults to `false` for configurations without the field. Only `true`
-contributes to either fingerprint, and validation currently accepts it only with
-`--proposal tile_grid`.
+contributes to either fingerprint, together with the receiver table it applies, so a
+revised table is a changed run and needs a new `--save-tag`. Both proposals accept the
+setting. It skips whole tiles in the tile grid and whole coarse channels, detection
+windows, and stamps in energy detection when they lie entirely outside the receiver range
+or inside one notch.
+The setting needs `--inference-files`: the receiver band comes from a catalogue, and
+`--test-files` scores stamp files that already exist, so validation refuses the two together.
 With the setting on, `--cadence-group-by-cols` must include exactly one band column: a name
 that is `band` after stripping spaces and lower-casing, which is how the planner finds the
 receiver band in the cadence group key. Like every grouping column, the name itself must
