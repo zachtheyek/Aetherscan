@@ -73,6 +73,7 @@ from aetherscan.preprocessing import (
     PendingCadence,
     _observation_file_stats,
     observation_file_identities,
+    refusal_provenance_matches,
     resolve_cadence_geometry,
 )
 from aetherscan.receiver_bands import region_record
@@ -1102,7 +1103,8 @@ def test_receiver_skip_report(receiver_report_run, monkeypatch, caplog, mode):
         assert report == [
             (
                 logging.WARNING,
-                "Receiver regions summary could not be made (Inference manifest is unavailable)",
+                "Receiver regions summary could not be made "
+                "(the inference manifest could not be flushed)",
             )
         ]
     else:
@@ -1718,39 +1720,83 @@ def test_cascade_inferred_summary_and_changed_band(stubbed_streaming, monkeypatc
     assert preprocessor.processed_keys == [("A", " l ")]
 
 
-def test_receiver_report_counts_what_the_attempt_refused(stubbed_streaming, monkeypatch, caplog):
+def test_receiver_report_counts_what_the_attempt_refused(
+    stubbed_streaming, tmp_path, monkeypatch, caplog
+):
     """Preprocessing marks a unit it refuses, the pass hands its units over, and the report
-    counts them: a catalogue whose label leaves out every cadence gets its warning."""
+    counts them: a catalogue whose label leaves out every cadence gets its warning. A
+    relaunch gets it again: a refusal for lack of searchable frequency is not among the
+    statuses the pass reads back, so it is never resumed, whatever its provenance. (The
+    tile grid's refusal: the test below.)"""
+    reason = "no_searchable_channels"
     db, make_preprocessor = stubbed_streaming
     config = get_config()
     config.inference.skip_receiver_regions = True
     config.inference.cadence_group_by_cols = ["Target", "Band"]
     preprocessor = make_preprocessor(keys=[("A", " s "), ("B", "S")])
+    tag = config.checkpoint.save_tag
+    fingerprint = inference_config_fingerprint(config.to_dict())
+    for number, unit in enumerate(preprocessor.units):
+        paths = [str(tmp_path / f"cadence_{number}_observation_{i}.h5") for i in range(6)]
+        for path in paths:
+            Path(path).write_bytes(b"observation")
+        unit.group.h5_paths = paths
+    examined = []
 
     def refuse(unit):
-        unit.skip_reason = "no_searchable_channels"
+        # What process_pending_cadence does for such a cadence: the mark, and a refusal
+        # row with the file provenance by which a resumable refusal is recognised.
+        examined.append(unit.group.key)
+        unit.skip_reason = reason
+        paths = unit.group.h5_paths
+        assert db.mark_superseded("inference_cadences", tag, npy_path=unit.npy_path)
+        db.write_inference_cadence(
+            npy_path=unit.npy_path,
+            tag=tag,
+            status=f"skipped_{reason}",
+            cadence_key=unit.group.key,
+            cadence_identity=DataPreprocessor.cadence_identity(paths),
+            confidence_summary={"h5_paths": paths, "h5_file_stats": _observation_file_stats(paths)},
+            config_fingerprint=fingerprint,
+        )
 
     monkeypatch.setattr(preprocessor, "process_pending_cadence", refuse)
-    receiver_plan = []
-    with pytest.raises(NonRetryableInferenceError, match="No cadence results"):
-        _run_streaming_csv_inference(preprocessor, None, receiver_plan=receiver_plan)
-    with caplog.at_level(logging.INFO, logger=main.__name__):
-        main._log_receiver_skip_summary(config, receiver_plan)
-    assert [
-        (record.levelno, record.getMessage())
-        for record in caplog.records
-        if record.getMessage().startswith("Receiver regions")
-    ] == [
-        (
-            logging.INFO,
-            "Receiver regions, band 'S': 2 cadence(s), 2 left out entirely, no cadence scored",
-        ),
-        (
-            logging.WARNING,
-            "Receiver regions, band 'S': all 2 cadence(s) have no searchable frequency "
-            "under this label. Check the catalogue's band column.",
-        ),
-    ]
+    for launch in range(2):
+        if launch:
+            # What the relaunch finds: each cadence's refusal live under the tag and the
+            # current configuration, with provenance that matches its files. A resumable
+            # status in that state would be resumed.
+            assert db.flush()
+            for unit in preprocessor.units:
+                [row] = db.query_inference_cadences(tag=tag, npy_path=unit.npy_path)
+                assert row["status"] == f"skipped_{reason}"
+                assert row["config_fingerprint"] == fingerprint
+                assert refusal_provenance_matches(unit.group.h5_paths, row["confidence_summary"])
+        for unit in preprocessor.units:
+            unit.skip_reason = None  # the real planner builds new units for every attempt
+        receiver_plan = []
+        caplog.clear()
+        with pytest.raises(NonRetryableInferenceError, match="No cadence results"):
+            _run_streaming_csv_inference(preprocessor, None, receiver_plan=receiver_plan)
+        with caplog.at_level(logging.INFO, logger=main.__name__):
+            main._log_receiver_skip_summary(config, receiver_plan)
+        assert [
+            (record.levelno, record.getMessage())
+            for record in caplog.records
+            if record.getMessage().startswith("Receiver regions")
+        ] == [
+            (
+                logging.INFO,
+                "Receiver regions, band 'S': 2 cadence(s), 2 left out entirely, no cadence scored",
+            ),
+            (
+                logging.WARNING,
+                "Receiver regions, band 'S': all 2 cadence(s) have no searchable frequency "
+                "under this label. Check the catalogue's band column.",
+            ),
+        ]
+    # Both launches examined both cadences: nothing was resumed.
+    assert sorted(examined) == [("A", " s "), ("A", " s "), ("B", "S"), ("B", "S")]
 
 
 @pytest.mark.parametrize(
@@ -4669,6 +4715,56 @@ def test_tile_streaming_resume_and_changed_config_guard(tile_streaming, monkeypa
     get_config().inference.classification_threshold = 0.5
     with pytest.raises(NonRetryableInferenceError, match="new --save-tag"):
         _run_streaming_csv_inference(preprocessor, strategy)
+
+
+def test_receiver_report_warns_again_when_a_tile_run_is_relaunched(tile_streaming, caplog):
+    """The tile grid end to end: the real planner builds new units for each launch, real
+    preprocessing refuses and marks them, and the relaunch does not resume the refusals
+    (they are live, of the current configuration, and their file provenance matches)."""
+    db, strategy, make_preprocessor, _, _ = tile_streaming
+    config = get_config()
+    config.inference.skip_receiver_regions = True
+    tag = config.checkpoint.save_tag
+    preprocessor = make_preprocessor(("A", "B"))
+    for unit in preprocessor.plan_cadences():
+        for path in unit.group.h5_paths:
+            with h5py.File(path, "r+") as handle:
+                # 2000 to 2312 MHz: wholly above the L receiver's range.
+                handle["data"].attrs.update(fch1=2000.0, foff=52 / 4096)
+    plans = []
+    for launch in range(2):
+        if launch:
+            assert db.flush()
+            for unit in plans[0]:
+                [row] = db.query_inference_cadences(tag=tag, npy_path=unit.npy_path)
+                assert row["status"] == "skipped_no_searchable_tiles"
+                assert row["config_fingerprint"] == inference_config_fingerprint(config.to_dict())
+                assert refusal_provenance_matches(unit.group.h5_paths, row["confidence_summary"])
+        receiver_plan = []
+        caplog.clear()
+        with pytest.raises(NonRetryableInferenceError, match="No cadence results"):
+            _run_streaming_csv_inference(preprocessor, strategy, receiver_plan=receiver_plan)
+        plans.append(receiver_plan)
+        assert [unit.skip_reason for unit in receiver_plan] == ["no_searchable_tiles"] * 2
+        with caplog.at_level(logging.INFO, logger=main.__name__):
+            main._log_receiver_skip_summary(config, receiver_plan)
+        assert [
+            (record.levelno, record.getMessage())
+            for record in caplog.records
+            if record.getMessage().startswith("Receiver regions")
+        ] == [
+            (
+                logging.INFO,
+                "Receiver regions, band 'L': 2 cadence(s), 2 left out entirely, no cadence scored",
+            ),
+            (
+                logging.WARNING,
+                "Receiver regions, band 'L': all 2 cadence(s) have no searchable frequency "
+                "under this label. Check the catalogue's band column.",
+            ),
+        ]
+    # The relaunch planned new units, and preprocessing examined each of them again.
+    assert all(new is not old for new, old in zip(plans[1], plans[0], strict=True))
 
 
 @pytest.mark.parametrize(

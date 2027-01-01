@@ -2110,8 +2110,10 @@ def _log_receiver_skip_summary(config: Config, receiver_plan: list[PendingCadenc
     try:
         db = get_db()
         tag = config.checkpoint.save_tag
-        if db is None or not tag or not db.flush():
+        if db is None or not tag:
             raise RuntimeError("Inference manifest is unavailable")
+        if not db.flush():
+            raise RuntimeError("the inference manifest could not be flushed")
         rows = db.query_inference_cadences(
             tag=tag,
             status="inferred",
@@ -2246,6 +2248,8 @@ def inference_command():
     # Track permanent input failures for this invocation, so a fresh run can retry
     # a file that the operator has repaired on disk.
     permanent_failures: dict[str, str] = {}
+    # The latest attempt's planned units, for the closing receiver report: keys and paths,
+    # no data, one per cadence, held until the command ends.
     receiver_plan: list[PendingCadence] = []
 
     for attempt in range(max_retries):
