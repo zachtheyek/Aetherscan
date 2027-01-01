@@ -537,15 +537,17 @@ def _csv_row(result: ProbeResult, context: ProbeContext) -> dict[str, Any]:
     return row
 
 
-def _write_csv(path: str, rows: list[dict[str, Any]]) -> None:
+def _write_csv(path: str, rows: list[dict[str, Any]]) -> bool:
+    """Write the rows and return True; with no rows, write nothing and return False."""
     if not rows:
-        return
+        return False
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
     with destination.open("w", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
+    return True
 
 
 def _tile_csv_row(
@@ -809,8 +811,7 @@ def _run_grid(args: argparse.Namespace, context: ProbeContext) -> None:
     _print_scoring(config, tile_grid=True)
     tail = axis.nchans - (int(starts[-1]) + width if len(starts) else 0)
     _print_grid_table(groups, tail)
-    if args.csv:
-        _write_csv(args.csv, [row for rows in groups for row in rows])
+    if args.csv and _write_csv(args.csv, [row for rows in groups for row in rows]):
         print(f"CSV: {args.csv}")
     if args.plot_dir and any(row["plot_path"] for rows in groups for row in rows):
         print(f"Plots: {args.plot_dir}")
@@ -975,8 +976,9 @@ def _run(
                     result.stamp_end_bin,
                     result.normalized_stamp,
                 )
-    if args.csv:
-        _write_csv(args.csv, [_csv_row(result, context) for result in results])
+    csv_written = bool(args.csv) and _write_csv(
+        args.csv, [_csv_row(result, context) for result in results]
+    )
 
     _print_cadence(h5_paths, axis)
     fraction = config.inference.overlap_fraction
@@ -1006,7 +1008,7 @@ def _run(
     )
     _print_scoring(config)
     _print_table(results, config)
-    if args.csv:
+    if csv_written:
         print(f"CSV: {args.csv}")
     if args.plot_dir and scorable:
         print(f"Plots: {args.plot_dir}")

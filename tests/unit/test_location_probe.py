@@ -756,7 +756,7 @@ def test_cascade_header_prints_an_unused_fraction_as_saved(
 def test_table_writers_tolerate_no_rows(probe_cli, tmp_path, capsys):
     cli = probe_cli[0]
     target = tmp_path / "none.csv"
-    cli["_write_csv"](str(target), [])
+    assert cli["_write_csv"](str(target), []) is False
     assert not target.exists()
     cli["_print_rows"](["frequency", "tile"], [])
     assert capsys.readouterr().out.splitlines() == ["frequency  tile", "---------  ----"]
