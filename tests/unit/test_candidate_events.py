@@ -17,6 +17,7 @@ from typing import Any
 import pytest
 
 from aetherscan import candidate_events as events
+from aetherscan import candidate_figures
 from aetherscan.candidate_triage import triage_sort_rows
 
 FCH1 = 1500.0
@@ -51,6 +52,30 @@ def _sidecar(
                 "h5_paths": h5_paths if h5_paths is not None else [f"/telescope/{path.stem}.h5"],
                 "overlap_search": overlap,
                 "overlap_fraction": fraction if overlap else None,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return [_row(path, i, frequency) for i, frequency in enumerate(frequencies)]
+
+
+def _tile_sidecar(path: Path, *, stride: int, nchans: int = 256) -> list[dict[str, Any]]:
+    """Write the sidecar of a tile-grid cadence and return one row per tile of its grid."""
+    starts = list(range(0, nchans - WIDTH + 1, stride))
+    frequencies = [_freq(start + WIDTH // 2) for start in starts]
+    path.with_suffix(".json").write_text(
+        json.dumps(
+            {
+                "geometry": {"fch1": FCH1, "foff": FOFF, "nchans": nchans},
+                "stamp_starts": starts,
+                "stamp_width": WIDTH,
+                "stamp_frequencies_mhz": frequencies,
+                "h5_paths": [f"/telescope/{path.stem}.h5"],
+                "overlap_search": stride < WIDTH,
+                "overlap_fraction": stride / WIDTH if stride < WIDTH else None,
+                "proposal": "tile_grid",
+                "tile_stride": stride,
+                "n_tiles": len(starts),
             }
         ),
         encoding="utf-8",
@@ -95,6 +120,262 @@ def test_event_sweep(
         range(len(rows))
     )
     assert counts["stamps"] == len(rows)
+
+
+@pytest.mark.parametrize(
+    ("stride", "tiles", "extents", "sizes"),
+    [
+        # Half-width steps: neighbouring candidate tiles overlap and form one event.
+        (4, [3, 4, 5, 9], [(12, 28), (36, 44)], [3, 1]),
+        # Full-width steps: neighbouring candidate tiles abut, and still form one event.
+        (8, [2, 3, 6], [(16, 32), (48, 56)], [2, 1]),
+        # The tile between two candidates is not one: at half-width steps the two abut, and
+        # join. Two tiles between them leave a gap.
+        (4, [3, 5], [(12, 28)], [2]),
+        (4, [3, 6], [(12, 20), (24, 32)], [1, 1]),
+    ],
+)
+def test_tile_grid_candidates_form_events(
+    tmp_path: Path,
+    stride: int,
+    tiles: list[int],
+    extents: list[tuple[int, int]],
+    sizes: list[int],
+) -> None:
+    grid = _tile_sidecar(tmp_path / "cadence.npy", stride=stride)
+    rows = [dict(grid[index]) for index in tiles]
+    # The second candidate has the highest score and represents its event.
+    rows[1]["confidence"] = 0.99
+    result, counts = events.build_candidate_events(rows[::-1], {})
+    result.sort(key=lambda event: event["first_channel"])
+    assert [(entry["first_channel"], entry["last_channel"]) for entry in result] == extents
+    assert [entry["n_stamps"] for entry in result] == sizes
+    assert counts["sidecar_unusable"] == counts["cadences_without_hit_list"] == 0
+    assert counts["geometry_cadences"] == 1 and counts["events"] == len(extents)
+    for entry in result:
+        # A tile has no detection statistic: nothing is counted as a hit, and the anchor
+        # is the centre of the tile that represents the event.
+        assert entry["anchor_source"] == "tile_center"
+        assert entry["n_ed_hits"] is None and entry["ed_statistic_max"] is None
+        assert entry["n_center_stamps"] is None
+        representative = entry["representative_snippet_index"]
+        assert entry["frequency_mhz"] == _freq(representative * stride + WIDTH // 2)
+        for member in entry["members"]:
+            assert member["k2"] is None and member["is_center_stamp"] is None
+            assert member["start_channel"] == member["snippet_index"] * stride
+    owner = next(entry for entry in result if tiles[1] in entry["member_snippet_indices"])
+    assert owner["representative_snippet_index"] == tiles[1]
+    assert owner["confidence"] == 0.99
+    lines = candidate_figures.event_annotation(owner).splitlines()
+    assert any(line.endswith("(tile_center)") for line in lines)
+    assert any(line.startswith("stamps:") and "| hits: n/a" in line for line in lines)
+
+
+@pytest.mark.parametrize("damage", ["index", "start", "frequency"])
+def test_tile_grid_sidecar_rows_can_still_be_unusable(tmp_path: Path, damage: str) -> None:
+    path = tmp_path / "cadence.npy"
+    grid = _tile_sidecar(path, stride=4)
+    row = dict(grid[3])
+    sidecar = json.loads(path.with_suffix(".json").read_text())
+    if damage == "index":
+        row["snippet_index"] = len(grid) + 5
+    elif damage == "start":
+        sidecar["stamp_starts"][3] = "12"
+    else:
+        sidecar["stamp_frequencies_mhz"][3] = None
+    path.with_suffix(".json").write_text(json.dumps(sidecar))
+    [entry], counts = events.build_candidate_events([row], {})
+    assert counts["sidecar_unusable"] == 1
+    assert entry["first_channel"] is None and entry["anchor_source"] == "database"
+    # No detection ran for a tile, whether or not its geometry can be used: the count is
+    # empty, not zero. (A detected stamp without geometry keeps the zero it always had.)
+    assert entry["n_ed_hits"] is None and entry["ed_statistic_max"] is None
+    assert entry["n_center_stamps"] is None
+
+
+_ABSENT = object()
+
+
+@pytest.mark.parametrize(
+    "proposal", [_ABSENT, None, "energy_detection", "tile", "TILE_GRID", True, 1, ["tile_grid"]]
+)
+def test_a_statistic_is_still_required_outside_a_tile_grid(tmp_path: Path, proposal: Any) -> None:
+    # Only the exact marker makes a sidecar a tile grid's.
+    path = tmp_path / "cadence.npy"
+    rows = _sidecar(path, starts=[12, 16], hits=[20])
+    sidecar = json.loads(path.with_suffix(".json").read_text())
+    del sidecar["stamp_statistics"]
+    if proposal is not _ABSENT:
+        sidecar["proposal"] = proposal
+    path.with_suffix(".json").write_text(json.dumps(sidecar))
+    result, counts = events.build_candidate_events(rows, {})
+    assert counts["sidecar_unusable"] == 2
+    assert all(entry["first_channel"] is None for entry in result)
+
+
+def test_a_tile_sidecar_ignores_detection_fields(tmp_path: Path) -> None:
+    # A tile sidecar that also carries statistics and a hit list (it never does): the marker
+    # decides, and nothing of a detection is read into the events.
+    path = tmp_path / "cadence.npy"
+    grid = _tile_sidecar(path, stride=8)
+    sidecar = json.loads(path.with_suffix(".json").read_text())
+    sidecar["stamp_statistics"] = [50.0] * len(grid)
+    sidecar["merged_hit_frequencies_mhz"] = sidecar["stamp_frequencies_mhz"]
+    path.with_suffix(".json").write_text(json.dumps(sidecar))
+    result, counts = events.build_candidate_events([dict(grid[2]), dict(grid[3])], {})
+    [entry] = result
+    assert (entry["first_channel"], entry["last_channel"]) == (16, 32)
+    assert entry["anchor_source"] == "tile_center"
+    assert entry["n_ed_hits"] is None and entry["ed_statistic_max"] is None
+    assert entry["n_center_stamps"] is None
+    assert all(m["k2"] is None and m["is_center_stamp"] is None for m in entry["members"])
+    assert counts["sidecar_unusable"] == counts["cadences_without_hit_list"] == 0
+
+
+@pytest.mark.parametrize(("tile_index", "same_extent"), [(3, False), (2, True)])
+def test_tiles_and_detected_stamps_of_one_cadence_do_not_join(
+    tmp_path: Path, tile_index: int, same_extent: bool
+) -> None:
+    # A report over rows of both kinds for one cadence (two runs' files read together): a
+    # detected stamp at [16, 24) and a tile that abuts it or covers the same channels.
+    detected, tiles = tmp_path / "detected.npy", tmp_path / "tiles.npy"
+    rows = _sidecar(detected, starts=[16], hits=[20])
+    rows.append(dict(_tile_sidecar(tiles, stride=8)[tile_index]))
+    manifest = {str(detected): "one", str(tiles): "one"}
+    result, counts = events.build_candidate_events(rows, manifest)
+    by_anchor = {entry["anchor_source"]: entry for entry in result}
+    assert set(by_anchor) == {"center_stamp", "tile_center"}
+    assert counts["events"] == 2 and counts["sidecar_unusable"] == 0
+    assert by_anchor["center_stamp"]["n_ed_hits"] == 1
+    assert by_anchor["center_stamp"]["ed_statistic_max"] == 10.0
+    assert by_anchor["tile_center"]["n_ed_hits"] is None
+    assert all(entry["n_stamps"] == 1 for entry in result)
+    extents = {(entry["first_channel"], entry["last_channel"]) for entry in result}
+    assert (len(extents) == 1) is same_extent
+    assert len({entry["event_id"] for entry in result}) == 2
+
+
+def test_an_event_identifier_of_detected_stamps_is_what_it_was(tmp_path: Path) -> None:
+    # The identifier of an energy-detection event does not depend on the tile marker's
+    # existence: it is the digest of the same key as before.
+    path = tmp_path / "cadence.npy"
+    [entry], _ = events.build_candidate_events(_sidecar(path, starts=[16], hits=[20]), {})
+    key = [entry["cadence_identity"], FCH1, FOFF, WIDTH, 16, 24]
+    assert entry["event_id"] == "ev" + hashlib.sha256(json.dumps(key).encode()).hexdigest()[:16]
+    tile_path = tmp_path / "tiles.npy"
+    [tile], _ = events.build_candidate_events([dict(_tile_sidecar(tile_path, stride=8)[2])], {})
+    tile_key = [tile["cadence_identity"], FCH1, FOFF, WIDTH, 16, 24, "tile_grid"]
+    assert tile["event_id"] == (
+        "ev" + hashlib.sha256(json.dumps(tile_key).encode()).hexdigest()[:16]
+    )
+
+
+def test_events_without_geometry_keep_the_kinds_apart(tmp_path: Path) -> None:
+    # Two runs keep a cadence's files under the same name in their own directories. With both
+    # sidecars unusable, a detected stamp and a tile with the same index still get their own
+    # identifiers; the detected stamp's is the one it always had.
+    (tmp_path / "ed").mkdir()
+    (tmp_path / "tiles").mkdir()
+    detected, tiles = tmp_path / "ed" / "cadence.npy", tmp_path / "tiles" / "cadence.npy"
+    rows = _sidecar(detected, starts=[16], hits=[20])[:1]
+    rows.append(dict(_tile_sidecar(tiles, stride=8)[0]))
+    for path in (detected, tiles):
+        sidecar = json.loads(path.with_suffix(".json").read_text())
+        sidecar["stamp_frequencies_mhz"][0] = None
+        path.with_suffix(".json").write_text(json.dumps(sidecar))
+    manifest = {str(detected): "one", str(tiles): "one"}
+    result, counts = events.build_candidate_events(rows, manifest)
+    assert counts["sidecar_unusable"] == 2
+    assert all(entry["first_channel"] is None for entry in result)
+    by_path = {entry["members"][0]["npy_path"]: entry["event_id"] for entry in result}
+    assert len(set(by_path.values())) == 2
+    key = ["one", "stamp", "cadence.npy", 0]
+    assert by_path[str(detected)] == (
+        "ev" + hashlib.sha256(json.dumps(key).encode()).hexdigest()[:16]
+    )
+
+
+def test_a_detected_stamp_without_geometry_still_counts_zero_hits(tmp_path: Path) -> None:
+    path = tmp_path / "cadence.npy"
+    rows = _sidecar(path, starts=[16], hits=[20])
+    sidecar = json.loads(path.with_suffix(".json").read_text())
+    sidecar["stamp_frequencies_mhz"][0] = None
+    path.with_suffix(".json").write_text(json.dumps(sidecar))
+    [entry], counts = events.build_candidate_events(rows, {})
+    assert counts["sidecar_unusable"] == 1 and entry["first_channel"] is None
+    assert entry["n_ed_hits"] == 0
+
+
+def test_a_tile_event_is_anchored_on_the_grid_not_on_the_database_frequency(
+    tmp_path: Path,
+) -> None:
+    # The row's frequency may differ from the grid's by rounding and still agree with it; the
+    # event's frequency is the grid's value at the centre of the representative tile.
+    path = tmp_path / "cadence.npy"
+    row = dict(_tile_sidecar(path, stride=8)[2])
+    exact = _freq(2 * 8 + WIDTH // 2)
+    row["frequency_mhz"] = math.nextafter(exact, math.inf)
+    assert row["frequency_mhz"] != exact
+    [entry], counts = events.build_candidate_events([row], {})
+    assert counts["sidecar_unusable"] == counts["frequency_mismatch"] == 0
+    assert entry["anchor_source"] == "tile_center"
+    assert entry["frequency_mhz"] == exact
+
+
+def test_a_detected_stamp_keeps_the_cascade_bounds_check(tmp_path: Path) -> None:
+    # The same odd width as below, for a detected stamp: its check is twice the half width,
+    # as it always was, so this stamp keeps its geometry (and its last channel runs one past
+    # the band, which is the cascade's own convention and not this change's to alter).
+    path = tmp_path / "cadence.npy"
+    width, nchans, start = 7, 32, 26
+    frequency = _freq(start + width // 2)
+    path.with_suffix(".json").write_text(
+        json.dumps(
+            {
+                "geometry": {"fch1": FCH1, "foff": FOFF, "nchans": nchans},
+                "stamp_starts": [start],
+                "stamp_width": width,
+                "stamp_statistics": [10.0],
+                "stamp_frequencies_mhz": [frequency],
+                "merged_hit_frequencies_mhz": [],
+                "h5_paths": ["/telescope/cadence.h5"],
+                "overlap_search": False,
+                "overlap_fraction": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+    [entry], counts = events.build_candidate_events([_row(path, 0, frequency)], {})
+    assert counts["geometry_mismatch"] == counts["sidecar_unusable"] == 0
+    assert (entry["first_channel"], entry["last_channel"]) == (start, start + width)
+    key = [entry["cadence_identity"], FCH1, FOFF, width, start, start + width]
+    assert entry["event_id"] == "ev" + hashlib.sha256(json.dumps(key).encode()).hexdigest()[:16]
+
+
+def test_a_tile_must_fit_the_band(tmp_path: Path) -> None:
+    # An odd width: the cascade's check (twice the half width) would let the last channel
+    # run one past the band. A tile is checked at its full width.
+    path = tmp_path / "cadence.npy"
+    width, nchans, start = 7, 32, 26
+    frequency = _freq(start + width // 2)
+    path.with_suffix(".json").write_text(
+        json.dumps(
+            {
+                "geometry": {"fch1": FCH1, "foff": FOFF, "nchans": nchans},
+                "stamp_starts": [start],
+                "stamp_width": width,
+                "stamp_frequencies_mhz": [frequency],
+                "h5_paths": ["/telescope/cadence.h5"],
+                "overlap_search": False,
+                "overlap_fraction": None,
+                "proposal": "tile_grid",
+            }
+        ),
+        encoding="utf-8",
+    )
+    [entry], counts = events.build_candidate_events([_row(path, 0, frequency)], {})
+    assert counts["geometry_mismatch"] == 1
+    assert entry["first_channel"] is None and entry["anchor_source"] == "database"
 
 
 def test_ranges_link_only_within_a_cadence(tmp_path: Path) -> None:

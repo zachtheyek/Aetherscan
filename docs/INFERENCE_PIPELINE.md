@@ -625,12 +625,13 @@ statistic's distribution, the hit spectrum, the bandpass flattening, the stamp g
 the preprocessing funnel) and says so in one INFO line. The run summary's "stamp storage" is
 the size of the candidates' pixel files, which is all a tile run keeps.
 
+The candidate event list joins neighbouring candidate tiles into one event, anchored at the
+centre of its representative tile; see [`CANDIDATE_EVENTS.md`](CANDIDATE_EVENTS.md).
+
 What this first version does not do yet (#451):
 
 - Blocks are read in the main process, which is slow. Reading through the worker pool is
   the next step, with the throughput measurements.
-- The event list treats each tile candidate as a single-stamp event without geometry, so
-  neighbouring candidate tiles are not joined into one event.
 - The location probe and the injection-recovery tool still use the cascade's placements.
 - Frequencies outside the receiver's range and inside its notch are scored like any other
   tile (#632). The event list flags such events at report time.

@@ -55,13 +55,15 @@ Face upload runs after the plots.
 ## Experimental tile-grid inference has limited downstream support (#451)
 
 `--proposal tile_grid` is a first version, off by default. Tile inference reads blocks in
-the main process, which is slow. The candidate event list reports one event per tile
-candidate without geometry, so neighbouring candidate tiles are not joined. The location
-probe and injection-recovery tool still use energy-detection placements. Tiles outside the
-receiver's frequency range are scored like the rest of the recorded band. A tile run writes
-about six stage-timing rows per block of tiles, so its `pipeline_stages` table grows about
-ten times faster than a cascade run's. Each of these is a later part of #451; see
-[the tile-grid proposal](docs/INFERENCE_PIPELINE.md#the-tile-grid-proposal-experimental).
+the main process, which is slow. The location probe and injection-recovery tool still use
+energy-detection placements. Tiles outside the receiver's frequency range are scored like
+the rest of the recorded band. A tile run writes about six stage-timing rows per block of
+tiles, so its `pipeline_stages` table grows about ten times faster than a cascade run's.
+Each of these is a later part of #451; see [the tile-grid
+proposal](docs/INFERENCE_PIPELINE.md#the-tile-grid-proposal-experimental).
+Neighbouring candidate tiles can chain into one event without a span cap: on a band dense
+with interference one event can cover a large part of the band, with every member tile in
+the report, and such a wide extent can overlap many other events in the recurrence check.
 The figure collector retains every candidate's latent vector, so memory grows with the
 number of candidates (#645). An unexpected error during cadence planning records that cadence
 as `skipped_preprocessing_error` and the run continues (#646). A cadence scored again after

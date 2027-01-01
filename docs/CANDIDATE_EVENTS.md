@@ -50,7 +50,8 @@ to the directory cannot take part in the write-ahead log.
   stays in the membership list. The chain has no span cap.
 - Supported sidecars have `stamp_starts`, `stamp_width`, `stamp_frequencies_mhz`,
   `stamp_statistics`, `overlap_search`, `overlap_fraction`, and either
-  `geometry` or `header` with `fch1`, `foff`, and `nchans`. The report
+  `geometry` or `header` with `fch1`, `foff`, and `nchans`. A tile-grid sidecar
+  (`"proposal": "tile_grid"`, see below) needs no `stamp_statistics`. The report
   checks `geometry` first. If it is absent,
   incomplete, or disagrees with the sidecar's recorded stamp frequencies, the
   report checks `header`.
@@ -58,15 +59,18 @@ to the directory cannot take part in the write-ahead log.
   2026-07-12 lack `merged_hit_frequencies_mhz`. A missing or non-list value still
   allows stamps to group without hit attribution. The JSON counts these cadences
   in `cadences_without_hit_list`.
-- Cadence identity comes from the manifest, then the digest of the ordered sidecar
-  `h5_paths`, then the stamp file's basename. These sources appear as
-  `manifest`, `sidecar`, and `stamp_file_name`. An ID based on the basename survives
-  a directory move. Renaming that file changes the ID. An event with geometry has
-  an ID unique within a list. It hashes the cadence identity, the frequency grid
-  (`fch1`, `foff`, and stamp width), and the channel extent (first and exclusive last
-  channel). An event without geometry hashes the cadence identity together with the
-  stamp file's basename and snippet index. For the same cadence, stamps from two
-  directories with the same basename and index share an ID.
+- Cadence identity comes from the manifest, then the digest of the ordered
+  sidecar `h5_paths`, then the stamp file's basename. These sources appear as
+  `manifest`, `sidecar`, and `stamp_file_name`. An ID based on the basename
+  survives a directory move. Renaming that file changes the ID. An event with
+  geometry has an ID unique within a list. It hashes the cadence identity, the
+  frequency grid (`fch1`, `foff`, and stamp width), and the channel extent
+  (first and exclusive last channel). An event without geometry hashes the
+  cadence identity together with the stamp file's basename and snippet index. An
+  event of tiles (a tile-grid sidecar, see below) adds the marker `tile_grid` to
+  either key, so it never shares an ID with an event of detected stamps. For the
+  same cadence, stamps of one kind from two directories with the same basename
+  and index share an ID.
 - The representative uses confidence descending, survey OOD distance descending,
   and MC spread ascending with missing spread last. Ties prefer the centre copy
   of its own hit, followed by start channel and snippet index. A report rank starts
@@ -89,6 +93,22 @@ to the directory cannot take part in the write-ahead log.
   `n_ed_hits` field counts distinct attributed hit channels and adds distinct
   statistics from stamps without attribution only when no attributed stamp has
   that statistic.
+- A run made with `inference --proposal tile_grid` writes tile-grid sidecars.
+  Such a sidecar lists every tile of a regular grid over the band, and has no
+  detection statistic and no hit list: no detection ran. Its candidate tiles
+  group like stamps. At the default step of half a stamp width, neighbouring
+  candidate tiles overlap and form one event; with a step of a full stamp width
+  they abut, and also form one. The anchor of such an event is the centre of its
+  representative tile (`tile_center`). Its `n_ed_hits`, `n_center_stamps` and
+  `ed_statistic_max` are empty, not zero, and so is the `is_center_stamp` marker of
+  its stamps. Its
+  cadence is not counted in `cadences_without_hit_list`. An event of tiles is at
+  least one stamp wide, so its extent says where the candidate tiles are, not
+  how wide the signal is. Only the exact marker makes a sidecar a tile grid's;
+  whatever statistics or hit list such a sidecar might also hold are not read.
+  Tiles and detected stamps of one cadence are never joined into one event, and
+  an event of tiles has its own identifier even over the same channels. A tile
+  must lie inside the band at its full width.
 - Missing or invalid sidecar data, a geometry mismatch, or a mismatch with the
   database frequency leaves the stamp in a singleton event. The database supplies
   its frequency. For an event without geometry, `freq_lo_mhz` is the database

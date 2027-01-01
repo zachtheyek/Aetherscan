@@ -94,7 +94,9 @@ tests/
 │   ├── test_tile_grid.py            # tile coverage, block sizing, coalesced reads, and bitwise probe parity
 │   ├── test_probe_candidate_location.py # cascade location probe: frequency->bin under both foff
 │   │                                #   signs, stamp clamping, ED window predicate, CSV row contract
-│   ├── test_candidate_events.py     # Native-channel grouping, anchors, ranking, and identity
+│   ├── test_candidate_events.py     # Native-channel grouping, anchors, ranking, identity
+│   │                                # tile-grid sidecars: events of tiles, kept apart from
+│   │                                # detected stamps
 │   ├── test_candidate_event_report.py # Read-only CLI and deterministic event artifacts
 │   ├── test_candidate_figures.py    # TF-free candidate and event figures, pool/serial parity, containment
 │   ├── test_candidate_triage.py     # report-time frequency exclusion + OOD scoring / review ordering
