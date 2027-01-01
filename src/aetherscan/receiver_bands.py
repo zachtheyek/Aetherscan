@@ -70,14 +70,17 @@ def skipped_index_intervals(
     def frequency(index: int) -> float:
         return fch1 + foff * index
 
-    low, high = receiver["range_mhz"]
+    range_low, range_high = receiver["range_mhz"]
     spans = [
-        (0, bisect_left(indices, low, key=frequency)),
-        (bisect_right(indices, high, key=frequency), nchans),
+        (0, bisect_left(indices, range_low, key=frequency)),
+        (bisect_right(indices, range_high, key=frequency), nchans),
     ]
     spans.extend(
-        (bisect_left(indices, low, key=frequency), bisect_right(indices, high, key=frequency))
-        for low, high in receiver["notches_mhz"]
+        (
+            bisect_left(indices, notch_low, key=frequency),
+            bisect_right(indices, notch_high, key=frequency),
+        )
+        for notch_low, notch_high in receiver["notches_mhz"]
     )
     # NOTE: even adjacent spans must stay separate, since one region must contain the extent.
     return tuple(

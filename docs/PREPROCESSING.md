@@ -65,6 +65,11 @@ The inferred manifest row carries the normalized label and both counts. With ski
 enabled, the stamp filename hashes the ordered-path identity and the four receiver fields
 (`band`, `known_band`, `range_mhz`, and `notches_mhz`). Stamp reuse and inference also verify
 these fields against the current catalogue and table, and check that the counts are valid.
+A corrected band label therefore leaves the earlier label's published stamp file and
+sidecar in the shared `ed_<fingerprint12>/` directory. They are never reused, and the cache
+sweep only reclaims abandoned temporary files, so they stay until they are removed by
+hand. The manifest rows recorded under the earlier name are handled at resume (see
+[the streaming loop](INFERENCE_PIPELINE.md#the-streaming-loop)).
 
 ### Cadence geometry and time rows
 

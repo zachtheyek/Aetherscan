@@ -1213,7 +1213,7 @@ def catalog_stamp_starts(metadata: dict, n_file_rows: int) -> list[int]:
 
 def cascade_receiver_record_error(record: object, band: str) -> str | None:
     """Return the reason a cascade receiver record cannot be reused or scored."""
-    if not isinstance(record, dict) or not region_record_matches(record, band):
+    if not region_record_matches(record, band):
         return "receiver_regions does not match the configured receiver band"
     total = record.get("n_coarse_channels")
     skipped = record.get("n_skipped_coarse_channels")

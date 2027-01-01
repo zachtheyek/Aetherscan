@@ -1551,6 +1551,9 @@ def _run_streaming_csv_inference(
                 pending.append(unit)
             continue
         if config.inference.skip_receiver_regions:
+            # NOTE: defence in depth at the point of reuse. The rule itself (one band per
+            # cadence under a tag) is enforced by identity where the tag's rows are read;
+            # this only fires for a row whose identity belongs to another cadence.
             columns = config.inference.cadence_group_by_cols
             current_band = band_label(_cadence_key_values(unit.group.key, columns).get("band"))
             recorded_band = _recorded_receiver_band(manifest_row)
