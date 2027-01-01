@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -17,6 +18,7 @@ from aetherscan.receiver_bands import (
     is_skipped,
     receiver_status,
     skipped_index_intervals,
+    summarize_receiver_skips,
 )
 
 
@@ -43,6 +45,90 @@ def test_import_uses_only_stdlib():
 @pytest.mark.parametrize(("value", "label"), [(None, ""), ("", ""), ("  ", ""), (" l ", "L")])
 def test_band_label(value, label):
     assert band_label(value) == label
+
+
+def test_summarize_receiver_skips():
+    def tiles(band, total, skipped):
+        return json.dumps(
+            {"receiver_band": band, "n_grid_tiles": total, "n_skipped_tiles": skipped}
+        )
+
+    facts = [
+        (" l ", False, tiles("L", 8, 2)),
+        (
+            "L",
+            False,
+            '{"receiver_band": "L", "n_coarse_channels": 4, "n_skipped_coarse_channels": 2}',
+        ),
+        ("l", False, tiles("L", 10, 9)),
+        ("L", True, None),
+        ("S", True, None),
+        # Refused in this attempt: the score left at its path is not its outcome.
+        ("s", True, tiles("S", 8, 2)),
+        ("C", False, None),
+        ("C", False, tiles("L", 8, 2)),  # a score under another label
+        ("X", True, None),
+        ("X", False, None),
+        # An even number of shares: the median lies between the middle two.
+        ("E", False, tiles("E", 8, 2)),
+        ("E", False, tiles("E", 8, 4)),
+        (
+            None,
+            False,
+            '{"receiver_band": "", "n_coarse_channels": 6, "n_skipped_coarse_channels": 0}',
+        ),
+    ]
+
+    def band(cadences, left_out, scored=0, low=None, middle=None, high=None):
+        return {
+            "cadences": cadences,
+            "left_out": left_out,
+            "scored": scored,
+            "min_share": low,
+            "median_share": middle,
+            "max_share": high,
+        }
+
+    assert summarize_receiver_skips(facts) == {
+        "L": band(4, 1, 3, 0.25, 0.5, 0.9),
+        "S": band(2, 2),
+        "C": band(2, 0),
+        "X": band(2, 1),
+        "E": band(2, 0, 2, 0.25, 0.375, 0.5),
+        "": band(1, 0, 1, 0, 0, 0),
+    }
+
+
+@pytest.mark.parametrize(
+    "summary",
+    [
+        None,
+        "not JSON",
+        "[]",
+        "{}",
+        '{"receiver_band": "L", "n_grid_tiles": 0, "n_skipped_tiles": 0}',
+        '{"receiver_band": "L", "n_grid_tiles": 8, "n_skipped_tiles": 9}',
+        '{"receiver_band": "L", "n_grid_tiles": 8, "n_skipped_tiles": 8}',
+        '{"receiver_band": "L", "n_coarse_channels": 8, "n_skipped_coarse_channels": 8}',
+        '{"receiver_band": "L", "n_grid_tiles": 8, "n_skipped_tiles": true}',
+        '{"receiver_band": "L", "n_coarse_channels": 8, "n_skipped_coarse_channels": -1}',
+    ],
+)
+def test_summarize_receiver_skips_unreadable(summary):
+    assert summarize_receiver_skips([("L", False, summary)]) == {
+        "L": {
+            "cadences": 1,
+            "left_out": 0,
+            "scored": 0,
+            "min_share": None,
+            "median_share": None,
+            "max_share": None,
+        },
+    }
+
+
+def test_summarize_receiver_skips_empty():
+    assert summarize_receiver_skips([]) == {}
 
 
 def test_reports_share_receiver_table():

@@ -954,6 +954,232 @@ def initialized_runtime():
     return init_db()
 
 
+@pytest.fixture
+def receiver_report_run(initialized_runtime, monkeypatch, caplog):
+    config = get_config()
+    config.checkpoint.save_tag = "receiver_report"
+    config.data.inference_files = ["catalog.csv"]
+    config.inference.cadence_group_by_cols = ["Target", " BAND "]
+    config.inference.skip_receiver_regions = True
+    config.inference.max_retries = 2
+    config.inference.retry_delay = 0
+    monkeypatch.setattr(main, "setup_gpu_strategy", object)
+    monkeypatch.setattr(main, "DataPreprocessor", object)
+    monkeypatch.setattr(main, "_post_benchmark_report", Mock())
+    monkeypatch.setattr(main, "_post_perband_report", Mock())
+    caplog.set_level(logging.INFO, logger=main.__name__)
+    totals = {"n_cadences": 2, "n_cadence_snippets": 12, "n_processed": 12, "n_candidates": 1}
+    run_pass = Mock(return_value=totals)
+    monkeypatch.setattr(main, "_run_streaming_csv_inference", run_pass)
+    return config, initialized_runtime, run_pass, totals
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "enabled",
+        "disabled",
+        "retry",
+        "unsuccessful",
+        "nothing_scored",
+        "database_failure",
+        "no_plan",
+        "flush_fails",
+    ],
+)
+def test_receiver_skip_report(receiver_report_run, monkeypatch, caplog, mode):
+    config, db, run_pass, totals = receiver_report_run
+    config.inference.skip_receiver_regions = mode != "disabled"
+    tag = config.checkpoint.save_tag
+    fingerprint = inference_config_fingerprint(config.to_dict())
+
+    def unit(path, label, skip_reason=None):
+        group = types.SimpleNamespace(key=("target", label))
+        return types.SimpleNamespace(group=group, npy_path=path, skip_reason=skip_reason)
+
+    units = [
+        unit("l1", " l "),
+        unit("l2", "L"),
+        unit("l3", "L"),
+        unit("l4", "L"),
+        unit("l5", "L", "no_searchable_channels"),
+        unit("l6", "L"),
+        unit("s1", "S", "no_searchable_tiles"),
+        unit("s2", "s", "no_searchable_channels"),
+        unit("k1", "K", "no_searchable_tiles"),
+        unit("x1", "X", "no_hits"),  # refused for another reason
+        unit("x2", "X", "no_searchable_tiles"),
+        unit("c1", "C"),
+        unit("c2", "C"),
+        unit("c3", "C"),
+    ]
+
+    def write(path, status, summary=None, *, row_tag=tag, row_fingerprint=fingerprint):
+        db.write_inference_cadence(
+            npy_path=path,
+            tag=row_tag,
+            status=status,
+            cadence_key=("unused", path),
+            confidence_summary=summary,
+            config_fingerprint=row_fingerprint,
+        )
+
+    def tiles(band, total, skipped):
+        return {"receiver_band": band, "n_grid_tiles": total, "n_skipped_tiles": skipped}
+
+    write("l1", "inferred", tiles("L", 8, 1))
+    write("l1", "inferred", tiles("L", 8, 2))  # the later score of a path stands
+    write(
+        "l2",
+        "inferred",
+        {"receiver_band": "L", "n_coarse_channels": 10, "n_skipped_coarse_channels": 5},
+    )
+    write("l2", "failed", tiles("L", 8, 7))  # only scores are read
+    write("l3", "inferred", tiles("L", 10, 9))
+    write("l3", "failed", row_fingerprint=None)  # scoring it again failed: the score stands
+    write("l4", "preprocessed", row_fingerprint=None)
+    write("l4", "inferred", tiles("L", 8, 4), row_tag="another_tag")
+    write("l6", "inferred", tiles("L", 8, 6))
+    assert db.mark_superseded("inference_cadences", tag, npy_path="l6")
+    write("c1", "inferred", tiles("C", 8, 2), row_fingerprint="old")  # another configuration
+    write("c2", "inferred", tiles("S", 8, 2))  # another label
+    # A refusal row left by an earlier attempt: this attempt's unit was not refused.
+    write("c3", "skipped_no_searchable_tiles")
+    write("unplanned", "inferred", tiles("L", 8, 7))
+
+    calls = []
+    real_flush, real_query = db.flush, db.query_inference_cadences
+
+    def flush(*args, **kwargs):
+        calls.append("flush")
+        return False if mode == "flush_fails" else real_flush(*args, **kwargs)
+
+    def query(*args, **kwargs):
+        calls.append(("query", kwargs["tag"]))
+        # The query promises no order: the later score of a path must win by its id.
+        return real_query(*args, **kwargs)[::-1]
+
+    monkeypatch.setattr(db, "flush", flush)
+    monkeypatch.setattr(db, "query_inference_cadences", query)
+
+    def pass_with_plan(*args, receiver_plan, **kwargs):
+        # The pass empties the plan when it starts and fills it after its resume checks.
+        receiver_plan.clear()
+        if mode == "no_plan":
+            raise NonRetryableInferenceError("No cadence work units")
+        if mode == "retry" and run_pass.call_count == 1:
+            receiver_plan.append(unit("old", "OLD", "no_searchable_tiles"))
+            raise RuntimeError("retry this pass")
+        receiver_plan.extend(units)
+        if mode == "unsuccessful":
+            raise RuntimeError("both passes failed")
+        if mode == "nothing_scored":
+            raise NonRetryableInferenceError("No cadence results produced by preprocessing")
+        if mode == "database_failure":
+            raise main.DatabaseWriteError("write failed")
+        return totals
+
+    run_pass.side_effect = pass_with_plan
+    if mode in {"unsuccessful", "nothing_scored", "database_failure", "no_plan"}:
+        with pytest.raises(SystemExit) as caught:
+            main.inference_command()
+        assert caught.value.code == 1
+    else:
+        main.inference_command()
+        assert "Inference completed successfully!" in caplog.messages
+    assert run_pass.call_count == (2 if mode in {"retry", "unsuccessful"} else 1)
+    report = [
+        (record.levelno, record.getMessage())
+        for record in caplog.records
+        if record.getMessage().startswith("Receiver regions")
+    ]
+    if mode in {"disabled", "database_failure", "no_plan"}:
+        assert calls == []
+        assert report == []
+    elif mode == "flush_fails":
+        # Rows still queued would be missed: no flush, no report.
+        assert calls == ["flush"]
+        assert report == [
+            (
+                logging.WARNING,
+                "Receiver regions summary could not be made (Inference manifest is unavailable)",
+            )
+        ]
+    else:
+        # Also after a failed command: the report is what explains a run that scored nothing.
+        assert calls == ["flush", ("query", tag)]
+        assert report == [
+            (
+                logging.INFO,
+                "Receiver regions, band 'C': 3 cadence(s), 0 left out entirely, no cadence scored",
+            ),
+            (
+                logging.INFO,
+                "Receiver regions, band 'K': 1 cadence(s), 1 left out entirely, no cadence scored",
+            ),
+            (
+                logging.WARNING,
+                "Receiver regions, band 'K': all 1 cadence(s) have no searchable frequency "
+                "under this label. Check the catalogue's band column.",
+            ),
+            (
+                logging.INFO,
+                "Receiver regions, band 'L': 6 cadence(s), 1 left out entirely, "
+                "skipped share of the 3 scored: min 0.250 / median 0.500 / max 0.900",
+            ),
+            (
+                logging.INFO,
+                "Receiver regions, band 'S': 2 cadence(s), 2 left out entirely, no cadence scored",
+            ),
+            (
+                logging.WARNING,
+                "Receiver regions, band 'S': all 2 cadence(s) have no searchable frequency "
+                "under this label. Check the catalogue's band column.",
+            ),
+            (
+                logging.INFO,
+                "Receiver regions, band 'X': 2 cadence(s), 1 left out entirely, no cadence scored",
+            ),
+        ]
+
+
+@pytest.mark.parametrize("shutdown", [False, True], ids=["best_effort", "shutdown"])
+def test_receiver_skip_report_error(receiver_report_run, monkeypatch, caplog, shutdown):
+    _, _, run_pass, totals = receiver_report_run
+    error = RuntimeError("report broke")
+
+    def pass_with_plan(*args, receiver_plan, **kwargs):
+        group = types.SimpleNamespace(key=("target", "L"))
+        receiver_plan.append(types.SimpleNamespace(group=group, npy_path="p", skip_reason=None))
+        return totals
+
+    run_pass.side_effect = pass_with_plan
+
+    def fail_report(facts):
+        if shutdown:
+            manager = get_manager()
+            monkeypatch.setattr(manager, "_signal_exit_status", 143)
+        raise error
+
+    monkeypatch.setattr(main, "summarize_receiver_skips", fail_report)
+    warning = "Receiver regions summary could not be made (report broke)"
+
+    if shutdown:
+        with pytest.raises(main.ShutdownRequested) as caught:
+            main.inference_command()
+        assert caught.value.args == (143,)
+        assert caught.value.__cause__ is error
+        assert warning not in caplog.messages
+    else:
+        assert main.inference_command() is None
+        assert "Inference completed successfully!" in caplog.messages
+        assert "    Candidates found: 1" in caplog.messages
+        assert [
+            record.getMessage() for record in caplog.records if record.levelno == logging.WARNING
+        ] == [warning]
+    run_pass.assert_called_once()
+
+
 @pytest.mark.parametrize("mode", ["filtered", "unfiltered", "short_sidecar", "long_sidecar"])
 def test_candidates_keep_stamp_rows_after_validity_filter(tmp_path, initialized_runtime, mode):
     config = get_config()
@@ -1466,7 +1692,11 @@ def test_cascade_inferred_summary_and_changed_band(stubbed_streaming, monkeypatc
         return result
 
     monkeypatch.setattr(preprocessor, "process_pending_cadence", write_sidecar)
-    _run_streaming_csv_inference(preprocessor, None)
+    receiver_plan = ["an earlier attempt's unit"]
+    _run_streaming_csv_inference(preprocessor, None, receiver_plan=receiver_plan)
+    # An attempt empties the plan when it starts, and fills it only with skipping on: with
+    # the units themselves, which preprocessing marks when it refuses them.
+    assert len(receiver_plan) == skip and all(planned is unit for planned in receiver_plan)
     assert db.flush()
     [row] = db.query_inference_cadences(tag="test_v1", status="inferred")
     summary = json.loads(row["confidence_summary"])
@@ -1480,10 +1710,47 @@ def test_cascade_inferred_summary_and_changed_band(stubbed_streaming, monkeypatc
         with pytest.raises(
             NonRetryableInferenceError, match="was scored under receiver band 'L'.*gives 'S'"
         ):
-            _run_streaming_csv_inference(preprocessor, None)
+            _run_streaming_csv_inference(preprocessor, None, receiver_plan=receiver_plan)
+        # Refused at a resume check: the earlier attempt's plan is gone and none replaces it.
+        assert receiver_plan == []
     else:
         _run_streaming_csv_inference(preprocessor, None)
     assert preprocessor.processed_keys == [("A", " l ")]
+
+
+def test_receiver_report_counts_what_the_attempt_refused(stubbed_streaming, monkeypatch, caplog):
+    """Preprocessing marks a unit it refuses, the pass hands its units over, and the report
+    counts them: a catalogue whose label leaves out every cadence gets its warning."""
+    db, make_preprocessor = stubbed_streaming
+    config = get_config()
+    config.inference.skip_receiver_regions = True
+    config.inference.cadence_group_by_cols = ["Target", "Band"]
+    preprocessor = make_preprocessor(keys=[("A", " s "), ("B", "S")])
+
+    def refuse(unit):
+        unit.skip_reason = "no_searchable_channels"
+
+    monkeypatch.setattr(preprocessor, "process_pending_cadence", refuse)
+    receiver_plan = []
+    with pytest.raises(NonRetryableInferenceError, match="No cadence results"):
+        _run_streaming_csv_inference(preprocessor, None, receiver_plan=receiver_plan)
+    with caplog.at_level(logging.INFO, logger=main.__name__):
+        main._log_receiver_skip_summary(config, receiver_plan)
+    assert [
+        (record.levelno, record.getMessage())
+        for record in caplog.records
+        if record.getMessage().startswith("Receiver regions")
+    ] == [
+        (
+            logging.INFO,
+            "Receiver regions, band 'S': 2 cadence(s), 2 left out entirely, no cadence scored",
+        ),
+        (
+            logging.WARNING,
+            "Receiver regions, band 'S': all 2 cadence(s) have no searchable frequency "
+            "under this label. Check the catalogue's band column.",
+        ),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -1704,8 +1971,8 @@ def test_cascade_resume_keeps_a_refusal_at_the_planned_path(
     config = get_config()
     config.inference.skip_receiver_regions = True
     config.inference.cadence_group_by_cols = ["Target", "Band"]
-    preprocessor = make_preprocessor(keys=[("A", "S"), ("B", "S")])
-    refused, _ = preprocessor.units
+    preprocessor = make_preprocessor(keys=[("A", "S"), ("B", " s ")])
+    refused, second = preprocessor.units
     paths = [str(tmp_path / f"observation_{i}.h5") for i in range(6)]
     for path in paths:
         Path(path).write_bytes(b"observation")
@@ -1739,9 +2006,12 @@ def test_cascade_resume_keeps_a_refusal_at_the_planned_path(
         return result
 
     monkeypatch.setattr(preprocessor, "process_pending_cadence", write_sidecar)
-    totals = _run_streaming_csv_inference(preprocessor, None)
+    receiver_plan = ["an earlier attempt's unit"]
+    totals = _run_streaming_csv_inference(preprocessor, None, receiver_plan=receiver_plan)
+    assert len(receiver_plan) == 2
+    assert receiver_plan[0] is refused and receiver_plan[1] is second
     assert totals["n_resumed_refusals"] == 1
-    assert preprocessor.processed_keys == [("B", "S")]
+    assert preprocessor.processed_keys == [("B", " s ")]
     assert db.flush()
     [row] = db.query_inference_cadences(tag=tag, npy_path=refused.npy_path, include_superseded=True)
     assert (row["status"], row["superseded"]) == ("skipped_invalid_observation", 0)
