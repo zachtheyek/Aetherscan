@@ -157,7 +157,7 @@ def test_tile_grid_candidates_form_events(
         # is the centre of the tile that represents the event.
         assert entry["anchor_source"] == "tile_center"
         assert entry["n_ed_hits"] is None and entry["ed_statistic_max"] is None
-        assert entry["n_center_stamps"] == 0
+        assert entry["n_center_stamps"] is None
         representative = entry["representative_snippet_index"]
         assert entry["frequency_mhz"] == _freq(representative * stride + WIDTH // 2)
         for member in entry["members"]:
@@ -190,6 +190,7 @@ def test_tile_grid_sidecar_rows_can_still_be_unusable(tmp_path: Path, damage: st
     # No detection ran for a tile, whether or not its geometry can be used: the count is
     # empty, not zero. (A detected stamp without geometry keeps the zero it always had.)
     assert entry["n_ed_hits"] is None and entry["ed_statistic_max"] is None
+    assert entry["n_center_stamps"] is None
 
 
 _ABSENT = object()
@@ -226,7 +227,7 @@ def test_a_tile_sidecar_ignores_detection_fields(tmp_path: Path) -> None:
     assert (entry["first_channel"], entry["last_channel"]) == (16, 32)
     assert entry["anchor_source"] == "tile_center"
     assert entry["n_ed_hits"] is None and entry["ed_statistic_max"] is None
-    assert entry["n_center_stamps"] == 0
+    assert entry["n_center_stamps"] is None
     assert all(m["k2"] is None and m["is_center_stamp"] is None for m in entry["members"])
     assert counts["sidecar_unusable"] == counts["cadences_without_hit_list"] == 0
 

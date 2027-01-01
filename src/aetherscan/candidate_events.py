@@ -503,7 +503,7 @@ def _event(stamps: list[_Stamp]) -> _Row:
         low, high = sorted((rep.grid.frequency(first), rep.grid.frequency(last)))
         span_khz = 1000 * abs(rep.grid.foff) * span
         event_key = [rep.identity, rep.grid.fch1, rep.grid.foff, rep.grid.width, first, last]
-        if rep.grid.tile:
+        if rep.tile:
             # Tiles have geometry without a statistic: the event is anchored at the centre
             # of the tile that represents it, and is not the event an energy-detection run
             # would report over the same channels.
@@ -537,9 +537,11 @@ def _event(stamps: list[_Stamp]) -> _Row:
         frequency_mhz=frequency,
         anchor_source=anchor_source,
         n_stamps=len(members),
-        n_center_stamps=sum(bool(member["is_center_stamp"]) for member in members),
-        # Empty for an event made of tiles, with or without usable geometry: no detection
-        # ran, which is not "no hits".
+        # Both counts are empty for an event made of tiles, with or without usable geometry:
+        # no detection ran, which is not "no hits", and no tile is a hit's centre copy.
+        n_center_stamps=(
+            None if rep.tile else sum(bool(member["is_center_stamp"]) for member in members)
+        ),
         n_ed_hits=None if rep.tile else len(hits) + len(unattributed_stats),
         confidence_min=min(member["confidence"] for member in members),
         ed_statistic_max=ed_max,

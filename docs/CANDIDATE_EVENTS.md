@@ -99,8 +99,9 @@ to the directory cannot take part in the write-ahead log.
   group like stamps. At the default step of half a stamp width, neighbouring
   candidate tiles overlap and form one event; with a step of a full stamp width
   they abut, and also form one. The anchor of such an event is the centre of its
-  representative tile (`tile_center`). Its `n_ed_hits` and `ed_statistic_max`
-  are empty, not zero, and so is the `is_center_stamp` marker of its stamps. Its
+  representative tile (`tile_center`). Its `n_ed_hits`, `n_center_stamps` and
+  `ed_statistic_max` are empty, not zero, and so is the `is_center_stamp` marker of
+  its stamps. Its
   cadence is not counted in `cadences_without_hit_list`. An event of tiles is at
   least one stamp wide, so its extent says where the candidate tiles are, not
   how wide the signal is. Only the exact marker makes a sidecar a tile grid's;
