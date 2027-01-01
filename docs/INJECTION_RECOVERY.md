@@ -97,9 +97,23 @@ Placement keeps the reference bin at least one stamp width plus the overlap offs
 either edge of its coarse channel. Every covering tile stays inside that channel. Each
 pass allows only one injection per coarse channel, so `joint` equals `injected`.
 
-Use each stamp's `reference_offset` to measure recovery by position within the tile.
+For the response by position inside a tile, use each covering tile's own `is_candidate`
+at its `reference_offset`. At the default overlap, one trial contributes two tile
+outcomes. The trial verdict combines both and belongs to neither offset. Grid recovery
+has one outcome per trial, which can be grouped by `reference_bin` modulo the grid step.
+For a drifting signal, `reference_offset` locates the reference bin at the cadence midpoint.
+
+Counts per offset are dependent because tiles in a trial share the injection and trials
+from a cadence share the background. The coarse-channel edge margin and the exclusion
+around the DC bins determine which offsets can be sampled. Report the sampled count for
+each offset and limit conclusions to sampled offsets.
+
 With otherwise identical sampling and placement settings, the same seed gives the same
-injections under both proposals, so the runs can be compared trial by trial. In addition
+injections under both proposals, so the runs can be compared trial by trial. A cell's
+numbers are part of what seeds its injections, and they are written one way whatever way
+they were given: an integer-valued number as an integer (`10`, also for `--snr 10.0`). The
+default grid draws what it always drew; records of an earlier format that were made from
+explicitly given values pair only with cells that are written the same. In addition
 to the background plates used for placement, each cadence reads only the covering tiles
 on the clean and injected data.
 

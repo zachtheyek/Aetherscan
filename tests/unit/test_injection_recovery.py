@@ -605,6 +605,42 @@ def test_results_stable_across_batch_sizes_order_and_resume(arrays_context, tmp_
         )
 
 
+def test_resume_rejects_different_number_encoding(tmp_path):
+    list(recovery.checkpointed(tmp_path, {"grid": [{"snr": 10}]}, [], Mock()))
+    manifest = tmp_path / "checkpoints" / "run.json"
+    original = manifest.read_bytes()
+    with pytest.raises(ValueError, match="Resume inputs differ"):
+        list(recovery.checkpointed(tmp_path, {"grid": [{"snr": 10.0}]}, [], Mock()))
+    assert manifest.read_bytes() == original
+
+
+def test_resume_accepts_another_spelling_outside_the_grid(tmp_path):
+    grid = [{"snr": 10}]
+    list(recovery.checkpointed(tmp_path, {"grid": grid, "spec": {"fwhm_min_hz": 1.0}}, [], Mock()))
+    # Only the grid's encoding enters the random streams and the record keys.
+    list(recovery.checkpointed(tmp_path, {"grid": grid, "spec": {"fwhm_min_hz": 1}}, [], Mock()))
+    with pytest.raises(ValueError, match="Resume inputs differ"):
+        list(
+            recovery.checkpointed(tmp_path, {"grid": grid, "spec": {"fwhm_min_hz": 2}}, [], Mock())
+        )
+
+
+def test_checkpoints_without_manifest_are_refused(tmp_path):
+    cadence = recovery.Cadence("L", {"target": "SYNTHETIC"}, ("obs0",))
+    directory = tmp_path / "checkpoints"
+    directory.mkdir()
+    checkpoint = directory / f"{cadence.identity}.json"
+    original = b'{"records":[],"misses":[],"skip":null}\n'
+    checkpoint.write_bytes(original)
+
+    measure = Mock()
+    with pytest.raises(ValueError, match="Checkpoints without a run manifest"):
+        list(recovery.checkpointed(tmp_path, {"seed": 42}, [cadence], measure))
+    assert list(directory.iterdir()) == [checkpoint]
+    assert checkpoint.read_bytes() == original
+    measure.assert_not_called()
+
+
 def test_pass_local_rendering_matches_eager_records_and_bounds_overlays(
     arrays_context, monkeypatch
 ):
@@ -1106,6 +1142,72 @@ def _parse_recovery(config_path, *options):
     return cli, args
 
 
+def test_cli_explicit_defaults_preserve_cells_draws_and_resume(arrays_context, tmp_path):
+    context, time = arrays_context
+    spec = InjectionSpec(matched_downsample=1)
+    _, defaults = _parse_recovery(tmp_path / "model.json")
+    flags = "--snr 3.5 10 30 100 300 --drift-edges 0 0.2 1 4 --width-edges 1 8 40 200"
+    _, explicit = _parse_recovery(defaults.config_path, *flags.split())
+    default_cells, explicit_cells = [
+        recovery.grid(spec, args.snr, args.drift_edges, args.width_edges, args.kinds)
+        for args in (defaults, explicit)
+    ]
+    encoded = [recovery.json_line(asdict(cell)) for cell in default_cells]
+    assert {
+        '{"drift":[0.0,0.0],"kind":"eti","snr":10,"width":[1,8]}\n',
+        '{"drift":[0.0,0.0],"kind":"eti","snr":3.5,"width":[1,8]}\n',
+        '{"drift":[0.2,1],"kind":"eti","snr":10,"width":[1,8]}\n',
+    }.issubset(encoded)
+    assert encoded == [recovery.json_line(asdict(cell)) for cell in explicit_cells]
+    index = default_cells.index(recovery.Cell("eti", 10, (0, 0), (1, 8)))
+    default_cell, explicit_cell = default_cells[index], explicit_cells[index]
+    np.testing.assert_array_equal(
+        recovery.rng_for(defaults.seed, asdict(default_cell)).random(4),
+        recovery.rng_for(explicit.seed, asdict(explicit_cell)).random(4),
+    )
+
+    cadences = [
+        recovery.Cadence("L", {"target": str(i)}, tuple(f"{i}/{path}" for path in context.h5_paths))
+        for i in range(2)
+    ]
+
+    def measure(cadence, cell):
+        return recovery.measure_cadence(
+            cadence,
+            replace(context, energy_cache={}),
+            time,
+            [recovery.Request(cell, 0)],
+            spec,
+            defaults.seed,
+            1,
+            2,
+            _fake_scorer,
+            4,
+        )
+
+    first = measure(cadences[0], default_cell)
+    assert first["records"]
+    assert recovery.json_line(first) == recovery.json_line(measure(cadences[0], explicit_cell))
+
+    default_provenance = {"seed": defaults.seed, "grid": [asdict(default_cell)]}
+    interrupted = Mock(side_effect=[first, KeyboardInterrupt()])
+    with pytest.raises(KeyboardInterrupt):
+        list(recovery.checkpointed(tmp_path, default_provenance, cadences, interrupted))
+    explicit_provenance = {"seed": explicit.seed, "grid": [asdict(explicit_cell)]}
+    resume = Mock(side_effect=partial(measure, cell=explicit_cell))
+    outcomes = {
+        cadence.identity: outcome
+        for cadence, outcome in recovery.checkpointed(
+            tmp_path, explicit_provenance, cadences, resume
+        )
+    }
+    resume.assert_called_once_with(cadences[1])
+    assert recovery.json_line(outcomes[cadences[0].identity]) == recovery.json_line(first)
+    records = [record for outcome in outcomes.values() for record in outcome["records"]]
+    summary = recovery.summarize(records, ["L"], [explicit_cell], 2, explicit_provenance, [], [])
+    assert summary["cells"][0]["measured"] == 2
+
+
 @pytest.mark.parametrize(
     "saved,flags,expected",
     [
@@ -1125,6 +1227,60 @@ def test_cli_proposal_override_and_defaults(tmp_path, saved, flags, expected):
     config_path.write_text(json.dumps(config), encoding="utf-8")
     cli, args = _parse_recovery(config_path, *flags)
     assert cli["configure_inference"](args).inference.proposal == expected
+
+
+@pytest.mark.parametrize("saved", ["tlie_grid", None])
+def test_cli_rejects_invalid_saved_proposal_unless_overridden(tmp_path, saved):
+    config = get_config().to_dict()
+    config["inference"]["proposal"] = saved
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    cli, args = _parse_recovery(config_path)
+    with pytest.raises(ValueError) as error:
+        cli["configure_inference"](args)
+    assert str(error.value) == f"--proposal must be energy_detection or tile_grid, got {saved!r}"
+    for proposal in ("tile_grid", LEGACY_PROPOSAL):
+        cli, args = _parse_recovery(config_path, "--proposal", proposal)
+        assert cli["configure_inference"](args).inference.proposal == proposal
+
+
+def test_cli_rejects_grid_observation_count_mismatch(tmp_path):
+    config = get_config().to_dict()
+    config["inference"]["cadence_expected_obs"] = 5
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    cli, args = _parse_recovery(config_path, "--proposal", "tile_grid")
+    with pytest.raises(
+        ValueError, match=r"inference\.cadence_expected_obs=5 must equal data\.num_observations=6"
+    ):
+        cli["configure_inference"](args)
+
+
+@pytest.mark.parametrize(
+    "saved,flags,display",
+    [
+        (0.5, ("--overlap-fraction", "inf"), "inf"),
+        (0.5, ("--overlap-fraction", "nan"), "nan"),
+        (None, (), "None"),
+        ("0.5", (), "'0.5'"),
+        (True, (), "True"),
+    ],
+)
+def test_cli_rejects_unusable_grid_overlap_fraction(
+    tmp_path, monkeypatch, capsys, saved, flags, display
+):
+    config = get_config().to_dict()
+    config["inference"]["overlap_fraction"] = saved
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    args = _recovery_flags(config_path, "--proposal", "tile_grid", *flags)
+    monkeypatch.setattr(sys, "argv", ["injection_recovery.py", *args])
+    with pytest.raises(SystemExit) as exit_info:
+        _recovery_cli()["main"]()
+    assert exit_info.value.code == 1
+    assert capsys.readouterr().err.endswith(
+        f"--overlap-fraction must be a finite number between 0 and 1, got {display}\n"
+    )
 
 
 def test_cli_rejects_invalid_tile_stride_before_opening_cadence(tmp_path, monkeypatch, capsys):

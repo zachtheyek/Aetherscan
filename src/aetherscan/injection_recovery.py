@@ -221,6 +221,11 @@ class Injection:
         return Overlay(self.plate_start + self.lo, power[:, :, self.lo : self.hi].copy())
 
 
+def _canonical_number(value: float) -> int | float:
+    integer = int(value)
+    return integer if value == integer else float(value)
+
+
 def grid(
     spec: InjectionSpec,
     snrs: Sequence[float],
@@ -252,13 +257,15 @@ def grid(
         or not all(a < b for a, b in pairwise(width_edges))
     ):
         raise ValueError("Width edges must increase over the full FWHM range of the spec")
+    drift_edges = [_canonical_number(value) for value in drift_edges]
     positive = [(math.nextafter(a, b), b) for a, b in pairwise(drift_edges)]
     positive[0] = (positive[0][0], math.nextafter(drift_edges[1], 0))
     if len(positive) > 1:
         positive[1] = (drift_edges[1], positive[1][1])
     drift = [(-high, -low) for low, high in reversed(positive)] + [(0.0, 0.0)] + positive
-    widths = list(pairwise(width_edges))
-    return sorted(Cell(*values) for values in product(kinds, sorted(set(snrs)), drift, widths))
+    widths = pairwise(_canonical_number(value) for value in width_edges)
+    snr_values = sorted({_canonical_number(value) for value in snrs})
+    return sorted(Cell(*values) for values in product(kinds, snr_values, drift, widths))
 
 
 def rng_for(seed: int, *key: object) -> np.random.Generator:
@@ -830,6 +837,8 @@ def checkpointed(
     manifest = directory / "run.json"
     encoded = json_line(provenance)
     previous = manifest.read_text(encoding="utf-8") if manifest.exists() else None
+    if previous is None and any(path.is_file() for path in directory.glob("*.json")):
+        raise ValueError(f"Checkpoints without a run manifest in {directory}")
     if previous is not None and previous != encoded:
         old, new = json.loads(previous), json.loads(encoded)
         old_inputs, new_inputs = old.pop("inputs", {}), new.pop("inputs", {})
@@ -841,7 +850,13 @@ def checkpointed(
             if (directory / f"{cadence.identity}.json").exists()
             for path in cadence.paths
         }
-        if old != new or any(old_inputs.get(p) != new_inputs.get(p) for p in completed_paths):
+        # Record grouping and sampling use the grid's JSON encoding, where 10 and 10.0
+        # differ; everything else is compared by value.
+        if (
+            old != new
+            or json_line(old.get("grid")) != json_line(new.get("grid"))
+            or any(old_inputs.get(p) != new_inputs.get(p) for p in completed_paths)
+        ):
             raise ValueError("Resume inputs differ from the run saved in this output directory")
     if previous != encoded:
         atomic_lines(manifest, [encoded])

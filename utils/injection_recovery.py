@@ -309,10 +309,25 @@ def configure_inference(args):
     config.reproducibility.seed = inference_seed
     probe.validate_config(config)
     if config.inference.proposal == "tile_grid":
+        fraction = config.inference.overlap_fraction
+        if config.inference.overlap_search and (
+            type(fraction) not in (int, float) or not 0 <= fraction <= 1
+        ):
+            raise ValueError(
+                f"--overlap-fraction must be a finite number between 0 and 1, got {fraction!r}"
+            )
         tile_grid.tile_stride(config)
-    cascade_fields = {f"inference.{name}" for name in CASCADE_FIELDS}
+    validation_fields = {f"inference.{name}" for name in CASCADE_FIELDS}
+    validation_fields.add("inference.cadence_expected_obs")
     errors = collect_validation_errors(argparse.Namespace(command="inference"), num_replicas=None)
-    if messages := [error.message for error in errors if error.field in cascade_fields]:
+    # Recovery reads raw observations through its own inputs, so it needs no --inference-files.
+    messages = [
+        error.message
+        for error in errors
+        if error.field in validation_fields
+        or (error.field == "inference.proposal" and error.fix_kind == "enum")
+    ]
+    if messages:
         raise ValueError("\n".join(messages))
     thresholds = (
         config.inference.stat_threshold,

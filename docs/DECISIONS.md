@@ -937,8 +937,9 @@ same injections as a cascade run of the same seed.**
 - Why: Placement and pass packing are shared across proposals. Both proposals count coverage
   of the reference bin, so the two runs can be compared trial by trial. The harness uses
   production's grid starts and scores only the tiles covering a pass's reference bins, once
-  with the overlays and once on clean data. Each verdict records the reference offset of each
-  stamp so recall can be measured by position inside the tile.
+  with the overlays and once on clean data. Each tile's own candidate flag and reference
+  offset measure the response by position inside a tile. Grid recovery counts one outcome
+  per trial.
 - Where: #451, this pull request.
 - Status: pending.
 
