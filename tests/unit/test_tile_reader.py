@@ -286,7 +286,8 @@ def test_result_notices_shutdown_during_poll(cadence, inline_reader, monkeypatch
     fake.pool.apply_async.assert_not_called()
 
 
-def test_result_raises_when_a_worker_has_exited(cadence, inline_reader):
+@pytest.mark.parametrize("replacement_pid", [11, 13], ids=["same_pid", "different_pid"])
+def test_result_raises_when_a_worker_has_exited(cadence, inline_reader, replacement_pid):
     make_reader, fake = inline_reader
     reader = make_reader(1)
     block = _submit(reader, cadence, [0])
@@ -298,7 +299,7 @@ def test_result_raises_when_a_worker_has_exited(cadence, inline_reader):
         assert timeout > 0
         polls += 1
         if polls == 3:
-            fake.pool._pool[0] = SimpleNamespace(pid=13)
+            fake.pool._pool[0] = SimpleNamespace(pid=replacement_pid)
         assert polls <= 50, "The reader kept waiting after its worker exited"
         raise TimeoutError
 
@@ -324,6 +325,45 @@ def test_result_raises_when_a_worker_has_exited(cadence, inline_reader):
     reader.close()
     assert fake.events == ["allocate"] * 4 + ["start pool", "close pool"] + ["free"] * 4
     assert not fake.buffers
+
+
+@pytest.mark.parametrize("reorder", [False, True])
+def test_result_waits_when_the_same_workers_are_present(cadence, inline_reader, reorder):
+    make_reader, fake = inline_reader
+    reader = make_reader(1)
+    block = _submit(reader, cadence, [0])
+    if reorder:
+        fake.pool._pool.reverse()
+    get = Mock(side_effect=[TimeoutError, block.tasks[0].get()])
+    block.tasks[0] = SimpleNamespace(ready=lambda: False, get=get)
+
+    _, _, valid, _ = reader.result(block)
+
+    assert valid.all()
+    assert get.call_count == 2
+    reader.release(block)
+
+
+@pytest.mark.parametrize("worker_count", [0, 1])
+def test_incomplete_worker_snapshot_closes_the_pool_and_buffers(
+    cadence, inline_reader, worker_count
+):
+    make_reader, fake = inline_reader
+    del fake.pool._pool[worker_count:]
+
+    with pytest.raises(tile_reader.TileWorkerLostError, match="lost a worker while starting"):
+        make_reader(1)
+
+    assert fake.events == ["allocate"] * 4 + ["start pool", "close pool"] + ["free"] * 4
+    assert not fake.buffers
+
+
+def test_close_lets_go_of_the_worker_objects(cadence, inline_reader):
+    make_reader, fake = inline_reader
+    reader = make_reader(1)
+    assert reader._workers == fake.pool._pool
+    reader.close()
+    assert reader._workers == []
 
 
 def test_drain_reports_a_worker_that_exited(cadence, inline_reader):
@@ -447,7 +487,7 @@ def test_real_pool_reports_a_killed_worker(cadence, tmp_path, monkeypatch):
             assert time.monotonic() < deadline, "The worker never started the blocking task"
             time.sleep(0.02)
         worker = int(started.read_text())
-        assert reader._worker_pids == {worker}
+        assert [process.pid for process in reader._workers] == [worker]
         os.kill(worker, signal.SIGKILL)
 
         with pytest.raises(tile_reader.TileWorkerLostError, match=rf"\b{worker}\b"):

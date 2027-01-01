@@ -529,9 +529,11 @@ class TestAccumulatedTileSpans:
         assert len(expected) == 1 and "70% of the run's wall-clock" in expected[0]
         assert benchmark_report.build_suggestions(root, db_path, "test_v1") == expected
 
-    def test_timeline_renders_only_real_windows(self, tile_rows, tmp_path, monkeypatch):
-        root = benchmark_report.build_stage_tree(tile_rows)
-        png = tmp_path / "tile_report.png"
+    def test_cli_headline_and_timeline_use_real_windows(
+        self, tile_rows, tmp_path, monkeypatch, capsys
+    ):
+        db_path = TestReportSuggestions()._make_db(tmp_path, tile_rows)
+        png = tmp_path / "benchmark_report_test_v1.png"
         barh = benchmark_report.plt.Axes.barh
         bars = []
 
@@ -540,6 +542,15 @@ class TestAccumulatedTileSpans:
             return barh(ax, y, width, **kwargs)
 
         monkeypatch.setattr(benchmark_report.plt.Axes, "barh", track_bar)
-        benchmark_report.render_report_png(root, tile_rows, "test_v1", str(png))
+        assert (
+            benchmark_report.main(
+                ["--save-tag", "test_v1", "--db-path", db_path, "--output-dir", str(tmp_path)]
+            )
+            == 0
+        )
         assert png.stat().st_size > 0
         assert bars == [(0, 100.0 / 60)]
+        assert (
+            "Run wall-clock (first stage start -> last stage end): 1m 40s"
+            in capsys.readouterr().out.splitlines()
+        )

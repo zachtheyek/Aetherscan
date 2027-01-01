@@ -544,7 +544,8 @@ def main(argv: list[str] | None = None) -> int:
         print(line)
 
     print()
-    total_wall = max(r["end_time"] for r in rows) - min(r["start_time"] for r in rows)
+    windows = windowed(rows)
+    total_wall = max(r["end_time"] for r in windows) - min(r["start_time"] for r in windows)
     print(f"Run wall-clock (first stage start -> last stage end): {format_duration(total_wall)}")
     print()
     print("Top 10 slowest stages (by self time):")

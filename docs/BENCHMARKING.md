@@ -122,8 +122,9 @@ Tile cadences record one row for each of these three tile stages and for `encode
 that start plus the accumulated duration, and carries the block count and `accumulated`
 flag in metadata. Pooled read and normalization rows also carry `worker_time` because
 they sum time across workers and can exceed cadence wall time. The report excludes
-accumulated rows from the timeline, inference wall-clock window, encode utilization
-windows, and attribution of peak RAM to a stage. The tree labels worker-time nodes
+accumulated rows from the run wall-clock in its headline, the timeline, the inference
+wall-clock window, the encode utilization windows, and the attribution of peak RAM to a
+stage. The tree labels worker-time nodes
 separately. Their durations do not reduce a parent's self time or enter the slowest-stage
 ranking. The dashboard leaves accumulated rows out of its stage timeline and its
 wall-clock figure.

@@ -612,7 +612,9 @@ can exceed elapsed cadence time. `encode`, `rf`, `reference_cloud_snapshot`, and
 also accumulate across the cadence. All seven rows include `blocks` and `accumulated`
 in their metadata. The pooled `read_tiles` and `normalize_tiles` rows also carry
 `worker_time`. If a timed cadence fails or is interrupted, these rows hold the sums
-recorded up to that point, and the cadence's own stage row carries the failure.
+recorded up to that point, and the cadence's own stage row carries the failure. A pooled
+block that fails during preparation adds no read, normalization or wait time to those
+sums, even if some of its reads completed.
 
 About its blocks, the log has one INFO line per cadence (its tiles, blocks and block size);
 the per-block progress lines are at DEBUG.
@@ -645,9 +647,10 @@ holds for energy detection).
 
 If a pool worker exits (killed for memory, or crashed inside an HDF5 filter), the pool replaces
 it, but a task it was running never becomes ready, and which task that was cannot be known.
-Whenever a wait for a result times out, the reader compares the pool's worker PIDs with those
-recorded at start, and it ends the pass on the first missing one, whether or not that worker
-was running a task. An exit is noticed only at such a wait. The cadence stays preprocessed, and
+The reader requires a full set of worker process objects at startup. Whenever a wait for a
+result times out, it compares the current workers with those original objects and ends the
+pass on the first missing one, even if a replacement has the same PID. An exit after
+startup is noticed only at such a wait. The cadence stays preprocessed, and
 the invocation's next attempt starts a fresh pool. Closing the old pool is quick unless the
 worker died holding one of the pool's queue locks (while it waited for a task, or while it sent
 a result); then it takes up to twice `manager.pool_terminate_timeout` (10 s each by default). A

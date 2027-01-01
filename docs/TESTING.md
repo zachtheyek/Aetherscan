@@ -86,7 +86,7 @@ tests/
 │   ├── test_monitor.py              # Process cache, resident counters and RSS fallback, RAM-only path, outer guard
 │   ├── test_benchmark.py            # stage_timer nesting/failures, report tree math + suggestions
 │   │                                # accumulated and worker-time rows in the report's rules
-│   │                                # and timeline; metadata that is not an object
+│   │                                # and timeline; CLI wall-clock; metadata that is not an object
 │   ├── test_bench_common.py         # benchmarks/_common.py default_bench_data_dir: env-var + fallback parity with config.data_path
 │   ├── test_bench_track_vetting.py  # the vetting benchmark's class map and table arithmetic
 │   ├── test_display_tag.py          # display_tag derivation: {command}_{machine}_{datetime} from the DB tag, pure/TF-free
@@ -98,6 +98,7 @@ tests/
 │   ├── test_tile_reader.py          # pooled tile parity, read-ahead, and shared-buffer cleanup
 │   │                                # lost workers (a fake pool; a real worker killed in a
 │   │                                # task), failed startup, worker and wait timings
+│   │                                # worker startup count, same-PID replacement, and reordering
 │   ├── test_probe_candidate_location.py # cascade location probe: frequency->bin under both foff
 │   │                                #   signs, stamp clamping, ED window predicate, CSV row contract
 │   ├── test_candidate_events.py     # Native-channel grouping, anchors, ranking, identity

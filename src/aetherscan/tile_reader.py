@@ -20,6 +20,7 @@ from aetherscan.preprocessing import _init_plain_worker
 
 if TYPE_CHECKING:
     from multiprocessing.pool import ApplyResult
+    from multiprocessing.process import BaseProcess
 
     from aetherscan.config import Config
 
@@ -127,6 +128,7 @@ class TileBlockReader:
         if self._manager is None:
             raise ValueError("get_manager() returned None")
         self._pool = None
+        self._workers: list[BaseProcess] = []
         self._buffers: list[SharedMemory] = []
         self._raw: list[np.ndarray] = []
         self._normalized: list[np.ndarray] = []
@@ -170,15 +172,17 @@ class TileBlockReader:
                     settings,
                 ),
             )
-            self._worker_pids = self._pool_pids()
+            self._workers = self._pool_workers()
+            if len(self._workers) != config.manager.n_processes:
+                raise TileWorkerLostError("Tile pool lost a worker while starting")
         except BaseException:
             self.close()
             raise
 
-    def _pool_pids(self) -> frozenset[int]:
+    def _pool_workers(self) -> list[BaseProcess]:
         # Pool keeps and replaces its workers in _pool, which ManagedPool also reads.
         # Take a list snapshot in one step because the pool's own thread edits it.
-        return frozenset(worker.pid for worker in list(self._pool._pool))
+        return list(self._pool._pool)
 
     def _wait(self, task: ApplyResult) -> Any:
         while True:
@@ -195,7 +199,8 @@ class TileBlockReader:
                 # The pool replaces a worker that exited, but a task it was running never
                 # completes, and which task that was cannot be known. Abort the pass so
                 # another pass can start a fresh pool.
-                gone = self._worker_pids - self._pool_pids()
+                current = {id(worker) for worker in self._pool_workers()}
+                gone = [worker.pid for worker in self._workers if id(worker) not in current]
                 if gone:
                     pids = ", ".join(str(pid) for pid in sorted(gone))
                     self._lost = (
@@ -282,6 +287,8 @@ class TileBlockReader:
         if self._pool is not None:
             self._manager.close_pool(self._pool)
             self._pool = None
+        # The baseline holds the worker process objects: let them go with the pool.
+        self._workers = []
         self._blocks.clear()
         self._retired.clear()
         self._raw.clear()
