@@ -569,16 +569,33 @@ refused; its cadences are scored again.)
 
 The block size fits whole encoder steps into a 1 GiB stored-tile budget, with at least one
 step. Each encoder step holds the number of replicas times the per-replica inference batch
-size. With the defaults and five GPUs, 5,120 tiles take 1.01 GB. During reading, one file's
-span at a grid step of 2,048 channels is 16 × 10,487,808 samples. The span takes 0.67 GB in
-float32 or 1.34 GB in float64. Its size scales with the file dtype and the tile width and
-stride. Averaging adds a result one-eighth as large, and one file's span is released before the
-next is read. Including the tile block, the reading peak is 1.8 GB for float32 files and 2.5 GB
-for float64 files. During normalization, the block and what normalization allocates beside it
-take 2.0 GB with the default normalization and 2.2 GB with `observation_robust_log`. One block
-is live at a time. At native width the block holds 1,280 tiles (2.0 GB), and the reading peak
-is 2.4 GB for float32 files and 2.7 GB for float64 files. These peaks were measured in the
-release container (scikit-image 0.25.2).
+size. With the defaults and five GPUs, 5,120 stored-downsampled tiles take 1.01 GB.
+
+One persistent pool starts before cadence prefetch and model loading. It reads and normalizes
+tiles into two slots in main-process-owned shared memory. Each slot has a raw float32 block at
+the stored width and a normalized float32 block at the model width. Workers receive their
+settings and buffer names explicitly and do not rely on a forked copy of the parent. Each
+reading worker opens its observation file for the task with an HDF5 chunk cache sized from
+the file's layout. The parent computes that cache size once per file per cadence. The main
+process scores in grid order with up to two blocks in flight within that cadence. With one
+process, reading and normalization run sequentially in the main process with local arrays.
+
+The shared memory is two slots × (raw block + normalized block), or
+`2 × block_tiles × observations × time_bins × (stored_width + model_width) × 4` bytes.
+At the default downsampled width this is about 4.03 GB. At native width with five GPUs, 1,280
+tiles require about 2.01 GB raw plus 0.25 GB normalized per slot, or 4.53 GB total. Each
+reading worker also holds one file's span and, when tiles are stored at model width, an
+averaged result one-eighth as large. At the default 2,048-channel stride, the span is 16 ×
+10,487,808 native samples, about 0.67 GB for float32 or 1.34 GB for float64. Measured in the
+release container (scikit-image 0.25.2), a read task peaks at 0.79 GB for a float32 file and
+1.56 GB for a float64 file, its HDF5 chunk cache of 16 to 32 MiB included; the cache follows
+the file's chunk layout and can be up to 512 MiB. At most twelve read tasks are in flight (two
+blocks of six files), so up to `min(manager.n_processes, 12)` workers read at once: with twelve
+or more processes, about 9.5 GB for float32 files or 19 GB for float64 files, plus the shared
+memory. Tile mode skips the RAM preflight. A normalization task processes at most 256 tiles and
+has its own validity and normalization scratch space. With one process there is no pool and no
+shared memory, and the reading peak, block included, is 1.8 GB for float32 files and 2.5 GB for
+float64 files.
 
 Three things last for the whole cadence and are not in those figures. The per-tile scores and
 latents: about 230 bytes per tile, 0.2 GB for the largest production unit (851,967 tiles),
@@ -587,13 +604,20 @@ and twice that for a moment when they are joined at the end. The candidates' raw
 1% candidates on the largest unit is about 1.7 GB, and twice that at the peak. The list of
 centre frequencies and the sidecar: about 28 MB and 25 MB for the largest unit.
 
-Every block writes about six rows to the `pipeline_stages` table (reading, normalisation,
-and the scoring call's own stages), against about five rows per cadence for the cascade:
-about 40 rows for a cadence of 32,767 tiles and about 1,000 for the largest unit. The
-per-block rows are what the throughput measurements of the next step need.
+A tile cadence writes one `pipeline_stages` row per stage. `read_tiles` is the sum of
+file-read and tile-copy times. `normalize_tiles` is the sum of normalization task times.
+`wait_tiles` measures the time the main process spends waiting for those results and is
+zero with one process. The first two stages sum worker time when pooled, so their durations
+can exceed elapsed cadence time. `encode`, `rf`, `reference_cloud_snapshot`, and `db_write`
+also accumulate across the cadence. All seven rows include `blocks` and `accumulated`
+in their metadata. The pooled `read_tiles` and `normalize_tiles` rows also carry
+`worker_time`. If a timed cadence fails or is interrupted, these rows hold the sums
+recorded up to that point, and the cadence's own stage row carries the failure. A pooled
+block that fails during preparation adds no read, normalization or wait time to those
+sums, even if some of its reads completed.
 
-Each valid block is scored as it is read. About its blocks, the log has one INFO line per
-cadence (its tiles, blocks and block size); the per-block progress lines are at DEBUG.
+About its blocks, the log has one INFO line per cadence (its tiles, blocks and block size);
+the per-block progress lines are at DEBUG.
 
 When a cadence is planned, before any header is read, the planner records each observation
 file's inode number, size and modification time in nanoseconds in the sidecar. After the
@@ -612,13 +636,32 @@ way.
 
 Once the comparison has passed, inference completes the reference-cloud contribution and
 saves its snapshot, then publishes candidate pixels and commits the candidate rows and
-manifest together. A scoring failure, a changed file, or a snapshot that cannot be saved
-restores the reservoir to its state before this cadence, including its coverage, and no
-candidate pixels or results are published for that attempt. After a successful snapshot
+manifest together. A failure while preparing or scoring a block, a changed file, or a
+snapshot that cannot be saved restores the reservoir to its state before this cadence,
+including its coverage, and no candidate pixels or results are published for that attempt.
+For an ordinary block failure the reader drains outstanding tasks. After a successful snapshot
 save, the snapshot and any candidate file already published survive later errors: a retry
 replays the scoring, and the reference cloud keeps the first attempt's rows. If the files
 changed between those two attempts, these are the rows of the earlier files (#647; the same
 holds for energy detection).
+
+If a pool worker exits (killed for memory, or crashed inside an HDF5 filter), the pool replaces
+it, but a task it was running never becomes ready, and which task that was cannot be known.
+The reader requires a full set of worker process objects at startup. Whenever a wait for a
+result times out, it compares the current workers with those original objects and ends the
+pass on the first missing one, even if a replacement has the same PID. An exit after
+startup is noticed only at such a wait. The cadence stays preprocessed, and
+the invocation's next attempt starts a fresh pool. Closing the old pool is quick unless the
+worker died holding one of the pool's queue locks (while it waited for a task, or while it sent
+a result); then it takes up to twice `manager.pool_terminate_timeout` (10 s each by default). A
+worker that dies on the same cadence at every attempt ends every attempt there
+(`inference.max_retries`, 3 by default), and the cadence gets no `failed` row: leave such a
+cadence out of the catalogue.
+
+The main process queues a block's normalization when it asks for that block. Normalization
+therefore does not overlap scoring of the previous block. The pool runs tasks in queue order,
+so with six or fewer processes a block's normalization waits behind the next block's reads
+when a next block was queued.
 
 The figure suite leaves out the five figures that show energy detection's output (the
 statistic's distribution, the hit spectrum, the bandpass flattening, the stamp gallery and
@@ -630,8 +673,6 @@ centre of its representative tile; see [`CANDIDATE_EVENTS.md`](CANDIDATE_EVENTS.
 
 What this first version does not do yet (#451):
 
-- Blocks are read in the main process, which is slow. Reading through the worker pool is
-  the next step, with the throughput measurements.
 - The location probe and the injection-recovery tool still use the cascade's placements.
 - Frequencies outside the receiver's range and inside its notch are scored like any other
   tile (#632). The event list flags such events at report time.

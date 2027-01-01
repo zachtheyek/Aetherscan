@@ -186,10 +186,10 @@ def _init_worker(shm_name, shape, dtype):
 
 def _init_plain_worker():
     """
-    Worker pool initializer for pools that don't attach shared memory (energy detection and
-    stamp extraction): set up queue-based logging and ignore SIGINT so the parent's
-    ResourceManager coordinates shutdown. Restore default SIGTERM so forked workers terminate
-    even when they inherit the parent's handler. These workers hold no shared-memory mappings.
+    Set up logging and signal handling for energy detection, stamp extraction, and tile reads.
+    Ignore SIGINT so the parent's ResourceManager coordinates shutdown. Restore default
+    SIGTERM so forked workers terminate even when they inherit the parent's handler.
+    Tile workers then attach shared buffers owned and unlinked by the main process.
     """
     signal.signal(signal.SIGUSR2, signal.SIG_IGN)
     init_worker_logging()

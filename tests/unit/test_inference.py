@@ -1295,3 +1295,26 @@ def test_reservoir_refuses_another_cadence_until_split_snapshot_resolved(tmp_pat
     expected_coverage = {1, 2} if release == "save" else {2}
     assert reservoir.covered == expected_coverage
     assert reservoir.seen == len(expected_coverage)
+
+
+def test_split_inference_accumulates_stage_durations(snapshot_pipeline, monkeypatch):
+    pipeline = snapshot_pipeline()
+    ticks = iter(range(18))
+    monkeypatch.setattr(inference, "time", types.SimpleNamespace(perf_counter=lambda: next(ticks)))
+    timer = Mock(side_effect=AssertionError("accumulated stages must not write individual rows"))
+    monkeypatch.setattr(inference, "stage_timer", timer)
+
+    totals = {}
+    for index in range(2):
+        pipeline.run_inference(
+            _make_data(2),
+            "split.npy",
+            cadence_key=2,
+            snippet_indices=np.arange(2 * index, 2 * index + 2),
+            n_file_rows=4,
+            completes_cadence=False,
+            stage_totals=totals,
+        )
+    pipeline.complete_split_cadence(2, stage_totals=totals)
+    assert totals == {"encode": 2, "rf": 2, "reference_cloud_snapshot": 3, "db_write": 2}
+    timer.assert_not_called()

@@ -54,11 +54,9 @@ Face upload runs after the plots.
 
 ## Experimental tile-grid inference has limited downstream support (#451)
 
-`--proposal tile_grid` is a first version, off by default. Tile inference reads blocks in
-the main process, which is slow. The location probe and injection-recovery tool still use
-energy-detection placements. Tiles outside the receiver's frequency range are scored like
-the rest of the recorded band. A tile run writes about six stage-timing rows per block of
-tiles, so its `pipeline_stages` table grows about ten times faster than a cascade run's.
+`--proposal tile_grid` is a first version, off by default. The location probe and
+injection-recovery tool still use energy-detection placements. Tiles outside the receiver's
+frequency range are scored like the rest of the recorded band.
 Each of these is a later part of #451; see [the tile-grid
 proposal](docs/INFERENCE_PIPELINE.md#the-tile-grid-proposal-experimental).
 Neighbouring candidate tiles can chain into one event without a span cap: on a band dense
@@ -69,6 +67,15 @@ number of candidates (#645). An unexpected error during cadence planning records
 as `skipped_preprocessing_error` and the run continues (#646). A cadence scored again after
 its snapshot was saved keeps its first contribution to the reference cloud, also when its
 files changed in between (#647). All three hold for energy detection too.
+Tile normalization starts when the main process asks for a block, after scoring the previous
+one, and with six or fewer workers it waits behind the next block's queued reads (see the
+[tile-grid proposal](docs/INFERENCE_PIPELINE.md#the-tile-grid-proposal-experimental)).
+The dashboard shows no per-stage breakdown for tile cadences.
+A tile worker process that exits ends the pass at the next wait that times out, and the next
+attempt starts a new pool. A worker that dies on the same cadence at every attempt therefore
+ends every attempt there, and most of the cadences behind it can stay unscored: leave that
+cadence out of the catalogue. The `multiprocessing` pools of energy detection and data
+generation do not notice a dead worker at all (#642).
 
 ---
 

@@ -24,6 +24,7 @@ import types
 from concurrent.futures import Future
 from contextlib import nullcontext
 from datetime import datetime
+from multiprocessing import TimeoutError
 from pathlib import Path
 from unittest.mock import Mock, call
 
@@ -31,6 +32,7 @@ import h5py
 import numpy as np
 import psutil
 import pytest
+from test_tile_reader import install_inline_tile_pool
 
 from aetherscan import (
     cli,
@@ -41,6 +43,7 @@ from aetherscan import (
     owned_tmp,
     tag_guards,
     tile_grid,
+    tile_reader,
 )
 from aetherscan.backgrounds import TOOL_VERSION
 from aetherscan.benchmark import stage_timer
@@ -54,13 +57,14 @@ from aetherscan.data_generation import log_norm
 from aetherscan.db import get_db, get_machine_name
 from aetherscan.display_tag import display_tag
 from aetherscan.inference import (
+    InferencePassError,
     InferencePipeline,
     PermanentCadenceInferenceError,
     ReferenceCloudReservoir,
 )
 from aetherscan.logger import get_logger, shutdown_logger
 from aetherscan.main import NonRetryableInferenceError, _run_streaming_csv_inference
-from aetherscan.manager import init_manager
+from aetherscan.manager import get_manager, init_manager
 from aetherscan.preprocessing import (
     CadenceGroup,
     CadenceResult,
@@ -1453,10 +1457,16 @@ def test_reference_snapshot_precedes_manifest_commit(streaming_reference_snapsho
     _run_streaming_csv_inference(preprocessor, strategy)
     assert commits == [unit.npy_path]
     assert db.flush()
-    stages = {row["stage"] for row in db.query_pipeline_stages(tag="test_v1")}
-    assert {stage for stage in stages if stage.endswith(".reference_cloud_snapshot")} == {
-        f"inference.infer_cadence_{unit.index:03d}.reference_cloud_snapshot"
-    }
+    stages = db.query_pipeline_stages(tag="test_v1")
+    prefix = f"inference.infer_cadence_{unit.index:03d}."
+    scored = [row for row in stages if row["stage"].startswith(prefix)]
+    assert sorted(row["stage"].removeprefix(prefix) for row in scored) == [
+        "db_write",
+        "encode",
+        "reference_cloud_snapshot",
+        "rf",
+    ]
+    assert all(row["metadata"] is None for row in scored)
 
 
 def test_reference_snapshot_legacy_file_coverage_precedes_result_write(
@@ -3265,12 +3275,22 @@ def test_legacy_warns_once_when_stamp_keys_are_row_positions(tmp_path, caplog, h
     )
 
 
-@pytest.fixture
+@pytest.fixture(params=[1, 2], ids=["sequential", "pooled"])
 def tile_streaming(
-    streaming_reference_snapshot, monkeypatch, make_h5_observation, make_inference_csv
+    streaming_reference_snapshot, monkeypatch, make_h5_observation, make_inference_csv, request
 ):
     db, _, strategy = streaming_reference_snapshot
     config = get_config()
+    config.manager.n_processes = request.param
+    manager = get_manager()
+    if manager is None:
+        raise ValueError("get_manager() returned None")
+    fake = None
+    if request.param == 2:
+        fake = install_inline_tile_pool(monkeypatch, manager)
+    else:
+        for name in ("create_pool", "create_shared_memory"):
+            monkeypatch.setattr(manager, name, Mock(side_effect=AssertionError(name)))
     config.data.inference_files = ["tiles.csv"]
     config.inference.proposal = "tile_grid"
     config.inference.overlap_search = False
@@ -3308,7 +3328,18 @@ def tile_streaming(
         make_inference_csv("tiles.csv", groups)
         return DataPreprocessor()
 
-    return db, strategy, make_preprocessor
+    reader = None
+
+    def infer_tile(pipeline, *args):
+        nonlocal reader
+        if fake is not None and reader is None:
+            step = strategy.num_replicas_in_sync * config.inference.per_replica_batch_size
+            reader = tile_reader.TileBlockReader(config, tile_grid.block_tile_count(config, step))
+        return main._infer_tile_cadence(pipeline, *args, reader=reader)
+
+    yield db, strategy, make_preprocessor, infer_tile, fake
+    if reader is not None:
+        reader.close()
 
 
 def _invalidate_tiles(unit, indices):
@@ -3318,12 +3349,23 @@ def _invalidate_tiles(unit, indices):
             handle["data"][0, 0, start : start + 8] = -1
 
 
+_TILE_STAGE_NAMES = (
+    "read_tiles",
+    "normalize_tiles",
+    "wait_tiles",
+    "encode",
+    "rf",
+    "reference_cloud_snapshot",
+    "db_write",
+)
+
+
 # Whole blocks without a valid tile (first, middle, last), and blocks that keep one valid
 # tile: the candidate tile 3 is then the first valid row of its block but its second tile.
 @pytest.mark.parametrize("invalid", [(), (0, 1), (2, 3), (4, 5), (2,), (0, 5), (1, 2, 4)])
 @pytest.mark.parametrize("keep_candidates", [True, False])
 def test_infer_tile_cadence(tile_streaming, monkeypatch, invalid, keep_candidates):
-    db, strategy, make_preprocessor = tile_streaming
+    db, strategy, make_preprocessor, infer_tile, fake = tile_streaming
     config = get_config()
     if not keep_candidates:
         config.inference.classification_threshold = 1
@@ -3334,7 +3376,19 @@ def test_infer_tile_cadence(tile_streaming, monkeypatch, invalid, keep_candidate
     fingerprint = inference_config_fingerprint(config.to_dict())
     pipeline = InferencePipeline(strategy=strategy)
     recorder = Mock()
-    recorder.attach_mock(Mock(wraps=pipeline.run_inference), "score")
+    run = pipeline.run_inference
+    scores = []
+
+    def capture_score(**kwargs):
+        if fake is not None:
+            shared = any(
+                np.shares_memory(kwargs["data"], slot) for slot in tile_reader._TILE_NORMALIZED
+            )
+            assert shared == (len(kwargs["data"]) == 2)
+        scores.append({**kwargs, "data": kwargs["data"].copy()})
+        return run(**kwargs)
+
+    recorder.attach_mock(Mock(side_effect=capture_score), "score")
     recorder.attach_mock(Mock(wraps=pipeline.complete_split_cadence), "complete")
     recorder.attach_mock(Mock(wraps=main.write_candidate_snippets), "pixels")
     recorder.attach_mock(Mock(wraps=db.commit_inference_cadence), "commit")
@@ -3343,16 +3397,17 @@ def test_infer_tile_cadence(tile_streaming, monkeypatch, invalid, keep_candidate
     monkeypatch.setattr(main, "write_candidate_snippets", recorder.pixels)
     monkeypatch.setattr(db, "commit_inference_cadence", recorder.commit)
 
-    result = main._infer_tile_cadence(pipeline, unit, cadence, fingerprint)
+    result = infer_tile(pipeline, unit, cadence, fingerprint)
 
     expected_indices = [i for i in range(6) if i not in invalid]
     starts = np.arange(6, dtype=np.int64) * 4096
     assert recorder.score.call_count == len({index // 2 for index in expected_indices})
-    calls = [args.kwargs for args in recorder.score.call_args_list]
+    calls = scores
     assert [name for name, _, _ in recorder.mock_calls] == (
         ["score"] * len(calls) + ["complete"] + (["pixels"] if keep_candidates else []) + ["commit"]
     )
-    assert recorder.complete.call_args == call(cadence_content_key(cadence.h5_paths))
+    assert recorder.complete.call_args.args == (cadence_content_key(cadence.h5_paths),)
+    assert "stage_totals" in recorder.complete.call_args.kwargs
     ctx = location_probe.ProbeContext(
         cadence.h5_paths,
         location_probe.resolve_geometry(cadence.h5_paths, config),
@@ -3419,11 +3474,25 @@ def test_infer_tile_cadence(tile_streaming, monkeypatch, invalid, keep_candidate
     summary = json.loads(row["confidence_summary"])
     assert summary["n_load_rejected"] == len(invalid)
     assert summary["n_tiles"] == 6 and summary["proposal"] == "tile_grid"
+    prefix = f"inference.infer_cadence_{unit.index:03d}"
+    assert db.flush()
+    stages = db.query_pipeline_stages(tag="test_v1")
+    [parent] = [stage for stage in stages if stage["stage"] == prefix]
+    for name in _TILE_STAGE_NAMES:
+        [stage] = [stage for stage in stages if stage["stage"] == f"{prefix}.{name}"]
+        assert stage["start_time"] <= stage["end_time"]
+        assert stage["start_time"] == parent["start_time"]
+        metadata = {"blocks": 3, "accumulated": True}
+        if fake is not None and name in ("read_tiles", "normalize_tiles"):
+            metadata["worker_time"] = True
+        assert json.loads(stage["metadata"]) == metadata
+        if name == "wait_tiles" and fake is None:
+            assert stage["start_time"] == stage["end_time"]
 
 
 @pytest.mark.parametrize("failure", ["all_invalid", "scoring", "completion"])
 def test_tile_cadence_failure_before_publication(tile_streaming, monkeypatch, failure):
-    db, strategy, make_preprocessor = tile_streaming
+    db, strategy, make_preprocessor, infer_tile, fake = tile_streaming
     preprocessor = make_preprocessor()
     [unit] = preprocessor.plan_cadences()
     pipeline = InferencePipeline(strategy=strategy)
@@ -3456,7 +3525,7 @@ def test_tile_cadence_failure_before_publication(tile_streaming, monkeypatch, fa
     }
     error, match = expected[failure]
     with pytest.raises(error, match=match):
-        main._infer_tile_cadence(pipeline, unit, cadence, "test fingerprint")
+        infer_tile(pipeline, unit, cadence, "test fingerprint")
 
     assert score.call_count == {"all_invalid": 0, "scoring": 2, "completion": 3}[failure]
     assert complete.call_count == int(failure == "completion")
@@ -3467,7 +3536,7 @@ def test_tile_cadence_failure_before_publication(tile_streaming, monkeypatch, fa
 
 
 def test_tile_cadence_replays_after_pixel_file_failure(tile_streaming, monkeypatch):
-    db, strategy, make_preprocessor = tile_streaming
+    db, strategy, make_preprocessor, infer_tile, fake = tile_streaming
     preprocessor = make_preprocessor()
     [unit] = preprocessor.plan_cadences()
     cadence = preprocessor.process_pending_cadence(unit)
@@ -3481,7 +3550,7 @@ def test_tile_cadence_replays_after_pixel_file_failure(tile_streaming, monkeypat
     monkeypatch.setattr(pipeline, "discard_open_cadence", discard)
     fingerprint = inference_config_fingerprint(get_config().to_dict())
     with pytest.raises(OSError, match="disk full"):
-        main._infer_tile_cadence(pipeline, unit, cadence, fingerprint)
+        infer_tile(pipeline, unit, cadence, fingerprint)
 
     # The cadence was completed before the file was written: its coverage stays, nothing
     # is committed, and there is no pixel file yet.
@@ -3493,7 +3562,7 @@ def test_tile_cadence_replays_after_pixel_file_failure(tile_streaming, monkeypat
     assert not sidecar.exists()
     assert not db.query_inference_cadences(tag="test_v1", status="inferred")
 
-    result = main._infer_tile_cadence(pipeline, unit, cadence, fingerprint)
+    result = infer_tile(pipeline, unit, cadence, fingerprint)
     assert result["n_candidates"] == 2 and sidecar.exists()
     [row] = db.query_inference_cadences(tag="test_v1", status="inferred")
     assert row["n_candidates"] == 2
@@ -3501,6 +3570,25 @@ def test_tile_cadence_replays_after_pixel_file_failure(tile_streaming, monkeypat
     for actual, expected in zip(reservoir.arrays(), before, strict=True):
         np.testing.assert_array_equal(actual, expected)
     discard.assert_not_called()
+
+
+def test_tile_cadence_refuses_buffers_sized_for_another_block(tile_streaming, monkeypatch):
+    # The buffers are sized before the models are loaded; a pipeline that steps differently
+    # must not read or score into them.
+    _, strategy, make_preprocessor, _, _ = tile_streaming
+    preprocessor = make_preprocessor()
+    [unit] = preprocessor.plan_cadences()
+    cadence = preprocessor.process_pending_cadence(unit)
+    pipeline = InferencePipeline(strategy=strategy)
+    score = Mock(side_effect=AssertionError("scored"))
+    monkeypatch.setattr(pipeline, "run_inference", score)
+    step = pipeline.num_replicas * pipeline.per_replica_inf_batch_size
+    right = tile_grid.block_tile_count(get_config(), step)
+    reader = Mock(block_tiles=right + step)
+    with pytest.raises(RuntimeError, match=f"hold {right + step} tiles .* needs {right}"):
+        main._infer_tile_cadence(pipeline, unit, cadence, "test fingerprint", reader=reader)
+    score.assert_not_called()
+    reader.submit.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -3563,7 +3651,7 @@ def test_tile_cadence_replays_after_pixel_file_failure(tile_streaming, monkeypat
 def test_tile_cadence_refuses_an_unusable_grid_in_the_sidecar(
     tile_streaming, monkeypatch, field, value
 ):
-    _, strategy, make_preprocessor = tile_streaming
+    _, strategy, make_preprocessor, infer_tile, fake = tile_streaming
     wrong_grid = field == "stamp_starts" and value == [0, 8, 4096]
     if wrong_grid:
         get_config().inference.overlap_search = True
@@ -3594,12 +3682,12 @@ def test_tile_cadence_refuses_an_unusable_grid_in_the_sidecar(
         PermanentCadenceInferenceError,
         match=r"tile sidecar .* is unusable .*A new run plans this cadence again",
     ):
-        main._infer_tile_cadence(pipeline, unit, cadence, "test fingerprint")
+        infer_tile(pipeline, unit, cadence, "test fingerprint")
     score.assert_not_called()
 
 
 def test_tile_cadence_replays_after_commit_failure(tile_streaming, monkeypatch):
-    db, strategy, make_preprocessor = tile_streaming
+    db, strategy, make_preprocessor, infer_tile, fake = tile_streaming
     preprocessor = make_preprocessor()
     [unit] = preprocessor.plan_cadences()
     cadence = preprocessor.process_pending_cadence(unit)
@@ -3613,7 +3701,7 @@ def test_tile_cadence_replays_after_commit_failure(tile_streaming, monkeypatch):
     monkeypatch.setattr(pipeline, "discard_open_cadence", discard)
     fingerprint = inference_config_fingerprint(get_config().to_dict())
     with pytest.raises(RuntimeError, match="Database write failed"):
-        main._infer_tile_cadence(pipeline, unit, cadence, fingerprint)
+        infer_tile(pipeline, unit, cadence, fingerprint)
 
     reservoir = pipeline._reference_reservoir
     before = reservoir.arrays()
@@ -3625,7 +3713,7 @@ def test_tile_cadence_replays_after_commit_failure(tile_streaming, monkeypatch):
     pixels = sidecar.read_bytes()
     assert not db.query_inference_cadences(tag="test_v1", status="inferred")
 
-    result = main._infer_tile_cadence(pipeline, unit, cadence, fingerprint)
+    result = infer_tile(pipeline, unit, cadence, fingerprint)
     assert result["n_candidates"] == 2
     assert attempt.call_count == 2
     [row] = db.query_inference_cadences(tag="test_v1", status="inferred")
@@ -3640,7 +3728,7 @@ def test_tile_cadence_replays_after_commit_failure(tile_streaming, monkeypatch):
 
 
 def test_tile_streaming_resume_and_changed_config_guard(tile_streaming, monkeypatch, caplog):
-    db, strategy, make_preprocessor = tile_streaming
+    db, strategy, make_preprocessor, infer_tile, fake = tile_streaming
     preprocessor = make_preprocessor(("A", "B"))
     for name in ("start_energy_detection_pool", "load_inference_data"):
         monkeypatch.setattr(preprocessor, name, Mock(side_effect=AssertionError(name)))
@@ -3687,7 +3775,7 @@ def test_tile_streaming_resume_and_changed_config_guard(tile_streaming, monkeypa
 
 
 def test_tile_streaming_with_the_figure_suite(tile_streaming, monkeypatch, caplog):
-    _, strategy, make_preprocessor = tile_streaming
+    _, strategy, make_preprocessor, infer_tile, fake = tile_streaming
     config = get_config()
     config.inference.inference_viz_enabled = True
     # One cadence, two candidates: below the figures' pool threshold, so nothing here starts
@@ -3763,7 +3851,7 @@ def test_tile_streaming_with_the_figure_suite(tile_streaming, monkeypatch, caplo
 
 
 def test_tile_streaming_refuses_a_stamp_file_at_a_tile_path(tile_streaming):
-    _, strategy, make_preprocessor = tile_streaming
+    _, strategy, make_preprocessor, infer_tile, fake = tile_streaming
     preprocessor = make_preprocessor()
     [unit] = preprocessor.plan_cadences()
     Path(unit.npy_path).write_bytes(b"stamps of an energy-detection run")
@@ -3774,7 +3862,7 @@ def test_tile_streaming_refuses_a_stamp_file_at_a_tile_path(tile_streaming):
 
 
 def test_stamp_run_in_a_tile_directory_is_not_retried(tile_streaming):
-    _, strategy, make_preprocessor = tile_streaming
+    _, strategy, make_preprocessor, _, _ = tile_streaming
     preprocessor = make_preprocessor()
     [unit] = preprocessor.plan_cadences()
     directory = Path(unit.npy_path).parent
@@ -3788,7 +3876,7 @@ def test_stamp_run_in_a_tile_directory_is_not_retried(tile_streaming):
 
 
 def test_tile_streaming_failure_does_not_stop_next_cadence(tile_streaming):
-    db, strategy, make_preprocessor = tile_streaming
+    db, strategy, make_preprocessor, infer_tile, fake = tile_streaming
     preprocessor = make_preprocessor(("A", "B"))
     failed, succeeding = preprocessor.plan_cadences()
     _invalidate_tiles(failed, range(6))
@@ -3831,7 +3919,7 @@ def test_tile_streaming_validates_geometry_before_planning(
 
 
 def test_tile_candidate_files_are_isolated_by_tag(tile_streaming, monkeypatch):
-    db, strategy, make_preprocessor = tile_streaming
+    db, strategy, make_preprocessor, _, _ = tile_streaming
     config = get_config()
     preprocessor = make_preprocessor()
     base = Path(config.data_path) / "cache" / "tiles"
@@ -3867,7 +3955,7 @@ def test_tile_candidate_files_are_isolated_by_tag(tile_streaming, monkeypatch):
 def test_tile_replans_after_observations_change_between_blocks(
     tile_streaming, monkeypatch, preserve_mtime
 ):
-    db, strategy, make_preprocessor = tile_streaming
+    db, strategy, make_preprocessor, _, fake = tile_streaming
     preprocessor = make_preprocessor()
     [unit] = preprocessor.plan_cadences()
     paths = unit.group.h5_paths
@@ -3877,31 +3965,44 @@ def test_tile_replans_after_observations_change_between_blocks(
     original_stats = _observation_file_stats(paths)
     original_identities = observation_file_identities(paths)
     pipelines = []
-    n_reads = 0
+    replaced = False
     read = tile_grid.read_tile_block
+    read_file = tile_reader._read_tile_file
 
     def make_pipeline(**kwargs):
         pipeline = InferencePipeline(**kwargs)
         pipelines.append(pipeline)
         return pipeline
 
-    def replace_between_blocks(context, starts):
-        nonlocal n_reads
-        n_reads += 1
-        if n_reads == 2:
+    def replace_before_a_later_block(starts):
+        # Once, before the first read of a block after the first one.
+        nonlocal replaced
+        if replaced or starts[0] == 0:
+            return
+        replaced = True
+        if fake is None:
+            # The pooled path reads ahead: nothing is scored yet when its second block is read.
             assert pipelines[0]._reference_reservoir.seen > 0
-            replacement = observation.with_suffix(".replacement")
-            replacement.write_bytes(observation.read_bytes())
-            with h5py.File(replacement, "r+") as handle:
-                handle["data"][0, 0, 4096] += 1
-            stat = observation.stat()
-            mtime = stat.st_mtime_ns if preserve_mtime else stat.st_mtime_ns + 2_000_000_000
-            os.utime(replacement, ns=(stat.st_atime_ns, mtime))
-            os.replace(replacement, observation)
+        replacement = observation.with_suffix(".replacement")
+        replacement.write_bytes(observation.read_bytes())
+        with h5py.File(replacement, "r+") as handle:
+            handle["data"][0, 0, 4096] += 1
+        stat = observation.stat()
+        mtime = stat.st_mtime_ns if preserve_mtime else stat.st_mtime_ns + 2_000_000_000
+        os.utime(replacement, ns=(stat.st_atime_ns, mtime))
+        os.replace(replacement, observation)
+
+    def read_block(context, starts):
+        replace_before_a_later_block(starts)
         return read(context, starts)
 
+    def read_one_file(slot, index, path, starts, kwargs, dtype):
+        replace_before_a_later_block(starts)
+        return read_file(slot, index, path, starts, kwargs, dtype)
+
     monkeypatch.setattr(main, "InferencePipeline", make_pipeline)
-    monkeypatch.setattr(tile_grid, "read_tile_block", replace_between_blocks)
+    monkeypatch.setattr(tile_grid, "read_tile_block", read_block)
+    monkeypatch.setattr(tile_reader, "_read_tile_file", read_one_file)
     commit = Mock(wraps=db.commit_inference_cadence)
     monkeypatch.setattr(db, "commit_inference_cadence", commit)
     with pytest.raises(inference.InferencePassError) as error:
@@ -3937,3 +4038,206 @@ def test_tile_replans_after_observations_change_between_blocks(
     metadata = json.loads(metadata_path.read_text())
     assert metadata["h5_file_stats"] == new_stats
     assert metadata["h5_file_identities"] == new_identities
+
+
+def test_tile_streaming_records_accumulated_stage_durations(tile_streaming, monkeypatch):
+    db, strategy, make_preprocessor, _, fake = tile_streaming
+    preprocessor = make_preprocessor()
+    [unit] = preprocessor.plan_cadences()
+    timings = {"read_tiles": 1.5, "normalize_tiles": 2.5, "wait_tiles": 0.5}
+    if fake is not None:
+        original = tile_reader.TileBlockReader.result
+
+        def result(reader, block):
+            raw, normalized, valid, _ = original(reader, block)
+            return raw, normalized, valid, timings
+
+        monkeypatch.setattr(tile_reader.TileBlockReader, "result", result)
+
+    _run_streaming_csv_inference(preprocessor, strategy)
+    assert db.flush()
+    prefix = f"inference.infer_cadence_{unit.index:03d}."
+    stages = db.query_pipeline_stages(
+        tag="test_v1", stage=[f"{prefix}{name}" for name in _TILE_STAGE_NAMES]
+    )
+    assert sorted(row["stage"] for row in stages) == sorted(
+        f"{prefix}{name}" for name in _TILE_STAGE_NAMES
+    )
+    n_blocks = 3
+    for row in stages:
+        name = row["stage"].removeprefix(prefix)
+        metadata = {"blocks": n_blocks, "accumulated": True}
+        if fake is not None and name in ("read_tiles", "normalize_tiles"):
+            metadata["worker_time"] = True
+        assert json.loads(row["metadata"]) == metadata
+        if fake is not None and name in timings:
+            assert row["duration_s"] == pytest.approx(n_blocks * timings[name])
+        elif name == "wait_tiles":
+            assert row["duration_s"] == 0
+        else:
+            assert row["duration_s"] > 0
+
+
+@pytest.mark.parametrize("tile_streaming", [2], ids=["pooled"], indirect=True)
+def test_tile_streaming_passes_each_files_chunk_cache_keywords(tile_streaming, monkeypatch):
+    _, strategy, make_preprocessor, _, fake = tile_streaming
+    preprocessor = make_preprocessor()
+    [unit] = preprocessor.plan_cadences()
+    paths = unit.group.h5_paths
+    keywords = {path: {"rdcc_nbytes": 4096 + i} for i, path in enumerate(paths)}
+    cache = Mock(side_effect=lambda path, time_bins: keywords[path])
+    monkeypatch.setattr(main, "_chunk_cache_kwargs", cache)
+
+    _run_streaming_csv_inference(preprocessor, strategy)
+
+    assert cache.call_args_list == [call(path, get_config().data.time_bins) for path in paths]
+    reads = [
+        (args[2], args[4])
+        for fn, args in (task.args for task in fake.pool.apply_async.call_args_list)
+        if fn is tile_reader._read_tile_file
+    ]
+    assert reads == list(keywords.items()) * 3
+
+
+@pytest.mark.parametrize("tile_streaming", [2], ids=["pooled"], indirect=True)
+def test_tile_streaming_ends_the_pass_when_a_worker_is_lost(tile_streaming, monkeypatch):
+    db, strategy, make_preprocessor, _, fake = tile_streaming
+    preprocessor = make_preprocessor(("A", "B"))
+    first, second = preprocessor.plan_cadences()
+    lose_worker = Mock(side_effect=tile_reader.TileWorkerLostError("worker exited"))
+    discard = Mock()
+    monkeypatch.setattr(tile_reader.TileBlockReader, "result", lose_worker)
+    monkeypatch.setattr(InferencePipeline, "discard_open_cadence", discard)
+
+    with pytest.raises(tile_reader.TileWorkerLostError, match="worker exited"):
+        _run_streaming_csv_inference(preprocessor, strategy)
+
+    assert db.flush()
+    assert not db.query_inference_cadences(tag="test_v1", status="inferred")
+    assert not db.query_inference_cadences(tag="test_v1", status="failed")
+    preprocessed = db.query_inference_cadences(tag="test_v1", status="preprocessed")
+    assert {row["npy_path"] for row in preprocessed} == {first.npy_path, second.npy_path}
+    lose_worker.assert_called_once()
+    discard.assert_called_once()
+    reads = {
+        args[2]
+        for fn, args in (task.args for task in fake.pool.apply_async.call_args_list)
+        if fn is tile_reader._read_tile_file
+    }
+    assert reads == set(first.group.h5_paths)
+    assert fake.events == ["allocate"] * 4 + ["start pool", "close pool"] + ["free"] * 4
+
+
+@pytest.mark.parametrize("tile_streaming", [2], ids=["pooled"], indirect=True)
+def test_tile_streaming_drains_a_failed_worker_and_scores_the_next_cadence(
+    tile_streaming, monkeypatch
+):
+    db, strategy, make_preprocessor, _, fake = tile_streaming
+    preprocessor = make_preprocessor(("A", "B"))
+    first, second = preprocessor.plan_cadences()
+    bad_path = first.group.h5_paths[0]
+    read_file = tile_reader._read_tile_file
+    submit = tile_reader.TileBlockReader.submit
+    result = tile_reader.TileBlockReader.result
+    drain = tile_reader.TileBlockReader.drain
+    active = set()
+    scored_starts = []
+    abandoned_counts = []
+    cache = Mock(wraps=main._chunk_cache_kwargs)
+    monkeypatch.setattr(main, "_chunk_cache_kwargs", cache)
+
+    def fail_second_block(slot, observation, path, starts, kwargs, dtype):
+        if path == bad_path and starts[0] == 2 * 4096:
+            raise RuntimeError("tile read failed")
+        return read_file(slot, observation, path, starts, kwargs, dtype)
+
+    def track_submit(reader, paths, *args):
+        block = submit(reader, paths, *args)
+        active.add(block.slot)
+        return block
+
+    def score_next(reader, handle):
+        scored_starts.append(len(active))
+        assert 0 < len(active) <= tile_reader.TILE_BLOCKS_IN_FLIGHT
+        active.remove(handle.slot)
+        return result(reader, handle)
+
+    def track_drain(reader):
+        abandoned_counts.append(len(active))
+        drain(reader)
+        active.clear()
+
+    discard = Mock()
+    original_discard = InferencePipeline.discard_open_cadence
+
+    def track_discard(pipeline):
+        discard()
+        original_discard(pipeline)
+
+    monkeypatch.setattr(tile_reader, "_read_tile_file", fail_second_block)
+    monkeypatch.setattr(tile_reader.TileBlockReader, "submit", track_submit)
+    monkeypatch.setattr(tile_reader.TileBlockReader, "result", score_next)
+    monkeypatch.setattr(tile_reader.TileBlockReader, "drain", track_drain)
+    monkeypatch.setattr(InferencePipeline, "discard_open_cadence", track_discard)
+
+    with pytest.raises(InferencePassError, match="tile read failed"):
+        _run_streaming_csv_inference(preprocessor, strategy)
+
+    assert scored_starts == [2, 2, 2, 2, 1]
+    assert abandoned_counts == [1, 0]
+    discard.assert_called_once()
+    assert cache.call_args_list == [
+        call(path, get_config().data.time_bins)
+        for unit in (first, second)
+        for path in unit.group.h5_paths
+    ]
+    assert fake.events == ["allocate"] * 4 + ["start pool", "close pool"] + ["free"] * 4
+    [failed] = db.query_inference_cadences(tag="test_v1", status="failed")
+    [inferred] = db.query_inference_cadences(tag="test_v1", status="inferred")
+    assert (failed["npy_path"], inferred["npy_path"]) == (first.npy_path, second.npy_path)
+    assert not Path(candidate_sidecar_path(first.npy_path)).exists()
+    assert Path(candidate_sidecar_path(second.npy_path)).exists()
+
+
+@pytest.mark.parametrize("tile_streaming", [2], ids=["pooled"], indirect=True)
+def test_tile_streaming_unwinds_if_shutdown_is_requested_while_waiting(tile_streaming, monkeypatch):
+    db, strategy, make_preprocessor, _, fake = tile_streaming
+    preprocessor = make_preprocessor()
+    [unit] = preprocessor.plan_cadences()
+    manager = get_manager()
+    real_result = tile_reader.TileBlockReader.result
+    readers = []
+
+    def request_stop(*, timeout):
+        assert timeout > 0
+        monkeypatch.setattr(manager, "_signal_exit_status", 143)
+        raise TimeoutError
+
+    get = Mock(side_effect=request_stop)
+
+    def result(reader, handle):
+        readers.append(reader)
+        handle.tasks[0] = types.SimpleNamespace(get=get, ready=lambda: False)
+        return real_result(reader, handle)
+
+    monkeypatch.setattr(tile_reader.TileBlockReader, "result", result)
+    scorer = Mock(side_effect=AssertionError("scorer called after shutdown"))
+    monkeypatch.setattr(InferencePipeline, "run_inference", scorer)
+    try:
+        with pytest.raises(main.ShutdownRequested) as error:
+            _run_streaming_csv_inference(preprocessor, strategy)
+        assert error.value.args == (143,)
+        get.assert_called_once()
+        scorer.assert_not_called()
+        assert not db.query_inference_cadences(tag="test_v1", status="failed")
+        assert db.flush()
+        prefix = f"inference.infer_cadence_{unit.index:03d}"
+        expected_names = sorted(f"{prefix}.{name}" for name in _TILE_STAGE_NAMES)
+        stages = db.query_pipeline_stages(tag="test_v1", stage=[prefix, *expected_names])
+        assert sorted(row["stage"] for row in stages) == [prefix, *expected_names]
+        [parent] = [row for row in stages if row["stage"] == prefix]
+        assert json.loads(parent["metadata"])["status"] == "failed"
+        assert "close pool" not in fake.events  # The runtime owns teardown on shutdown.
+    finally:
+        for reader in readers:
+            reader.close()

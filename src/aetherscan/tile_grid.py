@@ -116,7 +116,6 @@ def check_tile_starts(starts: np.ndarray, config: Config) -> None:
 def read_tile_block(context: ProbeContext | TileSource, starts: np.ndarray) -> np.ndarray:
     """Read a slice of the grid produced with ``tile_stride``, once per file."""
     import numpy as np  # noqa: PLC0415
-    from skimage.transform import downscale_local_mean  # noqa: PLC0415
 
     config = context.config
     # Refuse before the block buffer is allocated or anything is read,
@@ -134,21 +133,40 @@ def read_tile_block(context: ProbeContext | TileSource, starts: np.ndarray) -> n
 
     start = int(starts[0])
     end = int(starts[-1]) + width
-    offsets = (starts - start) // factor
     for observation, path in enumerate(context.h5_paths):
         (span,) = context.reader.read_span([path], time_bins, start, end)
-        if span.shape != (time_bins, end - start):
-            raise ValueError(f"{path} yielded a short tile span with shape {span.shape}")
-        if span.dtype != context.data_dtypes[path]:
-            raise ValueError(
-                f"{path} tile span yielded dtype {span.dtype}; expected {context.data_dtypes[path]}"
-            )
-        # All starts share the same downsampling phase. Average in the original dtype.
-        if factor > 1:
-            span = downscale_local_mean(span, (1, factor))
-        for index, offset in enumerate(offsets):
-            raw[index, observation] = span[:, offset : offset + stored_width]
+        _write_file_tiles(
+            raw[:, observation], span, starts, width, factor, path, context.data_dtypes[path]
+        )
+        # Release this file's span before the next file is read: held together, the two
+        # would add a second span to the reading peak.
+        del span
     return raw
+
+
+def _write_file_tiles(
+    out: np.ndarray,
+    span: np.ndarray,
+    starts: np.ndarray,
+    width: int,
+    factor: int,
+    path: str,
+    expected_dtype: np.dtype,
+) -> None:
+    """Check one file's span and copy its tiles into that observation's rows."""
+    from skimage.transform import downscale_local_mean  # noqa: PLC0415
+
+    time_bins, stored_width = out.shape[1:]
+    start = int(starts[0])
+    if span.shape != (time_bins, int(starts[-1]) + width - start):
+        raise ValueError(f"{path} yielded a short tile span with shape {span.shape}")
+    if span.dtype != expected_dtype:
+        raise ValueError(f"{path} tile span yielded dtype {span.dtype}; expected {expected_dtype}")
+    # All starts share the same downsampling phase. Average in the original dtype.
+    if factor > 1:
+        span = downscale_local_mean(span, (1, factor))
+    for index, offset in enumerate((starts - start) // factor):
+        out[index] = span[:, offset : offset + stored_width]
 
 
 def normalize_tile_block(raw: np.ndarray, config: Config) -> tuple[np.ndarray, np.ndarray]:
@@ -158,6 +176,24 @@ def normalize_tile_block(raw: np.ndarray, config: Config) -> tuple[np.ndarray, n
     holds the valid tiles only, in order: one entry per True in ``valid``, not one per input
     tile. The start of ``normalized[i]`` is ``starts[valid][i]``.
     """
+    return normalize_tiles(
+        raw,
+        normalization=config.data.normalization,
+        store_downsampled=config.inference.store_downsampled_stamps,
+        downsample_factor=config.data.downsample_factor,
+        width_bin=config.data.width_bin,
+    )
+
+
+def normalize_tiles(
+    raw: np.ndarray,
+    *,
+    normalization: str,
+    store_downsampled: bool,
+    downsample_factor: int,
+    width_bin: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Apply the production validity and normalization rules with explicit settings."""
     import numpy as np  # noqa: PLC0415
 
     from aetherscan.preprocessing import (  # noqa: PLC0415
@@ -165,13 +201,12 @@ def normalize_tile_block(raw: np.ndarray, config: Config) -> tuple[np.ndarray, n
         _log_norm_chunk_vectorized,
     )
 
-    if not config.inference.store_downsampled_stamps:
-        factor = config.data.downsample_factor
-        final_width = config.data.width_bin // factor
+    if not store_downsampled:
+        final_width = width_bin // downsample_factor
         downsampled = np.empty((*raw.shape[:-1], final_width), dtype=np.float32)
         for index, tile in enumerate(raw):
-            cadence = _downsample_cadence(tile, factor, final_width)
+            cadence = _downsample_cadence(tile, downsample_factor, final_width)
             # A zero row keeps the index and fails the production positive-max check.
             downsampled[index] = 0 if cadence is None else cadence
         raw = downsampled
-    return _log_norm_chunk_vectorized(raw, config.data.normalization)
+    return _log_norm_chunk_vectorized(raw, normalization)

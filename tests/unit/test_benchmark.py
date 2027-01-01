@@ -430,3 +430,146 @@ class TestReportEndToEnd:
         assert "Benchmark report for tag 'test_v1'" in captured
         assert "Suggestions:" in captured
         assert os.path.exists(os.path.join(out_dir, "benchmark_report_test_v1.png"))
+
+
+class TestAccumulatedTileSpans:
+    cadence = "inference.infer_cadence_001"
+
+    @pytest.fixture
+    def tile_rows(self):
+        accumulated = {"accumulated": True}
+        worker = {**accumulated, "worker_time": True}
+        return [
+            _row(self.cadence, 0.0, 100.0),
+            _row(f"{self.cadence}.read_tiles", 0.0, 300.0, worker),
+            _row(f"{self.cadence}.normalize_tiles", 0.0, 150.0, worker),
+            _row(f"{self.cadence}.wait_tiles", 0.0, 20.0, accumulated),
+            _row(f"{self.cadence}.encode", 0.0, 50.0, accumulated),
+            _row(f"{self.cadence}.rf", 0.0, 10.0, accumulated),
+        ]
+
+    def test_worker_time_is_labeled_and_excluded_from_self_time_and_ranking(self, tile_rows):
+        root = benchmark_report.build_stage_tree(tile_rows)
+        cadence = root.children["inference"].children["infer_cadence_001"]
+        assert cadence.self_duration == 20.0
+        slowest = {node.name for node in benchmark_report.top_slowest(root)}
+        assert {"wait_tiles", "encode", "rf", cadence.name} <= slowest
+        assert not {"read_tiles", "normalize_tiles"} & slowest
+        marked = [line for line in benchmark_report.format_tree(root) if "(worker time)" in line]
+        assert [line.strip().split(" (worker time)")[0] for line in marked] == [
+            "normalize_tiles",
+            "read_tiles",
+        ]
+
+    def test_a_node_is_worker_time_only_if_every_span_is(self, tile_rows):
+        # A second attempt that read in the main process: the node mixes the two clocks and
+        # is then treated as elapsed time.
+        tile_rows.append(_row(f"{self.cadence}.read_tiles", 0.0, 30.0, {"accumulated": True}))
+        # Only the JSON value true is the mark.
+        text_flag = {"accumulated": True, "worker_time": "yes"}
+        tile_rows.append(_row(f"{self.cadence}.other", 0.0, 5.0, text_flag))
+        root = benchmark_report.build_stage_tree(tile_rows)
+        cadence = root.children["inference"].children["infer_cadence_001"]
+        assert not cadence.children["read_tiles"].worker_time
+        assert not cadence.children["other"].worker_time
+        assert cadence.children["normalize_tiles"].worker_time
+        assert "read_tiles" in {node.name for node in benchmark_report.top_slowest(root)}
+
+    @pytest.mark.parametrize(
+        "metadata", ["not json", "[]", "3", "null", '"text"', 7, '{"accumulated": "false"}']
+    )
+    def test_metadata_that_is_not_an_object_reads_as_none(self, tile_rows, tmp_path, metadata):
+        tile_rows.append({**_row("inference.viz", 100.0, 110.0), "metadata": metadata})
+        if metadata != '{"accumulated": "false"}':
+            assert benchmark_report.span_metadata(tile_rows[-1]) == {}
+        # Only the JSON value true marks a sum: this row is a window like any other.
+        assert tile_rows[-1] in benchmark_report.windowed(tile_rows)
+        root = benchmark_report.build_stage_tree(tile_rows)
+        assert any("viz" in line for line in benchmark_report.format_tree(root))
+        assert "viz" in {node.name for node in benchmark_report.top_slowest(root)}
+        benchmark_report.render_report_png(root, tile_rows, "test_v1", str(tmp_path / "r.png"))
+        assert (tmp_path / "r.png").stat().st_size > 0
+
+    @pytest.mark.parametrize("real_encode_window", [False, True])
+    def test_encode_utilization_requires_a_real_window(
+        self, tile_rows, tmp_path, real_encode_window
+    ):
+        if real_encode_window:
+            tile_rows.append(_row(f"{self.cadence}.encode", 50.0, 75.0))
+        resources = [
+            (25.0, "gpu", "GPU:0_utilization", 10.0),
+            (60.0, "gpu", "GPU:0_utilization", 20.0),
+        ]
+        db_path = TestReportSuggestions()._make_db(tmp_path, tile_rows, resources)
+        root = benchmark_report.build_stage_tree(tile_rows)
+        suggestions = benchmark_report.build_suggestions(root, db_path, "test_v1")
+        utilization = [s for s in suggestions if "across encode spans" in s]
+        if real_encode_window:
+            assert len(utilization) == 1 and "20%" in utilization[0]
+        else:
+            assert utilization == []
+
+    def test_ram_peak_names_the_real_cadence_window(self, tile_rows, tmp_path):
+        db_path = TestReportSuggestions()._make_db(
+            tmp_path, tile_rows, [(15.0, "ram", "system_total", 95.0)]
+        )
+        root = benchmark_report.build_stage_tree(tile_rows)
+        [suggestion] = benchmark_report.build_suggestions(root, db_path, "test_v1")
+        assert f"during {self.cadence} —" in suggestion
+
+    def test_wall_clock_uses_real_windows_only(self, tile_rows, tmp_path):
+        preprocess = _row("inference.preprocess_cadence_002", 0.0, 70.0)
+        original = [tile_rows[0], preprocess]
+        rows = [*tile_rows, preprocess]
+        assert benchmark_report.windowed(rows) == original
+        db_path = TestReportSuggestions()._make_db(tmp_path, rows)
+        baseline = benchmark_report.build_stage_tree(original)
+        root = benchmark_report.build_stage_tree(rows)
+        expected = benchmark_report.build_suggestions(baseline, db_path, "test_v1")
+        assert len(expected) == 1 and "70% of the run's wall-clock" in expected[0]
+        assert benchmark_report.build_suggestions(root, db_path, "test_v1") == expected
+
+    def test_cli_headline_and_timeline_use_real_windows(
+        self, tile_rows, tmp_path, monkeypatch, capsys
+    ):
+        db_path = TestReportSuggestions()._make_db(tmp_path, tile_rows)
+        png = tmp_path / "benchmark_report_test_v1.png"
+        barh = benchmark_report.plt.Axes.barh
+        bars = []
+
+        def track_bar(ax, y, width, **kwargs):
+            bars.append((y, width))
+            return barh(ax, y, width, **kwargs)
+
+        monkeypatch.setattr(benchmark_report.plt.Axes, "barh", track_bar)
+        assert (
+            benchmark_report.main(
+                ["--save-tag", "test_v1", "--db-path", db_path, "--output-dir", str(tmp_path)]
+            )
+            == 0
+        )
+        assert png.stat().st_size > 0
+        assert bars == [(0, 100.0 / 60)]
+        assert (
+            "Run wall-clock (first stage start -> last stage end): 1m 40s"
+            in capsys.readouterr().out.splitlines()
+        )
+
+    @pytest.mark.parametrize("worker_only", [False, True], ids=["mixed-clocks", "worker-only"])
+    def test_cli_refuses_a_tag_with_only_accumulated_rows(
+        self, tile_rows, tmp_path, capsys, worker_only
+    ):
+        rows = tile_rows[1:3] if worker_only else tile_rows[1:]
+        db_path = TestReportSuggestions()._make_db(tmp_path, rows)
+
+        # Sums of seconds are not time windows: a message, no traceback, no figure.
+        assert (
+            benchmark_report.main(
+                ["--save-tag", "test_v1", "--db-path", db_path, "--output-dir", str(tmp_path)]
+            )
+            == 1
+        )
+        out = capsys.readouterr().out
+        assert "has accumulated rows only, and no stage with a real time window" in out
+        assert "Run wall-clock" not in out
+        assert not (tmp_path / "benchmark_report_test_v1.png").exists()

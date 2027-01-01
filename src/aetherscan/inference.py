@@ -14,6 +14,7 @@ import logging
 import os
 import time
 import zlib
+from contextlib import contextmanager
 from dataclasses import dataclass
 from zipfile import BadZipFile
 
@@ -53,6 +54,19 @@ logger = logging.getLogger(__name__)
 
 # Quantile levels stored in each cadence's confidence summary (inference_cadences manifest)
 _CONFIDENCE_QUANTILES = (0.01, 0.05, 0.25, 0.5, 0.75, 0.95, 0.99)
+
+
+@contextmanager
+def _inference_stage(stage: str, stage_totals: dict[str, float] | None):
+    if stage_totals is None:
+        with stage_timer(stage):
+            yield
+    else:
+        start = time.perf_counter()
+        try:
+            yield
+        finally:
+            stage_totals[stage] = stage_totals.get(stage, 0.0) + (time.perf_counter() - start)
 
 
 class NonRetryableInferenceError(RuntimeError):
@@ -832,11 +846,13 @@ class InferencePipeline:
         """Discard the partial reference-cloud contribution of an unfinished cadence."""
         self._reference_reservoir.discard_open_cadence()
 
-    def complete_split_cadence(self, cadence_key: int) -> None:
+    def complete_split_cadence(
+        self, cadence_key: int, *, stage_totals: dict[str, float] | None = None
+    ) -> None:
         """Record coverage and save the reference cloud after scoring all parts."""
         reservoir = self._reference_reservoir
         if self.config.inference.mc_draws and reservoir.capacity > 0:
-            with stage_timer("reference_cloud_snapshot"):
+            with _inference_stage("reference_cloud_snapshot", stage_totals):
                 rows = np.empty((0, 0), dtype=np.float32)
                 took = reservoir.offer(
                     np.empty(0, dtype=np.uint64),
@@ -871,6 +887,7 @@ class InferencePipeline:
         n_file_rows: int | None = None,
         write_buffer: list[tuple[str, tuple]] | None = None,
         quiet: bool = False,
+        stage_totals: dict[str, float] | None = None,
     ) -> dict:
         """
         Run inference on preprocessed cadence snippets (shape (n, 6, 16, 512)) sourced from
@@ -897,7 +914,8 @@ class InferencePipeline:
         or score every part with False and call complete_split_cadence afterwards. Completion
         records coverage and saves the snapshot. If scoring fails before completion, call
         discard_open_cadence to restore the reservoir before replaying or scoring another cadence.
-        Set quiet=True to log per-call progress at DEBUG.
+        Set quiet=True to log per-call progress at DEBUG. Pass stage_totals to accumulate
+        stage durations across calls for one cadence.
 
         Safe to call repeatedly on one pipeline instance (the per-cadence streaming loop does):
         models stay loaded, and per-call dataset state is released in the finally block. The
@@ -966,7 +984,7 @@ class InferencePipeline:
             # dataset build / distribute / iter() churn, no full-array pad copy — see
             # _distributed_encode for the fixed batch geometry and padding semantics.
             # Only the real snippets' latent rows come back (padding never leaves encode).
-            with stage_timer("encode"):
+            with _inference_stage("encode", stage_totals):
                 z_mean, z_log_var = self._distributed_encode(data, quiet=quiet)
 
             # NOTE: no gc.collect() here — `data` is still referenced by the caller
@@ -978,7 +996,7 @@ class InferencePipeline:
             del data
 
             log(f"Running Random Forest classification ({self.config.inference.decision_score})")
-            with stage_timer("rf"):
+            with _inference_stage("rf", stage_totals):
                 mean_flat = prepare_latent_features(z_mean, self.num_observations, dtype=np.float32)
                 logvar_flat = prepare_latent_features(
                     z_log_var, self.num_observations, dtype=np.float32
@@ -993,7 +1011,7 @@ class InferencePipeline:
                 rejects = ~scores.screened
                 reject_ids = identities[rejects]
                 # The reservoir update and the snapshot write are one leaf of the cadence's span.
-                with stage_timer("reference_cloud_snapshot"):
+                with _inference_stage("reference_cloud_snapshot", stage_totals):
                     took = reservoir.offer(
                         reference_cloud_priorities(root_seed, cadence_key, reject_ids[:, 1]),
                         mean_flat[rejects],
@@ -1009,7 +1027,7 @@ class InferencePipeline:
                         reservoir.save()
 
             # Write results to database
-            with stage_timer("db_write"):
+            with _inference_stage("db_write", stage_totals):
                 n_candidates = self._write_inference_results(
                     npy_path=npy_path,
                     snippet_indices=snippet_indices,

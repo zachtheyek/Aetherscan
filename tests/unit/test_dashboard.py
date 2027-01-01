@@ -316,6 +316,40 @@ def test_load_stages_derives_depth(conn):
     assert set(st["depth"]) == {2, 3}
 
 
+@pytest.mark.parametrize("odd", [None, "not json", "[]", "3", '{"accumulated": "false"}'])
+def test_load_stages_leaves_out_accumulated_sums(db_path, odd):
+    # A tile cadence's per-stage sums (#451) end at the cadence start plus summed seconds,
+    # worker seconds included: as windows they would run past the end of the run.
+    rows = [
+        ("inference.infer_cadence_001", 300.0, 330.0, None),
+        ("inference.infer_cadence_001.read_tiles", 300.0, 900.0, '{"accumulated": true}'),
+        ("inference.infer_cadence_001.encode", 300.0, 310.0, '{"blocks": 2, "accumulated": true}'),
+        ("inference.viz", 330.0, 340.0, odd),
+        ("inference.reference_cloud", 340.0, 341.0, '{"accumulated": false}'),
+    ]
+    writer = sqlite3.connect(db_path)
+    writer.executemany(
+        "INSERT INTO pipeline_stages (stage,start_time,end_time,duration_s,tag,metadata)"
+        " VALUES (?,?,?,?,?,?)",
+        [(stage, start, end, end - start, "t1", metadata) for stage, start, end, metadata in rows],
+    )
+    writer.commit()
+    writer.close()
+    conn = dashboard.connect_ro(db_path)
+    stages = dashboard.load_stages(conn, "t1")
+    summary = dashboard.run_summary(dashboard.load_resources(conn, "t1"), stages)
+    conn.close()
+    assert list(stages["stage"]) == [
+        "train.round_01",
+        "train.round_01.data_generation",
+        "inference.infer_cadence_001",
+        "inference.viz",
+        "inference.reference_cloud",
+    ]
+    assert list(stages["depth"]) == [2, 3, 2, 2, 2]
+    assert summary["wall_s"] == 241.0
+
+
 def test_missing_tables_return_empty(tmp_path):
     # a DB with only system_resources — every other loader must degrade to an empty frame
     path = str(tmp_path / "bare.db")

@@ -107,6 +107,10 @@ def test_tile_blocks_rejects_a_block_size_that_covers_nothing(block_tiles):
 
 @pytest.fixture
 def cadence(tmp_path, config):
+    return make_mixed_tile_cadence(tmp_path, config)
+
+
+def make_mixed_tile_cadence(tmp_path, config):
     rng = np.random.default_rng(451)
     nchans = 2 * COARSE_WIDTH
     time_bins = config.data.time_bins
