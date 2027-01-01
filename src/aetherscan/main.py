@@ -69,9 +69,9 @@ from aetherscan.preprocessing import (
     LoadedInferenceData,
     PendingCadence,
     TileDirectoryError,
-    _observation_file_identities,
     catalog_stamp_starts,
     derive_cadence_provenance,
+    observation_file_identities,
     refusal_provenance_matches,
 )
 from aetherscan.run_state import inference_config_fingerprint, run_state_path
@@ -804,6 +804,9 @@ def _load_cadence_provenance(
                 or np.any(stamp_starts < 0)
             ):
                 raise ValueError("stamp_starts must be nonnegative fine-channel indices")
+            # NOTE: the comparison with the exact grid below implies this check's conditions
+            # on the starts, but not the one on the stamp width. It also gives the specific
+            # message first, and it runs before geometry.nchans has been validated.
             tile_grid.check_tile_starts(stamp_starts, config)
             nchans = metadata["geometry"]["nchans"]
             if type(nchans) is not int:
@@ -841,6 +844,8 @@ def _load_cadence_provenance(
             geometry = metadata["geometry"]
             fch1, foff = geometry["fch1"], geometry["foff"]
             frequencies = metadata["stamp_frequencies_mhz"]
+            # NOTE: exact equality with the expression DataPreprocessor._plan_tile_cadence
+            # writes: the two must keep the same order of operations.
             if (
                 not isinstance(frequencies, list)
                 or len(frequencies) != n_file_rows
@@ -852,6 +857,12 @@ def _load_cadence_provenance(
                 raise ValueError("stamp_frequencies_mhz do not match the configured grid")
             stamp_starts = stamp_starts.astype(np.int64, copy=False)
     except (OSError, ValueError, KeyError, TypeError) as e:
+        if grid:
+            raise PermanentCadenceInferenceError(
+                f"Cadence {cadence_result.key}: tile sidecar "
+                f"{cadence_result.metadata_path} is unusable ({e}). A new run plans this "
+                f"cadence again."
+            ) from e
         raise PermanentCadenceInferenceError(
             f"Cadence {cadence_result.key}: stamp sidecar "
             f"{cadence_result.metadata_path} is unusable ({e}). A fresh run can re-extract "
@@ -1049,7 +1060,7 @@ def _infer_tile_cadence(
                         candidate_indices.append(indices[candidates])
                         candidate_stamps.append(raw[valid_positions[candidates]])
                 del raw, normalized
-            current_identities = _observation_file_identities(h5_paths)
+            current_identities = observation_file_identities(h5_paths)
             for path, planned, current in zip(
                 h5_paths, planned_identities, current_identities, strict=True
             ):

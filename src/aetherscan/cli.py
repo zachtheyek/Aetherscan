@@ -1136,8 +1136,9 @@ def _add_inference_flags_to(parser):
             "pin/share one location (reuse is still guarded by the sidecar's recorded "
             "h5 paths, ED fingerprint, and per-file size/mtime). With --proposal tile_grid, "
             "use <display tag>/run_<inference fingerprint prefix> under the given directory "
-            "or {data_path}/cache/tiles by default. Tile output directories must contain "
-            "no stamp .npy files at planned paths."
+            "or {data_path}/cache/tiles by default. A tile run uses that run subdirectory "
+            "only if it is new, empty, or carries a tile run's .tile_grid marker, and it "
+            "refuses a stamp .npy file at a planned path."
         ),
     )
 

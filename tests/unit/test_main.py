@@ -14,6 +14,7 @@ import hashlib
 import io
 import json
 import logging
+import math
 import os
 import sqlite3
 import sys
@@ -66,8 +67,8 @@ from aetherscan.preprocessing import (
     DataPreprocessor,
     LoadedInferenceData,
     PendingCadence,
-    _observation_file_identities,
     _observation_file_stats,
+    observation_file_identities,
     resolve_cadence_geometry,
 )
 from aetherscan.run_state import (
@@ -3525,6 +3526,7 @@ def test_tile_cadence_replays_after_pixel_file_failure(tile_streaming, monkeypat
         ("stamp_frequencies_mhz", "invalid"),
         ("stamp_frequencies_mhz", [1.0]),
         ("stamp_frequencies_mhz", [0.0] * 6),
+        ("stamp_frequencies_mhz", "one-ulp"),
         ("h5_file_identities", None),
         ("h5_file_identities", [[1, 2, 3]] * 5),
         ("h5_file_identities", [[1.0, 2, 3]] * 6),
@@ -3551,6 +3553,7 @@ def test_tile_cadence_replays_after_pixel_file_failure(tile_streaming, monkeypat
         "invalid-frequencies",
         "short-frequencies",
         "wrong-frequencies",
+        "one-ulp-frequency",
         "missing-identities",
         "short-identities",
         "float-identities",
@@ -3573,6 +3576,9 @@ def test_tile_cadence_refuses_an_unusable_grid_in_the_sidecar(
         del metadata[field]
     elif field == "h5_paths":
         metadata[field].reverse()
+    elif value == "one-ulp":
+        # The comparison is exact: the planner's expression, to the last bit.
+        metadata[field][0] = math.nextafter(metadata[field][0], math.inf)
     else:
         metadata[field] = value
     if wrong_grid:
@@ -3584,7 +3590,10 @@ def test_tile_cadence_refuses_an_unusable_grid_in_the_sidecar(
     pipeline = InferencePipeline(strategy=strategy)
     score = Mock(side_effect=AssertionError("scored"))
     monkeypatch.setattr(pipeline, "run_inference", score)
-    with pytest.raises(PermanentCadenceInferenceError, match="stamp sidecar .* is unusable"):
+    with pytest.raises(
+        PermanentCadenceInferenceError,
+        match=r"tile sidecar .* is unusable .*A new run plans this cadence again",
+    ):
         main._infer_tile_cadence(pipeline, unit, cadence, "test fingerprint")
     score.assert_not_called()
 
@@ -3852,7 +3861,7 @@ def test_tile_replans_after_observations_change_between_blocks(
     metadata_path = Path(preprocessor.cadence_metadata_path(unit.npy_path))
     pixels_path = Path(candidate_sidecar_path(unit.npy_path))
     original_stats = _observation_file_stats(paths)
-    original_identities = _observation_file_identities(paths)
+    original_identities = observation_file_identities(paths)
     pipelines = []
     n_reads = 0
     read = tile_grid.read_tile_block
@@ -3898,7 +3907,7 @@ def test_tile_replans_after_observations_change_between_blocks(
     assert not len(reservoir.arrays()[0])
 
     new_stats = _observation_file_stats(paths)
-    new_identities = _observation_file_identities(paths)
+    new_identities = observation_file_identities(paths)
     assert new_identities[0][0] != original_identities[0][0]
     # The error gives both sets of values, so a refusal can be diagnosed.
     assert f"planned {original_identities[0]}, now {new_identities[0]}" in str(error.value)

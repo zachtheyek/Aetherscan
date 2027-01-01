@@ -936,7 +936,7 @@ def _observation_file_stats(paths: list[str]) -> list[dict[str, int | float]]:
     return [{"size": stat.st_size, "mtime": stat.st_mtime} for stat in map(os.stat, paths)]
 
 
-def _observation_file_identities(paths: list[str]) -> list[list[int]]:
+def observation_file_identities(paths: list[str]) -> list[list[int]]:
     return [[stat.st_ino, stat.st_size, stat.st_mtime_ns] for stat in map(os.stat, paths)]
 
 
@@ -2059,10 +2059,15 @@ class DataPreprocessor:
             run_display_tag = display_tag(tag, get_machine_name())
             output_dir = os.path.join(base_dir, run_display_tag, f"run_{fingerprint[:12]}")
             marker = os.path.join(output_dir, ".tile_grid")
-            if os.path.lexists(output_dir) and (
-                not os.path.isdir(output_dir)
-                or (not os.path.isfile(marker) and os.listdir(output_dir))
-            ):
+            try:
+                foreign = os.path.lexists(output_dir) and (
+                    not os.path.isdir(output_dir)
+                    or (not os.path.isfile(marker) and bool(os.listdir(output_dir)))
+                )
+            except OSError as e:
+                # A directory that cannot be listed cannot be shown to be this run's.
+                raise ValueError(f"Tile directory {output_dir} cannot be checked: {e}") from e
+            if foreign:
                 raise ValueError(
                     f"Tile directory {output_dir} holds files that are not a tile-grid run's"
                 )
@@ -2204,7 +2209,7 @@ class DataPreprocessor:
             try:
                 # Capture the files before opening their headers for either stamps or a refusal.
                 h5_file_identities = (
-                    _observation_file_identities(group.h5_paths) if tile_proposal else None
+                    observation_file_identities(group.h5_paths) if tile_proposal else None
                 )
                 h5_file_stats = _observation_file_stats(group.h5_paths)
                 if h5_file_identities is not None:
@@ -2491,6 +2496,8 @@ class DataPreprocessor:
             "stamp_width": stamp_width,
             "stored_width": stamp_width // factor,
             "downsample_factor_applied": factor,
+            # NOTE: main._load_cadence_provenance recomputes these with the same expression
+            # and compares exactly: keep the order of operations the same in both places.
             "stamp_frequencies_mhz": [
                 float(geometry.fch1 + geometry.foff * (start + stamp_width // 2))
                 for start in starts

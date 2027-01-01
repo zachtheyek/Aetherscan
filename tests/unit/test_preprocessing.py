@@ -2989,6 +2989,32 @@ def test_tile_cache_checks_directory_ownership(
         assert pixels.read_bytes() == b"energy-detection candidate pixels"
 
 
+def test_tile_cache_refuses_a_directory_it_cannot_list(
+    tmp_path, initialized_runtime, make_inference_csv, monkeypatch
+):
+    config = get_config()
+    config.data.inference_files = ["subset.csv"]
+    make_inference_csv()
+    config.inference.proposal = "tile_grid"
+    config.inference.preprocess_output_dir = str(tmp_path / "tiles")
+    config.checkpoint.save_tag = "test_v1"
+    fingerprint = inference_config_fingerprint(config.to_dict())
+    directory = tmp_path / "tiles" / "test_v1" / f"run_{fingerprint[:12]}"
+    directory.mkdir(parents=True)
+    listdir = os.listdir
+
+    def refuse(path):
+        if Path(path) == directory:
+            raise PermissionError(13, "Permission denied", str(path))
+        return listdir(path)
+
+    monkeypatch.setattr(os, "listdir", refuse)
+    # A refusal, not an OSError that the retry loop would meet again on every attempt.
+    with pytest.raises(ValueError, match="cannot be checked"):
+        DataPreprocessor().plan_cadences()
+    assert listdir(directory) == []
+
+
 def test_tile_cache_with_no_units_does_not_create_directory(
     initialized_runtime, make_inference_csv
 ):

@@ -604,7 +604,9 @@ plans the cadence again from the files as they are then. The comparison sees a f
 by another one when the inode number, the size or the modification time differs, so also a
 restored file that kept its size and modification time. It does not see a file rewritten in
 place whose modification time is put back, and neither does the stamp cache's guard, which
-compares size and modification time. It relies on the file system reporting the same three
+compares size and modification time. Nor does it see a file that is replaced and put back
+while the cadence is being scored: the two ends are compared. It relies on the file system
+reporting the same three
 values for an unchanged file; one that does not would fail unchanged cadences in the same
 way.
 

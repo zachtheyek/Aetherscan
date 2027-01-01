@@ -175,13 +175,18 @@ def model_geometry_errors(
 
 def validate_config(config: Config) -> None:
     """Check the probe model geometry and scoring contract."""
-    for message in model_geometry_errors(
-        config.data.num_observations,
-        config.data.time_bins,
-        config.inference.stamp_width,
-        config.data.width_bin,
-        config.data.downsample_factor,
-    ):
+    # The probe stops at the first rule that is broken; CLI validation reports all of them.
+    message = next(
+        model_geometry_errors(
+            config.data.num_observations,
+            config.data.time_bins,
+            config.inference.stamp_width,
+            config.data.width_bin,
+            config.data.downsample_factor,
+        ),
+        None,
+    )
+    if message is not None:
         raise ValueError(message)
 
     settings = config.inference
