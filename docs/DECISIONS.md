@@ -346,8 +346,8 @@ applies the same whole-extent test to coarse channels, detection windows and sta
 - Where: #632, [the tile-grid proposal](INFERENCE_PIPELINE.md#the-tile-grid-proposal-experimental),
   [receiver-region skipping in preprocessing](PREPROCESSING.md#receiver-region-skipping).
 - Status: implemented for both proposals behind the setting, off by default. The
-  measurements and the default remain pending. The injection-recovery tool and the location
-  probe do not apply the setting yet and refuse a configuration that has it on.
+  measurements and the default remain pending. The location probe still refuses a
+  configuration that has the setting on.
 
 ## 2. Training data and normalisation
 

@@ -90,8 +90,10 @@ fully contained tiles. As with cascade stamps, a tile must cover the reference b
 count, even when another tile contains part of the signal. A trial is recovered if any
 covering tile is a candidate. With the default half-width stride, two tiles cover an
 interior reference bin and together span the whole injection plate. Turning off overlap
-gives one tile per placed injection. For placed injections, `proposed` is always true
-and the baseline scores the same tiles on clean data.
+gives one tile per placed injection. Both counts are for receiver skipping off: with it
+on, a tile wholly inside a skipped region is not on the grid, so a reference bin next to
+an edge can have one covering tile, or none. When a covering tile is searchable,
+`proposed` is true and the baseline scores the same tiles on clean data.
 
 Placement keeps the reference bin at least one stamp width plus the overlap offset from
 either edge of its coarse channel. Every covering tile stays inside that channel. Each
@@ -99,8 +101,9 @@ pass allows only one injection per coarse channel, so `joint` equals `injected`.
 
 For the response by position inside a tile, use each covering tile's own `is_candidate`
 at its `reference_offset`. At the default overlap, one trial contributes two tile
-outcomes. The trial verdict combines both and belongs to neither offset. Grid recovery
-has one outcome per trial, which can be grouped by `reference_bin` modulo the grid step.
+outcomes (fewer next to a skipped region). The trial verdict combines them and belongs to
+no single offset. Grid recovery has one outcome per trial, which can be grouped by
+`reference_bin` modulo the grid step.
 For a drifting signal, `reference_offset` locates the reference bin at the cadence midpoint.
 
 Counts per offset are dependent because tiles in a trial share the injection and trials
@@ -125,12 +128,26 @@ run provenance, so changing any of them requires a fresh output directory.
 `--workers` is unused and omitted from provenance. `--detection-window-size` still
 enters cadence geometry validation, as in production.
 
+## Receiver-region skipping
+
+The tool honors `inference.skip_receiver_regions` in the saved config for both proposals.
+It uses the cadence's band label and resolved frequency axis. A coarse channel, detection
+window, stamp, or tile is skipped only if its whole closed extent lies in a skipped region.
+Extents that straddle a boundary are searched. An unknown band label skips nothing, and the
+tool logs a warning for each such cadence. See
+[receiver-region skipping in preprocessing](PREPROCESSING.md#receiver-region-skipping).
+
+With the same inputs and seed, switching the setting leaves the placements and injected
+signals identical. Use a separate output directory for each setting to compare trials.
+
 ## What a run costs
 
 In cascade mode, the baseline pass reads every coarse channel of the three ON observations
 once. Each injection then reads its own coarse channel of the three ON observations again
 for detection with the overlay, and spans of all six observations for its background plate
-and for each distinct covering stamp it scores. GBT-style files with chunks of shape
+and for each distinct covering stamp it scores. With receiver-region skipping on, the
+baseline pass and the detection reads leave out the coarse channels the search does not
+read. GBT-style files with chunks of shape
 `(1, 1, 1048576)` store one full coarse channel per time row, so a span read decompresses
 the same chunks as a whole-channel read: about 15 to 27 slice reads per injection with
 one to three scored stamps. That counts decompressions, not time: a span read copies out
@@ -195,10 +212,6 @@ scores with the scores returned by inference, and candidates with the inference 
 
 ## Limits
 
-The tool refuses a saved config in which `inference.skip_receiver_regions` is on: it builds the
-whole grid and tests every coarse channel, so it would measure frequencies that such a search
-leaves out (#632).
-
 For `mc_mean`, recovery is conditional on the configured screen, finite draw count,
 and seed. Near the cutoff, another draw count or seed can change a verdict. The binomial
 intervals concern trial outcomes under the chosen run and do not quantify this
@@ -216,6 +229,10 @@ tests exercise staging order and size with synthetic arrays and do not test GPU 
   `invalid_stamp`, `screened_out`, `failed_decision`, and `candidate`. `no_tile` cannot occur
   for a placed injection (the placement margin keeps every reference bin inside a tile); it
   remains for a bin outside the grid. The S/N cell denotes the requested value.
+  With receiver skipping on, `reference_in_skipped_region` records whether the reference
+  bin itself lies in a skipped region. Its verdict has attribution `skipped_region` when the
+  reference bin is in a skipped region and no kept stamp or tile covers it. A covering
+  straddler uses the ordinary verdict stages.
   The signal's `f0_hz` is relative to the recorded `plate_start_bin`. Each stamp's
   `reference_offset` is its reference bin minus its start bin, in native channels from zero
   through the stamp width minus one.
@@ -232,6 +249,9 @@ tests exercise staging order and size with synthetic arrays and do not test GPU 
   sample are listed separately in `not_sampled_cadences`. The intervals treat trials
   as binomial outcomes. For release comparisons use the same trials and account for
   dependence among trials from the same cadence.
+  With receiver skipping on, `candidate_given_searched` divides the injected candidate
+  count by the number of measured trials whose injected attribution is other than
+  `skipped_region`.
 - **`recovery_<band>.png`** plots the proposed, raw candidate, and net candidate curves
   by signed drift and FWHM, with the net candidate interval shaded.
 - **`checkpoints/`** holds the fingerprinted run manifest and one atomic checkpoint per

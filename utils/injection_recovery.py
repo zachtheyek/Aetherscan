@@ -308,11 +308,6 @@ def configure_inference(args):
         raise ValueError("--inference-seed must be a non-negative integer")
     config.reproducibility.seed = inference_seed
     probe.validate_config(config)
-    if config.inference.skip_receiver_regions is not False:
-        raise ValueError(
-            "inference.skip_receiver_regions must be false for this tool: it does not apply the "
-            "setting yet (#632) and would look at frequencies the search leaves out."
-        )
     # NOTE: a string raises TypeError in the shared validator's range comparison (#648). It
     # skips None, which raises TypeError in stride calculation. Check type, finiteness
     # and range before both so invalid fractions get one message.
@@ -334,6 +329,7 @@ def configure_inference(args):
         for error in errors
         if error.field in validation_fields
         or (error.field == "inference.proposal" and error.fix_kind == "enum")
+        or (error.field == "inference.skip_receiver_regions" and error.fix_kind == "format")
     ]
     if messages:
         raise ValueError("\n".join(messages))

@@ -682,6 +682,22 @@ def _cached_h5_file(h5_path: str):
     return handle
 
 
+def mask_skipped_windows(
+    k2: np.ndarray,
+    start: int,
+    window_size: int,
+    step_size: int,
+    intervals: Sequence[tuple[int, int]],
+) -> None:
+    """Mask wholly skipped detection windows in place, preserving hit indices."""
+    for low, high in intervals:
+        first = max(0, -((start - low) // step_size))
+        stop = (high - start - window_size + 1) // step_size + 1
+        if first < stop:
+            # NOTE: retain window indices for hit frequencies and mask the histogram too.
+            k2[first:stop] = np.nan
+
+
 def _energy_detect_channel_worker(args: tuple) -> tuple[list[tuple], np.ndarray, np.ndarray | None]:
     """
     Fused worker: run the complete energy-detection chain for one coarse channel — read the
@@ -740,12 +756,7 @@ def _energy_detect_channel_worker(args: tuple) -> tuple[list[tuple], np.ndarray,
     residuals = bandpass_flatten(channel)
 
     k2 = _sliding_normality_k2(residuals, window_size, step_size)
-    for low, high in skipped_intervals:
-        first = max(0, -((start - low) // step_size))
-        stop = (high - start - window_size + 1) // step_size + 1
-        if first < stop:
-            # NOTE: retain window indices for hit frequencies and mask the histogram too.
-            k2[first:stop] = np.nan
+    mask_skipped_windows(k2, start, window_size, step_size, skipped_intervals)
 
     # Summary histogram over all finite window statistics — a handful of numpy ops on ~1e4
     # values, negligible next to the k2 computation itself. Out-of-range values are clipped
@@ -808,6 +819,19 @@ def stamp_starts_from_hits(
     # decompressed chunk across adjacent stamps instead of redecompressing it.
     stamp_centers.sort(key=lambda s: s[0])
     return stamp_centers
+
+
+def filter_skipped_stamps(
+    stamps: list[tuple[int, float, float]], stamp_width: int, intervals: Sequence[tuple[int, int]]
+) -> list[tuple[int, float, float]]:
+    """Keep stamps whose closed frequency extents are searchable, in extraction order."""
+    if not intervals:
+        return stamps
+    return [
+        stamp
+        for stamp in stamps
+        if not extent_skipped(intervals, stamp[0], stamp[0] + stamp_width - 1)
+    ]
 
 
 def _coalesce_stamp_groups(stamp_starts, stamp_width: int) -> list[list[int]]:
@@ -2878,12 +2902,7 @@ class DataPreprocessor:
         stamp_centers = stamp_starts_from_hits(
             merged_hits, stamp_width, overlap_search, overlap_fraction, n_chans
         )
-        if skipped_intervals:
-            stamp_centers = [
-                stamp
-                for stamp in stamp_centers
-                if not extent_skipped(skipped_intervals, stamp[0], stamp[0] + stamp_width - 1)
-            ]
+        stamp_centers = filter_skipped_stamps(stamp_centers, stamp_width, skipped_intervals)
         if not stamp_centers:
             raise CadenceSkipError("no_in_bounds_stamps", "no valid in-bounds stamps")
 

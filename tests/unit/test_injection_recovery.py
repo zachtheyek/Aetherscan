@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
+import logging
 import pickle
 import runpy
 import shutil
@@ -405,6 +407,298 @@ def _grid_injection(context, time, reference):
     )
 
 
+@pytest.fixture
+def notch_cadence(arrays_context, tmp_path):
+    original, time = arrays_context
+    config = original.config
+    config.manager.n_processes = 1
+    config.inference.skip_receiver_regions = True
+    step = 2**-18
+    paths = []
+    for i, pixels in enumerate(original.reader.arrays.values()):
+        path = str(tmp_path / f"obs{i}.h5")
+        with h5py.File(path, "w") as handle:
+            data = handle.create_dataset("data", data=pixels[:, None, :])
+            data.attrs.update(
+                fch1=1340 - step * 2980,
+                foff=step,
+                nchans=original.axis.nchans,
+                nfpc=original.axis.coarse_channel_width,
+                tstart=60000 + time.obs_start_s[i] / 86400,
+                tsamp=time.dt_s,
+            )
+        paths.append(path)
+    return recovery.Cadence(" l ", {"target": "SYNTHETIC"}, tuple(paths)), config
+
+
+@pytest.fixture
+def notch_window_statistics(monkeypatch):
+    def window_statistics(channel, window_size, step_size):
+        k2 = np.zeros((channel.shape[-1] - window_size) // step_size + 1)
+        # On coarse channel 1 these begin at 2816 (skipped), 2944 (straddling),
+        # and 3584 (fully searchable). The left flank of the straddler is skipped.
+        k2[np.array([768, 896, 1536]) // step_size] = [3, 9, 7]
+        return k2
+
+    monkeypatch.setattr(prep, "_sliding_normality_k2", window_statistics)
+
+
+@pytest.mark.parametrize("proposal", [LEGACY_PROPOSAL, "tile_grid"])
+def test_receiver_skipping_pairs_placements(notch_cadence, proposal):
+    cadence, config = notch_cadence
+    config.inference.proposal = proposal
+    cell = recovery.Cell("eti", 80, (0, 0), (2, 5))
+    spec = InjectionSpec(matched_downsample=1)
+    pairs = []
+    for skip in (False, True):
+        config.inference.skip_receiver_regions = skip
+        context, time = recovery.open_cadence(cadence, config)
+        pairs.append(
+            [
+                recovery.place_injection(
+                    context, time, spec, recovery.Request(cell, trial), recovery.rng_for(42, trial)
+                )
+                for trial in range(8)
+            ]
+        )
+    assert pairs[0] == pairs[1]
+    assert all(item is not None for item, _ in pairs[1])
+    assert {item.channel for item, _ in pairs[1]} == {0, 1}
+
+
+def test_receiver_cascade_baseline_matches_pipeline(
+    notch_cadence, notch_window_statistics, tmp_path, monkeypatch
+):
+    cadence, config = notch_cadence
+    context, _ = recovery.open_cadence(cadence, config)
+    assert context.band == "L"
+    assert context.skipped_intervals == ((0, 2980),)
+    read = Mock(wraps=context.reader.read_coarse_channel)
+    monkeypatch.setattr(context.reader, "read_coarse_channel", read)
+    with recovery.energy_pool(context, workers=1) as execute:
+        blocks, _ = recovery.collect_hits(context, execute, None, set())
+    assert [call.args[2] for call in read.call_args_list] == [1, 1, 1]
+    hits = [hit for block in blocks.values() for hit in block]
+    assert [hit[0] for hit in hits] == [2944, 3584] * 3
+    starts = recovery.placed_starts(context, blocks)
+    assert starts == [2688, 2944, 3072, 3328, 3584]
+
+    worker = prep._energy_detect_channel_worker
+    production_hits = []
+
+    def capture_hits(task):
+        output = worker(task)
+        production_hits.extend(output[0])
+        return output
+
+    monkeypatch.setattr(prep, "_energy_detect_channel_worker", capture_hits)
+    monkeypatch.setattr(prep, "get_db", Mock())
+    monkeypatch.setattr(prep, "get_manager", Mock())
+    config.checkpoint.save_tag = "test_receiver"
+    config.inference.cadence_group_by_cols = ["Target", "Band"]
+    key = ("SYNTHETIC", cadence.band)
+    group = prep.CadenceGroup(key, list(cadence.paths), "catalog.csv", 6, True)
+    result = prep.DataPreprocessor()._process_cadence(group, str(tmp_path / "stamps.npy"))
+    sidecar = json.loads(Path(result.metadata_path).read_bytes())
+    assert hits == production_hits
+    assert len(hits) == sidecar["n_raw_hits"]
+    assert starts == sidecar["stamp_starts"]
+
+
+def test_receiver_cascade_verdicts(notch_cadence, notch_window_statistics):
+    cadence, config = notch_cadence
+    outcomes = []
+    for skip in (False, True):
+        config.inference.skip_receiver_regions = skip
+        context, time = recovery.open_cadence(cadence, config)
+        with recovery.energy_pool(context, workers=1) as execute:
+            blocks, _ = recovery.collect_hits(context, execute, None, set())
+            starts = recovery.placed_starts(context, blocks)
+            rows = []
+            for reference in (800, 2860, 3560):
+                item = _grid_injection(context, time, reference)
+                (result,), _, _ = recovery.measure_pass(
+                    context, execute, blocks, starts, [item], _fake_scorer, 4
+                )
+                rows.append(result)
+        outcomes.append(rows)
+
+    skipped, straddler, searchable = outcomes[1]
+    for verdict in skipped.values():
+        assert verdict["attribution"] == "skipped_region"
+        assert verdict["raw_hit"] is verdict["proposed"] is verdict["candidate"] is False
+    for verdict in straddler.values():
+        assert verdict["raw_hit"] is verdict["proposed"] is True
+        assert verdict["covering_starts"] == [2688]
+        assert verdict["attribution"] in {"candidate", "failed_decision", "screened_out"}
+    assert searchable == outcomes[0][2]
+
+
+def test_receiver_searched_miss_is_not_a_skipped_region(notch_cadence, monkeypatch):
+    """With skipped regions present, an injection in the searchable part of the band that
+    no stamp covers was searched and missed: it keeps `no_raw_hit` and stays in the
+    denominator of the searched rate."""
+
+    def window_statistics(channel, window_size, step_size):
+        k2 = np.zeros((channel.shape[-1] - window_size) // step_size + 1)
+        # One hit per coarse channel, 896 bins in: at 896 (inside the notch) and at 2944
+        # (straddling its edge). The stamps of the second reach bin 3455 and no further.
+        k2[896 // step_size] = 9
+        return k2
+
+    monkeypatch.setattr(prep, "_sliding_normality_k2", window_statistics)
+    cadence, config = notch_cadence
+    outcomes = []
+    for skip in (False, True):
+        config.inference.skip_receiver_regions = skip
+        context, time = recovery.open_cadence(cadence, config)
+        with recovery.energy_pool(context, workers=1) as execute:
+            blocks, _ = recovery.collect_hits(context, execute, None, set())
+            starts = recovery.placed_starts(context, blocks)
+            assert starts == ([2688, 2944] if skip else [384, 640, 896, 2432, 2688, 2944])
+            item = _grid_injection(context, time, 3800)
+            (result,), _, _ = recovery.measure_pass(
+                context, execute, blocks, starts, [item], _fake_scorer, 4
+            )
+        outcomes.append(result)
+    for verdict in outcomes[1].values():
+        assert verdict["attribution"] == "no_raw_hit"
+        assert verdict["covering_starts"] == []
+    assert outcomes[1] == outcomes[0]
+
+
+def test_receiver_injected_hit_changes_the_proposal(notch_cadence, monkeypatch):
+    """With the setting on, a hit that only the injection produces must reach the stamp
+    placement: the injected verdict is proposed where the baseline is not."""
+
+    def window_statistics(channel, window_size, step_size):
+        # A statistic that follows the data: only a window holding the injected line fires.
+        k2 = np.zeros((channel.shape[-1] - window_size) // step_size + 1)
+        for j in range(len(k2)):
+            if channel[:, j * step_size : j * step_size + window_size].max() > 100:
+                k2[j] = 9
+        return k2
+
+    monkeypatch.setattr(prep, "_sliding_normality_k2", window_statistics)
+    cadence, config = notch_cadence
+    context, time = recovery.open_cadence(cadence, config)
+    with recovery.energy_pool(context, workers=1) as execute:
+        blocks, _ = recovery.collect_hits(context, execute, None, set())
+        starts = recovery.placed_starts(context, blocks)
+        assert starts == []
+        item = _grid_injection(context, time, 3560)
+        (result,), _, _ = recovery.measure_pass(
+            context, execute, blocks, starts, [item], _fake_scorer, 4
+        )
+    assert result["baseline"]["proposed"] is False
+    assert result["baseline"]["attribution"] == "no_raw_hit"
+    for name in ("injected", "joint"):
+        assert result[name]["raw_hit"] is result[name]["proposed"] is True
+        assert result[name]["covering_starts"] == [3264, 3520]
+
+
+def test_proposal_diagnostic_leaves_out_a_wholly_skipped_placement():
+    """A hit at 3264 places stamps at 2752, 3008 and 3264. Only the first covers bin 2850,
+    and it lies wholly inside the skipped run 0 to 3300, so production does not place it:
+    the diagnostic must not say the location would be proposed."""
+    k2 = np.full(63, np.nan)
+    k2[(3264 - 2048) // 32] = 9.0
+    arguments = (k2, 1, 2048, 32, 2850, 512, [-256, 0, 256], 4096)
+    assert probe._max_k2_for_proposal(*arguments) == 9.0
+    assert np.isnan(probe._max_k2_for_proposal(*arguments, ((0, 3300),)))
+    # A run that ends one bin short of the stamp's last bin leaves the stamp in place.
+    assert probe._max_k2_for_proposal(*arguments, ((0, 3262),)) == 9.0
+    assert np.isnan(probe._max_k2_for_proposal(*arguments, ((0, 3263),)))
+
+    # The run's first bin, too: a hit at 2944 covers bin 3220 only with its own stamp,
+    # bins 2944 to 3455. A run from 2945 leaves that stamp's first bin searchable.
+    k2 = np.full(63, np.nan)
+    k2[(2944 - 2048) // 32] = 9.0
+    arguments = (k2, 1, 2048, 32, 3220, 512, [-256, 0, 256], 4096)
+    assert probe._max_k2_for_proposal(*arguments, ((2945, 4095),)) == 9.0
+    assert np.isnan(probe._max_k2_for_proposal(*arguments, ((2944, 4095),)))
+
+
+def test_prepare_location_does_not_propose_through_a_skipped_placement(notch_cadence, monkeypatch):
+    def window_statistics(channel, window_size, step_size):
+        k2 = np.zeros((channel.shape[-1] - window_size) // step_size + 1)
+        # One hit per coarse channel, 1216 bins in: at 3264 on coarse channel 1.
+        k2[1216 // step_size] = 9
+        return k2
+
+    monkeypatch.setattr(prep, "_sliding_normality_k2", window_statistics)
+    cadence, config = notch_cadence
+    context, _ = recovery.open_cadence(cadence, config)
+    context = replace(context, skipped_intervals=((0, 3300),), energy_cache={})
+
+    def proposes(reference):
+        frequency = context.axis.fch1 + context.axis.foff * reference
+        return probe.prepare_location(context, frequency, proposal_only=True).ed_would_propose
+
+    # Only the stamp at 2752 covers bin 2850, and it lies wholly inside the skipped run.
+    assert proposes(2850) is False
+    # The stamp at 3008 covers bin 3100 and straddles the run's end, so it is placed.
+    assert proposes(3100) is True
+
+
+def test_receiver_grid_uses_searchable_starts(notch_cadence, monkeypatch):
+    cadence, config = notch_cadence
+    config.inference.proposal = "tile_grid"
+    context, time = recovery.open_cadence(cadence, config)
+    items = [_grid_injection(context, time, reference) for reference in (800, 2860, 3560)]
+    placements = iter(items)
+    monkeypatch.setattr(recovery, "place_injection", lambda *_: (next(placements), ""))
+    measure_grid = Mock(wraps=recovery.measure_grid_pass)
+    monkeypatch.setattr(recovery, "measure_grid_pass", measure_grid)
+    width = config.inference.stamp_width
+    full = tile_grid.tile_starts(context.axis.nchans, width, tile_grid.tile_stride(config))
+    expected = tile_grid.searchable_starts(full, context.axis.fch1, context.axis.foff, width, "L")
+    records = recovery.measure_cadence(
+        cadence,
+        context,
+        time,
+        [item.request for item in items],
+        InjectionSpec(),
+        42,
+        1,
+        2,
+        _fake_scorer,
+        4,
+    )["records"]
+    np.testing.assert_array_equal(measure_grid.call_args.args[1], expected)
+    assert expected.size < full.size
+    # Bins 800 and 2860 lie inside the notch (2860 under a straddling tile); 3560 does not.
+    assert [record["reference_in_skipped_region"] for record in records] == [True, True, False]
+    assert records[2]["injected"]["proposed"] is True
+    for name in ("injected", "joint", "baseline"):
+        assert records[0][name]["attribution"] == "skipped_region"
+        assert records[0][name]["proposed"] is records[0][name]["candidate"] is False
+        assert records[1][name]["covering_starts"] == [2560, 2816]
+        assert records[1][name]["proposed"] is True
+        assert records[1][name]["attribution"] != "skipped_region"
+
+
+def test_unknown_receiver_band_skips_nothing(notch_cadence, caplog):
+    cadence, config = notch_cadence
+    unknown = replace(cadence, band=" unknown ")
+    config.inference.skip_receiver_regions = False
+    with caplog.at_level(logging.WARNING, logger=recovery.__name__):
+        recovery.open_cadence(unknown, config)
+        assert caplog.records == []
+        config.inference.skip_receiver_regions = True
+        recovery.open_cadence(cadence, config)
+        assert caplog.records == []
+        context, time = recovery.open_cadence(unknown, config)
+    assert [record.message for record in caplog.records] == [
+        "Unknown receiver band 'UNKNOWN'; no receiver regions skipped"
+    ]
+    assert context.band == "UNKNOWN"
+    assert context.skipped_intervals == ()
+    records = _measure_proposal(context, time, "tile_grid")
+    assert all(record["reference_in_skipped_region"] is False for record in records)
+    assert all(record["injected"]["proposed"] for record in records)
+
+
 @pytest.mark.parametrize(
     "stage,screened,candidate",
     [
@@ -763,6 +1057,86 @@ def test_summary_empty_partial_intervals_and_baseline():
     assert empty["proposed"] == {"count": 0, "total": 0, "rate": None, "ci95": [None, None]}
     assert empty["missing"] == 5
     assert summary["read_errors"] == {"bad.h5": ["unreadable"]}
+
+
+def test_probe_context_searches_a_coarse_channel_to_its_last_bin(arrays_context):
+    context, _ = arrays_context
+    # Coarse channel 0 is bins 0 to 2047. A skipped run that ends at 2047 contains it; one
+    # that ends at 2046 leaves its last bin searchable, so the channel is kept whole.
+    assert not replace(context, skipped_intervals=((0, 2047),)).searches_coarse_channel(0)
+    assert replace(context, skipped_intervals=((0, 2046),)).searches_coarse_channel(0)
+    assert replace(context, skipped_intervals=((0, 2047),)).searches_coarse_channel(1)
+
+
+def test_open_cadence_carries_no_intervals_with_the_setting_off(notch_cadence, monkeypatch):
+    cadence, config = notch_cadence
+    config.inference.skip_receiver_regions = False
+    context, _ = recovery.open_cadence(cadence, config)
+    assert context.skipped_intervals == ()
+    read = Mock(wraps=context.reader.read_coarse_channel)
+    monkeypatch.setattr(context.reader, "read_coarse_channel", read)
+    with recovery.energy_pool(context, workers=1) as execute:
+        recovery.collect_hits(context, execute, None, set())
+    # Every coarse channel of every ON observation is read, the notch included.
+    assert [call.args[2] for call in read.call_args_list] == [0, 1] * 3
+
+
+def test_prepare_location_does_not_read_a_left_out_coarse_channel(notch_cadence, monkeypatch):
+    cadence, config = notch_cadence
+    context, _ = recovery.open_cadence(cadence, config)
+    read = Mock(wraps=context.reader.read_coarse_channel)
+    monkeypatch.setattr(context.reader, "read_coarse_channel", read)
+    # Bin 1000 and every hit position that could place a stamp over it lie in coarse
+    # channel 0, which is wholly inside the notch.
+    frequency = context.axis.fch1 + context.axis.foff * 1000
+    result = probe.prepare_location(context, frequency, proposal_only=True)
+    assert result.ed_would_propose is False
+    assert 0 not in [call.args[2] for call in read.call_args_list]
+
+
+def test_receiver_summary_rate_uses_searched_placements():
+    cell = recovery.Cell("eti", 30, (0, 0), (2, 5))
+    records = []
+    for stage in ("candidate", "no_raw_hit", "skipped_region"):
+        candidate = stage == "candidate"
+        result = {"proposed": candidate, "candidate": candidate, "attribution": stage}
+        records.append(
+            {
+                "band": "L",
+                "cell": asdict(cell),
+                "injected": result,
+                "joint": result,
+                "baseline": result,
+            }
+        )
+    provenance = {"config": {"inference": {"skip_receiver_regions": True}}}
+    summary = recovery.summarize(records, ["L", "X"], [cell], 3, provenance, [], [])
+    row, empty = summary["cells"]
+    assert row["attribution"] == {"candidate": 1, "no_raw_hit": 1, "skipped_region": 1}
+    assert row["candidate"]["total"] == 3
+    assert row["candidate_given_searched"] == recovery.interval(1, 2)
+    assert empty["candidate_given_searched"] == recovery.interval(0, 0)
+    assert summary["provenance"] == provenance
+
+    provenance["config"]["inference"]["skip_receiver_regions"] = False
+    (row,) = recovery.summarize(records[:2], ["L"], [cell], 3, provenance, [], [])["cells"]
+    assert "skipped_region" not in row["attribution"]
+    assert "candidate_given_searched" not in row
+
+
+@pytest.mark.parametrize("saved", [False, True])
+def test_resume_rejects_receiver_skipping_change(tmp_path, saved):
+    cadence = recovery.Cadence("L", {}, tuple("abcdef"))
+    provenance = {"config": {"inference": {"skip_receiver_regions": saved}}}
+    measure = Mock(return_value={"records": [], "misses": [], "skip": None})
+    list(recovery.checkpointed(tmp_path, provenance, [cadence], measure))
+    manifest = tmp_path / "checkpoints" / "run.json"
+    assert json.loads(manifest.read_bytes()) == provenance
+    with pytest.raises(ValueError, match="Resume inputs differ"):
+        changed = {"config": {"inference": {"skip_receiver_regions": not saved}}}
+        list(recovery.checkpointed(tmp_path, changed, [cadence], measure))
+    measure.assert_called_once_with(cadence)
+    assert json.loads(manifest.read_bytes()) == provenance
 
 
 def test_cli_catalog_exclusions_and_partial_outputs(tmp_path, monkeypatch, arrays_context):
@@ -1153,6 +1527,55 @@ def _parse_recovery(config_path, *options):
     return cli, args
 
 
+def test_receiver_skipping_off_matches_head(tmp_path, monkeypatch, arrays_context):
+    context, time = arrays_context
+    config = context.config
+    config_path = tmp_path / "model.json"
+    config_path.write_text(json.dumps(config.to_dict()), encoding="utf-8")
+    cli, args = _parse_recovery(
+        config_path, "--proposal", "tile_grid", "--kinds", "eti", "--injections-per-cell", "1"
+    )
+    args.output_dir = tmp_path / "recovery"
+    item = _grid_injection(context, time, 800)
+    cadence = recovery.Cadence("L", {"target": "SYNTHETIC"}, tuple(context.h5_paths))
+    monkeypatch.setitem(
+        cli["run"].__globals__, "select_cadences", lambda *_: ([cadence], {"L"}, [], [])
+    )
+    monkeypatch.setitem(cli["run"].__globals__, "source_stats", lambda _: {})
+    monkeypatch.setitem(cli["run"].__globals__, "plot_curves", lambda *_: None)
+    monkeypatch.setattr(recovery, "grid", lambda *_: [item.request.cell])
+    monkeypatch.setattr(recovery, "open_cadence", lambda *_: (context, time))
+    monkeypatch.setattr(recovery, "place_injection", lambda *_: (item, ""))
+    monkeypatch.setattr(
+        recovery,
+        "stamp_scores",
+        lambda *args: {start: {"valid": True, "is_candidate": True} for start in args[1]},
+    )
+    monkeypatch.setattr("aetherscan.backgrounds._git_commit", lambda: "head")
+    monkeypatch.setattr("aetherscan.backgrounds._sha256", lambda _: "digest")
+    monkeypatch.setattr("aetherscan.__version__", "0.0.0.dev0")
+    monkeypatch.chdir(tmp_path)
+    cli["run"](args)
+
+    # Ignore the temporary directory in run metadata. Compare every other serialized byte.
+    names = (
+        "checkpoints/run.json",
+        "records.jsonl",
+        "summary.json",
+        f"checkpoints/{cadence.identity}.json",
+    )
+    digests = []
+    for name in names:
+        encoded = (args.output_dir / name).read_bytes().replace(str(tmp_path).encode(), b"/test")
+        digests.append(hashlib.sha256(encoded).hexdigest())
+    assert digests == [
+        "e7c527a301ba6824286e9db2c91c95399d5d862fab7846877029fec9897b0279",
+        "b43fb0ec23c98d0ef1dd729cda24d5d7690c46ef336c95e137b6e9556f364377",
+        "1d5b8f21b016a2c5569d3f3c220f95558d221b6e9b8fc06b1b2bd3255c3c9a4f",
+        "1c373022d92d663dacf3fb68c90eddc17f3a10e0d23ea23f1d6c33691cf15ecd",
+    ]
+
+
 def test_cli_explicit_defaults_preserve_cells_draws_and_resume(arrays_context, tmp_path):
     context, time = arrays_context
     spec = InjectionSpec(matched_downsample=1)
@@ -1315,16 +1738,15 @@ def test_cli_rejects_unusable_grid_overlap_fraction(
 
 
 @pytest.mark.parametrize("skip", [True, False, "false", "true", 1, 0, None])
-def test_cli_refuses_a_config_that_skips_receiver_regions(tmp_path, skip):
-    # The tool builds the whole grid and tests every coarse channel: with the setting on it
-    # would measure frequencies the search leaves out, so it says so and stops.
+@pytest.mark.parametrize("proposal", [LEGACY_PROPOSAL, "tile_grid"])
+def test_cli_accepts_boolean_receiver_skipping(tmp_path, skip, proposal):
     config = get_config().to_dict()
     config["inference"]["skip_receiver_regions"] = skip
     config_path = tmp_path / "config.json"
     config_path.write_text(json.dumps(config), encoding="utf-8")
-    cli, args = _parse_recovery(config_path, "--proposal", "tile_grid")
-    if skip is False:
-        assert cli["configure_inference"](args).inference.skip_receiver_regions is False
+    cli, args = _parse_recovery(config_path, "--proposal", proposal)
+    if type(skip) is bool:
+        assert cli["configure_inference"](args).inference.skip_receiver_regions is skip
     else:
         with pytest.raises(ValueError, match="skip_receiver_regions"):
             cli["configure_inference"](args)

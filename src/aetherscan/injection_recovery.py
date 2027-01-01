@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import multiprocessing
 import os
@@ -21,6 +22,12 @@ import numpy as np
 
 from aetherscan import location_probe as probe
 from aetherscan import tile_grid
+from aetherscan.receiver_bands import (
+    RECEIVER_BANDS,
+    band_label,
+    extent_skipped,
+    skipped_index_intervals,
+)
 from aetherscan.signal_model import (
     _FWHM_PER_SIGMA,
     _TAIL_SIGMA,
@@ -48,6 +55,8 @@ if TYPE_CHECKING:
     StampScorer = Callable[
         [np.ndarray, list[int], Config, list[str]], tuple[StampScores, np.ndarray]
     ]
+
+logger = logging.getLogger(__name__)
 
 VERSION = 4
 ON = (0, 2, 4)
@@ -349,7 +358,28 @@ def open_cadence(cadence: Cadence, config: Config) -> tuple[probe.ProbeContext, 
     else:
         flattener, method, _ = probe.select_bandpass_flattener(config, axis)
     reader = CheckedReader(probe.HDF5LocationReader())
-    return probe.ProbeContext(paths, axis, config, flattener, method, dtypes, reader), time
+    band = band_label(cadence.band)
+    skipped_intervals = (
+        skipped_index_intervals(band, axis.fch1, axis.foff, axis.nchans)
+        if settings.skip_receiver_regions
+        else ()
+    )
+    if settings.skip_receiver_regions and band not in RECEIVER_BANDS:
+        # Nothing is left out for this cadence, so its pair with the setting off is identical:
+        # say why, or a mistyped --band reads as "the setting changes nothing".
+        logger.warning(f"Unknown receiver band {band!r}; no receiver regions skipped")
+    context = probe.ProbeContext(
+        paths,
+        axis,
+        config,
+        flattener,
+        method,
+        dtypes,
+        reader,
+        skipped_intervals=skipped_intervals,
+        band=band,
+    )
+    return context, time
 
 
 def _support(params: SignalParams, geometry: StampGeometry) -> tuple[int, int]:
@@ -527,6 +557,7 @@ def collect_hits(
         )
         for observation in ON
         for channel in channels
+        if context.searches_coarse_channel(channel)
     ]
     blocks, cache = {}, {}
     for (path, channel, _, _), (hits, k2) in zip(tasks, execute(tasks), strict=True):
@@ -539,20 +570,27 @@ def collect_hits(
 def placed_starts(
     context: probe.ProbeContext, baseline_hits: HitBlocks, changed_hits: HitBlocks | None = None
 ) -> list[int]:
-    from aetherscan.preprocessing import DataPreprocessor, stamp_starts_from_hits  # noqa: PLC0415
+    from aetherscan.preprocessing import (  # noqa: PLC0415
+        DataPreprocessor,
+        filter_skipped_stamps,
+        stamp_starts_from_hits,
+    )
 
     replacements = changed_hits or {}
     all_hits = [hit for key, block in baseline_hits.items() for hit in replacements.get(key, block)]
     settings = context.config.inference
     merged = DataPreprocessor._deduplicate_hits(all_hits, settings.stamp_width)
+    stamps = stamp_starts_from_hits(
+        merged,
+        settings.stamp_width,
+        settings.overlap_search,
+        settings.overlap_fraction,
+        context.axis.nchans,
+    )
     return [
         start
-        for start, _, _ in stamp_starts_from_hits(
-            merged,
-            settings.stamp_width,
-            settings.overlap_search,
-            settings.overlap_fraction,
-            context.axis.nchans,
+        for start, _, _ in filter_skipped_stamps(
+            stamps, settings.stamp_width, context.skipped_intervals
         )
     ]
 
@@ -622,12 +660,15 @@ def verdict(
     starts: list[int],
     scores: dict[int, dict[str, Any]],
     reference: int,
+    skipped_intervals: Sequence[tuple[int, int]] = (),
 ) -> dict[str, Any]:
     stamps = [{**scores[start], "reference_offset": reference - start} for start in starts]
     candidate = any(stamp["is_candidate"] for stamp in stamps)
     raw_hit = None if raw is None else raw.ed_would_propose
     if candidate:
         stage = "candidate"
+    elif not starts and extent_skipped(skipped_intervals, reference, reference):
+        stage = "skipped_region"
     elif not starts and raw is None:
         stage = "no_tile"
     elif not starts:
@@ -696,9 +737,11 @@ def measure_pass(
     )
     results = [
         {
-            "injected": verdict(hit, alone, scores, item.reference),
-            "joint": verdict(hit, joint, scores, item.reference),
-            "baseline": verdict(clean, baseline, clean_scores, item.reference),
+            "injected": verdict(hit, alone, scores, item.reference, context.skipped_intervals),
+            "joint": verdict(hit, joint, scores, item.reference, context.skipped_intervals),
+            "baseline": verdict(
+                clean, baseline, clean_scores, item.reference, context.skipped_intervals
+            ),
         }
         for item, hit, clean, alone, joint, baseline in zip(
             injections,
@@ -736,8 +779,8 @@ def measure_grid_pass(
     scores = stamp_scores(injected, starts, scorer, batch_size)
     results = []
     for item, covering in zip(injections, covers, strict=True):
-        recovered = verdict(None, covering, scores, item.reference)
-        baseline = verdict(None, covering, clean_scores, item.reference)
+        recovered = verdict(None, covering, scores, item.reference, context.skipped_intervals)
+        baseline = verdict(None, covering, clean_scores, item.reference, context.skipped_intervals)
         # Equal by construction, and its own object down to the stamps.
         results.append({"injected": recovered, "joint": deepcopy(recovered), "baseline": baseline})
     return results
@@ -765,13 +808,18 @@ def measure_cadence(
             placements.append(injection)
     records = []
     if placements:
-        grid_mode = context.config.inference.proposal == "tile_grid"
+        settings = context.config.inference
+        grid_mode = settings.proposal == "tile_grid"
         # The grid needs no hits: no energy-detection pool is started for it.
         with nullcontext() if grid_mode else energy_pool(context, workers) as execute:
             if grid_mode:
-                width = context.config.inference.stamp_width
+                width = settings.stamp_width
                 stride = tile_grid.tile_stride(context.config)
                 grid_starts = tile_grid.tile_starts(context.axis.nchans, width, stride)
+                if settings.skip_receiver_regions:
+                    grid_starts = tile_grid.searchable_starts(
+                        grid_starts, context.axis.fch1, context.axis.foff, width, context.band
+                    )
             else:
                 channels = {item.channel for item in placements}
                 blocks, cache = collect_hits(context, execute, None, channels)
@@ -810,6 +858,10 @@ def measure_cadence(
                             **result,
                         }
                     )
+                    if settings.skip_receiver_regions:
+                        records[-1]["reference_in_skipped_region"] = extent_skipped(
+                            context.skipped_intervals, item.reference, item.reference
+                        )
     return {"records": records, "misses": misses, "skip": None}
 
 
@@ -911,6 +963,9 @@ def summarize(
     for record in records:
         by_cell[record["band"], json_line(record["cell"])].append(record)
     rows = []
+    skip_receiver_regions = (
+        provenance.get("config", {}).get("inference", {}).get("skip_receiver_regions", False)
+    )
     for band, cell in product(sorted(bands), cells):
         key = asdict(cell)
         items = by_cell[band, json_line(key)]
@@ -927,6 +982,7 @@ def summarize(
             for field in ("proposed", "candidate")
             if item["injected"][field] != item["joint"][field]
         )
+        attribution = Counter(item["injected"]["attribution"] for item in items)
         rows.append(
             {
                 "band": band,
@@ -939,7 +995,7 @@ def summarize(
                 "candidate_given_proposed": interval(candidates, proposed),
                 "baseline_candidate": interval(baseline, n),
                 "net_candidate": interval(net, n),
-                "attribution": dict(Counter(item["injected"]["attribution"] for item in items)),
+                "attribution": dict(attribution),
                 "interactions": {
                     "either": sum(
                         any(
@@ -953,6 +1009,10 @@ def summarize(
                 },
             }
         )
+        if skip_receiver_regions:
+            rows[-1]["candidate_given_searched"] = interval(
+                candidates, n - attribution["skipped_region"]
+            )
     read_errors = defaultdict(list)
     for skip in skips:
         if skip.get("path"):
