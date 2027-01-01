@@ -12,6 +12,7 @@ import tempfile
 from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from contextlib import contextmanager, nullcontext
+from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from itertools import pairwise, product
 from typing import TYPE_CHECKING, Any
@@ -222,6 +223,9 @@ class Injection:
 
 
 def _canonical_number(value: float) -> int | float:
+    # NOTE: rng_for hashes cell numbers for each injection, and record grouping uses the
+    # same encoding. Integer-valued numbers must serialize as integers regardless of spelling.
+    # Using float(value) for all numbers would change every draw of the default grid.
     integer = int(value)
     return integer if value == integer else float(value)
 
@@ -262,6 +266,8 @@ def grid(
     positive[0] = (positive[0][0], math.nextafter(drift_edges[1], 0))
     if len(positive) > 1:
         positive[1] = (drift_edges[1], positive[1][1])
+    # NOTE: Keep the zero-drift float literals separate from edge canonicalization.
+    # Existing records encode the zero-drift cell as [0.0,0.0].
     drift = [(-high, -low) for low, high in reversed(positive)] + [(0.0, 0.0)] + positive
     widths = pairwise(_canonical_number(value) for value in width_edges)
     snr_values = sorted({_canonical_number(value) for value in snrs})
@@ -551,10 +557,11 @@ def placed_starts(
     ]
 
 
-def covering_starts(starts: list[int], reference: int, width: int) -> list[int]:
+def covering_starts(starts: list[int] | np.ndarray, reference: int, width: int) -> list[int]:
     from bisect import bisect_left, bisect_right  # noqa: PLC0415
 
-    return starts[bisect_left(starts, reference - width + 1) : bisect_right(starts, reference)]
+    covering = starts[bisect_left(starts, reference - width + 1) : bisect_right(starts, reference)]
+    return covering.tolist() if isinstance(covering, np.ndarray) else covering
 
 
 def stamp_scores(
@@ -708,7 +715,7 @@ def measure_pass(
 
 def measure_grid_pass(
     context: probe.ProbeContext,
-    grid_starts: list[int],
+    grid_starts: np.ndarray,
     injections: list[Injection],
     scorer: StampScorer,
     batch_size: int,
@@ -731,7 +738,8 @@ def measure_grid_pass(
     for item, covering in zip(injections, covers, strict=True):
         recovered = verdict(None, covering, scores, item.reference)
         baseline = verdict(None, covering, clean_scores, item.reference)
-        results.append({"injected": recovered, "joint": recovered, "baseline": baseline})
+        # Equal by construction, and its own object down to the stamps.
+        results.append({"injected": recovered, "joint": deepcopy(recovered), "baseline": baseline})
     return results
 
 
@@ -763,7 +771,7 @@ def measure_cadence(
             if grid_mode:
                 width = context.config.inference.stamp_width
                 stride = tile_grid.tile_stride(context.config)
-                grid_starts = tile_grid.tile_starts(context.axis.nchans, width, stride).tolist()
+                grid_starts = tile_grid.tile_starts(context.axis.nchans, width, stride)
             else:
                 channels = {item.channel for item in placements}
                 blocks, cache = collect_hits(context, execute, None, channels)

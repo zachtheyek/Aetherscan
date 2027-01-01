@@ -209,11 +209,12 @@ tests exercise staging order and size with synthetic arrays and do not test GPU 
 - **`records.jsonl`** (format version 4) contains one measured trial per line. It includes the
   cadence and reference bin, the draw and both S/N values, the line power, and the isolated, clean
   baseline, and joint stage values. Attributes distinguish `no_raw_hit`, `absorbed`,
-  `invalid_stamp`, `screened_out`, `failed_decision`, and `candidate`. A grid verdict
-  with no covering tile reports `no_tile`. The S/N cell
-  denotes the requested value. The signal's `f0_hz` is relative to the recorded
-  `plate_start_bin`. Each stamp's `reference_offset` is its reference bin minus its
-  start bin, in native channels from zero through the stamp width minus one.
+  `invalid_stamp`, `screened_out`, `failed_decision`, and `candidate`. `no_tile` cannot occur
+  for a placed injection (the placement margin keeps every reference bin inside a tile); it
+  remains for a bin outside the grid. The S/N cell denotes the requested value.
+  The signal's `f0_hz` is relative to the recorded `plate_start_bin`. Each stamp's
+  `reference_offset` is its reference bin minus its start bin, in native channels from zero
+  through the stamp width minus one.
   Every stamp has the same keys. Unavailable scores are JSON `null`,
   and `error` is `null` for a valid stamp. Under the deterministic rule `screened_out`
   and `failed_decision` partition the non-candidates by the screen value, which that

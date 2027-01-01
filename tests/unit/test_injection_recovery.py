@@ -358,10 +358,12 @@ def _measure_proposal(context, time, proposal, *, max_channels=2):
 @pytest.mark.parametrize("stride", [2, 4, 8])
 def test_covering_starts_matches_brute_force(stride):
     nchans, width = 27, 8
-    starts = tile_grid.tile_starts(nchans, width, stride).tolist()
+    starts = tile_grid.tile_starts(nchans, width, stride)
     for reference in range(nchans):
         expected = [start for start in starts if start <= reference < start + width]
-        assert recovery.covering_starts(starts, reference, width) == expected
+        covering = recovery.covering_starts(starts, reference, width)
+        assert covering == expected
+        assert all(type(start) is int for start in covering)
 
 
 @pytest.mark.parametrize(
@@ -425,8 +427,13 @@ def test_grid_verdict_fields(arrays_context, stage, screened, candidate):
         scores.candidates[:] = candidate
         return scores, mc_pass
 
-    (result,) = recovery.measure_grid_pass(context, [0, 512, 1024], [item], scorer, 4)
+    (result,) = recovery.measure_grid_pass(context, np.array([0, 512, 1024]), [item], scorer, 4)
     assert result["joint"] == result["injected"]
+    assert result["joint"] is not result["injected"]
+    # Down to the stamps: an in-place edit of one verdict must not rewrite the other.
+    assert result["joint"]["stamps"] is not result["injected"]["stamps"]
+    assert result["joint"]["stamps"][0] is not result["injected"]["stamps"][0]
+    assert result["joint"]["covering_starts"] is not result["injected"]["covering_starts"]
     for verdict in result.values():
         assert verdict["raw_hit"] is None
         assert verdict["proposal_max_k2"] is None
@@ -456,7 +463,9 @@ def test_grid_scores_clean_baseline(arrays_context, monkeypatch):
         return scores, mc_pass
 
     items = [_grid_injection(context, time, reference) for reference in (800, 2848)]
-    results = recovery.measure_grid_pass(context, [512, 768, 2560, 2816], items, scorer, 4)
+    results = recovery.measure_grid_pass(
+        context, np.array([512, 768, 2560, 2816]), items, scorer, 4
+    )
     assert len(results) == 2
     for result in results:
         assert result["injected"]["candidate"] is True
@@ -500,7 +509,7 @@ def test_grid_pass_scores_shared_tile_once_per_context(arrays_context):
     context, time = arrays_context
     items = [_grid_injection(context, time, reference) for reference in (2047, 2048)]
     scorer = Mock(wraps=_fake_scorer)
-    results = recovery.measure_grid_pass(context, [1536, 1792, 2048], items, scorer, 4)
+    results = recovery.measure_grid_pass(context, np.array([1536, 1792, 2048]), items, scorer, 4)
     assert [call.args[1] for call in scorer.call_args_list] == [[1536, 1792, 2048]] * 2
     for result, offset in zip(results, (255, 256), strict=True):
         for verdict in result.values():
@@ -1249,11 +1258,31 @@ def test_cli_rejects_grid_observation_count_mismatch(tmp_path):
     config["inference"]["cadence_expected_obs"] = 5
     config_path = tmp_path / "config.json"
     config_path.write_text(json.dumps(config), encoding="utf-8")
+    mismatch = r"inference\.cadence_expected_obs=5 must equal data\.num_observations=6"
+    # The grid refuses it whether the proposal comes from the command line ...
     cli, args = _parse_recovery(config_path, "--proposal", "tile_grid")
-    with pytest.raises(
-        ValueError, match=r"inference\.cadence_expected_obs=5 must equal data\.num_observations=6"
-    ):
+    with pytest.raises(ValueError, match=mismatch):
         cli["configure_inference"](args)
+    # ... while the cascade accepts the same saved configuration, as it always did: with
+    # the proposal saved explicitly, and with none saved at all.
+    cli, args = _parse_recovery(config_path)
+    configured = cli["configure_inference"](args).inference
+    assert (configured.proposal, configured.cadence_expected_obs) == (LEGACY_PROPOSAL, 5)
+    del config["inference"]["proposal"]
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    cli, args = _parse_recovery(config_path)
+    configured = cli["configure_inference"](args).inference
+    assert (configured.proposal, configured.cadence_expected_obs) == (LEGACY_PROPOSAL, 5)
+
+    # ... or from the saved configuration, which the command line can override.
+    config["inference"]["proposal"] = "tile_grid"
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    cli, args = _parse_recovery(config_path)
+    with pytest.raises(ValueError, match=mismatch):
+        cli["configure_inference"](args)
+    cli, args = _parse_recovery(config_path, "--proposal", LEGACY_PROPOSAL)
+    configured = cli["configure_inference"](args).inference
+    assert (configured.proposal, configured.cadence_expected_obs) == (LEGACY_PROPOSAL, 5)
 
 
 @pytest.mark.parametrize(

@@ -308,6 +308,9 @@ def configure_inference(args):
         raise ValueError("--inference-seed must be a non-negative integer")
     config.reproducibility.seed = inference_seed
     probe.validate_config(config)
+    # NOTE: a string raises TypeError in the shared validator's range comparison (#648). It
+    # skips None, which raises TypeError in stride calculation. Check type, finiteness
+    # and range before both so invalid fractions get one message.
     if config.inference.proposal == "tile_grid":
         fraction = config.inference.overlap_fraction
         if config.inference.overlap_search and (
