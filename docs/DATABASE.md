@@ -370,7 +370,9 @@ skipping enabled, it also records the applied normalized label (`receiver_band`)
 original grid count (`n_grid_tiles`), and the skipped tile count (`n_skipped_tiles`).
 Inferred tile-grid rows with validity rejections also record `rejected_tile_ranges`, the
 maximal inclusive `[first, last]` runs of consecutive indices into the sidecar's kept
-tile list. They cover exactly `n_load_rejected` tiles.
+tile list. They cover exactly `n_load_rejected` tiles. The list is not capped: its worst
+case is one range for every second tile (valid and rejected tiles alternating), so at most
+`ceil(n_tiles / 2)` pairs.
 
 Failed inference rows carry `failure_reason`. Failed cascade rows also record
 `n_load_rejected` when the load-time validity filter discards stamps. Skipped rows carry

@@ -792,7 +792,9 @@ def _load_cadence_provenance(
     config: Config,
     *,
     grid: bool = False,
-) -> tuple[list[int] | np.ndarray, dict, list[list[int]]]:
+) -> tuple[list[int] | np.ndarray, dict, list[list[int]], dict | None]:
+    """Read a cadence's sidecar: stamp starts, provenance, planned file identities, and the
+    receiver-region record of a tile cadence planned with receiver-region skipping."""
     if grid and cadence_result.tile_geometry is None:
         raise ValueError("tile cadence is missing its planned geometry")
     identities: list[list[int]] = []
@@ -916,10 +918,7 @@ def _load_cadence_provenance(
         group_by_cols=config.inference.cadence_group_by_cols,
         metadata=metadata,
     )
-    if receiver_regions is not None:
-        provenance["receiver_regions"] = receiver_regions
-
-    return stamp_starts, provenance, identities
+    return stamp_starts, provenance, identities, receiver_regions
 
 
 def _infer_cadence(
@@ -947,7 +946,7 @@ def _infer_cadence(
 
     _check_all_rows_rejected(cadence_data)
 
-    stamp_starts, provenance, _ = _load_cadence_provenance(
+    stamp_starts, provenance, _, _ = _load_cadence_provenance(
         cadence_result, cadence_data.n_file_rows, config
     )
 
@@ -1066,10 +1065,9 @@ def _infer_tile_cadence(
         raise ValueError("get_db() returned None")
 
     n_tiles = cadence_result.n_hits
-    starts, provenance, planned_identities = _load_cadence_provenance(
+    starts, provenance, planned_identities, receiver_regions = _load_cadence_provenance(
         cadence_result, n_tiles, config, grid=True
     )
-    receiver_regions = provenance.pop("receiver_regions", None)
     npy_path = cadence_result.npy_path
     h5_paths = cadence_result.h5_paths
     cadence_key = cadence_content_key(h5_paths)

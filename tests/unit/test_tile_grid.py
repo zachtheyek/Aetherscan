@@ -104,7 +104,10 @@ def test_searchable_starts_matches_planner_rule(band, fch1, foff):
         last = fch1 + foff * (start + width - 1)
         if not is_skipped(band, min(first, last), max(first, last)):
             kept.append(start)
-    assert len(kept) == len(starts) if band == "K" else 0 < len(kept) < len(starts)
+    if band == "K":
+        assert len(kept) == len(starts)
+    else:
+        assert 0 < len(kept) < len(starts)
     actual = tile_grid.searchable_starts(starts, fch1, foff, width, band)
     np.testing.assert_array_equal(actual, kept)
     assert actual.dtype == starts.dtype

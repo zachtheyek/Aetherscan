@@ -2514,7 +2514,9 @@ class DataPreprocessor:
                 with self._unknown_receiver_bands_lock:
                     if band not in self._unknown_receiver_bands:
                         self._unknown_receiver_bands.add(band)
-                        logger.info(f"Unknown receiver band {band!r}; no receiver regions skipped")
+                        logger.warning(
+                            f"Unknown receiver band {band!r}; no receiver regions skipped"
+                        )
             logger.info(
                 f"Cadence {group.key}: skipped {n_skipped_tiles} of {n_grid_tiles} grid tiles "
                 f"for receiver band {band!r}"

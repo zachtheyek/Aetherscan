@@ -527,14 +527,16 @@ a channel count divisible by 4,096.
 
 `--skip-receiver-regions` uses the catalogue's band column to select the range and notches
 from the shared [receiver table](CANDIDATE_EVENTS.md#receiver-range-and-notch-filter).
+The band is read from the cadence group key, so validation refuses the setting unless
+`--cadence-group-by-cols` has exactly one band column.
 The planner does not check that label against the files' frequencies, so a wrong label can
 skip real data without an error, and the sidecar's `receiver_regions` records the applied label.
 A tile spans the closed interval from its first channel's frequency to its last channel's
 frequency, ordered low to high. The planner skips a tile entirely outside the receiver's
 range or entirely inside one notch. Tiles that straddle an edge are kept. An unknown or
-missing band label keeps the full grid and is logged once per label per run. The planner logs
-the skipped and full grid counts for each grid it filters. The setting is off by default and
-currently applies only to the tile-grid proposal.
+missing band label keeps the full grid and is logged as a warning once per label per run.
+The planner logs the skipped and full grid counts for each grid it filters. The setting is
+off by default and currently applies only to the tile-grid proposal.
 The event list's report-time flags take an extent one channel further (their last channel is
 exclusive), so at an edge the two rules can differ by that channel: a tile the planner keeps is
 never flagged, and a tile it skips would have been flagged unless only that one channel reaches

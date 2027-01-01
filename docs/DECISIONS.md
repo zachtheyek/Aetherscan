@@ -298,6 +298,11 @@ the sidecar and manifest. Tile blocks never span gaps in the kept grid.**
   record the applied normalized band on the inferred row. Require a new tag if that label
   differs from the current normalized label or is unreadable. The label decides which tiles
   are searched, so a changed label is a changed run.
+- Hosted review: refuse the setting unless the grouping columns contain exactly one band
+  column. The band is read from the cadence group key, so without the column every label
+  would be empty and nothing would be skipped, without an error. Log an unknown band label
+  as a warning, not at INFO: for those cadences the setting the operator asked for does
+  nothing.
 - Decided: 2026-12-31, assistant.
 - Instead of: separate settings per proposal, skipping tiles that merely touch a skipped
   region, or recording skipped tiles only in the log.

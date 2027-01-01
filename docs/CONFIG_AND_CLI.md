@@ -207,6 +207,10 @@ Use `--no-skip-receiver-regions` to set it to `false`. Omitting both flags keeps
 value, which defaults to `false` for configurations without the field. Only `true`
 contributes to either fingerprint, and validation currently accepts it only with
 `--proposal tile_grid`.
+With the setting on, `--cadence-group-by-cols` must include exactly one band column: a name
+that is `band` after stripping spaces and lower-casing, which is how the planner finds the
+receiver band in the cadence group key. Like every grouping column, the name itself must
+match the CSV header exactly. Without such a column nothing would be skipped.
 The resolved setting must be a boolean, so either flag can override a malformed saved value.
 
 ## The CLI surface

@@ -3273,7 +3273,12 @@ def test_plan_tile_unknown_receiver_band_logged_once(receiver_region_planner, ca
     config.inference.skip_receiver_regions = True
     header.update(fch1=1220.0, nchans=4096)
     with caplog.at_level(logging.INFO, logger=preprocessing.__name__):
-        for target, band in [("A", " k "), ("B", "K")]:
+        for target, band, label in [
+            ("A", " k ", "K"),
+            ("B", "K", "K"),
+            ("C", " ", ""),
+            ("D", "", ""),
+        ]:
             unit = make_unit(target, band)
             result = preprocessor._plan_tile_cadence(
                 unit.group, unit.npy_path, h5_file_stats=file_stats, h5_file_identities=identities
@@ -3281,16 +3286,19 @@ def test_plan_tile_unknown_receiver_band_logged_once(receiver_region_planner, ca
             sidecar = json.loads(Path(result.metadata_path).read_text())
             assert sidecar["stamp_starts"] == [0]
             assert sidecar["receiver_regions"] == {
-                "band": "K",
+                "band": label,
                 "known_band": False,
                 "range_mhz": None,
                 "notches_mhz": [],
                 "n_grid_tiles": 1,
                 "n_skipped_tiles": 0,
             }
+    # One warning for each normalised label, however many cadences carry it.
+    for label in ("K", ""):
+        [unknown] = [r for r in caplog.records if f"Unknown receiver band {label!r}" in r.message]
+        assert unknown.levelno == logging.WARNING
     messages = [r.message for r in caplog.records if r.levelno == logging.INFO]
-    assert sum("Unknown receiver band 'K'" in message for message in messages) == 1
-    assert sum("skipped 0 of 1 grid tiles" in message for message in messages) == 2
+    assert sum("skipped 0 of 1 grid tiles" in message for message in messages) == 4
 
 
 def test_plan_tile_refuses_no_searchable_tiles(receiver_region_planner, caplog):

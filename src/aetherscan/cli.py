@@ -3149,6 +3149,29 @@ def collect_validation_errors(
                     fix_kind="cross_param",
                 )
             )
+        elif skip_receiver_regions:
+            # NOTE: the planner reads the receiver band from the cadence group key, with the
+            # column names normalised as here (preprocessing._cadence_key_values). Without
+            # a band column every label is empty, so nothing would be skipped, silently;
+            # with two, the later one would replace the other.
+            band_cols = _resolve(
+                args, "cadence_group_by_cols", config.inference.cadence_group_by_cols
+            )
+            band_cols = band_cols if isinstance(band_cols, (list, tuple)) else ()
+            n_band_cols = [str(col).strip().lower() for col in band_cols].count("band")
+            if n_band_cols != 1:
+                errors.append(
+                    ValidationError(
+                        field="inference.skip_receiver_regions",
+                        current=skip_receiver_regions,
+                        message=(
+                            "--skip-receiver-regions needs exactly one Band column in "
+                            f"--cadence-group-by-cols (found {n_band_cols}): the receiver "
+                            "band is read from the cadence group key"
+                        ),
+                        fix_kind="cross_param",
+                    )
+                )
 
         decision_score = _resolve(args, "decision_score", config.inference.decision_score)
         if decision_score not in ("deterministic", "mc_mean"):
