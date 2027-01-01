@@ -133,8 +133,10 @@ enters cadence geometry validation, as in production.
 The tool honors `inference.skip_receiver_regions` in the saved config for both proposals.
 It uses the cadence's band label and resolved frequency axis. A coarse channel, detection
 window, stamp, or tile is skipped only if its whole closed extent lies in a skipped region.
-Extents that straddle a boundary are searched. An unknown band label skips nothing, and the
-tool logs a warning for each such cadence. See
+Extents that straddle a boundary are searched. An unknown band label skips nothing: the
+tool says so once per band on the console, and the run's provenance (`receiver_regions` in
+`run.json` and in the summary) records, for each band of the run, whether the table knows
+it and the range and notches applied. See
 [receiver-region skipping in preprocessing](PREPROCESSING.md#receiver-region-skipping).
 
 With the same inputs and seed, switching the setting leaves the placements and injected
@@ -212,6 +214,13 @@ scores with the scores returned by inference, and candidates with the inference 
 
 ## Limits
 
+With receiver skipping on, the pipeline refuses a cadence that has no searchable coarse
+channel or tile (`skipped_no_searchable_channels`, `skipped_no_searchable_tiles`). The tool
+still measures such a cadence, so that every trial keeps its pair in a run with the setting
+off: receiver skipping alone does not discard it. Its placed trials are all
+`skipped_region`; they count in `measured` and in the rates over all trials, and they are
+left out of `candidate_given_searched`. Placement misses are listed as misses, as always.
+
 For `mc_mean`, recovery is conditional on the configured screen, finite draw count,
 and seed. Near the cutoff, another draw count or seed can change a verdict. The binomial
 intervals concern trial outcomes under the chosen run and do not quantify this
@@ -231,8 +240,11 @@ tests exercise staging order and size with synthetic arrays and do not test GPU 
   remains for a bin outside the grid. The S/N cell denotes the requested value.
   With receiver skipping on, `reference_in_skipped_region` records whether the reference
   bin itself lies in a skipped region. Its verdict has attribution `skipped_region` when the
-  reference bin is in a skipped region and no kept stamp or tile covers it. A covering
-  straddler uses the ordinary verdict stages.
+  reference bin is in a skipped region, no kept stamp or tile covers it, and `raw_hit` is
+  not true. A covering straddler uses the ordinary verdict stages. `absorbed` comes first:
+  when a stamp the pipeline would place covers the bin (`raw_hit`) and merging removed its
+  hit, the trial was searched, also when the bin lies in a skipped region under a
+  straddling stamp.
   The signal's `f0_hz` is relative to the recorded `plate_start_bin`. Each stamp's
   `reference_offset` is its reference bin minus its start bin, in native channels from zero
   through the stamp width minus one.

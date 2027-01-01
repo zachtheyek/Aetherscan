@@ -95,6 +95,11 @@ def extent_skipped(intervals: Sequence[tuple[int, int]], first: int, last: int) 
     return any(low <= first <= last <= high for low, high in intervals)
 
 
+def unknown_band_message(band: str) -> str:
+    """The one wording for a band label the receiver table does not know."""
+    return f"Unknown receiver band {band!r}; no receiver regions skipped"
+
+
 def region_record(band: str) -> dict:
     """Describe the applied receiver table entry in sidecar JSON types."""
     receiver = RECEIVER_BANDS.get(band)

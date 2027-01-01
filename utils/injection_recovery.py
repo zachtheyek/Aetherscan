@@ -353,6 +353,11 @@ def run(args):
     from aetherscan import location_probe as probe  # noqa: PLC0415
     from aetherscan.backgrounds import _git_commit, _sha256  # noqa: PLC0415
     from aetherscan.preprocessing import CadenceSkipError  # noqa: PLC0415
+    from aetherscan.receiver_bands import (  # noqa: PLC0415
+        band_label,
+        region_record,
+        unknown_band_message,
+    )
     from aetherscan.signal_model import InjectionSpec  # noqa: PLC0415
 
     config = configure_inference(args)
@@ -408,6 +413,16 @@ def run(args):
         "inputs": source_stats(cadences),
         "selection_skips": list(skips),
     }
+    if config.inference.skip_receiver_regions:
+        # What the setting applies per band of the cadences that are measured (`bands` also
+        # holds the labels of cadences the selection left out). A label the table does not
+        # know leaves nothing out: the artifacts and the console must say so, or a mistyped
+        # --band reads as "the setting changes nothing".
+        labels = sorted({band_label(cadence.band) for cadence in cadences})
+        provenance["receiver_regions"] = {label: region_record(label) for label in labels}
+        for label in labels:
+            if not provenance["receiver_regions"][label]["known_band"]:
+                print(unknown_band_message(label), file=sys.stderr)
 
     assets = None
 

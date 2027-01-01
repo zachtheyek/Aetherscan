@@ -58,6 +58,7 @@ from aetherscan.receiver_bands import (
     region_record,
     region_record_matches,
     skipped_index_intervals,
+    unknown_band_message,
 )
 from aetherscan.run_state import inference_config_fingerprint, preprocessing_config_fingerprint
 
@@ -2550,7 +2551,7 @@ class DataPreprocessor:
         with self._unknown_receiver_bands_lock:
             if band not in self._unknown_receiver_bands:
                 self._unknown_receiver_bands.add(band)
-                logger.warning(f"Unknown receiver band {band!r}; no receiver regions skipped")
+                logger.warning(unknown_band_message(band))
 
     def _plan_tile_cadence(
         self,

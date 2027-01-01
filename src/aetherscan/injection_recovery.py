@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import logging
 import math
 import multiprocessing
 import os
@@ -22,12 +21,7 @@ import numpy as np
 
 from aetherscan import location_probe as probe
 from aetherscan import tile_grid
-from aetherscan.receiver_bands import (
-    RECEIVER_BANDS,
-    band_label,
-    extent_skipped,
-    skipped_index_intervals,
-)
+from aetherscan.receiver_bands import band_label, extent_skipped, skipped_index_intervals
 from aetherscan.signal_model import (
     _FWHM_PER_SIGMA,
     _TAIL_SIGMA,
@@ -55,8 +49,6 @@ if TYPE_CHECKING:
     StampScorer = Callable[
         [np.ndarray, list[int], Config, list[str]], tuple[StampScores, np.ndarray]
     ]
-
-logger = logging.getLogger(__name__)
 
 VERSION = 4
 ON = (0, 2, 4)
@@ -364,10 +356,6 @@ def open_cadence(cadence: Cadence, config: Config) -> tuple[probe.ProbeContext, 
         if settings.skip_receiver_regions
         else ()
     )
-    if settings.skip_receiver_regions and band not in RECEIVER_BANDS:
-        # Nothing is left out for this cadence, so its pair with the setting off is identical:
-        # say why, or a mistyped --band reads as "the setting changes nothing".
-        logger.warning(f"Unknown receiver band {band!r}; no receiver regions skipped")
     context = probe.ProbeContext(
         paths,
         axis,
@@ -667,12 +655,17 @@ def verdict(
     raw_hit = None if raw is None else raw.ed_would_propose
     if candidate:
         stage = "candidate"
+    elif not starts and raw_hit:
+        # A stamp the pipeline would place covers the bin, and merging removed its hit:
+        # the trial was searched, also when the bin itself lies in a skipped region (the
+        # stamp straddles its edge).
+        stage = "absorbed"
     elif not starts and extent_skipped(skipped_intervals, reference, reference):
         stage = "skipped_region"
     elif not starts and raw is None:
         stage = "no_tile"
     elif not starts:
-        stage = "absorbed" if raw_hit else "no_raw_hit"
+        stage = "no_raw_hit"
     elif not any(stamp["valid"] for stamp in stamps):
         stage = "invalid_stamp"
     elif any(stamp["screen_pass"] for stamp in stamps):

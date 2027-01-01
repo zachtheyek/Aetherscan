@@ -678,20 +678,13 @@ def test_receiver_grid_uses_searchable_starts(notch_cadence, monkeypatch):
         assert records[1][name]["attribution"] != "skipped_region"
 
 
-def test_unknown_receiver_band_skips_nothing(notch_cadence, caplog):
+def test_unknown_receiver_band_skips_nothing(notch_cadence, caplog, capsys):
     cadence, config = notch_cadence
-    unknown = replace(cadence, band=" unknown ")
-    config.inference.skip_receiver_regions = False
-    with caplog.at_level(logging.WARNING, logger=recovery.__name__):
-        recovery.open_cadence(unknown, config)
-        assert caplog.records == []
-        config.inference.skip_receiver_regions = True
-        recovery.open_cadence(cadence, config)
-        assert caplog.records == []
-        context, time = recovery.open_cadence(unknown, config)
-    assert [record.message for record in caplog.records] == [
-        "Unknown receiver band 'UNKNOWN'; no receiver regions skipped"
-    ]
+    with caplog.at_level(logging.WARNING):
+        context, time = recovery.open_cadence(replace(cadence, band=" unknown "), config)
+    # The tool's run announces an unknown band once; opening a cadence says nothing.
+    assert caplog.records == []
+    assert "Unknown" not in "".join(capsys.readouterr())
     assert context.band == "UNKNOWN"
     assert context.skipped_intervals == ()
     records = _measure_proposal(context, time, "tile_grid")
@@ -1094,10 +1087,36 @@ def test_prepare_location_does_not_read_a_left_out_coarse_channel(notch_cadence,
     assert 0 not in [call.args[2] for call in read.call_args_list]
 
 
+@pytest.mark.parametrize(
+    ("raw_hit", "in_region", "attribution"),
+    [
+        # A stamp the pipeline would place covers the bin and merging removed its hit: the
+        # trial was searched, also when the bin lies in a skipped region under a straddler.
+        (True, True, "absorbed"),
+        (True, False, "absorbed"),
+        (False, True, "skipped_region"),
+        (False, False, "no_raw_hit"),
+        (None, True, "skipped_region"),
+        (None, False, "no_tile"),
+    ],
+)
+def test_verdict_without_a_covering_stamp(raw_hit, in_region, attribution):
+    raw = None if raw_hit is None else SimpleNamespace(ed_would_propose=raw_hit, proposal_max_k2=9)
+    reference = 2850 if in_region else 3500
+    result = recovery.verdict(raw, [], {}, reference, ((0, 3300),))
+    assert result["attribution"] == attribution
+    assert result["proposed"] is result["candidate"] is False
+    # With no skipped regions the same inputs give what they always gave.
+    plain = recovery.verdict(raw, [], {}, reference)
+    expected = {True: "absorbed", False: "no_raw_hit", None: "no_tile"}[raw_hit]
+    assert plain["attribution"] == expected
+
+
 def test_receiver_summary_rate_uses_searched_placements():
     cell = recovery.Cell("eti", 30, (0, 0), (2, 5))
     records = []
-    for stage in ("candidate", "no_raw_hit", "skipped_region"):
+    # An absorbed trial was searched: it stays in the denominator of the searched rate.
+    for stage in ("candidate", "no_raw_hit", "absorbed", "skipped_region"):
         candidate = stage == "candidate"
         result = {"proposed": candidate, "candidate": candidate, "attribution": stage}
         records.append(
@@ -1110,11 +1129,16 @@ def test_receiver_summary_rate_uses_searched_placements():
             }
         )
     provenance = {"config": {"inference": {"skip_receiver_regions": True}}}
-    summary = recovery.summarize(records, ["L", "X"], [cell], 3, provenance, [], [])
+    summary = recovery.summarize(records, ["L", "X"], [cell], 4, provenance, [], [])
     row, empty = summary["cells"]
-    assert row["attribution"] == {"candidate": 1, "no_raw_hit": 1, "skipped_region": 1}
-    assert row["candidate"]["total"] == 3
-    assert row["candidate_given_searched"] == recovery.interval(1, 2)
+    assert row["attribution"] == {
+        "candidate": 1,
+        "no_raw_hit": 1,
+        "absorbed": 1,
+        "skipped_region": 1,
+    }
+    assert row["candidate"]["total"] == 4
+    assert row["candidate_given_searched"] == recovery.interval(1, 3)
     assert empty["candidate_given_searched"] == recovery.interval(0, 0)
     assert summary["provenance"] == provenance
 
@@ -1573,6 +1597,71 @@ def test_receiver_skipping_off_matches_head(tmp_path, monkeypatch, arrays_contex
         "b43fb0ec23c98d0ef1dd729cda24d5d7690c46ef336c95e137b6e9556f364377",
         "1d5b8f21b016a2c5569d3f3c220f95558d221b6e9b8fc06b1b2bd3255c3c9a4f",
         "1c373022d92d663dacf3fb68c90eddc17f3a10e0d23ea23f1d6c33691cf15ecd",
+    ]
+
+
+def test_run_records_and_announces_an_unknown_receiver_band(
+    tmp_path, monkeypatch, arrays_context, capsys
+):
+    """With the setting on, a band the table does not know leaves nothing out. The run's
+    provenance says so and the console says it once per band, so that a mistyped --band
+    cannot read as "the setting changes nothing"."""
+    context, time = arrays_context
+    config = context.config
+    config.inference.skip_receiver_regions = True
+    config_path = tmp_path / "model.json"
+    config_path.write_text(json.dumps(config.to_dict()), encoding="utf-8")
+    cli, args = _parse_recovery(
+        config_path, "--proposal", "tile_grid", "--kinds", "eti", "--injections-per-cell", "1"
+    )
+    args.output_dir = tmp_path / "recovery"
+    item = _grid_injection(context, time, 800)
+    paths = tuple(context.h5_paths)
+    cadences = [
+        recovery.Cadence(" zz ", {"target": "A"}, paths),
+        recovery.Cadence("ZZ", {"target": "B"}, paths[::-1]),
+        recovery.Cadence("L", {"target": "C"}, paths[1:] + paths[:1]),
+        recovery.Cadence("yy", {"target": "D"}, paths[2:] + paths[:2]),
+    ]
+    # `bands` also names a label that only a cadence left out by the selection carries.
+    monkeypatch.setitem(
+        cli["run"].__globals__,
+        "select_cadences",
+        lambda *_: (cadences, {" zz ", "ZZ", "L", "yy", "excluded"}, [], []),
+    )
+    monkeypatch.setitem(cli["run"].__globals__, "source_stats", lambda _: {})
+    monkeypatch.setitem(cli["run"].__globals__, "plot_curves", lambda *_: None)
+    monkeypatch.setattr(recovery, "grid", lambda *_: [item.request.cell])
+    monkeypatch.setattr(recovery, "open_cadence", lambda *_: (context, time))
+    monkeypatch.setattr(recovery, "place_injection", lambda *_: (item, ""))
+    monkeypatch.setattr(
+        recovery,
+        "stamp_scores",
+        lambda *args: {start: {"valid": True, "is_candidate": True} for start in args[1]},
+    )
+    monkeypatch.setattr("aetherscan.backgrounds._git_commit", lambda: "head")
+    monkeypatch.setattr("aetherscan.backgrounds._sha256", lambda _: "digest")
+    monkeypatch.chdir(tmp_path)
+    cli["run"](args)
+
+    expected = {
+        "L": {
+            "band": "L",
+            "known_band": True,
+            "range_mhz": [1100.0, 1900.0],
+            "notches_mhz": [[1200.0, 1340.0]],
+        },
+        "YY": {"band": "YY", "known_band": False, "range_mhz": None, "notches_mhz": []},
+        "ZZ": {"band": "ZZ", "known_band": False, "range_mhz": None, "notches_mhz": []},
+    }
+    run = json.loads((args.output_dir / "checkpoints/run.json").read_text(encoding="utf-8"))
+    summary = json.loads((args.output_dir / "summary.json").read_text(encoding="utf-8"))
+    assert run["receiver_regions"] == summary["provenance"]["receiver_regions"] == expected
+    # Once for each unknown label, however many cadences carry it, and not for a known band.
+    announced = [line for line in capsys.readouterr().err.splitlines() if "Unknown" in line]
+    assert announced == [
+        "Unknown receiver band 'YY'; no receiver regions skipped",
+        "Unknown receiver band 'ZZ'; no receiver regions skipped",
     ]
 
 
