@@ -207,6 +207,7 @@ Use `--no-skip-receiver-regions` to set it to `false`. Omitting both flags keeps
 value, which defaults to `false` for configurations without the field. Only `true`
 contributes to either fingerprint, and validation currently accepts it only with
 `--proposal tile_grid`.
+The resolved setting must be a boolean, so either flag can override a malformed saved value.
 
 ## The CLI surface
 

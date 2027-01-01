@@ -3474,7 +3474,13 @@ def test_infer_tile_cadence(tile_streaming, monkeypatch, invalid, keep_candidate
     summary = json.loads(row["confidence_summary"])
     assert summary["n_load_rejected"] == len(invalid)
     assert summary["n_tiles"] == 6 and summary["proposal"] == "tile_grid"
-    assert "n_grid_tiles" not in summary and "n_skipped_tiles" not in summary
+    assert not {"receiver_band", "n_grid_tiles", "n_skipped_tiles"}.intersection(summary)
+    if invalid:
+        ranges = summary["rejected_tile_ranges"]
+        assert tuple(index for first, last in ranges for index in range(first, last + 1)) == invalid
+        assert all(right[0] > left[1] + 1 for left, right in zip(ranges, ranges[1:], strict=False))
+    else:
+        assert "rejected_tile_ranges" not in summary
     prefix = f"inference.infer_cadence_{unit.index:03d}"
     assert db.flush()
     stages = db.query_pipeline_stages(tag="test_v1")
@@ -3502,6 +3508,76 @@ def receiver_region_cadence(tile_streaming):
         with h5py.File(path, "r+") as handle:
             handle["data"].attrs.update(fch1=1148.0, foff=52 / 4096)
     return unit, preprocessor.process_pending_cadence(unit)
+
+
+@pytest.mark.parametrize("rejected", [0, 2])
+def test_tile_rejection_ranges_use_kept_indices(tile_streaming, rejected):
+    db, strategy, make_preprocessor, infer_tile, _ = tile_streaming
+    config = get_config()
+    config.inference.skip_receiver_regions = True
+    preprocessor = make_preprocessor(n_chans=5 * 4096)
+    [unit] = preprocessor.plan_cadences()
+    for path in unit.group.h5_paths:
+        with h5py.File(path, "r+") as handle:
+            handle["data"].attrs.update(fch1=1200.0, foff=52 / 4096)
+    _invalidate_tiles(unit, [rejected + 2])
+    cadence = preprocessor.process_pending_cadence(unit)
+    assert cadence.n_hits == 3
+    result = infer_tile(
+        InferencePipeline(strategy=strategy),
+        unit,
+        cadence,
+        inference_config_fingerprint(config.to_dict()),
+    )
+    assert result["snippet_indices"].tolist() == [i for i in range(3) if i != rejected]
+    [row] = db.query_inference_cadences(tag="test_v1", status="inferred")
+    summary = json.loads(row["confidence_summary"])
+    assert summary["n_load_rejected"] == 1
+    assert summary["rejected_tile_ranges"] == [[rejected, rejected]]
+
+
+@pytest.mark.parametrize("skip", [False, True], ids=["full-grid", "kept-grid"])
+@pytest.mark.parametrize("axis", ["nchans", "fch1", "foff"])
+def test_tile_sidecar_geometry_must_match_planner(tile_streaming, monkeypatch, skip, axis):
+    _, _, make_preprocessor, _, _ = tile_streaming
+    config = get_config()
+    config.inference.skip_receiver_regions = skip
+    preprocessor = make_preprocessor()
+    [unit] = preprocessor.plan_cadences()
+    for path in unit.group.h5_paths:
+        with h5py.File(path, "r+") as handle:
+            handle["data"].attrs.update(fch1=1148.0, foff=52 / 4096)
+    cadence = preprocessor.process_pending_cadence(unit)
+    path = Path(cadence.metadata_path)
+    metadata = json.loads(path.read_text())
+    geometry = metadata["geometry"]
+    geometry[axis] += {"nchans": 4096, "fch1": 52.0, "foff": 8 / 4096}[axis]
+    nchans, fch1, foff = (geometry[key] for key in ("nchans", "fch1", "foff"))
+    full = tile_grid.tile_starts(nchans, 4096, 4096)
+    starts = tile_grid.searchable_starts(full, fch1, foff, 4096, "L") if skip else full
+    if skip:
+        metadata["receiver_regions"] = tile_grid.receiver_region_record(
+            "L", len(full), len(full) - len(starts)
+        )
+    cadence.n_hits = metadata["n_tiles"] = len(starts)
+    metadata["stamp_starts"] = starts.tolist()
+    metadata["stamp_frequencies_mhz"] = (fch1 + foff * (starts + 2048)).tolist()
+    path.write_text(json.dumps(metadata))
+    build_grid = Mock(side_effect=AssertionError("built a grid from a corrupt sidecar"))
+    monkeypatch.setattr(tile_grid, "tile_starts", build_grid)
+    with pytest.raises(PermanentCadenceInferenceError, match="geometry does not match the planned"):
+        main._load_cadence_provenance(cadence, cadence.n_hits, config, grid=True)
+    build_grid.assert_not_called()
+
+
+def test_tile_cadence_requires_planned_geometry(tile_streaming):
+    _, _, make_preprocessor, _, _ = tile_streaming
+    preprocessor = make_preprocessor()
+    [unit] = preprocessor.plan_cadences()
+    cadence = preprocessor.process_pending_cadence(unit)
+    cadence.tile_geometry = None
+    with pytest.raises(ValueError, match="missing its planned geometry"):
+        main._load_cadence_provenance(cadence, cadence.n_hits, get_config(), grid=True)
 
 
 def test_infer_tile_cadence_skips_receiver_regions(
@@ -3560,6 +3636,7 @@ def test_infer_tile_cadence_skips_receiver_regions(
     [row] = db.query_inference_cadences(tag="test_v1", status="inferred")
     summary = json.loads(row["confidence_summary"])
     assert summary["n_tiles"] == 4
+    assert summary["receiver_band"] == "L"
     assert summary["n_grid_tiles"] == 6
     assert summary["n_skipped_tiles"] == 2
 
@@ -3789,6 +3866,8 @@ def test_tile_cadence_refuses_buffers_sized_for_another_block(tile_streaming, mo
     [
         ("stamp_starts", [-4096, 0, 4096, 8192, 12288, 16384]),
         ("stamp_starts", [0.5, 4096, 8192, 12288, 16384, 20480]),
+        ("stamp_starts", [False, 4096, 8192, 12288, 16384, 20480]),
+        ("n_tiles", 9),
         ("stamp_starts", [0, 4096]),
         ("stamp_starts", [0, 4096, 8192, 4096, 16384, 20480]),
         ("stamp_starts", [0, 4096, 4096, 12288, 16384, 20480]),
@@ -3817,6 +3896,8 @@ def test_tile_cadence_refuses_buffers_sized_for_another_block(tile_streaming, mo
     ids=[
         "negative",
         "not-integers",
+        "bool-start",
+        "wrong-n-tiles",
         "too-few",
         "decreasing",
         "repeated",
@@ -3969,6 +4050,166 @@ def test_tile_streaming_resume_and_changed_config_guard(tile_streaming, monkeypa
         _run_streaming_csv_inference(preprocessor, strategy)
 
 
+@pytest.mark.parametrize(
+    ("skip", "original_band", "new_band", "refusal"),
+    [
+        pytest.param(
+            True,
+            "L",
+            "S",
+            "was scored under receiver band 'L' and the catalogue now gives 'S'",
+            id="changed-band",
+        ),
+        pytest.param(True, "L", " l ", None, id="equivalent-band"),
+        pytest.param(False, "L", "S", None, id="skipping-disabled"),
+        pytest.param(True, None, None, None, id="unchanged-ragged-catalogue"),
+        pytest.param(
+            True,
+            "None",
+            None,
+            "was scored under receiver band 'NONE' and the catalogue now gives ''",
+            id="literal-none-to-missing",
+        ),
+        pytest.param(
+            True,
+            None,
+            "None",
+            "was scored under receiver band '' and the catalogue now gives 'NONE'",
+            id="missing-to-literal-none",
+        ),
+    ],
+)
+def test_tile_retry_checks_recorded_receiver_band(
+    tile_streaming, monkeypatch, skip, original_band, new_band, refusal
+):
+    db, strategy, make_preprocessor, _, fake = tile_streaming
+    config = get_config()
+    config.inference.skip_receiver_regions = skip
+    preprocessor = make_preprocessor(("A", "B"))
+    first, second = preprocessor.plan_cadences()
+    for unit in (first, second):
+        for path in unit.group.h5_paths:
+            with h5py.File(path, "r+") as handle:
+                handle["data"].attrs.update(fch1=1770.0, foff=52 / 4096)
+
+    columns = config.inference.cadence_group_by_cols
+    band_index = columns.index("Band")
+    catalogue = Path(first.group.csv_path)
+
+    def write_catalogue(first_band):
+        with catalogue.open("w", newline="") as file:
+            writer = csv.writer(file)
+            writer.writerow(
+                [
+                    *(col for col in columns if col != "Band"),
+                    config.inference.cadence_h5_path_col,
+                    "Band",
+                ]
+            )
+            for unit in (first, second):
+                fields = [value for i, value in enumerate(unit.group.key) if i != band_index]
+                band = first_band if unit is first else "L"
+                for path in unit.group.h5_paths:
+                    # Omit the trailing field entirely so DictReader returns None for it.
+                    row = [*fields, path]
+                    if band is not None:
+                        row.append(band)
+                    writer.writerow(row)
+
+    write_catalogue(original_band)
+    bad_path = second.group.h5_paths[0]
+    fail_once = Mock(side_effect=OSError("transient tile read error"))
+    if fake is None:
+        read = tile_grid.read_tile_block
+
+        def read_block(context, starts):
+            if context.h5_paths[0] == bad_path and not fail_once.called:
+                fail_once()
+            return read(context, starts)
+
+        monkeypatch.setattr(tile_grid, "read_tile_block", read_block)
+    else:
+        read_file = tile_reader._read_tile_file
+
+        def read_one_file(slot, observation, path, starts, kwargs, dtype):
+            if path == bad_path and not fail_once.called:
+                fail_once()
+            return read_file(slot, observation, path, starts, kwargs, dtype)
+
+        monkeypatch.setattr(tile_reader, "_read_tile_file", read_one_file)
+
+    with pytest.raises(InferencePassError, match="transient tile read error"):
+        _run_streaming_csv_inference(preprocessor, strategy)
+    fail_once.assert_called_once()
+    assert db.flush()
+    query = db.query_inference_cadences
+    [completed] = query(tag="test_v1", status="inferred")
+    assert completed["npy_path"] == first.npy_path
+    assert completed["n_stamps"] == (3 if skip and original_band == "L" else 6)
+    assert json.loads(completed["cadence_key"])[band_index] == str(original_band)
+    [failed] = query(tag="test_v1", status="failed")
+    assert failed["npy_path"] == second.npy_path
+    rows_before = query(npy_path=first.npy_path, include_superseded=True)
+    sidecar = Path(preprocessor.cadence_metadata_path(first.npy_path))
+    sidecar_before = sidecar.read_bytes()
+    if skip:
+        applied_band = "" if original_band is None else original_band.upper()
+        assert json.loads(completed["confidence_summary"])["receiver_band"] == applied_band
+        assert json.loads(sidecar_before)["receiver_regions"]["band"] == applied_band
+
+    if new_band != original_band:
+        write_catalogue(new_band)
+
+    process = Mock(wraps=preprocessor.process_pending_cadence)
+    monkeypatch.setattr(preprocessor, "process_pending_cadence", process)
+    if refusal:
+        with pytest.raises(NonRetryableInferenceError, match=f"{refusal}.*new --save-tag") as error:
+            _run_streaming_csv_inference(preprocessor, strategy)
+        assert "Cadence ('A'," in str(error.value)
+        process.assert_not_called()
+        assert query(tag="test_v1", status="failed") == [failed]
+        assert query(tag="test_v1", status="inferred") == [completed]
+    else:
+        totals = _run_streaming_csv_inference(preprocessor, strategy)
+        assert totals["n_cadences"] == 2 and totals["n_skipped"] == 1
+        assert process.call_count == 1 and process.call_args.args[0].npy_path == second.npy_path
+        assert {row["npy_path"] for row in query(tag="test_v1", status="inferred")} == {
+            first.npy_path,
+            second.npy_path,
+        }
+    assert query(npy_path=first.npy_path, include_superseded=True) == rows_before
+    assert sidecar.read_bytes() == sidecar_before
+
+
+@pytest.mark.parametrize("tile_streaming", [1], ids=["sequential"], indirect=True)
+@pytest.mark.parametrize(
+    "summary",
+    [None, "{", "[]", "{}", '{"receiver_band": 1}'],
+    ids=["no-summary", "malformed-json", "not-an-object", "missing-band", "non-string-band"],
+)
+def test_tile_resume_refuses_unreadable_receiver_band(tile_streaming, monkeypatch, summary):
+    db, strategy, make_preprocessor, _, _ = tile_streaming
+    config = get_config()
+    config.inference.skip_receiver_regions = True
+    preprocessor = make_preprocessor()
+    [unit] = preprocessor.plan_cadences()
+    row = {
+        "npy_path": unit.npy_path,
+        "status": "inferred",
+        "config_fingerprint": inference_config_fingerprint(config.to_dict()),
+        "cadence_key": json.dumps(unit.group.key),
+        "confidence_summary": summary,
+    }
+    monkeypatch.setattr(db, "query_inference_cadences", Mock(return_value=[row]))
+    process = Mock(side_effect=AssertionError("should refuse before planning any tiles"))
+    monkeypatch.setattr(preprocessor, "process_pending_cadence", process)
+    with pytest.raises(
+        NonRetryableInferenceError, match="has no readable receiver band.*new --save-tag"
+    ):
+        _run_streaming_csv_inference(preprocessor, strategy)
+    process.assert_not_called()
+
+
 def test_tile_streaming_with_the_figure_suite(tile_streaming, monkeypatch, caplog):
     _, strategy, make_preprocessor, infer_tile, fake = tile_streaming
     config = get_config()
@@ -4070,17 +4311,37 @@ def test_stamp_run_in_a_tile_directory_is_not_retried(tile_streaming):
     assert sorted(path.name for path in directory.iterdir()) == [".tile_grid"]
 
 
-def test_tile_streaming_failure_does_not_stop_next_cadence(tile_streaming):
+@pytest.mark.parametrize("all_invalid", [True, False], ids=["all-invalid", "score-failed"])
+def test_tile_streaming_failure_does_not_stop_next_cadence(
+    tile_streaming, monkeypatch, all_invalid
+):
     db, strategy, make_preprocessor, infer_tile, fake = tile_streaming
     preprocessor = make_preprocessor(("A", "B"))
     failed, succeeding = preprocessor.plan_cadences()
-    _invalidate_tiles(failed, range(6))
-    with pytest.raises(inference.InferencePassError, match="all 6 tiles were rejected"):
+    _invalidate_tiles(failed, range(6) if all_invalid else [0, 2])
+    if all_invalid:
+        reason = "all 6 tiles were rejected by the validity filter"
+        failure_type = "PermanentCadenceInferenceError"
+    else:
+        reason = "scoring failed after the first block"
+        failure_type = "RuntimeError"
+        run = InferencePipeline.run_inference
+
+        def fail_second_block(pipeline, **kwargs):
+            if kwargs["npy_path"] == failed.npy_path and kwargs["snippet_indices"][0] >= 2:
+                raise RuntimeError(reason)
+            return run(pipeline, **kwargs)
+
+        monkeypatch.setattr(InferencePipeline, "run_inference", fail_second_block)
+    with pytest.raises(inference.InferencePassError, match=reason):
         _run_streaming_csv_inference(preprocessor, strategy)
     assert db.flush()
     [failed_row] = db.query_inference_cadences(tag="test_v1", status="failed")
     [inferred] = db.query_inference_cadences(tag="test_v1", status="inferred")
     assert failed_row["npy_path"] == failed.npy_path and failed_row["n_stamps"] == 6
+    assert json.loads(failed_row["confidence_summary"]) == {
+        "failure_reason": f"{failure_type}: {reason}",
+    }
     assert inferred["npy_path"] == succeeding.npy_path
 
 

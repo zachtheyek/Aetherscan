@@ -38,7 +38,7 @@ tests/
 ├── unit/                        # fast, hardware-independent; the CI surface
 │   ├── test_config.py               # singleton semantics, to_dict round-trip
 │   ├── test_cli_validation.py       # tag pattern, divisibility, saved config, active inference inputs, proposal selection and model geometry
-│   │                                # receiver-region flag, fallback, and proposal check
+│   │                                # receiver flags, saved boolean values, proposal checks
 │   ├── test_print_cli_help.py       # Standalone help output and target validation
 │   ├── test_headless_backend.py     # fresh interpreter: Agg default, explicit MPLBACKEND preserved
 │   ├── test_tag_guards.py           # save-tag dedup matrix: local/HF collisions, --force-tag
@@ -68,7 +68,7 @@ tests/
 │   ├── test_rf_metrics.py           # pure RF eval-metric helper: AUC/AP/Brier/confusion/quantile hand-computed cases, degenerate single-class split
 │   ├── test_shap_parallel.py        # positive-class shape normalization + MP-vs-single-process byte-identity (all three passes)
 │   ├── test_preprocessing.py        # k² equivalence gates, dedup, grouping, DC spike, spline, tile planning, tag paths and directory guards
-│   │                                # receiver-region sidecars, unknown bands, and empty grids
+│   │                                # receiver sidecars, unknown bands, duplicate conflicts
 │   ├── test_preprocessing_geometry.py # HDF5 grid and time rows, cache fingerprints, skip provenance
 │   ├── test_normalization.py        # transform and inverse parity, scratch bounds, training/inference parity
 │   ├── test_pfb.py                  # response shape/symmetry/flatness, C++ sinc cross-check
@@ -77,7 +77,8 @@ tests/
 │   ├── test_inference_viz.py        # every figure smoke-tested against tiny synthetic inputs; tile runs' figure selection
 │   ├── test_main.py                 # streaming-loop resume/containment with stubbed stages; tile scoring, sidecar refusals and observation changes
 │   │                                # pooled tile timings, cache keywords, shutdown, worker loss
-│   │                                # gap-free reads, kept indices and pixels, receiver checks
+│   │                                # gap-free reads, planned geometry, inferred rejection runs
+│   │                                # applied receiver band on retries, including ragged CSVs
 │   ├── test_hf_hub.py               # revision resolution, artifact download, upload staging, card
 │   ├── test_db.py                   # writer thread, flush/supersede sentinels, migrations, queries
 │   ├── test_manager.py              # pool/SHM tracking and cleanup idempotence

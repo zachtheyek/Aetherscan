@@ -3128,7 +3128,16 @@ def collect_validation_errors(
         skip_receiver_regions = _resolve(
             args, "skip_receiver_regions", config.inference.skip_receiver_regions
         )
-        if skip_receiver_regions and proposal != "tile_grid":
+        if type(skip_receiver_regions) is not bool:
+            errors.append(
+                ValidationError(
+                    field="inference.skip_receiver_regions",
+                    current=skip_receiver_regions,
+                    message="inference.skip_receiver_regions must be a boolean",
+                    fix_kind="format",
+                )
+            )
+        elif skip_receiver_regions and proposal != "tile_grid":
             errors.append(
                 ValidationError(
                     field="inference.skip_receiver_regions",

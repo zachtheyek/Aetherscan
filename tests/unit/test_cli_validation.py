@@ -3590,6 +3590,33 @@ def test_skip_receiver_regions_cli_and_saved_config(tmp_path):
     assert config.inference.skip_receiver_regions is False
 
 
+@pytest.mark.parametrize("saved", ["false", "true", 1, 0, None])
+@pytest.mark.parametrize("flag", [None, "--skip-receiver-regions", "--no-skip-receiver-regions"])
+def test_skip_receiver_regions_refuses_nonboolean_saved_values(tmp_path, saved, flag):
+    config = get_config()
+    payload = config.to_dict()
+    payload["inference"]["skip_receiver_regions"] = saved
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(payload))
+    apply_saved_config(str(path))
+    options = ["inference", "--inference-files", "catalog.csv", "--proposal", "tile_grid"]
+    args = _parse(options if flag is None else [*options, flag])
+    errors = [
+        error
+        for error in collect_validation_errors(args, 1)
+        if error.field == "inference.skip_receiver_regions"
+    ]
+    if flag is None:
+        [error] = errors
+        assert type(error.current) is type(saved)
+        assert error.current == saved
+        assert "must be a boolean" in error.message
+    else:
+        assert errors == []
+        apply_args_to_config(args)
+        assert config.inference.skip_receiver_regions is (flag == "--skip-receiver-regions")
+
+
 @pytest.mark.parametrize("proposal_args", [[], ["--proposal", "tile_grid"]])
 def test_skip_receiver_regions_requires_tile_grid(proposal_args):
     config = get_config()

@@ -1152,6 +1152,7 @@ class CadenceResult:
     # Stamp-cache pruning (#302) only ever deletes freshly-extracted stamps, so a run
     # resumed over a handed-over cache can never destroy it.
     freshly_extracted: bool = False
+    tile_geometry: tuple[int, float, float] | None = None  # Planned nchans, fch1, foff.
 
     @property
     def cadence_identity(self) -> str:
@@ -2097,7 +2098,7 @@ class DataPreprocessor:
         expected_obs = self.config.inference.cadence_expected_obs
 
         units: list[PendingCadence] = []
-        planned_npy_paths: dict[str, list[str]] = {}
+        planned_npy_paths: dict[str, CadenceGroup] = {}
 
         for csv_filename in inference_files:
             csv_path = self.config.get_inference_file_path(csv_filename)
@@ -2127,15 +2128,28 @@ class DataPreprocessor:
                         f"files of an energy-detection run."
                     )
                 # Dedupe by content identity (#412): overlapping catalogs in one run can
-                # list the SAME cadence (same ordered h5 files) more than once. Identical
-                # cadences produce identical stamps and scores, and letting two units share
-                # one npy_path would double the work and let pruning race the duplicate's
-                # prefetch — plan the first occurrence only. Compare the h5 lists, not just
+                # list the SAME cadence (same ordered h5 files) more than once. Letting two
+                # units share one npy_path would double the work and let pruning race the
+                # duplicate's prefetch — plan the first occurrence only, and refuse a later
+                # one whose band label would keep other tiles. Compare the h5 lists, not just
                 # the 48-bit digest: a truncated-hash collision between two DIFFERENT
                 # cadences must never silently drop one of them.
                 planned = planned_npy_paths.get(npy_path)
                 if planned is not None:
-                    if list(planned) == list(group.h5_paths):
+                    if list(planned.h5_paths) == list(group.h5_paths):
+                        if self.config.inference.skip_receiver_regions:
+                            planned_band = band_label(
+                                _cadence_key_values(planned.key, group_by_cols).get("band")
+                            )
+                            band = band_label(
+                                _cadence_key_values(group.key, group_by_cols).get("band")
+                            )
+                            if band != planned_band:
+                                raise ValueError(
+                                    f"Duplicate cadence {group.key} at {npy_path} has conflicting "
+                                    f"receiver bands {planned_band!r} in {planned.csv_path} "
+                                    f"and {band!r} in {group.csv_path}"
+                                )
                         logger.info(
                             f"Skipping duplicate cadence {group.key} from {csv_filename}: an "
                             f"identical cadence (same ordered h5 files) is already planned "
@@ -2149,7 +2163,7 @@ class DataPreprocessor:
                         f"_cadence_npy_filename's digest prefix rather than dropping a "
                         f"cadence."
                     )
-                planned_npy_paths[npy_path] = group.h5_paths
+                planned_npy_paths[npy_path] = group
                 units.append(PendingCadence(group=group, npy_path=npy_path, index=len(units) + 1))
 
         if tile_proposal and units:
@@ -2560,7 +2574,14 @@ class DataPreprocessor:
             n_stamps=n_tiles,
             duration_s=time.time() - cadence_start_time,
         )
-        return CadenceResult(npy_path, group.h5_paths, group.key, n_tiles, metadata_path)
+        return CadenceResult(
+            npy_path,
+            group.h5_paths,
+            group.key,
+            n_tiles,
+            metadata_path,
+            tile_geometry=(geometry.nchans, geometry.fch1, geometry.foff),
+        )
 
     # NOTE: come back to this later (does a cadence snippet get created if only 1 of the ON observations crosses the threshold, or all 3? should probably be all 3 as of now since models are trained on signals that don't yet drift out of frame?)
     def _process_cadence(

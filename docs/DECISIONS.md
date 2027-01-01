@@ -287,6 +287,17 @@ per stage.**
 measured. A tile is skipped only when its whole extent lies outside the receiver range or
 inside a notch. Straddlers are searched. An unknown band label skips nothing. Record skips in
 the sidecar and manifest. Tile blocks never span gaps in the kept grid.**
+- Senior review: if skipping is enabled, refuse duplicate ordered files with conflicting
+  normalized band labels so catalogue order cannot change what is searched. Compare the
+  sidecar geometry with the planner's in-memory values before building the grid, and check
+  the raw start types and count so corrupted metadata cannot determine the search grid.
+  Require a boolean setting so a saved string cannot silently enable skipping. Record
+  maximal inclusive ranges of rejected kept-tile indices on inferred rows so the counted
+  rejections can be located in frequency. A failed cadence's next attempt can replace its
+  sidecar and change the indices, so its failed row carries no ranges. When skipping is on,
+  record the applied normalized band on the inferred row. Require a new tag if that label
+  differs from the current normalized label or is unreadable. The label decides which tiles
+  are searched, so a changed label is a changed run.
 - Decided: 2026-12-31, assistant.
 - Instead of: separate settings per proposal, skipping tiles that merely touch a skipped
   region, or recording skipped tiles only in the log.

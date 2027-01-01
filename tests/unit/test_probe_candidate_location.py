@@ -34,7 +34,7 @@ def _axis(fch1: float, foff: float, nchans: int):
     return SimpleNamespace(fch1=fch1, foff=foff, nchans=nchans)
 
 
-@pytest.mark.parametrize("skip", [True, False])
+@pytest.mark.parametrize("skip", [True, False, "false", "true", 1, 0, None])
 def test_probe_refuses_a_config_that_skips_receiver_regions(tmp_path, skip):
     import json  # noqa: PLC0415
 
@@ -49,7 +49,7 @@ def test_probe_refuses_a_config_that_skips_receiver_regions(tmp_path, skip):
         mc_draws=None,
         seed=None,
     )
-    if skip:
+    if skip is not False:
         with pytest.raises(ValueError, match="skip_receiver_regions"):
             probe._load_config(args)
     else:

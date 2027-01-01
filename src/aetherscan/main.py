@@ -793,6 +793,8 @@ def _load_cadence_provenance(
     *,
     grid: bool = False,
 ) -> tuple[list[int] | np.ndarray, dict, list[list[int]]]:
+    if grid and cadence_result.tile_geometry is None:
+        raise ValueError("tile cadence is missing its planned geometry")
     identities: list[list[int]] = []
     # Per-cadence provenance from the group key + metadata JSON
     receiver_regions = None
@@ -803,6 +805,10 @@ def _load_cadence_provenance(
             raise ValueError("expected a JSON object")
         stamp_starts = catalog_stamp_starts(metadata, n_file_rows)
         if grid:
+            if any(type(start) is not int for start in stamp_starts):
+                raise ValueError("stamp_starts must contain only integers")
+            if type(metadata["n_tiles"]) is not int or metadata["n_tiles"] != len(stamp_starts):
+                raise ValueError("n_tiles does not match the number of stamp_starts")
             stamp_starts = np.asarray(stamp_starts)
             if (
                 not np.issubdtype(stamp_starts.dtype, np.integer)
@@ -815,9 +821,11 @@ def _load_cadence_provenance(
             # message first, and it runs before geometry.nchans has been validated.
             tile_grid.check_tile_starts(stamp_starts, config)
             geometry = metadata["geometry"]
-            nchans = geometry["nchans"]
-            if type(nchans) is not int:
+            nchans, fch1, foff = cadence_result.tile_geometry
+            if type(geometry["nchans"]) is not int:
                 raise ValueError("geometry.nchans must be an integer")
+            if geometry["nchans"] != nchans or geometry["fch1"] != fch1 or geometry["foff"] != foff:
+                raise ValueError("geometry does not match the planned cadence")
             if int(stamp_starts[-1]) + config.inference.stamp_width > nchans:
                 raise ValueError("last tile extends beyond the band")
             if metadata["proposal"] != "tile_grid":
@@ -864,9 +872,7 @@ def _load_cadence_provenance(
                         cadence_result.key, config.inference.cadence_group_by_cols
                     ).get("band")
                 )
-                expected_starts = tile_grid.searchable_starts(
-                    full_starts, geometry["fch1"], geometry["foff"], width, band
-                )
+                expected_starts = tile_grid.searchable_starts(full_starts, fch1, foff, width, band)
                 expected_regions = tile_grid.receiver_region_record(
                     band, len(full_starts), len(full_starts) - len(expected_starts)
                 )
@@ -880,7 +886,6 @@ def _load_cadence_provenance(
                 stamp_starts, expected_starts
             ):
                 raise ValueError("stamp_starts do not match the configured grid")
-            fch1, foff = geometry["fch1"], geometry["foff"]
             frequencies = metadata["stamp_frequencies_mhz"]
             # NOTE: exact equality with the expression DataPreprocessor._plan_tile_cadence
             # writes: the two must keep the same order of operations.
@@ -997,6 +1002,7 @@ def _commit_cadence_inference(
     n_rejected: int,
     *,
     receiver_regions: dict | None = None,
+    rejected_tile_ranges: list[list[int]] | None = None,
 ) -> None:
     tag = config.checkpoint.save_tag
     confidence_summary = summarize_confidences(
@@ -1007,8 +1013,11 @@ def _commit_cadence_inference(
     confidence_summary["n_load_rejected"] = n_rejected
     if config.inference.proposal == "tile_grid":
         confidence_summary.update(proposal="tile_grid", n_tiles=cadence_result.n_hits)
+        if rejected_tile_ranges:
+            confidence_summary["rejected_tile_ranges"] = rejected_tile_ranges
         if receiver_regions is not None:
             confidence_summary.update(
+                receiver_band=receiver_regions["band"],
                 n_grid_tiles=receiver_regions["n_grid_tiles"],
                 n_skipped_tiles=receiver_regions["n_skipped_tiles"],
             )
@@ -1081,6 +1090,7 @@ def _infer_tile_cadence(
     candidate_indices: list[np.ndarray] = []
     candidate_stamps: list[np.ndarray] = []
     n_rejected = 0
+    rejected_tile_ranges: list[list[int]] = []
     stage_name = f"inference.infer_cadence_{unit.index:03d}"
     stage_totals = dict.fromkeys(
         (
@@ -1143,6 +1153,12 @@ def _infer_tile_cadence(
                             normalized = normalized[valid]
                     valid_positions = np.flatnonzero(valid)
                     n_rejected += len(block) - len(valid_positions)
+                    for position in np.flatnonzero(~valid):
+                        index = block.start + int(position)
+                        if rejected_tile_ranges and index == rejected_tile_ranges[-1][1] + 1:
+                            rejected_tile_ranges[-1][1] = index
+                        else:
+                            rejected_tile_ranges.append([index, index])
                     if len(valid_positions):
                         indices = (valid_positions + block.start).astype(np.int64, copy=False)
                         scored = pipeline.run_inference(
@@ -1230,6 +1246,7 @@ def _infer_tile_cadence(
             duration_s,
             n_rejected,
             receiver_regions=receiver_regions,
+            rejected_tile_ranges=rejected_tile_ranges,
         )
 
     results["provenance"] = provenance
@@ -1422,6 +1439,24 @@ def _run_streaming_csv_inference(
                 )
                 pending.append(unit)
             continue
+        if tile_proposal and config.inference.skip_receiver_regions:
+            columns = config.inference.cadence_group_by_cols
+            current_band = band_label(_cadence_key_values(unit.group.key, columns).get("band"))
+            try:
+                summary = json.loads(manifest_row.get("confidence_summary"))
+            except (TypeError, ValueError):
+                summary = None
+            recorded_band = summary.get("receiver_band") if isinstance(summary, dict) else None
+            if not isinstance(recorded_band, str) or recorded_band != current_band:
+                detail = (
+                    "has no readable receiver band"
+                    if not isinstance(recorded_band, str)
+                    else f"was scored under receiver band {recorded_band!r}"
+                )
+                raise NonRetryableInferenceError(
+                    f"Cadence {unit.group.key} under tag {tag} {detail} and the catalogue now "
+                    f"gives {current_band!r}. Use a new --save-tag with the current catalogue."
+                )
         if reservoir.capacity > 0:
             cadence_key = cadence_content_key(unit.group.h5_paths)
             if cadence_key not in reservoir.covered and cadence_key not in reservoir.known_gaps:

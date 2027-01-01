@@ -525,9 +525,10 @@ whose channel count is not a multiple of the step can leave fewer than one step 
 uncovered after the last tile. All 5,587 cadence units of the production stamp cache have
 a channel count divisible by 4,096.
 
-`--skip-receiver-regions` limits the grid to searchable tiles. The planner uses the
-catalogue's band label and the shared
-[receiver table](CANDIDATE_EVENTS.md#receiver-range-and-notch-filter).
+`--skip-receiver-regions` uses the catalogue's band column to select the range and notches
+from the shared [receiver table](CANDIDATE_EVENTS.md#receiver-range-and-notch-filter).
+The planner does not check that label against the files' frequencies, so a wrong label can
+skip real data without an error, and the sidecar's `receiver_regions` records the applied label.
 A tile spans the closed interval from its first channel's frequency to its last channel's
 frequency, ordered low to high. The planner skips a tile entirely outside the receiver's
 range or entirely inside one notch. Tiles that straddle an edge are kept. An unknown or
@@ -570,7 +571,8 @@ directory at the same moment are not protected.
 
 Before reading tiles, inference checks that the sidecar names the tile proposal and the
 ordered observation files, matches the inference fingerprint, and records the expected
-width, stride, and centre frequencies for its geometry, and one identity per observation file.
+width, stride, and centre frequencies for the planner's resolved geometry, and one identity
+per observation file.
 With skipping off, the starts must equal the full grid and the sidecar must omit
 `receiver_regions`. With skipping on, inference applies the receiver rule to the full grid
 and checks that the starts equal the kept grid and that the receiver record matches the
@@ -581,10 +583,16 @@ fails the same validity rule as a stamp, and it is counted as rejected.
 
 A `preprocessed` row counts all planned tiles in `n_stamps`. An `inferred` row counts
 scored tiles in `n_stamps` and candidates in `n_candidates`. Its confidence summary reports
-the planned `n_tiles` and the invalid tiles as `n_load_rejected`. When the sidecar has
-`receiver_regions`, the summary also includes `n_grid_tiles` and `n_skipped_tiles`.
-A failed cadence records the planned count and its failure reason. Inference resumes a
-completed cadence under the same configuration.
+the planned `n_tiles` and the count of invalid tiles as `n_load_rejected`. When some tiles
+fail the validity filter, the inferred row also lists `rejected_tile_ranges`, the maximal
+runs of consecutive indices in the sidecar's kept tile list as inclusive `[first, last]`
+pairs. If the sidecar has `receiver_regions`, the inferred row also includes the applied
+normalized label (`receiver_band`) and the counts `n_grid_tiles` and `n_skipped_tiles`.
+A failed tile cadence records the planned count and its failure reason.
+Inference resumes a completed cadence under the same configuration. With receiver-region
+skipping enabled, the applied band recorded on the inferred row must match the current
+catalogue's normalized label. A changed label or an unreadable `receiver_band` requires
+a new `--save-tag`.
 If a completed tile cadence is missing from the reference-cloud snapshot,
 inference records a known gap and skips rescoring it. A tag that already holds a completed
 (`inferred`) cadence from another configuration, a changed inference setting or an

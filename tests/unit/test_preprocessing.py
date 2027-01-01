@@ -1882,6 +1882,43 @@ class TestPlanCadencesOutputDir:
         # unit.index stays contiguous across the skip (stage-timer span names ride on it)
         assert [u.index for u in units] == [1, 2]
 
+    @pytest.mark.parametrize(
+        ("bands", "skip", "refused"),
+        [
+            (("L", "S"), True, True),
+            (("S", "L"), True, True),
+            (("L", " l "), True, False),
+            (("L", "S"), False, False),
+        ],
+    )
+    def test_duplicate_tile_receiver_bands(
+        self, initialized_runtime, make_inference_csv, bands, skip, refused
+    ):
+        config = get_config()
+        config.inference.proposal = "tile_grid"
+        config.inference.skip_receiver_regions = skip
+        config.checkpoint.save_tag = "test_v1"
+        config.data.inference_files = ["first.csv", "second.csv"]
+        paths = [f"/data/obs_{i}.h5" for i in range(6)]
+        for filename, band in zip(config.data.inference_files, bands, strict=True):
+            fields = ["A", "session", band, "1", "1400"]
+            key = dict(zip(config.inference.cadence_group_by_cols, fields, strict=True))
+            make_inference_csv(filename, groups=[(key, paths)])
+
+        preprocessor = DataPreprocessor()
+        if refused:
+            with pytest.raises(ValueError, match="conflicting receiver bands") as error:
+                preprocessor.plan_cadences()
+            message = str(error.value)
+            assert repr(("A", "session", bands[1], "1", "1400")) in message
+            assert preprocessor._cadence_npy_filename(paths) in message
+            for band, filename in zip(bands, config.data.inference_files, strict=True):
+                assert f"{band!r} in {config.get_inference_file_path(filename)}" in message
+        else:
+            [unit] = preprocessor.plan_cadences()
+            assert unit.group.key[2] == bands[0]
+            assert unit.group.csv_path == config.get_inference_file_path("first.csv")
+
     def test_same_csv_duplicate_cadences_plan_once(self, initialized_runtime, make_inference_csv):
         # The common real-catalog shape (#417 review note 2): ONE catalog listing the same
         # six files at two hit frequencies makes two groups with identical ordered h5
