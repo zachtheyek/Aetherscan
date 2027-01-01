@@ -101,7 +101,7 @@ tests/
 │   ├── test_injection_recovery.py   # overlays, recovery replay, S/N, cutoff, resume and intervals
 │   │                                # recovery on the tile grid, the same injections in both,
 │   │                                # number spelling, manifests, refused settings
-│   ├── test_location_probe.py       # reader parity, dtype validation, lazy imports, CLI diagnostics, model geometry rules
+│   ├── test_location_probe.py       # Reader and scorer parity, both proposals and skipping
 │   ├── test_tile_grid.py            # tile coverage, block sizing, coalesced reads, and bitwise probe parity
 │   │                                # receiver tile selection and block boundaries at grid gaps
 │   ├── test_receiver_bands.py       # stdlib import, labels, and index interval parity
@@ -110,8 +110,7 @@ tests/
 │   │                                # task), failed startup, worker and wait timings
 │   │                                # worker startup count, same-PID replacement, and reordering
 │   │                                # real-pool read-ahead and reuse of a released slot
-│   ├── test_probe_candidate_location.py # cascade location probe: frequency->bin under both foff
-│   │                                #   signs, stamp clamping, ED window predicate, CSV row contract
+│   ├── test_probe_candidate_location.py # Location probe CLI helpers and cascade output
 │   ├── test_candidate_events.py     # Native-channel grouping, anchors, ranking, identity
 │   │                                # tile-grid sidecars: events of tiles, kept apart from
 │   │                                # detected stamps

@@ -98,6 +98,8 @@ class ProbeResult:
     is_candidate: bool = False
     plot_path: str = ""
     error_traceback: str = ""
+    receiver_band: str = ""
+    in_skipped_region: bool = False
 
 
 @dataclass
@@ -672,6 +674,8 @@ def prepare_location(
         proposal_scan_lo_exclusive=scan_lo,
         proposal_scan_hi_inclusive=scan_hi,
         normalized_stamp=normalized_stamp,
+        receiver_band=context.band,
+        in_skipped_region=extent_skipped(context.skipped_intervals, absolute_bin, absolute_bin),
     )
 
 

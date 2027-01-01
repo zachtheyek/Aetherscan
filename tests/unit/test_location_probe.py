@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import csv
 import errno
+import io
+import json
 import logging
 import os
+import re
 import runpy
 import subprocess
 import sys
@@ -48,7 +51,7 @@ class ArrayReader:
 
 
 @pytest.fixture
-def synthetic_cadence(make_h5_observation):
+def synthetic_cadence(make_h5_observation, request):
     config = get_config()
     config.data.width_bin = config.inference.stamp_width = 1024
     config.data.downsample_factor = 2
@@ -56,11 +59,16 @@ def synthetic_cadence(make_h5_observation):
     config.inference.stat_threshold = 1.0
 
     arrays = {}
+    nchans, nfpc = getattr(request, "param", (2048, 512))
     for index in range(6):
-        path = str(make_h5_observation(f"obs{index}.h5", chunks=(1, 1, 512), compression="gzip"))
+        path = str(
+            make_h5_observation(
+                f"obs{index}.h5", n_chans=nchans, chunks=(1, 1, 512), compression="gzip"
+            )
+        )
         with h5py.File(path, "r+") as handle:
             data = handle["data"]
-            data.attrs["nfpc"] = 512
+            data.attrs["nfpc"] = nfpc
             power = data[:, 0, :] * (index + 1)
             data[:, 0, :] = power
         arrays[path] = power
@@ -385,7 +393,127 @@ def probe_cli(synthetic_cadence, tmp_path, monkeypatch):
     return cli, command, output
 
 
-def test_cli_csv_reader_parity(synthetic_cadence, probe_cli, capsys):
+# The cascade output with receiver-region skipping off, as the probe wrote it before it
+# knew about skipping or tiles: this module's fixture run against f3f7537. Numbers that come
+# out of floating-point reductions differ in their last digits between platforms and NumPy
+# versions, so those are compared numerically. Everything else is compared exactly.
+_LEGACY_CSV = (
+    "\n".join(
+        [
+            "status,error,requested_frequency_mhz,resolved_frequency_mhz,frequency_offset_hz,absolute_bin,coarse_channel,bin_in_coarse,stamp_start_bin,stamp_end_bin_exclusive,stamp_clamped,on1_max_k2,on2_max_k2,on3_max_k2,ed_max_k2,ed_proposal_max_k2,ed_proposal_scan_lo_exclusive,ed_proposal_scan_hi_inclusive,stat_threshold,ed_would_propose,bandpass_method_used,latent_variant,raw_rf_probability,screening_probability,screening_threshold,screen_pass,mc_mean,mc_std,mc_draws,mc_scoring_mode,classification_threshold,decision_score,decision_probability,is_candidate,mc_pass,plot_path",
+            "ok,,8421.386717353016,8421.386717353016,0.0,0,0,0,0,1024,True,1112.7683672960065,1112.7683652947505,1112.7683753262843,1112.7683753262843,1103.9430812881844,-1024,1024,1.0,True,spline,z,0.4399414658546448,0.4399414658546448,0.5,False,0.4649071991443634,0.41125378012657166,3,forced below screen,0.99,deterministic,0.4399414658546448,False,False,",
+            "ok,,8421.382805798203,8421.382805798203,0.0,1400,2,376,888,1912,False,1103.9430812881844,1103.9430738189467,1103.9430660267064,1103.9430812881844,1112.7683753262843,376,2424,1.0,True,spline,z,0.4394296705722809,0.4394296705722809,0.5,False,0.5171828866004944,0.21605658531188965,3,forced below screen,0.99,deterministic,0.4394296705722809,False,False,",
+            'error,"ValueError: Frequency -1.000000000 MHz lies outside the h5 bin-center range [8421.380998101, 8421.386717353] MHz",-1.0,nan,nan,-1,-1,-1,-1,-1,,nan,nan,nan,nan,nan,-1,-1,1.0,,spline,z,nan,nan,0.5,,nan,nan,3,,0.99,deterministic,nan,,,',
+        ]
+    )
+    + "\n"
+)
+_LEGACY_STDOUT = (
+    "\n".join(
+        [
+            "Cadence observations (row order):",
+            "  1: <fixture>/obs0.h5",
+            "  2: <fixture>/obs1.h5",
+            "  3: <fixture>/obs2.h5",
+            "  4: <fixture>/obs3.h5",
+            "  5: <fixture>/obs4.h5",
+            "  6: <fixture>/obs5.h5",
+            "Axis: fch1=8421.386717353 MHz, foff=-2.79396772385e-06 MHz/bin, nchans=2048, coarse channel width=512",
+            "Preprocessing: bandpass=spline, stamp_width=1024, downsample_factor=2, ED window/step=256/128, stat_threshold=1, overlap_search=True (fraction 0.5)",
+            "ED column semantics: 'max k^2' is the in-stamp maximum (what the waterfall shows); 'ED proposes' scans every hit position whose production stamp — center or ±overlap offset, in bounds — would cover the location, so a NO is sound (given the same bandpass method as the run); a YES is an upper bound w.r.t. dedup absorption alone, which is not replayed",
+            "Scoring: latent_variant=z, decision_score=deterministic, mc_draws=3, root_seed=11. To reproduce a stored stamp, probe its center frequency with the same observation paths and order, model artifacts, and inference settings.",
+            "",
+            "Frequency MHz             Bin    Coarse:fine  max k^2  ED proposes  RF raw    Screen P  Screen gate  MC mean   MC std    Decision P",
+            "------------------------  -----  -----------  -------  -----------  --------  --------  -----------  --------  --------  ----------",
+            "8421.386717353 (clamped)  0      0:0          1112.77  yes          0.439941  0.439941  FAIL         0.464907  0.411254  0.439941  ",
+            "8421.382805798            1400   2:376        1103.94  yes          0.439430  0.439430  FAIL         0.517183  0.216057  0.439430  ",
+            "-1.000000000              ERROR  -            nan      -            -         -         -            -         -         -         ",
+            "",
+            "VERDICT 8421.386717353 MHz: [stamp clamped off-center at a band edge] ED would propose this location; scoring says: deterministic P=0.439941, strict threshold 0.99: not a candidate.",
+            "VERDICT 8421.382805798 MHz: ED would propose this location; scoring says: deterministic P=0.439430, strict threshold 0.99: not a candidate.",
+            "VERDICT -1.000000000 MHz: preprocessing failed — ValueError: Frequency -1.000000000 MHz lies outside the h5 bin-center range [8421.380998101, 8421.386717353] MHz",
+            "CSV: <fixture>/probe.csv",
+        ]
+    )
+    + "\n"
+)
+_REDUCTION_COLUMNS = {
+    "on1_max_k2",
+    "on2_max_k2",
+    "on3_max_k2",
+    "ed_max_k2",
+    "ed_proposal_max_k2",
+    "raw_rf_probability",
+    "screening_probability",
+    "mc_mean",
+    "mc_std",
+    "decision_probability",
+}
+_DECIMAL = re.compile(r"-?\d+\.\d+")
+
+
+def _assert_legacy_csv(rows: list[dict[str, str]]) -> None:
+    expected = list(csv.DictReader(io.StringIO(_LEGACY_CSV, newline="")))
+    assert [list(row) for row in rows] == [list(row) for row in expected]
+    for row, expected_row in zip(rows, expected, strict=True):
+        for column, value in expected_row.items():
+            if column in _REDUCTION_COLUMNS and value != "nan":
+                assert float(row[column]) == pytest.approx(float(value), rel=1e-6), column
+            else:
+                assert row[column] == value, column
+
+
+# Table cells that hold computed statistics: max k^2, RF raw, Screen P, MC mean, MC std,
+# Decision P. The other cells, and every configuration value printed elsewhere, are exact.
+_COMPUTED_CELLS = {3, 5, 6, 8, 9, 10}
+_VERDICT_SCORE = re.compile(r"P=(\d+\.\d+)")
+
+
+def _assert_printed_close(number: str, expected: str) -> None:
+    # Equal to within two units of the last digit printed.
+    tolerance = 2 * 10.0 ** -len(expected.split(".")[1])
+    assert float(number) == pytest.approx(float(expected), abs=tolerance), (number, expected)
+
+
+def _assert_legacy_stdout(stdout: str) -> None:
+    lines, expected_lines = stdout.splitlines(), _LEGACY_STDOUT.splitlines()
+    assert len(lines) == len(expected_lines)
+    rule = next(i for i, line in enumerate(expected_lines) if line.startswith("---"))
+    end = expected_lines.index("", rule)
+    for index, (line, expected) in enumerate(zip(lines, expected_lines, strict=True)):
+        if index in (rule - 1, rule):
+            # The header and its rule follow the printed width of the cells below them.
+            assert re.sub(r"[ -]{2,}", " ", line) == re.sub(r"[ -]{2,}", " ", expected)
+        elif rule < index < end:
+            cells = re.split(r" {2,}", line.rstrip())
+            expected_cells = re.split(r" {2,}", expected.rstrip())
+            assert len(cells) == len(expected_cells), index
+            for column, (cell, value) in enumerate(zip(cells, expected_cells, strict=True)):
+                if column in _COMPUTED_CELLS and _DECIMAL.fullmatch(value):
+                    _assert_printed_close(cell, value)
+                else:
+                    assert cell == value, (index, column)
+        elif expected.startswith("VERDICT"):
+            assert _VERDICT_SCORE.sub("P=#", line) == _VERDICT_SCORE.sub("P=#", expected)
+            scores = zip(
+                _VERDICT_SCORE.findall(line), _VERDICT_SCORE.findall(expected), strict=True
+            )
+            for number, value in scores:
+                _assert_printed_close(number, value)
+        else:
+            assert line == expected, index
+
+
+def test_cli_csv_reader_parity(synthetic_cadence, probe_cli, capsys, monkeypatch):
+    from aetherscan import seeding  # noqa: PLC0415
+
+    # Keep the MC identities stable across pytest's temporary directories.
+    cadence_key = seeding.cadence_content_key
+    monkeypatch.setattr(
+        seeding,
+        "cadence_content_key",
+        lambda paths: cadence_key([Path(path).name for path in paths]),
+    )
     _, paths, _, _, reader = synthetic_cadence
     original = {path: array.copy() for path, array in reader.arrays.items()}
     cli, command, output = probe_cli
@@ -394,6 +522,12 @@ def test_cli_csv_reader_parity(synthetic_cadence, probe_cli, capsys):
     disk_csv = output.read_bytes()
     disk_stdout = capsys.readouterr().out
     rows = list(csv.DictReader(disk_csv.decode().splitlines()))
+    # With skipping off the two new columns are empty and everything else is what the probe
+    # wrote before it knew about skipping or tiles.
+    assert all(list(row)[-2:] == ["receiver_band", "in_skipped_region"] for row in rows)
+    assert all((row.pop("receiver_band"), row.pop("in_skipped_region")) == ("", "") for row in rows)
+    _assert_legacy_csv(rows)
+    _assert_legacy_stdout(disk_stdout.replace(str(output.parent), "<fixture>"))
     assert [row["status"] for row in rows] == ["ok", "ok", "error"]
     assert all(np.isfinite(float(row["mc_mean"])) for row in rows[:2])
 
@@ -404,6 +538,544 @@ def test_cli_csv_reader_parity(synthetic_cadence, probe_cli, capsys):
         np.testing.assert_array_equal(
             reader.arrays[path].view(np.uint32), original[path].view(np.uint32)
         )
+
+
+def _probe_command(probe_cli, frequency, **settings):
+    cli, command, _ = probe_cli
+    command = command.copy()
+    index = command.index("--frequency-mhz")
+    command[index + 1 : index + 3] = [str(frequency)]
+    config_file = Path(command[command.index("--config-path") + 1])
+    config_file.write_text(json.dumps({"inference": settings}))
+    return cli, command
+
+
+def _run_probe(probe_cli, monkeypatch, frequency, *flags, **settings):
+    cli, command = _probe_command(probe_cli, frequency, **settings)
+    monkeypatch.setattr(sys, "argv", [*command, *flags])
+    assert cli["main"]() == 0
+    with probe_cli[2].open(newline="") as handle:
+        return list(csv.DictReader(handle))
+
+
+def _notch_frequencies(synthetic_cadence, *, edge):
+    _, paths, axis, _, _ = synthetic_cadence
+    # In the edge case the first fully notched coarse channel begins at bin 1024.
+    foff = abs(axis.foff)
+    fch1 = 1200.0 - 1024 * foff if edge else 1250.0
+    for path in paths:
+        with h5py.File(path, "r+") as handle:
+            handle["data"].attrs["fch1"] = fch1
+            handle["data"].attrs["foff"] = foff
+    return fch1, foff
+
+
+@pytest.mark.parametrize("edge", [False, True])
+def test_cascade_receiver_skipping(synthetic_cadence, probe_cli, monkeypatch, capsys, edge):
+    from aetherscan import preprocessing  # noqa: PLC0415
+
+    fch1, foff = _notch_frequencies(synthetic_cadence, edge=edge)
+    monkeypatch.setattr(
+        preprocessing,
+        "_sliding_normality_k2",
+        lambda channel, window, step: np.full((channel.shape[1] - window) // step + 1, 100.0),
+    )
+    rows = _run_probe(
+        probe_cli,
+        monkeypatch,
+        fch1 + 1030 * foff,
+        "--band",
+        "L",
+        skip_receiver_regions=True,
+    )
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["receiver_band"] == "L"
+    assert row["in_skipped_region"] == "True"
+    assert row["ed_would_propose"] == str(edge)
+    assert np.isfinite(float(row["decision_probability"]))
+    verdict = next(
+        line for line in capsys.readouterr().out.splitlines() if line.startswith("VERDICT")
+    )
+    if edge:
+        assert "ED would propose this location; scoring says:" in verdict
+        assert "skip_receiver_regions" not in verdict
+    else:
+        assert "inference.skip_receiver_regions leaves this location out" in verdict
+        assert "(band L); forced scoring says:" in verdict
+
+
+def test_h5_band_requires_receiver_skipping(synthetic_cadence, probe_cli, monkeypatch, capsys):
+    _, _, axis, _, _ = synthetic_cadence
+    cli, command = _probe_command(probe_cli, axis.fch1, skip_receiver_regions=True)
+    monkeypatch.setattr(sys, "argv", command)
+    assert cli["main"]() == 1
+    error = capsys.readouterr().err
+    assert "inference.skip_receiver_regions requires --band with --h5-files" in error
+
+    rows = _run_probe(probe_cli, monkeypatch, axis.fch1, "--band", "X", skip_receiver_regions=True)
+    assert rows[0]["in_skipped_region"] == "False"
+    cli, command = _probe_command(probe_cli, axis.fch1)
+    monkeypatch.setattr(sys, "argv", [*command, "--band", "X"])
+    with pytest.raises(SystemExit) as exc:
+        cli["main"]()
+    assert exc.value.code == 2
+    assert "--target/--band/--session/--cadence-id are only valid with --catalog" in (
+        capsys.readouterr().err
+    )
+
+
+def test_grid_covering_tiles_match_direct_scores(synthetic_cadence, probe_cli, monkeypatch, capsys):
+    config, paths, axis, dtypes, reader = synthetic_cadence
+    frequency = axis.fch1 + 1024 * axis.foff
+    cli, command = _probe_command(
+        probe_cli, frequency, proposal="tile_grid", screening_threshold=0.0
+    )
+    cli["_load_config"](cli["build_parser"]().parse_args(command[1:]))
+    no_ed = Mock(side_effect=AssertionError("Tile-grid probing does not use ED or bandpass"))
+    monkeypatch.setattr(location_probe, "select_bandpass_flattener", no_ed)
+    monkeypatch.setattr(location_probe, "energy_k2", no_ed)
+    context = location_probe.ProbeContext(paths, axis, config, no_ed, "none", dtypes, reader)
+    assets = location_probe.load_scoring_assets()
+    direct = [
+        location_probe.score_prepared_stamps(
+            location_probe.prepare_stamp(context, start, start + 1024)[None],
+            [start],
+            assets,
+            config,
+            paths,
+        )[0]
+        for start in (512, 1024)
+    ]
+    threshold = float(np.mean([float(scores.decision[0]) for scores in direct]))
+    rows = _run_probe(
+        probe_cli,
+        monkeypatch,
+        frequency,
+        "--proposal",
+        "tile_grid",
+        classification_threshold=threshold,
+        screening_threshold=0.0,
+    )
+    assert list(rows[0]) == [
+        "status",
+        "error",
+        "requested_frequency_mhz",
+        "resolved_frequency_mhz",
+        "frequency_offset_hz",
+        "absolute_bin",
+        "coarse_channel",
+        "bin_in_coarse",
+        "proposal",
+        "tile_start_bin",
+        "tile_end_bin_exclusive",
+        "reference_offset",
+        "tile_searched",
+        "tile_valid",
+        "latent_variant",
+        "raw_rf_probability",
+        "screening_probability",
+        "screening_threshold",
+        "screen_pass",
+        "mc_mean",
+        "mc_std",
+        "mc_draws",
+        "classification_threshold",
+        "decision_score",
+        "decision_probability",
+        "is_candidate",
+        "location_attribution",
+        "location_is_candidate",
+        "receiver_band",
+        "plot_path",
+    ]
+    assert [row["tile_start_bin"] for row in rows] == ["512", "1024"]
+    assert [row["tile_end_bin_exclusive"] for row in rows] == ["1536", "2048"]
+    assert [row["reference_offset"] for row in rows] == ["512", "0"]
+    assert all(row["tile_searched"] == row["tile_valid"] == "True" for row in rows)
+    assert [row["is_candidate"] for row in rows].count("True") == 1
+    assert {row["location_is_candidate"] for row in rows} == {"True"}
+    assert {row["location_attribution"] for row in rows} == {"candidate"}
+    for row, scores in zip(rows, direct, strict=True):
+        for key, values in (
+            ("raw_rf_probability", scores.raw),
+            ("screening_probability", scores.screening),
+            ("mc_mean", scores.mc_mean),
+            ("mc_std", scores.mc_std),
+            ("decision_probability", scores.decision),
+        ):
+            assert float(row[key]) == float(values[0])
+    stdout = capsys.readouterr().out
+    assert "Tile grid: stamp_width=1024, stride=512, grid tiles=3" in stdout
+    assert "a candidate in tile" in stdout
+    assert "ED column semantics" not in stdout
+
+
+@pytest.mark.parametrize("synthetic_cadence", [(2304, 256)], indirect=True)
+def test_grid_tail_reports_no_tile(synthetic_cadence, probe_cli, monkeypatch, capsys):
+    _, _, axis, _, _ = synthetic_cadence
+    monkeypatch.setattr(location_probe, "load_scoring_assets", Mock(side_effect=AssertionError))
+    rows = _run_probe(probe_cli, monkeypatch, axis.fch1 + 2200 * axis.foff, proposal="tile_grid")
+    assert len(rows) == 1
+    assert rows[0]["status"] == "ok"
+    assert rows[0]["location_attribution"] == "no_tile"
+    assert rows[0]["location_is_candidate"] == "False"
+    assert all(rows[0][key] == "" for key in ("tile_start_bin", "tile_searched", "tile_valid"))
+    stdout = capsys.readouterr().out
+    assert "the last 256 channels of the file (by channel index) are in no complete tile" in stdout
+    assert "skipped receiver region" not in stdout
+
+
+@pytest.mark.parametrize("edge", [False, True])
+def test_grid_receiver_skipping(synthetic_cadence, probe_cli, monkeypatch, capsys, edge):
+    fch1, foff = _notch_frequencies(synthetic_cadence, edge=edge)
+    rows = _run_probe(
+        probe_cli,
+        monkeypatch,
+        fch1 + 1030 * foff,
+        "--band",
+        "L",
+        proposal="tile_grid",
+        skip_receiver_regions=True,
+        classification_threshold=0.0,
+    )
+    assert [row["tile_searched"] for row in rows] == [str(edge), "False"]
+    assert [row["is_candidate"] for row in rows] == ["True", "True"]
+    assert all(float(row["decision_probability"]) > 0 for row in rows)
+    assert {row["location_is_candidate"] for row in rows} == {str(edge)}
+    assert {row["location_attribution"] for row in rows} == {
+        "candidate" if edge else "skipped_region"
+    }
+    captured = capsys.readouterr()
+    stdout = captured.out
+    assert "Unknown receiver band" not in captured.err  # L is in the receiver table
+    assert f"searched={2 if edge else 0} (band L)" in stdout
+    if not edge:
+        assert "every covering tile lies in a skipped receiver region (band L)" in stdout
+        assert "scored anyway: best decision P=" in stdout
+
+
+def test_saved_grid_proposal_can_be_overridden(synthetic_cadence, probe_cli, monkeypatch):
+    _, _, axis, _, _ = synthetic_cadence
+    frequency = axis.fch1 + 1024 * axis.foff
+    rows = _run_probe(probe_cli, monkeypatch, frequency, proposal="tile_grid")
+    assert [row["proposal"] for row in rows] == ["tile_grid", "tile_grid"]
+    rows = _run_probe(
+        probe_cli, monkeypatch, frequency, "--proposal", "energy_detection", proposal="tile_grid"
+    )
+    assert len(rows) == 1
+    assert "ed_would_propose" in rows[0]
+    assert "proposal" not in rows[0]
+
+
+def test_catalog_band_is_not_a_receiver_band_with_skipping_off(
+    synthetic_cadence, probe_cli, make_inference_csv, monkeypatch
+):
+    """With --catalog the band selects the cadence. It becomes the receiver band only when
+    the setting is on: with it off both receiver columns stay empty."""
+    _, paths, axis, _, _ = synthetic_cadence
+    cli, command = _probe_command(probe_cli, axis.fch1 + 700 * axis.foff)
+    key = {"Target": "T", "Session": "s", "Band": "L", "Cadence ID": "0", "Frequency": "1400"}
+    catalog = make_inference_csv("probe_catalog.csv", [(key, [str(path) for path in paths])])
+    first = command.index("--h5-files")
+    command[first : first + 1 + len(paths)] = [
+        "--catalog",
+        str(catalog),
+        "--target",
+        "T",
+        "--band",
+        "L",
+    ]
+    monkeypatch.setattr(sys, "argv", command)
+    assert cli["main"]() == 0
+    with probe_cli[2].open(newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    assert [(row["receiver_band"], row["in_skipped_region"]) for row in rows] == [("", "")]
+
+
+def test_grid_unknown_band_keeps_all_tiles(synthetic_cadence, probe_cli, monkeypatch, capsys):
+    _, _, axis, _, _ = synthetic_cadence
+    rows = _run_probe(
+        probe_cli,
+        monkeypatch,
+        axis.fch1 + 1024 * axis.foff,
+        "--band",
+        "missing",
+        proposal="tile_grid",
+        skip_receiver_regions=True,
+    )
+    assert [row["tile_searched"] for row in rows] == ["True", "True"]
+    assert (
+        capsys.readouterr().err == "Unknown receiver band 'MISSING'; no receiver regions skipped\n"
+    )
+
+
+def test_grid_invalid_tile_keeps_other_tile(synthetic_cadence, probe_cli, monkeypatch, tmp_path):
+    from matplotlib.axes import Axes  # noqa: PLC0415
+
+    _, paths, axis, _, _ = synthetic_cadence
+    with h5py.File(paths[1], "r+") as handle:
+        handle["data"][:, 0, 512:516] = -100
+    frequency = axis.fch1 + 1024 * axis.foff
+    plot_dir = tmp_path / "plots"
+    lines = []
+    axvline = Axes.axvline
+
+    def record_line(self, x, **kwargs):
+        lines.append(x)
+        return axvline(self, x, **kwargs)
+
+    monkeypatch.setattr(Axes, "axvline", record_line)
+    # runpy returns a copy of the tool's namespace: patch the one its functions use.
+    tool_globals = probe_cli[0]["main"].__globals__
+    write_plot = tool_globals["_write_plot"]
+    plotted = {}
+
+    def record_plot(axis, output, frequency, absolute_bin, start, end, stamp):
+        plotted[int(start)] = stamp
+        return write_plot(axis, output, frequency, absolute_bin, start, end, stamp)
+
+    monkeypatch.setitem(tool_globals, "_write_plot", record_plot)
+    rows = _run_probe(
+        probe_cli, monkeypatch, frequency, "--plot-dir", str(plot_dir), proposal="tile_grid"
+    )
+    # The valid tile is drawn from its pixels; the invalid one has none to draw.
+    assert plotted[512] is None
+    assert plotted[1024].shape == (6, 16, 512)
+    assert [row["tile_valid"] for row in rows] == ["False", "True"]
+    assert rows[0]["status"] == "ok"
+    assert "log-normalization validation" in rows[0]["error"]
+    assert rows[0]["raw_rf_probability"] == ""
+    assert np.isfinite(float(rows[1]["raw_rf_probability"]))
+    for row, start in zip(rows, (512, 1024), strict=True):
+        output = plot_dir / f"probe_01_{frequency:.6f}_MHz_tile_{start}.png"
+        assert row["plot_path"] == str(output)
+        assert output.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+    assert lines == [frequency] * 12
+
+
+@pytest.mark.parametrize("synthetic_cadence", [(2304, 256)], indirect=True)
+def test_grid_tail_in_a_skipped_region_names_both_reasons(
+    synthetic_cadence, probe_cli, monkeypatch, capsys
+):
+    _, paths, _, _, _ = synthetic_cadence
+    # 1898 MHz upward in 1 kHz channels: the tail (bins 2048 to 2303) lies above the L
+    # receiver's range, while every tile reaches below 1900 MHz and is searched.
+    for path in paths:
+        with h5py.File(path, "r+") as handle:
+            handle["data"].attrs["fch1"] = 1898.0
+            handle["data"].attrs["foff"] = 0.001
+    monkeypatch.setattr(location_probe, "load_scoring_assets", Mock(side_effect=AssertionError))
+    rows = _run_probe(
+        probe_cli,
+        monkeypatch,
+        1898.0 + 2100 * 0.001,
+        "--band",
+        "L",
+        proposal="tile_grid",
+        skip_receiver_regions=True,
+    )
+    assert [row["location_attribution"] for row in rows] == ["skipped_region"]
+    stdout = capsys.readouterr().out
+    assert "searched=3 (band L)" in stdout
+    assert "in no tile: the last 256 channels of the file (by channel index)" in stdout
+    assert "and the bin lies in a skipped receiver region (band L)" in stdout
+
+
+def test_grid_one_failing_frequency_does_not_abort_the_run(
+    synthetic_cadence, probe_cli, monkeypatch, capsys
+):
+    from aetherscan import injection_recovery  # noqa: PLC0415
+
+    _, _, axis, _, _ = synthetic_cadence
+    stamp_scores = injection_recovery.stamp_scores
+    calls = []
+
+    def flaky(context, starts, scorer, batch_size):
+        calls.append(list(starts))
+        if len(calls) == 1:
+            raise OSError("read failed")
+        return stamp_scores(context, starts, scorer, batch_size)
+
+    monkeypatch.setattr(injection_recovery, "stamp_scores", flaky)
+    rows = _run_probe(
+        probe_cli,
+        monkeypatch,
+        axis.fch1 + 600 * axis.foff,
+        "--frequency-mhz",
+        str(axis.fch1 + 1024 * axis.foff),
+        proposal="tile_grid",
+    )
+    assert [row["status"] for row in rows] == ["error", "ok", "ok"]
+    assert rows[0]["error"] == "OSError: read failed"
+    assert rows[0]["tile_start_bin"] == ""
+    assert "failed — OSError: read failed" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("synthetic_cadence", [(512, 256)], indirect=True)
+def test_grid_refuses_a_band_narrower_than_a_tile(
+    synthetic_cadence, probe_cli, monkeypatch, capsys
+):
+    _, _, axis, _, _ = synthetic_cadence
+    cli, command = _probe_command(probe_cli, axis.fch1 + 100 * axis.foff, proposal="tile_grid")
+    monkeypatch.setattr(sys, "argv", command)
+    assert cli["main"]() == 1
+    assert "nchans=512 is smaller than configured stamp_width=1024" in capsys.readouterr().err
+
+
+def test_cascade_plot_path_is_recorded(synthetic_cadence, probe_cli, monkeypatch, tmp_path):
+    _, _, axis, _, _ = synthetic_cadence
+    frequency = axis.fch1 + 700 * axis.foff
+    plot_dir = tmp_path / "plots"
+    rows = _run_probe(probe_cli, monkeypatch, frequency, "--plot-dir", str(plot_dir))
+    output = plot_dir / f"probe_01_{frequency:.6f}_MHz.png"
+    assert [row["plot_path"] for row in rows] == [str(output)]
+    assert output.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def test_cascade_error_row_has_no_skipped_region_flag(synthetic_cadence, probe_cli, monkeypatch):
+    # Every bin of this band lies in the L notch. A frequency outside the band has no bin:
+    # its row says nothing about regions.
+    fch1, foff = _notch_frequencies(synthetic_cadence, edge=False)
+    rows = _run_probe(
+        probe_cli,
+        monkeypatch,
+        fch1 + 700 * foff,
+        "--band",
+        "L",
+        "--frequency-mhz",
+        str(fch1 - 1.0),
+        skip_receiver_regions=True,
+    )
+    assert [row["status"] for row in rows] == ["ok", "error"]
+    assert [row["in_skipped_region"] for row in rows] == ["True", ""]
+    assert [row["receiver_band"] for row in rows] == ["L", "L"]
+
+
+def test_grid_unreadable_skipped_tile_keeps_the_searched_result(
+    synthetic_cadence, probe_cli, monkeypatch, capsys
+):
+    """A tile the search leaves out is read for information only: when it cannot be read,
+    the tiles the search does read are reported as they are."""
+    fch1, foff = _notch_frequencies(synthetic_cadence, edge=True)
+    read_span = location_probe.HDF5LocationReader.read_span
+
+    def read(self, paths, time_bins, start, end):
+        # Bins 1536 and above cannot be read: the searched tile (512 to 1535) is unaffected.
+        if end > 1536:
+            raise OSError("unreadable last chunk")
+        return read_span(self, paths, time_bins, start, end)
+
+    monkeypatch.setattr(location_probe.HDF5LocationReader, "read_span", read)
+    rows = _run_probe(
+        probe_cli,
+        monkeypatch,
+        fch1 + 1030 * foff,
+        "--band",
+        "L",
+        proposal="tile_grid",
+        skip_receiver_regions=True,
+        classification_threshold=0.0,
+    )
+    assert [row["tile_start_bin"] for row in rows] == ["512", "1024"]
+    assert [row["tile_searched"] for row in rows] == ["True", "False"]
+    assert [row["tile_valid"] for row in rows] == ["True", "False"]
+    assert [row["status"] for row in rows] == ["ok", "ok"]
+    assert rows[0]["is_candidate"] == "True"
+    assert rows[1]["error"] == "OSError: unreadable last chunk"
+    assert rows[1]["decision_probability"] == ""
+    assert (
+        "WARNING: tile 1024, which the search leaves out, could not be scored: "
+        "OSError: unreadable last chunk"
+    ) in capsys.readouterr().err
+    assert {row["location_is_candidate"] for row in rows} == {"True"}
+    assert {row["location_attribution"] for row in rows} == {"candidate"}
+
+
+def test_grid_missing_model_ends_the_run(synthetic_cadence, probe_cli, monkeypatch, capsys):
+    """A model that cannot be loaded is not a tile's failure, even when every covering tile
+    is one the search leaves out."""
+    fch1, foff = _notch_frequencies(synthetic_cadence, edge=False)
+    missing = Mock(side_effect=FileNotFoundError("Artifact file(s) not found: ['unused.keras']"))
+    monkeypatch.setattr(location_probe, "load_scoring_assets", missing)
+    cli, command = _probe_command(
+        probe_cli, fch1 + 1030 * foff, proposal="tile_grid", skip_receiver_regions=True
+    )
+    monkeypatch.setattr(sys, "argv", [*command, "--band", "L"])
+    assert cli["main"]() == 1
+    assert "FileNotFoundError: Artifact file(s) not found" in capsys.readouterr().err
+    missing.assert_called_once()
+
+
+def test_saved_grid_configuration_without_a_fraction_runs_in_both_modes(
+    synthetic_cadence, probe_cli, monkeypatch, capsys
+):
+    _, _, axis, _, _ = synthetic_cadence
+    frequency = axis.fch1 + 1024 * axis.foff
+    saved = {"proposal": "tile_grid", "overlap_search": False, "overlap_fraction": None}
+    rows = _run_probe(probe_cli, monkeypatch, frequency, **saved)
+    assert [row["tile_start_bin"] for row in rows] == ["1024"]  # the stride is a whole stamp
+    capsys.readouterr()
+    rows = _run_probe(probe_cli, monkeypatch, frequency, "--proposal", "energy_detection", **saved)
+    assert [row["status"] for row in rows] == ["ok"]
+    assert "overlap_search=False (fraction none)" in capsys.readouterr().out
+
+
+def test_grid_frequency_that_overflows_is_one_error_row(synthetic_cadence, probe_cli, monkeypatch):
+    _, _, axis, _, _ = synthetic_cadence
+    rows = _run_probe(
+        probe_cli,
+        monkeypatch,
+        1e308,
+        "--frequency-mhz",
+        str(axis.fch1 + 1024 * axis.foff),
+        proposal="tile_grid",
+    )
+    assert [row["status"] for row in rows] == ["error", "ok", "ok"]
+    assert rows[0]["error"].startswith("OverflowError")
+
+
+def test_grid_fills_monte_carlo_columns_only_past_the_screen(
+    synthetic_cadence, probe_cli, monkeypatch
+):
+    """The grid mode scores as the pipeline does: no Monte-Carlo draws for a tile the screen
+    rejects (the cascade mode forces them for its one stamp)."""
+    _, _, axis, _, _ = synthetic_cadence
+    rows = _run_probe(
+        probe_cli,
+        monkeypatch,
+        axis.fch1 + 1024 * axis.foff,
+        proposal="tile_grid",
+        screening_threshold=1.0,
+    )
+    assert [row["tile_valid"] for row in rows] == ["True", "True"]
+    assert [row["screen_pass"] for row in rows] == ["False", "False"]
+    assert [(row["mc_mean"], row["mc_std"]) for row in rows] == [("", ""), ("", "")]
+    assert all(row["decision_probability"] == row["raw_rf_probability"] != "" for row in rows)
+
+
+def test_cascade_builds_no_bandpass_response_when_nothing_is_searched(
+    synthetic_cadence, probe_cli, monkeypatch
+):
+    """Every coarse channel of this band lies in the L notch: energy detection never runs,
+    so the response (a large transform with the PFB method) is not built."""
+    fch1, foff = _notch_frequencies(synthetic_cadence, edge=False)
+    built = Mock(side_effect=AssertionError("no bandpass response should be built"))
+    monkeypatch.setattr(location_probe, "select_bandpass_flattener", built)
+    rows = _run_probe(
+        probe_cli,
+        monkeypatch,
+        fch1 + 700 * foff,
+        "--band",
+        "L",
+        skip_receiver_regions=True,
+        bandpass_method="pfb",
+    )
+    assert [row["status"] for row in rows] == ["ok"]
+    assert rows[0]["bandpass_method_used"] == "none"
+    assert rows[0]["ed_would_propose"] == "False"
+    assert rows[0]["in_skipped_region"] == "True"
+    assert rows[0]["raw_rf_probability"] != ""
 
 
 @pytest.mark.parametrize("cache", ["present", "missing"])

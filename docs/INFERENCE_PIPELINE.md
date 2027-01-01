@@ -570,9 +570,9 @@ for the cascade's sidecar, manifest counts, and `skipped_no_searchable_channels`
 The event list's report-time flags take an extent one channel further (their last channel is
 exclusive), so at an edge the two rules can differ by that channel: a tile the planner keeps is
 never flagged, and a tile it skips would have been flagged unless only that one channel reaches
-past the edge. The injection-recovery tool applies the setting for both proposals
-([INJECTION_RECOVERY.md](INJECTION_RECOVERY.md)). The location probe does not yet, and refuses
-a config that has it on.
+past the edge. Both diagnostic tools apply the setting for either proposal. See
+[injection recovery](INJECTION_RECOVERY.md) and
+[the location probe](BENCHMARKING.md#the-location-probe).
 
 The default artifact directory is `{data_path}/cache/tiles/<tag>/run_<fingerprint>/`, where
 `<tag>` is the run's display tag (the save tag with the machine's name in it, as in the
@@ -740,9 +740,8 @@ the size of the candidates' pixel files, which is all a tile run keeps.
 The candidate event list joins neighbouring candidate tiles into one event, anchored at the
 centre of its representative tile; see [`CANDIDATE_EVENTS.md`](CANDIDATE_EVENTS.md).
 
-What this first version does not do yet (#451):
-
-- The location probe still uses the cascade's placements.
+The location probe follows the configured proposal and scores every tile covering the
+requested bin. Its search verdict uses the covering tiles the pipeline would search.
 
 ## The GPU stage: `InferencePipeline.run_inference()`
 
@@ -1069,12 +1068,12 @@ stamps within each cadence. It ranks events using cross-target recurrence,
 allocation overlap, report exclusions, and the receiver's range and notch
 filter, with links to the evidence stamps.
 
-## The cascade location probe (`utils/probe_candidate_location.py`)
+## The location probe
 
 [`utils/probe_candidate_location.py`](../utils/probe_candidate_location.py) is the command line
 for [`aetherscan.location_probe`](../src/aetherscan/location_probe.py), which traces a requested
-frequency through one cadence's preprocessing and scoring cascade. See
-[the probe's inputs and output fields](BENCHMARKING.md#the-cascade-location-probe-utilsprobe_candidate_locationpy).
+frequency through one cadence's configured proposal and scoring. See
+[the probe's inputs and output fields](BENCHMARKING.md#the-location-probe).
 
 ## Legacy `--test-files` path
 

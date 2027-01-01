@@ -5,7 +5,7 @@ document covers the seven pieces: the `stage_timer` instrumentation
 ([`src/aetherscan/benchmark.py`](../src/aetherscan/benchmark.py)), the `pipeline_stages` DB
 table it writes to, the annotated resource plot the monitor renders, the report tool
 ([`utils/benchmark_report.py`](../utils/benchmark_report.py)), the per-band inference plot
-([`utils/perband_report.py`](../utils/perband_report.py)), the cascade location probe
+([`utils/perband_report.py`](../utils/perband_report.py)), the location probe
 ([`utils/probe_candidate_location.py`](../utils/probe_candidate_location.py)), and the
 standalone benchmarks ([`benchmarks/`](../benchmarks/)). It closes with the current
 baseline numbers and how to read the annotated resource plot.
@@ -33,17 +33,9 @@ baseline numbers and how to read the annotated resource plot.
 - `python utils/probe_candidate_location.py --h5-files <6 files> --frequency-mhz <MHz>
   --encoder-path <enc> --rf-path <rf> --config-path <cfg>` traces one or more locations in a
   cadence (six ordered `--h5-files`, or `--catalog` plus `--target`/`--band` group resolution)
-  through the whole scoring cascade: in-stamp max k² and the energy-detection proposal verdict
-  (a *yes* is an upper bound) → production stamp preprocessing → pass-1 screen probability →
-  decision score vs the classification threshold, plus MC mean and spread when sampled,
-  with optional `--csv` output and `--plot-dir` waterfalls. It answers what a catalog run
-  deliberately
-  doesn't persist (sub-threshold locations) — benchmark comparisons, and localizing the stage
-  at which a non-recovered candidate drops out. Read-only (no DB rows, manifests, or caches
-  written) and, unlike the two report tools, **not** auto-rendered/posted at the end of a run:
-  an on-demand diagnostic that needs the TF stack (only `--help` is stdlib-only). See
-  [The cascade location probe](#the-cascade-location-probe-utilsprobe_candidate_locationpy)
-  for the documented deltas from a production run.
+  through the configured proposal and model, with optional `--csv` output and `--plot-dir`
+  waterfalls. It shows where a published candidate drops out of a search and how the model
+  scores it there. See [The location probe](#the-location-probe) for the modes and output.
 - The 1 Hz resource plot overlays the top-level stages as `dimgray` vertical boundary lines
   at each span's right edge on all three (CPU/RAM/GPU) panels — labeled once on the CPU panel
   (angled 30°, left of the line) — via `monitor.annotate_stages`, so a CPU plateau reads as
@@ -256,40 +248,80 @@ they disagree — so a resumed run (fewer fresh preprocess spans than catalog ca
 non-default grouping degrades to no plot rather than a misleading one. The legacy `--test-files`
 path (no catalog CSV) is skipped for the same reason.
 
-## The cascade location probe (`utils/probe_candidate_location.py`)
+## The location probe
 
-[`utils/probe_candidate_location.py`](../utils/probe_candidate_location.py) is the command line
-for [`aetherscan.location_probe`](../src/aetherscan/location_probe.py).
+[`utils/probe_candidate_location.py`](../utils/probe_candidate_location.py) shows what the
+configured search does at a cadence frequency and what the model scores there. Pass six
+ordered `--h5-files`, or `--catalog` with exact `--target` and `--band` values and optional
+`--session` and `--cadence-id` filters. Supply one or more `--frequency-mhz` values and the
+standard `--encoder-path`, `--rf-path`, and `--config-path` artifacts. The saved
+`inference.proposal` selects the mode. Use `--proposal energy_detection` or
+`--proposal tile_grid` to override it. The tool needs the TensorFlow stack for scoring.
+`--help` works with the Python standard library alone.
 
-A standalone diagnostic (container/source path — it drives the real preprocessing helpers and
-the encoder, so it needs the TF stack; `--help` alone is stdlib-only) that answers the question
-catalog runs deliberately don't persist: **where does a specific (cadence, frequency) location
-land at every stage of the scoring cascade?** Given six ordered `--h5-files` (or a `--catalog`
-plus exact `--target`/`--band`[/`--session`/`--cadence-id`] group resolution) and one or more
-`--frequency-mhz` values — with the standard `--encoder-path`/`--rf-path`/`--config-path` trio —
-it reports, per location: the in-stamp max k² statistic plus a proposal verdict ("would energy
-detection propose this?") scanned over every hit position with at least one in-bounds production
-placement — center or ±overlap offset — covering the location, so a *no* is sound (given the run's
-bandpass method) while a *yes* is an upper bound w.r.t. dedup absorption alone, which is not
-replayed (the CSV's `ed_proposal_scan_*` columns report the scan *envelope*; near a band edge the
-effective mask is finer, since out-of-bounds placements are excluded per offset), the
-production-preprocessed stamp, the pass-1 screening probability, the deterministic RF score, and
-the selected decision score against the classification threshold. The probe also reports
-MC mean and spread when sampled, with per-location verdict lines, optional
-`--csv`, and optional `--plot-dir` six-panel waterfalls. Built for benchmark comparisons
-(scoring published turboSETI event locations; localizing the stage at which a non-recovered
-candidate from a prior search drops out) — see [#436](https://github.com/zachtheyek/Aetherscan/issues/436).
+With `inference.skip_receiver_regions` on, `--h5-files` also requires `--band`. Catalog
+resolution always requires the flag. An unknown band prints one warning and leaves the full
+band searchable. The whole-extent receiver rule keeps placements that straddle a region
+edge, even if the requested bin lies inside that region.
 
-Read-only by contract: no DB rows, manifests, or caches are touched. A missing or mismatched
-PFB response cache is neither written nor repaired: the probe always divides by the response it
-computes to check the cache, says so on stderr when the file is not usable, and gives the
-numbers a run would give. (With the PFB method that response is computed in every probe, cache
-or not; at GBT scale that is a large FFT with a transient of tens of GB.) To reproduce a stored
-candidate, pass its stamp center, the same ordered observation paths, model artifacts, and the
-run's scoring settings. This includes `--seed` and any `--per-replica-batch-size` override.
-Production stamps are centered on merged hits or their overlap offsets. At a band edge the
-probe clamps the stamp while production may skip it. A shifted stamp has different input pixels
-and therefore can have different scores.
+### Energy detection
+
+The probe reports the maximum k² within the displayed stamp and checks whether any
+above-threshold hit position has an in-bounds production placement covering the requested bin.
+The scan includes the centered and configured overlap placements. A *no* is sound given the
+run's bandpass method. A *yes* is an upper bound because the probe leaves dedup absorption out
+of the replay. The `ed_proposal_scan_*` columns give the scan envelope. The placement mask also
+applies bounds per offset. With receiver-region skipping on, the same whole-extent rule as
+production applies to coarse channels, detection windows, and placements. The probe scores the
+location-centered stamp even if ED would leave it out. Production stamps are centered on merged
+hits or their overlap offsets, so the stamp the pipeline scores for a proposed location is
+generally not the centered one the probe scores. With receiver-region skipping on, the centered
+stamp can lie wholly inside a skipped region, which the pipeline never scores, even when an
+offset placement that straddles the edge proposes the location.
+
+The cascade CSV has one row per requested frequency. It reports stamp bounds, ED and
+bandpass diagnostics, raw forest and screening probabilities, Monte Carlo results, and the
+decision score and candidate flag. The final columns, `receiver_band` and
+`in_skipped_region`, are empty with skipping off. The second column describes the bin
+itself and can be true when an ED placement straddles a region edge. `--plot-dir` writes
+one six-panel waterfall per valid stamp. At a band edge the probe clamps the centered stamp,
+which can change the input pixels and scores relative to a production placement.
+
+The probe uses the computed PFB response for ED. It warns on stderr when the cached response is
+missing or mismatched and leaves the cache as it is. Computing the response at GBT scale is a
+large FFT with a transient of tens of GB. When receiver-region skipping leaves out every coarse
+channel, ED does not run and no response is computed; `bandpass_method_used` is then `none`.
+
+### Tile grid
+
+The probe reports the grid width, stride and tile count, and the searched count and band when
+skipping is on. It skips ED and bandpass flattening. For every tile containing the requested
+bin, the table gives the tile start, bin offset, searched and validity flags, raw forest and
+decision probabilities, and the tile's candidate flag. A tile is searched if the pipeline would
+include it: a complete tile wholly inside one skipped receiver region is left out, and a tile
+straddling an edge is kept. The model scores valid covering tiles whether or not they are
+searched. Monte Carlo columns are filled only for tiles that pass the screen, as in the
+pipeline; the cascade mode fills them for every stamp. A tile is reported as invalid, with the
+reason in the `error` column, when its pixels fail the validity filter or the reader refuses
+the read (a short span, a mismatched data type). Any other failure while a searched tile is
+read or scored gives that frequency an error row, and the other frequencies are still reported.
+A tile the search leaves out is read for information only: whatever fails there marks that tile
+invalid and leaves the searched tiles' result as it is. The location verdict comes from
+injection recovery's attribution on the searched covering tiles alone. The grid can leave a
+tail of channels beyond the last complete tile.
+
+The grid CSV has one row per covering tile, with `proposal`, `tile_start_bin`,
+`tile_end_bin_exclusive`, `reference_offset`, `tile_searched`, and `tile_valid` in place of
+the cascade placement and ED diagnostics. It includes screening, Monte Carlo and decision
+scores, `location_attribution`, `location_is_candidate`, `receiver_band`, and `plot_path`.
+A frequency in no tile gets one row with empty tile fields. `--plot-dir` writes one
+`probe_{index:02d}_{freq:.6f}_MHz_tile_{start}.png` per covering tile, with the requested
+frequency marked in cyan.
+
+The probe leaves DB rows, manifests, and caches as they are. To reproduce a stored score,
+use the same ordered observation paths, model artifacts, and scoring settings, including
+`--seed` and any `--per-replica-batch-size` override. For ED, probe the stored stamp's center.
+For the grid, probe a frequency inside the stored tile and read the row for its start.
 
 ## Standalone benchmarks (`benchmarks/`)
 

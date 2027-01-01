@@ -1,4 +1,4 @@
-"""Unit tests for utils/probe_candidate_location.py — the cascade location probe.
+"""Unit tests for utils/probe_candidate_location.py — the location probe.
 
 Covers the pure, TF-free helpers where index arithmetic could silently drift from
 production: frequency->bin resolution under both foff signs, stamp-bound clamping,
@@ -35,7 +35,7 @@ def _axis(fch1: float, foff: float, nchans: int):
 
 
 @pytest.mark.parametrize("skip", [True, False, "false", "true", 1, 0, None])
-def test_probe_refuses_a_config_that_skips_receiver_regions(tmp_path, skip):
+def test_probe_requires_boolean_receiver_skipping(tmp_path, skip):
     import json  # noqa: PLC0415
 
     saved = get_config().to_dict()
@@ -48,12 +48,122 @@ def test_probe_refuses_a_config_that_skips_receiver_regions(tmp_path, skip):
         per_replica_batch_size=None,
         mc_draws=None,
         seed=None,
+        proposal=None,
     )
-    if skip is not False:
+    if type(skip) is not bool:
         with pytest.raises(ValueError, match="skip_receiver_regions"):
             probe._load_config(args)
     else:
-        assert not probe._load_config(args).inference.skip_receiver_regions
+        assert probe._load_config(args).inference.skip_receiver_regions is skip
+
+
+@pytest.mark.parametrize(
+    ("overlap_search", "fraction", "message"),
+    [
+        (True, None, "inference.overlap_fraction must be a finite number"),
+        (True, "0.5", "inference.overlap_fraction must be a finite number"),
+        (True, 1.01, "inference.overlap_fraction must be a finite number"),
+        (True, 0.0003, "Invalid tile stride"),
+        # A fraction that is given must be valid even when the overlap search is off.
+        (False, 1.25, "inference.overlap_fraction must be a finite number"),
+        (False, -1, "inference.overlap_fraction must be a finite number"),
+        (False, "bad", "inference.overlap_fraction must be a finite number"),
+    ],
+)
+def test_tile_probe_validates_stride_settings(tmp_path, overlap_search, fraction, message):
+    import json  # noqa: PLC0415
+
+    settings = {
+        "proposal": "tile_grid",
+        "overlap_search": overlap_search,
+        "overlap_fraction": fraction,
+    }
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps({"inference": settings}))
+    args = SimpleNamespace(
+        config_path=str(config_path),
+        decision_score="deterministic",
+        per_replica_batch_size=None,
+        mc_draws=None,
+        seed=None,
+        proposal=None,
+    )
+    with pytest.raises(ValueError, match=message):
+        probe._load_config(args)
+
+
+def test_tile_probe_accepts_no_fraction_when_overlap_is_off(tmp_path):
+    import json  # noqa: PLC0415
+
+    settings = {"proposal": "tile_grid", "overlap_search": False, "overlap_fraction": None}
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps({"inference": settings}))
+    args = SimpleNamespace(
+        config_path=str(config_path),
+        decision_score="deterministic",
+        per_replica_batch_size=None,
+        mc_draws=None,
+        seed=None,
+        proposal=None,
+    )
+    assert probe._load_config(args).inference.overlap_fraction is None
+
+
+def test_probe_names_the_setting_for_an_unknown_saved_proposal(tmp_path):
+    import json  # noqa: PLC0415
+
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps({"inference": {"proposal": "nonsense"}}))
+    args = SimpleNamespace(
+        config_path=str(config_path),
+        decision_score="deterministic",
+        per_replica_batch_size=None,
+        mc_draws=None,
+        seed=None,
+        proposal=None,
+    )
+    with pytest.raises(ValueError, match="inference.proposal must be energy_detection or"):
+        probe._load_config(args)
+
+
+def test_tile_verdict_wording():
+    def row(start, searched, probability, candidate, attribution="failed_decision"):
+        return {
+            "status": "ok",
+            "error": "",
+            "tile_start_bin": start,
+            "tile_searched": searched,
+            "is_candidate": candidate,
+            "decision_probability": probability,
+            "reference_offset": 10,
+            "location_attribution": attribution,
+            "receiver_band": "L",
+        }
+
+    # The best score named for a searched location is a searched tile's, even when a
+    # skipped tile scores higher.
+    rows = [row(512, True, 0.2, False), row(1024, False, 0.9, True)]
+    assert probe._tile_verdict(rows, 0) == (
+        "searched in 1 tile(s), none is a candidate "
+        "(failed_decision; best decision P=0.200000 in tile 512)"
+    )
+    assert probe._tile_verdict([row(None, None, None, None, "no_tile")], 7) == (
+        "in no tile: the last 7 channels of the file (by channel index) are in no complete tile"
+    )
+    # Nothing could be scored in the tiles the search leaves out: the line does not say
+    # that they were.
+    assert probe._tile_verdict([row(512, False, None, None, "skipped_region")], 0) == (
+        "left out of the search: every covering tile lies in a skipped receiver region "
+        "(band L); no covering tile could be scored"
+    )
+    assert probe._tile_verdict([row(512, False, 0.25, False, "skipped_region")], 0) == (
+        "left out of the search: every covering tile lies in a skipped receiver region "
+        "(band L); scored anyway: best decision P=0.250000 in tile 512"
+    )
+    assert probe._tile_verdict([row(None, None, None, None, "skipped_region")], 7) == (
+        "in no tile: the last 7 channels of the file (by channel index) are in no complete "
+        "tile, and the bin lies in a skipped receiver region (band L)"
+    )
 
 
 def test_probe_uses_file_geometry(make_h5_observation, monkeypatch, capsys):
@@ -81,6 +191,7 @@ def test_probe_uses_file_geometry(make_h5_observation, monkeypatch, capsys):
         plot_dir=None,
         csv=None,
         cadence_seed_key="test",
+        band=None,
     )
     with pytest.raises(ValueError, match="Every requested frequency failed preprocessing"):
         probe._run(args)
@@ -374,6 +485,7 @@ class TestCsvRowContract:
                     classification_threshold=0.99,
                     mc_draws=32,
                     decision_score="deterministic",
+                    skip_receiver_regions=False,
                 ),
                 rf=SimpleNamespace(latent_variant="z_mean"),
             ),
