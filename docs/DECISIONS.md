@@ -130,9 +130,10 @@ overlap: the stride is then the stamp width.**
   (recovery on the grid, entry 8.13).
 - Status: in force, off by default. Of the five measurements owed before it can become the
   default, one is complete: a tile's score does not depend on how the cadence is scored
-  (entry 1.8). Two are partial. Recovery on the grid by S/N is measured at C band and on two
-  cadences covering 160 MHz of the L receiver's range (#643); it is still owed for the rest
-  of the searchable L band (entry 8.14) and for the S and X bands. Candidates per cadence:
+  (entry 1.8). Two are partial. Recovery on the grid by S/N is measured on two C-band
+  cadences (5,067 to 5,251 and 6,190 to 6,376 MHz) and on two cadences covering 160 MHz of
+  the L receiver's range (#643); it is still owed for the rest of the C and L bands (entry
+  8.14) and for the S and X bands. Candidates per cadence:
   the tiles above each cutoff from 0.5 to 0.99 are counted on 30 L-band and 25 C-band
   validation units (#632); candidate and event counts per cadence under the production rule
   are still owed. Two are not made: wall time and peak memory against the existing path, and
@@ -1118,7 +1119,7 @@ for such comparisons.**
   sessions), and 46% of the test-session rows come from 6 X-band sessions. In a simulation
   with those session counts and a true gap of 10 points, the row-counting 95% interval held
   the truth in 193, 126 and 83 of 200 cases at a session spread of 0, 4 and 8 points, the
-  session interval in 188, 182 and 178 (the second addendum on the issue, from the first
+  session interval in 188, 182 and 178 (the third addendum on the issue, from an earlier
   version of the code, has 179 for the last). Recomputed by session, the intervals of entry 8.17
   are 1.5 to 2 times as wide as first posted. Known limit: a band with few sessions in a
   partition gives the redraw little to work with (the test partition of the v2 background
@@ -1298,11 +1299,12 @@ Measurements still owed:
 - **Receiver-band skipping.** Before the setting becomes the default, #632 asks for stamps,
   candidates and events per cadence before and after on the validation cadences of each
   band, and for the assurance that no injected signal inside the receiver's range is lost;
-  its design note adds the wall time with and without the setting, per band. Done (entry
-  1.10): the paired recovery runs, and the tiles the grid lists at L and C. Still owed: the S
-  and X bands (the validation catalogue in use holds C and L units only); the cascade's
-  stamps, candidates and events per cadence with the setting on against off; wall time with
-  and without, per band.
+  its design note adds the wall time with and without the setting, per band. Done (entries
+  1.2 and 1.10): the paired recovery runs (tile grid at L and C, cascade at L), and the
+  tiles the grid lists at L and C. Still owed: the cascade's paired run at C; the S and X
+  bands (the draw of one unit per validation cadence on #632 gave L and C units only); the
+  cascade's stamps, candidates and events per cadence with the setting on against off; wall
+  time with and without, per band.
 - **Generator v2 as default.** Stage 1 has run and leakage has been measured for the v2 models
   (entries 2.6 and 8.17). Recovery on held-out cadences is in progress (#460, point 4). Stage
   2 at the production budget runs only if stage 1 beats the v2 pilot by at least five points
