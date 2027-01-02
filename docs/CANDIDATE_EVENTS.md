@@ -172,6 +172,8 @@ to the directory cannot take part in the write-ahead log.
 
 ## Receiver range and notch filter
 
+The shared receiver table lives in [`receiver_bands.py`](../src/aetherscan/receiver_bands.py).
+
 | Catalogue band | Receiver range (MHz) | Notch (MHz) |
 | --- | ---: | ---: |
 | L | 1100–1900 | 1200–1340 |

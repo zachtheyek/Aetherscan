@@ -25,6 +25,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from multiprocessing.pool import Pool
 from multiprocessing.shared_memory import SharedMemory
+from threading import Lock
 
 import h5py
 
@@ -51,6 +52,7 @@ from aetherscan.pfb import (
     equalize_passband,
     gen_coarse_channel_response,
 )
+from aetherscan.receiver_bands import band_label
 from aetherscan.run_state import inference_config_fingerprint, preprocessing_config_fingerprint
 
 logger = logging.getLogger(__name__)
@@ -1150,6 +1152,7 @@ class CadenceResult:
     # Stamp-cache pruning (#302) only ever deletes freshly-extracted stamps, so a run
     # resumed over a handed-over cache can never destroy it.
     freshly_extracted: bool = False
+    tile_geometry: tuple[int, float, float] | None = None  # Planned nchans, fch1, foff.
 
     @property
     def cadence_identity(self) -> str:
@@ -1192,6 +1195,12 @@ def catalog_stamp_starts(metadata: dict, n_file_rows: int) -> list[int]:
     return starts
 
 
+def _cadence_key_values(key: tuple, group_by_cols: list[str]) -> dict:
+    # strict=False: a malformed key/cols pairing degrades to sparse provenance rather than
+    # aborting the cadence
+    return {str(col).strip().lower(): val for col, val in zip(group_by_cols, key, strict=False)}
+
+
 def derive_cadence_provenance(key: tuple, group_by_cols: list[str], metadata: dict) -> dict:
     """
     Map one cadence's group-by key and stamp metadata JSON onto the observational-provenance
@@ -1204,9 +1213,7 @@ def derive_cadence_provenance(key: tuple, group_by_cols: list[str], metadata: di
     when present), h5_path (first observation of the cadence), and stamp_frequencies_mhz (the
     per-stamp center frequencies, one per snippet row in the .npy).
     """
-    # strict=False: a malformed key/cols pairing degrades to sparse provenance rather than
-    # aborting the cadence
-    key_map = {str(col).strip().lower(): val for col, val in zip(group_by_cols, key, strict=False)}
+    key_map = _cadence_key_values(key, group_by_cols)
 
     raw_cadence_id = key_map.get("cadence id")
     cadence_id = (str(raw_cadence_id).strip() or None) if raw_cadence_id is not None else None
@@ -1453,6 +1460,8 @@ class DataPreprocessor:
         # cadences of a run (see start/stop_energy_detection_pool)
         self._ed_pool: Pool | None = None
         self._swept_cache_dirs: set[str] = set()
+        self._unknown_receiver_bands: set[str] = set()
+        self._unknown_receiver_bands_lock = Lock()
 
         # npy_paths THIS process freshly extracted (#302 disk-leak fix): survives the
         # in-process retry loop because the preprocessor outlives it. A cadence this run
@@ -2089,7 +2098,7 @@ class DataPreprocessor:
         expected_obs = self.config.inference.cadence_expected_obs
 
         units: list[PendingCadence] = []
-        planned_npy_paths: dict[str, list[str]] = {}
+        planned_npy_paths: dict[str, CadenceGroup] = {}
 
         for csv_filename in inference_files:
             csv_path = self.config.get_inference_file_path(csv_filename)
@@ -2119,15 +2128,28 @@ class DataPreprocessor:
                         f"files of an energy-detection run."
                     )
                 # Dedupe by content identity (#412): overlapping catalogs in one run can
-                # list the SAME cadence (same ordered h5 files) more than once. Identical
-                # cadences produce identical stamps and scores, and letting two units share
-                # one npy_path would double the work and let pruning race the duplicate's
-                # prefetch — plan the first occurrence only. Compare the h5 lists, not just
+                # list the SAME cadence (same ordered h5 files) more than once. Letting two
+                # units share one npy_path would double the work and let pruning race the
+                # duplicate's prefetch — plan the first occurrence only, and refuse a later
+                # one whose band label would keep other tiles. Compare the h5 lists, not just
                 # the 48-bit digest: a truncated-hash collision between two DIFFERENT
                 # cadences must never silently drop one of them.
                 planned = planned_npy_paths.get(npy_path)
                 if planned is not None:
-                    if list(planned) == list(group.h5_paths):
+                    if list(planned.h5_paths) == list(group.h5_paths):
+                        if self.config.inference.skip_receiver_regions:
+                            planned_band = band_label(
+                                _cadence_key_values(planned.key, group_by_cols).get("band")
+                            )
+                            band = band_label(
+                                _cadence_key_values(group.key, group_by_cols).get("band")
+                            )
+                            if band != planned_band:
+                                raise ValueError(
+                                    f"Duplicate cadence {group.key} at {npy_path} has conflicting "
+                                    f"receiver bands {planned_band!r} in {planned.csv_path} "
+                                    f"and {band!r} in {group.csv_path}"
+                                )
                         logger.info(
                             f"Skipping duplicate cadence {group.key} from {csv_filename}: an "
                             f"identical cadence (same ordered h5 files) is already planned "
@@ -2141,7 +2163,7 @@ class DataPreprocessor:
                         f"_cadence_npy_filename's digest prefix rather than dropping a "
                         f"cadence."
                     )
-                planned_npy_paths[npy_path] = group.h5_paths
+                planned_npy_paths[npy_path] = group
                 units.append(PendingCadence(group=group, npy_path=npy_path, index=len(units) + 1))
 
         if tile_proposal and units:
@@ -2226,7 +2248,9 @@ class DataPreprocessor:
                 raise_if_shutdown_requested(skip)
                 reason = skip.reason
                 log = (
-                    logger.info if reason in {"no_hits", "no_in_bounds_stamps"} else logger.warning
+                    logger.info
+                    if reason in {"no_hits", "no_in_bounds_stamps", "no_searchable_tiles"}
+                    else logger.warning
                 )
                 log(f"Cadence {group.key}: skipping ({reason}): {skip}")
             except Exception as e:
@@ -2474,6 +2498,31 @@ class DataPreprocessor:
                 "no_in_bounds_stamps",
                 f"band has {geometry.nchans} channels for a stamp width of {stamp_width}",
             )
+        receiver_regions = None
+        if settings.skip_receiver_regions:
+            band = band_label(
+                _cadence_key_values(group.key, settings.cadence_group_by_cols).get("band")
+            )
+            n_grid_tiles = n_tiles
+            starts = tile_grid.searchable_starts(
+                starts, geometry.fch1, geometry.foff, stamp_width, band
+            )
+            n_tiles = len(starts)
+            n_skipped_tiles = n_grid_tiles - n_tiles
+            receiver_regions = tile_grid.receiver_region_record(band, n_grid_tiles, n_skipped_tiles)
+            if not receiver_regions["known_band"]:
+                with self._unknown_receiver_bands_lock:
+                    if band not in self._unknown_receiver_bands:
+                        self._unknown_receiver_bands.add(band)
+                        logger.warning(
+                            f"Unknown receiver band {band!r}; no receiver regions skipped"
+                        )
+            logger.info(
+                f"Cadence {group.key}: skipped {n_skipped_tiles} of {n_grid_tiles} grid tiles "
+                f"for receiver band {band!r}"
+            )
+            if not n_tiles:
+                raise CadenceSkipError("no_searchable_tiles", "no grid tiles remain to search")
         factor = self.config.data.downsample_factor if settings.store_downsampled_stamps else 1
         metadata = {
             "key": group.key,
@@ -2509,6 +2558,8 @@ class DataPreprocessor:
             "n_tiles": n_tiles,
             "inference_config_fingerprint": inference_config_fingerprint(self.config.to_dict()),
         }
+        if receiver_regions is not None:
+            metadata["receiver_regions"] = receiver_regions
         metadata_path = self.cadence_metadata_path(npy_path)
         with owned_tmp_path(metadata_path) as tmp_metadata_path:
             with open(tmp_metadata_path, "w") as f:
@@ -2525,7 +2576,14 @@ class DataPreprocessor:
             n_stamps=n_tiles,
             duration_s=time.time() - cadence_start_time,
         )
-        return CadenceResult(npy_path, group.h5_paths, group.key, n_tiles, metadata_path)
+        return CadenceResult(
+            npy_path,
+            group.h5_paths,
+            group.key,
+            n_tiles,
+            metadata_path,
+            tile_geometry=(geometry.nchans, geometry.fch1, geometry.foff),
+        )
 
     # NOTE: come back to this later (does a cadence snippet get created if only 1 of the ON observations crosses the threshold, or all 3? should probably be all 3 as of now since models are trained on signals that don't yet drift out of frame?)
     def _process_cadence(

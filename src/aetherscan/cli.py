@@ -985,6 +985,15 @@ def _add_inference_flags_to(parser):
         ),
     )
     parser.add_argument(
+        "--skip-receiver-regions",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Skip tiles entirely outside the receiver range or inside a notch "
+            "(tile grid only, off by default)"
+        ),
+    )
+    parser.add_argument(
         "--screening-threshold",
         type=float,
         default=None,
@@ -1333,6 +1342,11 @@ def apply_saved_config(config_path: str, *, decision_score_override: str | None 
     inference_settings = saved.get("inference")
     if not isinstance(inference_settings, dict) or "proposal" not in inference_settings:
         config.inference.proposal = LEGACY_PROPOSAL
+    if (
+        not isinstance(inference_settings, dict)
+        or "skip_receiver_regions" not in inference_settings
+    ):
+        config.inference.skip_receiver_regions = False
     if not isinstance(inference_settings, dict) or "decision_score" not in inference_settings:
         config.inference.decision_score = InferenceConfig.decision_score
         if decision_score_override is None:
@@ -1705,6 +1719,8 @@ def apply_args_to_config(args: argparse.Namespace) -> None:
         config.inference.classification_threshold = args.classification_threshold
     if getattr(args, "proposal", None) is not None:
         config.inference.proposal = args.proposal
+    if getattr(args, "skip_receiver_regions", None) is not None:
+        config.inference.skip_receiver_regions = args.skip_receiver_regions
     if getattr(args, "decision_score", None) is not None:
         config.inference.decision_score = args.decision_score
     if hasattr(args, "screening_threshold") and args.screening_threshold is not None:
@@ -3108,6 +3124,54 @@ def collect_validation_errors(
                     fix_kind="cross_param",
                 )
             )
+
+        skip_receiver_regions = _resolve(
+            args, "skip_receiver_regions", config.inference.skip_receiver_regions
+        )
+        if type(skip_receiver_regions) is not bool:
+            errors.append(
+                ValidationError(
+                    field="inference.skip_receiver_regions",
+                    current=skip_receiver_regions,
+                    message="inference.skip_receiver_regions must be a boolean",
+                    fix_kind="format",
+                )
+            )
+        elif skip_receiver_regions and proposal != "tile_grid":
+            errors.append(
+                ValidationError(
+                    field="inference.skip_receiver_regions",
+                    current=skip_receiver_regions,
+                    message=(
+                        "--skip-receiver-regions requires --proposal tile_grid. "
+                        "Energy detection follows in a later part of #632."
+                    ),
+                    fix_kind="cross_param",
+                )
+            )
+        elif skip_receiver_regions:
+            # NOTE: the planner reads the receiver band from the cadence group key, with the
+            # column names normalised as here (preprocessing._cadence_key_values). Without
+            # a band column every label is empty, so nothing would be skipped, silently;
+            # with two, the later one would replace the other.
+            band_cols = _resolve(
+                args, "cadence_group_by_cols", config.inference.cadence_group_by_cols
+            )
+            band_cols = band_cols if isinstance(band_cols, (list, tuple)) else ()
+            n_band_cols = [str(col).strip().lower() for col in band_cols].count("band")
+            if n_band_cols != 1:
+                errors.append(
+                    ValidationError(
+                        field="inference.skip_receiver_regions",
+                        current=skip_receiver_regions,
+                        message=(
+                            "--skip-receiver-regions needs exactly one Band column in "
+                            f"--cadence-group-by-cols (found {n_band_cols}): the receiver "
+                            "band is read from the cadence group key"
+                        ),
+                        fix_kind="cross_param",
+                    )
+                )
 
         decision_score = _resolve(args, "decision_score", config.inference.decision_score)
         if decision_score not in ("deterministic", "mc_mean"):

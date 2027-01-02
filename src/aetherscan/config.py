@@ -504,6 +504,7 @@ class InferenceConfig:
     decision_score: str = "deterministic"
     # The default equals LEGACY_PROPOSAL today. A change of default is made on this line.
     proposal: str = "energy_detection"
+    skip_receiver_regions: bool = False
     # The screen selects stamps for MC uncertainty. The legacy mc_mean rule also gates verdicts.
     screening_threshold: float = 0.5
     mc_draws: int = 32
@@ -1010,6 +1011,7 @@ class Config:
                 "classification_threshold": self.inference.classification_threshold,
                 "decision_score": self.inference.decision_score,
                 "proposal": self.inference.proposal,
+                "skip_receiver_regions": self.inference.skip_receiver_regions,
                 "screening_threshold": self.inference.screening_threshold,
                 "mc_draws": self.inference.mc_draws,
                 "reference_cloud_size": self.inference.reference_cloud_size,

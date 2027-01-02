@@ -55,9 +55,9 @@ Face upload runs after the plots.
 ## Experimental tile-grid inference has limited downstream support (#451)
 
 `--proposal tile_grid` is a first version, off by default. The location probe still uses
-energy-detection placements. Tiles outside the receiver's
-frequency range are scored like the rest of the recorded band.
-Each of these is a later part of #451; see [the tile-grid
+energy-detection placements. Tiles outside the receiver's frequency range are scored like the
+rest of the recorded band when `--skip-receiver-regions` is off, as it is by default.
+Tile support in the location probe is a later part of #451; see [the tile-grid
 proposal](docs/INFERENCE_PIPELINE.md#the-tile-grid-proposal-experimental).
 Neighbouring candidate tiles can chain into one event without a span cap: on a band dense
 with interference one event can cover a large part of the band, with every member tile in

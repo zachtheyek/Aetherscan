@@ -202,6 +202,17 @@ the machine's name) and to the inference fingerprint.
 See [the tile-grid proposal](INFERENCE_PIPELINE.md#the-tile-grid-proposal-experimental)
 for the grid, artifacts, and resume rules.
 
+`inference --skip-receiver-regions` sets `inference.skip_receiver_regions` to `true`.
+Use `--no-skip-receiver-regions` to set it to `false`. Omitting both flags keeps the saved
+value, which defaults to `false` for configurations without the field. Only `true`
+contributes to either fingerprint, and validation currently accepts it only with
+`--proposal tile_grid`.
+With the setting on, `--cadence-group-by-cols` must include exactly one band column: a name
+that is `band` after stripping spaces and lower-casing, which is how the planner finds the
+receiver band in the cadence group key. Like every grouping column, the name itself must
+match the CSV header exactly. Without such a column nothing would be skipped.
+The resolved setting must be a boolean, so either flag can override a malformed saved value.
+
 ## The CLI surface
 
 `setup_argument_parser()` registers two subparsers (`train`, `inference`) via

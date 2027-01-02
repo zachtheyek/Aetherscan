@@ -500,8 +500,8 @@ fingerprint-scoped stamp cache automatically (see the output-directory paragraph
 
 ## The tile-grid proposal (experimental)
 
-The tile-grid proposal scores every fully contained tile on a regular grid over a cadence's
-recorded band. It lets the model consider signals without requiring them to trigger the
+By default, the tile-grid proposal scores every fully contained tile on a regular grid over a
+cadence's recorded band. It lets the model consider signals without requiring them to trigger the
 energy detector first. It reads the six observations in blocks and keeps the raw pixels
 for candidates.
 
@@ -525,6 +525,24 @@ whose channel count is not a multiple of the step can leave fewer than one step 
 uncovered after the last tile. All 5,587 cadence units of the production stamp cache have
 a channel count divisible by 4,096.
 
+`--skip-receiver-regions` uses the catalogue's band column to select the range and notches
+from the shared [receiver table](CANDIDATE_EVENTS.md#receiver-range-and-notch-filter).
+The band is read from the cadence group key, so validation refuses the setting unless
+`--cadence-group-by-cols` has exactly one band column.
+The planner does not check that label against the files' frequencies, so a wrong label can
+skip real data without an error, and the sidecar's `receiver_regions` records the applied label.
+A tile spans the closed interval from its first channel's frequency to its last channel's
+frequency, ordered low to high. The planner skips a tile entirely outside the receiver's
+range or entirely inside one notch. Tiles that straddle an edge are kept. An unknown or
+missing band label keeps the full grid and is logged as a warning once per label per run.
+The planner logs the skipped and full grid counts for each grid it filters. The setting is
+off by default and currently applies only to the tile-grid proposal.
+The event list's report-time flags take an extent one channel further (their last channel is
+exclusive), so at an edge the two rules can differ by that channel: a tile the planner keeps is
+never flagged, and a tile it skips would have been flagged unless only that one channel reaches
+past the edge. The location probe and the injection-recovery tool do not apply the setting and
+refuse a config that has it on.
+
 The default artifact directory is `{data_path}/cache/tiles/<tag>/run_<fingerprint>/`, where
 `<tag>` is the run's display tag (the save tag with the machine's name in it, as in the
 names of a run's other files) and `<fingerprint>` is the first 12 hex digits of the
@@ -535,10 +553,17 @@ consists of ASCII letters, digits, underscores, periods, or hyphens and is neith
 share a fingerprint. Each invocation of `inference` resolves its own tag (the prefix and the
 start time), so a tile directory belongs to one invocation and its retry passes.
 
-Each cadence has a JSON sidecar with the geometry and the full grid. Cadences with candidates
-also have a `.candidates.npz` containing raw pixels indexed by tile number. The `.npy` path
-is the database key and provides the stem for both sidecars. A tile run writes no stamp
-file. It uses its directory only if the directory is new, empty, or carries the `.tile_grid`
+A cadence that passes planning has a JSON sidecar with the geometry and the starts and
+center frequencies of its grid tiles, ordered by start channel. Indices are positions in this
+list of kept tiles.
+With skipping enabled, the `receiver_regions` record gives the normalized band label (`band`),
+whether it is known (`known_band`), its `range_mhz` and `notches_mhz`, and the full grid and
+skipped counts (`n_grid_tiles` and `n_skipped_tiles`). For an unknown band the range is null,
+the notch list is empty, and zero tiles are skipped. A cadence with no searchable tiles
+receives the manifest status `skipped_no_searchable_tiles`.
+Cadences with candidates also have a `.candidates.npz` containing raw pixels indexed by tile
+number. The `.npy` path is the database key and provides the stem for both sidecars.
+A tile run writes no stamp file. It uses its directory only if the directory is new, empty, or carries the `.tile_grid`
 marker that a tile run writes there once it has planned a cadence; it refuses a directory
 that holds anything else, and a stamp file at a planned tile path. An energy-detection run
 given a directory with the
@@ -548,17 +573,29 @@ directory at the same moment are not protected.
 
 Before reading tiles, inference checks that the sidecar names the tile proposal and the
 ordered observation files, matches the inference fingerprint, and records the expected
-width, stride, starts, and centre frequencies for its geometry, and one identity per
-observation file. A mismatch fails the cadence permanently.
+width, stride, and centre frequencies for the planner's resolved geometry, and one identity
+per observation file.
+With skipping off, the starts must equal the full grid and the sidecar must omit
+`receiver_regions`. With skipping on, inference applies the receiver rule to the full grid
+and checks that the starts equal the kept grid and that the receiver record matches the
+cadence band, receiver boundaries, and counts. A mismatch fails the cadence permanently.
 
 A tile with a non-finite or negative sample, or without a positive one, is not scored: it
 fails the same validity rule as a stamp, and it is counted as rejected.
 
 A `preprocessed` row counts all planned tiles in `n_stamps`. An `inferred` row counts
 scored tiles in `n_stamps` and candidates in `n_candidates`. Its confidence summary reports
-the total `n_tiles` and the invalid tiles as `n_load_rejected`. A failed cadence records
-the planned count and its failure reason. Inference resumes a completed cadence under the
-same configuration. If a completed tile cadence is missing from the reference-cloud snapshot,
+the planned `n_tiles` and the count of invalid tiles as `n_load_rejected`. When some tiles
+fail the validity filter, the inferred row also lists `rejected_tile_ranges`, the maximal
+runs of consecutive indices in the sidecar's kept tile list as inclusive `[first, last]`
+pairs. If the sidecar has `receiver_regions`, the inferred row also includes the applied
+normalized label (`receiver_band`) and the counts `n_grid_tiles` and `n_skipped_tiles`.
+A failed tile cadence records the planned count and its failure reason.
+Inference resumes a completed cadence under the same configuration. With receiver-region
+skipping enabled, the applied band recorded on the inferred row must match the current
+catalogue's normalized label. A changed label or an unreadable `receiver_band` requires
+a new `--save-tag`.
+If a completed tile cadence is missing from the reference-cloud snapshot,
 inference records a known gap and skips rescoring it. A tag that already holds a completed
 (`inferred`) cadence from another configuration, a changed inference setting or an
 energy-detection run, trips the existing guard for a different inference configuration.
@@ -570,6 +607,7 @@ refused; its cadences are scored again.)
 The block size fits whole encoder steps into a 1 GiB stored-tile budget, with at least one
 step. Each encoder step holds the number of replicas times the per-replica inference batch
 size. With the defaults and five GPUs, 5,120 stored-downsampled tiles take 1.01 GB.
+Blocks never span a gap in the kept grid. A jump of more than one grid step starts a new block.
 
 One persistent pool starts before cadence prefetch and model loading. It reads and normalizes
 tiles into two slots in main-process-owned shared memory. Each slot has a raw float32 block at
@@ -674,8 +712,8 @@ centre of its representative tile; see [`CANDIDATE_EVENTS.md`](CANDIDATE_EVENTS.
 What this first version does not do yet (#451):
 
 - The location probe still uses the cascade's placements.
-- Frequencies outside the receiver's range and inside its notch are scored like any other
-  tile (#632). The event list flags such events at report time.
+- Receiver-region skipping for energy detection follows in a later part of #632. The event
+  list flags events outside the receiver's range and inside its notch at report time.
 
 ## The GPU stage: `InferencePipeline.run_inference()`
 
@@ -859,8 +897,8 @@ Preprocessing rechecks cadences whose files were replaced or repaired at the sam
 or whose older manifest rows lack that snapshot. The resume summary counts reused refusals
 separately from completed cadences. Deliberate skips record `status="skipped"` in the span
 metadata. Unexpected exceptions record `status="failed"` and remain retryable as
-`skipped_preprocessing_error` in the manifest. Other retryable reasons are `no_hits` and
-`no_in_bounds_stamps`. See
+`skipped_preprocessing_error` in the manifest. Other retryable reasons are `no_hits`,
+`no_in_bounds_stamps`, and `no_searchable_tiles`. See
 [Cadence geometry and time rows](PREPROCESSING.md#cadence-geometry-and-time-rows).
 
 The writer commits the `inferred` transition together with candidate rows and supersedes

@@ -34,6 +34,28 @@ def _axis(fch1: float, foff: float, nchans: int):
     return SimpleNamespace(fch1=fch1, foff=foff, nchans=nchans)
 
 
+@pytest.mark.parametrize("skip", [True, False, "false", "true", 1, 0, None])
+def test_probe_refuses_a_config_that_skips_receiver_regions(tmp_path, skip):
+    import json  # noqa: PLC0415
+
+    saved = get_config().to_dict()
+    saved["inference"]["skip_receiver_regions"] = skip
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps(saved), encoding="utf-8")
+    args = SimpleNamespace(
+        config_path=str(config_path),
+        decision_score=None,
+        per_replica_batch_size=None,
+        mc_draws=None,
+        seed=None,
+    )
+    if skip is not False:
+        with pytest.raises(ValueError, match="skip_receiver_regions"):
+            probe._load_config(args)
+    else:
+        assert not probe._load_config(args).inference.skip_receiver_regions
+
+
 def test_probe_uses_file_geometry(make_h5_observation, monkeypatch, capsys):
     import h5py  # noqa: PLC0415
 

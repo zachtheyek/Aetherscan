@@ -38,6 +38,7 @@ tests/
 ├── unit/                        # fast, hardware-independent; the CI surface
 │   ├── test_config.py               # singleton semantics, to_dict round-trip
 │   ├── test_cli_validation.py       # tag pattern, divisibility, saved config, active inference inputs, proposal selection and model geometry
+│   │                                # receiver flags, saved boolean values, proposal checks
 │   ├── test_print_cli_help.py       # Standalone help output and target validation
 │   ├── test_headless_backend.py     # fresh interpreter: Agg default, explicit MPLBACKEND preserved
 │   ├── test_tag_guards.py           # save-tag dedup matrix: local/HF collisions, --force-tag
@@ -50,6 +51,7 @@ tests/
 │   ├── test_round_data.py           # paths/manifest protocol, reuse/delete semantics, producer
 │   ├── test_seeding.py              # root-seed stream derivation (reproducible runs)
 │   ├── test_run_state.py            # manifest round-trip, stage machine transitions, proposal kept out of default fingerprints
+│   │                                # receiver skipping enters both hashes only when enabled
 │   ├── test_train_utils.py          # load-tag resolution, curriculum schedules, archiving
 │   ├── test_train_datasets.py       # batched generators: coverage, stratification, alignment,
 │   │                                #   zero-copy tensor wrapping (alignment gate + fallback)
@@ -66,6 +68,7 @@ tests/
 │   ├── test_rf_metrics.py           # pure RF eval-metric helper: AUC/AP/Brier/confusion/quantile hand-computed cases, degenerate single-class split
 │   ├── test_shap_parallel.py        # positive-class shape normalization + MP-vs-single-process byte-identity (all three passes)
 │   ├── test_preprocessing.py        # k² equivalence gates, dedup, grouping, DC spike, spline, tile planning, tag paths and directory guards
+│   │                                # receiver sidecars, unknown bands, duplicate conflicts
 │   ├── test_preprocessing_geometry.py # HDF5 grid and time rows, cache fingerprints, skip provenance
 │   ├── test_normalization.py        # transform and inverse parity, scratch bounds, training/inference parity
 │   ├── test_pfb.py                  # response shape/symmetry/flatness, C++ sinc cross-check
@@ -74,6 +77,8 @@ tests/
 │   ├── test_inference_viz.py        # every figure smoke-tested against tiny synthetic inputs; tile runs' figure selection
 │   ├── test_main.py                 # streaming-loop resume/containment with stubbed stages; tile scoring, sidecar refusals and observation changes
 │   │                                # pooled tile timings, cache keywords, shutdown, worker loss
+│   │                                # gap-free reads, planned geometry, inferred rejection runs
+│   │                                # applied receiver band on retries, including ragged CSVs
 │   ├── test_hf_hub.py               # revision resolution, artifact download, upload staging, card
 │   ├── test_db.py                   # writer thread, flush/supersede sentinels, migrations, queries
 │   ├── test_manager.py              # pool/SHM tracking and cleanup idempotence
@@ -98,6 +103,8 @@ tests/
 │   │                                # number spelling, manifests, refused settings
 │   ├── test_location_probe.py       # reader parity, dtype validation, lazy imports, CLI diagnostics, model geometry rules
 │   ├── test_tile_grid.py            # tile coverage, block sizing, coalesced reads, and bitwise probe parity
+│   │                                # receiver tile selection and block boundaries at grid gaps
+│   ├── test_receiver_bands.py       # stdlib-only import, labels, and interval edges
 │   ├── test_tile_reader.py          # pooled tile parity, read-ahead, and shared-buffer cleanup
 │   │                                # lost workers (a fake pool; a real worker killed in a
 │   │                                # task), failed startup, worker and wait timings

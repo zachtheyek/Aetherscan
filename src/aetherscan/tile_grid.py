@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
+from itertools import pairwise
 from typing import TYPE_CHECKING, Any
+
+from aetherscan.receiver_bands import RECEIVER_BANDS, is_skipped
 
 if TYPE_CHECKING:
     import numpy as np
@@ -88,12 +91,47 @@ def tile_starts(nchans: int, stamp_width: int, stride: int) -> np.ndarray:
     return np.arange(0, nchans - stamp_width + 1, stride, dtype=np.int64)
 
 
-def tile_blocks(n_tiles: int, block_tiles: int) -> Iterator[range]:
-    """Return consecutive ranges into the tile grid, refusing a block size that covers none."""
+def searchable_starts(
+    starts: np.ndarray, fch1: float, foff: float, width: int, band: str
+) -> np.ndarray:
+    """Keep tiles whose closed frequency extents are searchable in the receiver band."""
+    import numpy as np  # noqa: PLC0415
+
+    kept = []
+    for start in starts:
+        first = fch1 + foff * start
+        last = fch1 + foff * (start + width - 1)
+        if not is_skipped(band, min(first, last), max(first, last)):
+            kept.append(start)
+    return np.asarray(kept, dtype=starts.dtype)
+
+
+def receiver_region_record(band: str, n_grid_tiles: int, n_skipped_tiles: int) -> dict:
+    """Describe the receiver filter and its tile counts in sidecar JSON types."""
+    receiver = RECEIVER_BANDS.get(band)
+    return {
+        "band": band,
+        "known_band": receiver is not None,
+        "range_mhz": list(receiver["range_mhz"]) if receiver is not None else None,
+        "notches_mhz": (
+            [list(notch) for notch in receiver["notches_mhz"]] if receiver is not None else []
+        ),
+        "n_grid_tiles": n_grid_tiles,
+        "n_skipped_tiles": n_skipped_tiles,
+    }
+
+
+def tile_blocks(starts: np.ndarray, block_tiles: int, stride: int) -> Iterator[range]:
+    """Return index ranges of consecutive tiles, breaking blocks at gaps."""
+    import numpy as np  # noqa: PLC0415
+
     if block_tiles <= 0:
         raise ValueError(f"block_tiles must be positive, got {block_tiles}")
+    boundaries = [0, *(np.flatnonzero(np.diff(starts) != stride) + 1).tolist(), len(starts)]
     return (
-        range(start, min(start + block_tiles, n_tiles)) for start in range(0, n_tiles, block_tiles)
+        range(start, min(start + block_tiles, end))
+        for first, end in pairwise(boundaries)
+        for start in range(first, end, block_tiles)
     )
 
 

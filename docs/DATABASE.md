@@ -356,19 +356,35 @@ resume ([`INFERENCE_PIPELINE.md`](INFERENCE_PIPELINE.md)).
 | `npy_path` | TEXT | The cadence's stamp file (the resume key, with `tag`) |
 | `status` | TEXT | `preprocessed`, `inferred`, `failed`, or `skipped_<reason>` |
 | `n_stamps`, `n_candidates` | INTEGER | `n_stamps` counts scored snippets on `inferred` rows and original stamp-file rows on `preprocessed` and inference-stage `failed` rows. `n_candidates` is populated on `inferred` rows. |
-| `confidence_summary` | TEXT | On inferred rows, JSON with the number scored, threshold, above-threshold count, mean/min/max, quantiles p01–p99, and `n_load_rejected` for rows discarded by the load-time validity filter (#461). Failed inference rows carry `failure_reason` and include `n_load_rejected` when the filter rejected rows. Skipped rows carry `h5_paths` and `h5_file_stats` when the files could be stat'd before preprocessing. |
+| `confidence_summary` | TEXT | JSON summary of scoring, failure, or skip details. |
 | `duration_s` | REAL | Stage wall time |
 | `config_fingerprint` | TEXT | Fingerprint of the inference-result-affecting config; the stage-aware resume reuses an `inferred` row only if its stored fingerprint matches the current run (guards a reused `--save-tag` with a changed inference config) |
 | `superseded` | INTEGER | Default 0 |
 
 Index: `(tag, npy_path, status)` — the resume lookup.
 
+On inferred rows, `confidence_summary` records the number scored, threshold,
+above-threshold count, mean, minimum, maximum, quantiles p01–p99, and the count discarded
+by the validity filter (`n_load_rejected`, #461). For tile-grid runs with receiver-region
+skipping enabled, it also records the applied normalized label (`receiver_band`), the
+original grid count (`n_grid_tiles`), and the skipped tile count (`n_skipped_tiles`).
+Inferred tile-grid rows with validity rejections also record `rejected_tile_ranges`, the
+maximal inclusive `[first, last]` runs of consecutive indices into the sidecar's kept
+tile list. They cover exactly `n_load_rejected` tiles. The list is not capped: its worst
+case is one range for every second tile (valid and rejected tiles alternating), so at most
+`ceil(n_tiles / 2)` pairs.
+
+Failed inference rows carry `failure_reason`. Failed cascade rows also record
+`n_load_rejected` when the load-time validity filter discards stamps. Skipped rows carry
+`h5_paths` and `h5_file_stats` when the files could be stat'd before preprocessing.
+
 Preprocessing records refusals and empty results as `skipped_<reason>` statuses using
 the existing TEXT column. The input refusal statuses are `skipped_grid_mismatch`,
 `skipped_unresolved_channelisation`, `skipped_short_observation`, and
 `skipped_invalid_observation`. Resume verifies their config fingerprint and file
-provenance. Other skips use `skipped_no_hits`, `skipped_no_in_bounds_stamps`, or
-`skipped_preprocessing_error`. Count the newest live row per `(tag, npy_path)` grouped
+provenance. Other skips use `skipped_no_hits`, `skipped_no_in_bounds_stamps`,
+`skipped_no_searchable_tiles`, or `skipped_preprocessing_error`.
+Count the newest live row per `(tag, npy_path)` grouped
 by `status` for catalog accounting. Historical runs may have skipped cadences with no row.
 
 #### Cadence identifiers and identity

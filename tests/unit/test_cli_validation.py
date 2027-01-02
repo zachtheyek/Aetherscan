@@ -3568,6 +3568,127 @@ def test_proposal_cli_and_saved_config(tmp_path, caplog, capsys, monkeypatch):
     assert "energy_detection" in error.message and "tile_grid" in error.message
 
 
+def test_skip_receiver_regions_cli_and_saved_config(tmp_path):
+    config = get_config()
+    default_args = _parse(["inference"])
+    assert default_args.skip_receiver_regions is None
+    assert config.inference.skip_receiver_regions is False
+    apply_args_to_config(_parse(["inference", "--skip-receiver-regions"]))
+    saved = config.to_dict()
+    assert saved["inference"]["skip_receiver_regions"] is True
+    apply_args_to_config(_parse(["inference", "--no-skip-receiver-regions"]))
+    assert config.inference.skip_receiver_regions is False
+
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(saved))
+    apply_saved_config(str(path))
+    apply_args_to_config(default_args)
+    assert config.inference.skip_receiver_regions is True
+    del saved["inference"]["skip_receiver_regions"]
+    path.write_text(json.dumps(saved))
+    apply_saved_config(str(path))
+    assert config.inference.skip_receiver_regions is False
+
+
+@pytest.mark.parametrize("saved", ["false", "true", 1, 0, None])
+@pytest.mark.parametrize("flag", [None, "--skip-receiver-regions", "--no-skip-receiver-regions"])
+def test_skip_receiver_regions_refuses_nonboolean_saved_values(tmp_path, saved, flag):
+    config = get_config()
+    payload = config.to_dict()
+    payload["inference"]["skip_receiver_regions"] = saved
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(payload))
+    apply_saved_config(str(path))
+    options = ["inference", "--inference-files", "catalog.csv", "--proposal", "tile_grid"]
+    args = _parse(options if flag is None else [*options, flag])
+    errors = [
+        error
+        for error in collect_validation_errors(args, 1)
+        if error.field == "inference.skip_receiver_regions"
+    ]
+    if flag is None:
+        [error] = errors
+        assert type(error.current) is type(saved)
+        assert error.current == saved
+        assert "must be a boolean" in error.message
+    else:
+        assert errors == []
+        apply_args_to_config(args)
+        assert config.inference.skip_receiver_regions is (flag == "--skip-receiver-regions")
+
+
+@pytest.mark.parametrize("proposal_args", [[], ["--proposal", "tile_grid"]])
+def test_skip_receiver_regions_requires_tile_grid(proposal_args):
+    config = get_config()
+    config.inference.skip_receiver_regions = True
+    args = ["inference", "--inference-files", "catalog.csv", *proposal_args]
+    for flags in ([], ["--skip-receiver-regions"], ["--no-skip-receiver-regions"]):
+        errors = [
+            error
+            for error in collect_validation_errors(_parse([*args, *flags]), 1)
+            if error.field == "inference.skip_receiver_regions"
+        ]
+        if not proposal_args and flags != ["--no-skip-receiver-regions"]:
+            [error] = errors
+            assert error.fix_kind == "cross_param"
+            assert "Energy detection" in error.message and "#632" in error.message
+        else:
+            assert errors == []
+
+
+@pytest.mark.parametrize("source", ["flag", "saved"])
+@pytest.mark.parametrize(
+    ("columns", "found"),
+    [
+        pytest.param(None, None, id="default-columns"),
+        pytest.param(["Target", "Band"], None, id="band-column"),
+        pytest.param(["Target", " bAnD "], None, id="band-column-any-case"),
+        pytest.param(["Target", "Session"], 0, id="no-band-column"),
+        pytest.param(["Target", "Bands"], 0, id="similar-name"),
+        pytest.param(["Target", "Band", "band"], 2, id="two-band-columns"),
+    ],
+)
+def test_skip_receiver_regions_needs_the_band_column(columns, found, source):
+    """The receiver band is read from the cadence group key: without the band column the
+    setting would skip nothing and say nothing, and with two the later would win."""
+    config = get_config()
+    config.inference.skip_receiver_regions = True
+    args = ["inference", "--inference-files", "catalog.csv", "--proposal", "tile_grid"]
+    if columns is not None and source == "flag":
+        args += ["--cadence-group-by-cols", *columns]
+    elif columns is not None:
+        config.inference.cadence_group_by_cols = columns
+    # The saved value alone, the flag, and the flag that turns the setting off.
+    for flags in ([], ["--skip-receiver-regions"], ["--no-skip-receiver-regions"]):
+        errors = [
+            error
+            for error in collect_validation_errors(_parse([*args, *flags]), 1)
+            if error.field == "inference.skip_receiver_regions"
+        ]
+        if found is not None and flags != ["--no-skip-receiver-regions"]:
+            [error] = errors
+            assert error.fix_kind == "cross_param"
+            assert (
+                "needs exactly one Band column in --cadence-group-by-cols "
+                f"(found {found})" in error.message
+            )
+        else:
+            assert errors == []
+
+
+@pytest.mark.parametrize("saved", [None, "Band", {"Band": True}], ids=["null", "string", "object"])
+def test_skip_receiver_regions_refuses_grouping_columns_that_are_not_a_list(saved):
+    config = get_config()
+    config.inference.cadence_group_by_cols = saved
+    args = ["inference", "--inference-files", "catalog.csv", "--proposal", "tile_grid"]
+    [error] = [
+        error
+        for error in collect_validation_errors(_parse([*args, "--skip-receiver-regions"]), 1)
+        if error.field == "inference.skip_receiver_regions"
+    ]
+    assert "needs exactly one Band column in --cadence-group-by-cols (found 0)" in error.message
+
+
 @pytest.mark.parametrize(
     ("proposal", "inference_files", "refused"),
     [

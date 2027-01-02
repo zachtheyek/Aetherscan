@@ -70,12 +70,14 @@ from aetherscan.preprocessing import (
     LoadedInferenceData,
     PendingCadence,
     TileDirectoryError,
+    _cadence_key_values,
     _chunk_cache_kwargs,
     catalog_stamp_starts,
     derive_cadence_provenance,
     observation_file_identities,
     refusal_provenance_matches,
 )
+from aetherscan.receiver_bands import band_label
 from aetherscan.run_state import inference_config_fingerprint, run_state_path
 from aetherscan.seeding import (
     cadence_content_key,
@@ -790,9 +792,14 @@ def _load_cadence_provenance(
     config: Config,
     *,
     grid: bool = False,
-) -> tuple[list[int] | np.ndarray, dict, list[list[int]]]:
+) -> tuple[list[int] | np.ndarray, dict, list[list[int]], dict | None]:
+    """Read a cadence's sidecar: stamp starts, provenance, planned file identities, and the
+    receiver-region record of a tile cadence planned with receiver-region skipping."""
+    if grid and cadence_result.tile_geometry is None:
+        raise ValueError("tile cadence is missing its planned geometry")
     identities: list[list[int]] = []
     # Per-cadence provenance from the group key + metadata JSON
+    receiver_regions = None
     try:
         with open(cadence_result.metadata_path) as f:
             metadata = json.load(f)
@@ -800,6 +807,10 @@ def _load_cadence_provenance(
             raise ValueError("expected a JSON object")
         stamp_starts = catalog_stamp_starts(metadata, n_file_rows)
         if grid:
+            if any(type(start) is not int for start in stamp_starts):
+                raise ValueError("stamp_starts must contain only integers")
+            if type(metadata["n_tiles"]) is not int or metadata["n_tiles"] != len(stamp_starts):
+                raise ValueError("n_tiles does not match the number of stamp_starts")
             stamp_starts = np.asarray(stamp_starts)
             if (
                 not np.issubdtype(stamp_starts.dtype, np.integer)
@@ -811,9 +822,12 @@ def _load_cadence_provenance(
             # on the starts, but not the one on the stamp width. It also gives the specific
             # message first, and it runs before geometry.nchans has been validated.
             tile_grid.check_tile_starts(stamp_starts, config)
-            nchans = metadata["geometry"]["nchans"]
-            if type(nchans) is not int:
+            geometry = metadata["geometry"]
+            nchans, fch1, foff = cadence_result.tile_geometry
+            if type(geometry["nchans"]) is not int:
                 raise ValueError("geometry.nchans must be an integer")
+            if geometry["nchans"] != nchans or geometry["fch1"] != fch1 or geometry["foff"] != foff:
+                raise ValueError("geometry does not match the planned cadence")
             if int(stamp_starts[-1]) + config.inference.stamp_width > nchans:
                 raise ValueError("last tile extends beyond the band")
             if metadata["proposal"] != "tile_grid":
@@ -840,12 +854,40 @@ def _load_cadence_provenance(
             stride = tile_grid.tile_stride(config)
             if metadata["stamp_width"] != width or metadata["tile_stride"] != stride:
                 raise ValueError("stamp_width or tile_stride does not match the configured grid")
-            if (nchans - width) // stride + 1 != n_file_rows or not np.array_equal(
-                stamp_starts, tile_grid.tile_starts(nchans, width, stride)
+            n_grid_tiles = (nchans - width) // stride + 1
+            if config.inference.skip_receiver_regions:
+                receiver_regions = metadata.get("receiver_regions")
+                if not isinstance(receiver_regions, dict):
+                    raise ValueError("receiver_regions must be an object")
+                recorded_grid_tiles = receiver_regions.get("n_grid_tiles")
+                if type(recorded_grid_tiles) is not int or recorded_grid_tiles != n_grid_tiles:
+                    raise ValueError("receiver_regions.n_grid_tiles does not match the full grid")
+            elif "receiver_regions" in metadata:
+                raise ValueError("receiver_regions requires receiver-region skipping")
+            elif n_grid_tiles != n_file_rows:
+                raise ValueError("stamp_starts do not match the configured grid")
+            full_starts = tile_grid.tile_starts(nchans, width, stride)
+            expected_starts = full_starts
+            if receiver_regions is not None:
+                band = band_label(
+                    _cadence_key_values(
+                        cadence_result.key, config.inference.cadence_group_by_cols
+                    ).get("band")
+                )
+                expected_starts = tile_grid.searchable_starts(full_starts, fch1, foff, width, band)
+                expected_regions = tile_grid.receiver_region_record(
+                    band, len(full_starts), len(full_starts) - len(expected_starts)
+                )
+                if (
+                    type(receiver_regions.get("known_band")) is not bool
+                    or type(receiver_regions.get("n_skipped_tiles")) is not int
+                    or receiver_regions != expected_regions
+                ):
+                    raise ValueError("receiver_regions does not match the configured grid")
+            if len(full_starts) != n_grid_tiles or not np.array_equal(
+                stamp_starts, expected_starts
             ):
                 raise ValueError("stamp_starts do not match the configured grid")
-            geometry = metadata["geometry"]
-            fch1, foff = geometry["fch1"], geometry["foff"]
             frequencies = metadata["stamp_frequencies_mhz"]
             # NOTE: exact equality with the expression DataPreprocessor._plan_tile_cadence
             # writes: the two must keep the same order of operations.
@@ -876,8 +918,7 @@ def _load_cadence_provenance(
         group_by_cols=config.inference.cadence_group_by_cols,
         metadata=metadata,
     )
-
-    return stamp_starts, provenance, identities
+    return stamp_starts, provenance, identities, receiver_regions
 
 
 def _infer_cadence(
@@ -905,7 +946,7 @@ def _infer_cadence(
 
     _check_all_rows_rejected(cadence_data)
 
-    stamp_starts, provenance, _ = _load_cadence_provenance(
+    stamp_starts, provenance, _, _ = _load_cadence_provenance(
         cadence_result, cadence_data.n_file_rows, config
     )
 
@@ -958,6 +999,9 @@ def _commit_cadence_inference(
     write_buffer: list[tuple[str, tuple]],
     duration_s: float,
     n_rejected: int,
+    *,
+    receiver_regions: dict | None = None,
+    rejected_tile_ranges: list[list[int]] | None = None,
 ) -> None:
     tag = config.checkpoint.save_tag
     confidence_summary = summarize_confidences(
@@ -968,6 +1012,14 @@ def _commit_cadence_inference(
     confidence_summary["n_load_rejected"] = n_rejected
     if config.inference.proposal == "tile_grid":
         confidence_summary.update(proposal="tile_grid", n_tiles=cadence_result.n_hits)
+        if rejected_tile_ranges:
+            confidence_summary["rejected_tile_ranges"] = rejected_tile_ranges
+        if receiver_regions is not None:
+            confidence_summary.update(
+                receiver_band=receiver_regions["band"],
+                n_grid_tiles=receiver_regions["n_grid_tiles"],
+                n_skipped_tiles=receiver_regions["n_skipped_tiles"],
+            )
     db.write_inference_cadence(
         npy_path=cadence_result.npy_path,
         status="inferred",
@@ -1013,7 +1065,7 @@ def _infer_tile_cadence(
         raise ValueError("get_db() returned None")
 
     n_tiles = cadence_result.n_hits
-    starts, provenance, planned_identities = _load_cadence_provenance(
+    starts, provenance, planned_identities, receiver_regions = _load_cadence_provenance(
         cadence_result, n_tiles, config, grid=True
     )
     npy_path = cadence_result.npy_path
@@ -1029,12 +1081,14 @@ def _infer_tile_cadence(
             f"Tile buffers hold {reader.block_tiles} tiles a block, but the loaded pipeline "
             f"needs {block_tiles}"
         )
-    n_blocks = (n_tiles + block_tiles - 1) // block_tiles
+    blocks = tuple(tile_grid.tile_blocks(starts, block_tiles, tile_grid.tile_stride(config)))
+    n_blocks = len(blocks)
     write_buffer: list[tuple[str, tuple]] = []
     scored_blocks: list[dict] = []
     candidate_indices: list[np.ndarray] = []
     candidate_stamps: list[np.ndarray] = []
     n_rejected = 0
+    rejected_tile_ranges: list[list[int]] = []
     stage_name = f"inference.infer_cadence_{unit.index:03d}"
     stage_totals = dict.fromkeys(
         (
@@ -1063,7 +1117,7 @@ def _infer_tile_cadence(
                     path: _chunk_cache_kwargs(path, config.data.time_bins) for path in h5_paths
                 }
                 queued = deque()
-                to_submit = tile_grid.tile_blocks(n_tiles, block_tiles)
+                to_submit = iter(blocks)
 
                 def submit_next():
                     if (upcoming := next(to_submit, None)) is not None:
@@ -1079,7 +1133,7 @@ def _infer_tile_cadence(
                 for _ in range(reader.n_slots):
                     submit_next()
 
-            for block in tile_grid.tile_blocks(n_tiles, block_tiles):
+            for block in blocks:
                 handle = queued.popleft() if reader is not None else None
                 try:
                     if reader is None:
@@ -1097,6 +1151,12 @@ def _infer_tile_cadence(
                             normalized = normalized[valid]
                     valid_positions = np.flatnonzero(valid)
                     n_rejected += len(block) - len(valid_positions)
+                    for position in np.flatnonzero(~valid):
+                        index = block.start + int(position)
+                        if rejected_tile_ranges and index == rejected_tile_ranges[-1][1] + 1:
+                            rejected_tile_ranges[-1][1] = index
+                        else:
+                            rejected_tile_ranges.append([index, index])
                     if len(valid_positions):
                         indices = (valid_positions + block.start).astype(np.int64, copy=False)
                         scored = pipeline.run_inference(
@@ -1183,6 +1243,8 @@ def _infer_tile_cadence(
             write_buffer,
             duration_s,
             n_rejected,
+            receiver_regions=receiver_regions,
+            rejected_tile_ranges=rejected_tile_ranges,
         )
 
     results["provenance"] = provenance
@@ -1375,6 +1437,24 @@ def _run_streaming_csv_inference(
                 )
                 pending.append(unit)
             continue
+        if tile_proposal and config.inference.skip_receiver_regions:
+            columns = config.inference.cadence_group_by_cols
+            current_band = band_label(_cadence_key_values(unit.group.key, columns).get("band"))
+            try:
+                summary = json.loads(manifest_row.get("confidence_summary"))
+            except (TypeError, ValueError):
+                summary = None
+            recorded_band = summary.get("receiver_band") if isinstance(summary, dict) else None
+            if not isinstance(recorded_band, str) or recorded_band != current_band:
+                detail = (
+                    "has no readable receiver band"
+                    if not isinstance(recorded_band, str)
+                    else f"was scored under receiver band {recorded_band!r}"
+                )
+                raise NonRetryableInferenceError(
+                    f"Cadence {unit.group.key} under tag {tag} {detail} and the catalogue now "
+                    f"gives {current_band!r}. Use a new --save-tag with the current catalogue."
+                )
         if reservoir.capacity > 0:
             cadence_key = cadence_content_key(unit.group.h5_paths)
             if cadence_key not in reservoir.covered and cadence_key not in reservoir.known_gaps:
