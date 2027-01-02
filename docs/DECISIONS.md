@@ -811,6 +811,13 @@ pidfile without a record is never acted on. The guard runs first in
   a producer that is already gone cannot be found, which is bounded at one task per worker.
   Non-atomic signalling by PID is not addressed.
 - Where: #523, PR #527; #528.
+- Amended: 2027-01-01, assistant. A recorded process counts as stopped when it is reported
+  as a zombie or as `dead` (state `X`), not as a zombie only. Why: two unit lanes failed with
+  "survived" for processes that had exited; in the release container on the cluster, of 400
+  killed orphans polled until gone, 39 were seen as `dead` and 37 of them after having been
+  seen as zombies, so a zombie-only test reads an exited process as running again. Here the
+  old rule could only refuse to clear a directory, never clear one under a live process.
+  Where: #649, PR #660. The kill script still tests for the zombie state only (#659).
 - Status: in force.
 
 **7.5 Database failure policy: permanent errors are isolated per row. Transient errors get a

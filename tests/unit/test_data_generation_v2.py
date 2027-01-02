@@ -676,11 +676,20 @@ def test_sigterm_to_the_producer_removes_the_spool_and_its_workers(
         assert producer._process.exitcode is not None, "the producer ignored SIGTERM"
         time.sleep(1.0)
         assert list(spool_dir.glob("aetherscan_background_pool_*")) == []
-        assert [
-            worker.pid
-            for worker in workers
-            if worker.is_running() and worker.status() != psutil.STATUS_ZOMBIE
-        ] == []
+
+        def still_running(worker):
+            # Exited is not running, whether reported as a zombie or as dead (#649; keep in
+            # step with round_data._EXITED_STATUSES); and a worker may vanish between the
+            # two looks.
+            try:
+                return worker.is_running() and worker.status() not in (
+                    psutil.STATUS_ZOMBIE,
+                    psutil.STATUS_DEAD,
+                )
+            except psutil.NoSuchProcess:
+                return False
+
+        assert [worker.pid for worker in workers if still_running(worker)] == []
     finally:
         for worker in workers:
             with contextlib.suppress(psutil.Error):

@@ -1348,6 +1348,7 @@ class _FakeProcessTable:
                 TimeoutExpired=psutil.TimeoutExpired,
                 AccessDenied=psutil.AccessDenied,
                 STATUS_ZOMBIE=psutil.STATUS_ZOMBIE,
+                STATUS_DEAD=psutil.STATUS_DEAD,
             ),
         )
         monkeypatch.setattr("aetherscan.round_data.owner_scope", lambda: scope)
@@ -1489,12 +1490,17 @@ class TestReapRecordedProducer:
         assert producer.terminated and table.kills == [_PRODUCER]
         assert _producer_files(tmp_path) == []
 
-    def test_a_zombie_producer_counts_as_stopped(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize(
+        "status", [psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD], ids=["zombie", "dead"]
+    )
+    def test_an_exited_producer_counts_as_stopped(self, tmp_path, monkeypatch, status):
+        # A process that has exited can be reported as a zombie or as "dead" before it
+        # disappears (#649). Neither is running, and neither is sent a signal.
         table = _FakeProcessTable(monkeypatch)
         _write_record(tmp_path)
-        table.add(_PRODUCER, 7000, status=psutil.STATUS_ZOMBIE)
+        table.add(_PRODUCER, 7000, status=status)
         reap_stale_producer(str(tmp_path))
-        assert table.kills == []
+        assert table.signals == []
         assert _producer_files(tmp_path) == []
 
     def test_a_record_from_another_host_container_or_boot_is_dropped(self, tmp_path, monkeypatch):
@@ -2142,6 +2148,8 @@ class TestReapBarePidfile:
         [
             {"uid": os.getuid() + 1},
             {"status": psutil.STATUS_ZOMBIE},
+            # exited and reported as dead, which is not the zombie state (#649)
+            {"status": psutil.STATUS_DEAD},
             # psutil can also report a zombie by raising (a NoSuchProcess subclass)
             {"status": psutil.ZombieProcess(_PRODUCER)},
             {"cmdline": ["sleep", "600"]},
@@ -2149,7 +2157,7 @@ class TestReapBarePidfile:
             {"cmdline": ["python", "-c", "spawn_main()"]},
             {"cmdline": ["python", "--multiprocessing-fork"]},
         ],
-        ids=["uid", "zombie", "zombie-raised", "sleep", "main", "no-flag", "no-call"],
+        ids=["uid", "zombie", "dead", "zombie-raised", "sleep", "main", "no-flag", "no-call"],
     )
     def test_a_process_that_could_not_be_the_producer_makes_the_pidfile_stale(
         self, tmp_path, monkeypatch, other
@@ -2319,10 +2327,34 @@ if __name__ == "__main__":
 
 
 def _running(proc):
+    # Keep in step with round_data._EXITED_STATUSES (#649).
     try:
-        return proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE
+        return proc.is_running() and proc.status() not in (
+            psutil.STATUS_ZOMBIE,
+            psutil.STATUS_DEAD,
+        )
     except psutil.NoSuchProcess:
         return False
+
+
+def _gone_process(*_):
+    raise psutil.NoSuchProcess(1)
+
+
+@pytest.mark.parametrize(
+    ("proc", "running"),
+    [
+        (SimpleNamespace(is_running=lambda: True, status=lambda: psutil.STATUS_SLEEPING), True),
+        (SimpleNamespace(is_running=lambda: True, status=lambda: psutil.STATUS_ZOMBIE), False),
+        (SimpleNamespace(is_running=lambda: True, status=lambda: psutil.STATUS_DEAD), False),
+        (SimpleNamespace(is_running=lambda: False, status=lambda: psutil.STATUS_SLEEPING), False),
+        (SimpleNamespace(is_running=_gone_process, status=lambda: psutil.STATUS_SLEEPING), False),
+        (SimpleNamespace(is_running=lambda: True, status=_gone_process), False),
+    ],
+    ids=["sleeping", "zombie", "dead", "not-running", "gone-at-first-look", "gone-at-status"],
+)
+def test_running_counts_an_exited_process_as_gone(proc, running):
+    assert _running(proc) is running
 
 
 class TestReapStaleProducerWithRealProcesses:
@@ -2820,7 +2852,7 @@ class TestRoundDataProducerSpawnEndToEnd:
 
 
 def _gone(procs, timeout):
-    """True once none of the psutil handles is a live (non-zombie) process."""
+    """True once none of the psutil handles is a live process (one that has exited is not)."""
     deadline = time.time() + timeout
     while True:
         if not any(_running(proc) for proc in procs):

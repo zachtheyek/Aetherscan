@@ -897,8 +897,11 @@ def _stress_signal_redelivery(manager, mode):
 
 
 def _is_alive(pid):
+    # A process that has exited can be reported as a zombie or as "dead" before it
+    # disappears. Read as alive, the second state failed a lane after the first had ended
+    # the wait below (#649). Keep in step with round_data._EXITED_STATUSES.
     with contextlib.suppress(psutil.NoSuchProcess):
-        return psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
+        return psutil.Process(pid).status() not in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD)
     return False
 
 
@@ -1293,6 +1296,33 @@ def test_first_signal_during_normal_cleanup_finishes_that_cleanup(tmp_path):
     status, stdout, stderr = _run("already-cleaning", signal.SIGTERM, tmp_path)
     _assert_graceful(status, stderr, signal.SIGTERM)
     assert stdout == "cleanup entered\ncleanup finished\n"
+
+
+@pytest.mark.parametrize(
+    ("status", "alive"),
+    [
+        (psutil.STATUS_RUNNING, True),
+        (psutil.STATUS_SLEEPING, True),
+        (psutil.STATUS_ZOMBIE, False),
+        (psutil.STATUS_DEAD, False),
+    ],
+    ids=["running", "sleeping", "zombie", "dead"],
+)
+def test_is_alive_counts_an_exited_process_as_gone(monkeypatch, status, alive):
+    # A process that has exited can be reported as a zombie or as dead (#649).
+    monkeypatch.setattr(psutil, "Process", lambda pid: SimpleNamespace(status=lambda: status))
+    assert _is_alive(1) is alive
+
+
+@pytest.mark.parametrize("missing_at", ["lookup", "status"])
+def test_is_alive_counts_a_vanished_process_as_gone(monkeypatch, missing_at):
+    # The process can go before it is looked up, or between the lookup and the status read.
+    def gone(*_):
+        raise psutil.NoSuchProcess(1)
+
+    found = SimpleNamespace(status=gone)
+    monkeypatch.setattr(psutil, "Process", gone if missing_at == "lookup" else lambda pid: found)
+    assert _is_alive(1) is False
 
 
 def test_normal_cleanup_stops_dashboard(tmp_path):
