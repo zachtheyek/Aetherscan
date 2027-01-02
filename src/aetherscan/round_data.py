@@ -91,6 +91,11 @@ _PRODUCER_RECORD = "producer.json"
 # same (PIDFILE_CLOCK_SLACK).
 _PIDFILE_CLOCK_SLACK_S = 60.0
 
+# NOTE: a process that has exited can be reported as a zombie or as "dead" (state X in
+# /proc/<pid>/stat) before it disappears. Neither runs. A test for the zombie state alone
+# reads a process in the other one as running (#649).
+_EXITED_STATUSES = (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD)
+
 # How long the producer's request loop waits on its queue before re-checking that the parent
 # process is still alive (see the ppid watch in _producer_main).
 _PARENT_POLL_INTERVAL_S = 5.0
@@ -477,13 +482,14 @@ def _save_producer_record(record: dict, base_dir: str) -> None:
 def _exact_process(pid: int, start: int) -> psutil.Process | None:
     """
     A handle on the process `pid` that started at `start`, or None if that process is not
-    running (it is gone, a zombie, or the PID belongs to another process now). The handle is
+    running (it is gone, it has exited and is reported as a zombie or as dead, or the PID
+    belongs to another process now). The handle is
     taken before the start time is compared, so it is that process's: psutil refuses to list
     children or send a signal through it once the PID has been reused.
     """
     try:
         proc = psutil.Process(pid)
-        if process_is_live(pid, start) and proc.status() != psutil.STATUS_ZOMBIE:
+        if process_is_live(pid, start) and proc.status() not in _EXITED_STATUSES:
             return proc
     except psutil.NoSuchProcess:
         pass
@@ -634,13 +640,14 @@ def _may_be_producer(proc: psutil.Process, written: float) -> bool:
     """
     For a pidfile without a record: whether the process that holds the recorded PID could be
     the producer, by the conditions utils/kill_pipeline.sh puts on the process itself. It is
-    this user's and not a zombie; it was already running when the pidfile was written, at
+    this user's and has not exited (the script tests for a zombie; a process reported as dead
+    is treated the same here, #649); it was already running when the pidfile was written, at
     `written` (a process created later than that, beyond the allowance for two clocks, cannot
     be it; whole seconds, as the script compares them); and its command line is a
     multiprocessing spawn child's, which the producer's is (so is that of the workers forked
     from a producer). A command line that cannot be seen rules nothing out.
     """
-    if proc.uids().real != os.getuid() or proc.status() == psutil.STATUS_ZOMBIE:
+    if proc.uids().real != os.getuid() or proc.status() in _EXITED_STATUSES:
         return False
     if math.floor(proc.create_time()) > math.floor(written) + _PIDFILE_CLOCK_SLACK_S:
         return False

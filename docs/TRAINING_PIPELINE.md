@@ -408,7 +408,8 @@ prefetch/callback threads used to make round-2+ generation far slower than round
     not known in full and nothing more is signalled in this attempt (the
     producer has been asked to stop and reaps its own pool when it does). The
     files are removed once none of the recorded processes is running; a
-    zombie counts as stopped.
+    process that has exited counts as stopped, whether it is reported as a
+    zombie or as `dead` (#649).
   - The record is from another host, PID namespace or boot: its PIDs name
     nothing that can be looked at from here, and it is dropped.
   - The pidfile names another PID than the record (the kill script removes a
