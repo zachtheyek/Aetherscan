@@ -75,8 +75,10 @@ report setting (option D).**
   normalise, score, and drop, without writing stamp files of everything it scores (only
   candidates are kept, entry 1.3).
 - Where: #451.
-- Status: pending (decided; being implemented, entry 1.3). The default does not move to C
-  before C has been measured against the cascade on validation cadences (see Open
+- Status: C is in force, off by default (entries 1.3, 1.8 and 1.9). The location probe and
+  the injection-recovery tool follow the configured proposal (entries 1.10 and 8.13). D is
+  pending: it is not built. The default does not move to C before C has been measured against
+  the cascade on the same held-out trials; that comparison is in progress (see Open
   measurements).
 
 **1.2 Energy detection skips frequencies outside the receiver's range and inside its notch,
@@ -87,8 +89,9 @@ using the same receiver-band table as the report-time flags (entry 4.4).**
   0.5), 2,576 of 5,796 events (44%) lie entirely outside 1100–1900 MHz and 553 (10%) lie in
   the notch. Ma et al. also skipped these frequencies.
 - Where: #632, #451.
-- Status: implemented for both proposals behind `--skip-receiver-regions`, off by default.
-  Measurement on validation cadences and the decision to enable it by default remain pending.
+- Status: in force for both proposals behind `--skip-receiver-regions`, off by default.
+  Measured in part (entry 1.10); what is still owed before the default can be decided is
+  listed under Open measurements. That decision remains with the maintainer.
 
 **1.3 The every-tile path (option C of entry 1.1) is designed as follows: tiles on a regular
 grid whose stride is the proposal stage's existing flank offset (half the stamp width with the
@@ -123,12 +126,19 @@ overlap: the stride is then the stamp width.**
 - Where: #451 (the design, the cost model and the amendment, comments of 2026-12-31); PR #638
   (the tile grid and its reader, whose tiles are bit-identical to the proposal stage's stamps
   at the same start: 5,872 tiles compared in review, no mismatch); PR #641 (the path itself,
-  entry 1.8).
-- Status: pending: the grid and its reader are merged (PR #638); the path is in review as
-  PR #641 and stays off by default. To be measured before it can become the default:
-  recovery on the grid by S/N and band, candidates and events per cadence, wall time and peak
-  memory against the existing path, the encoder's steady-state rate inside the pipeline, and
-  whether a tile's scores are identical whatever its neighbours in a batch.
+  entry 1.8); PR #650 (events made of tiles); PR #651 (the pooled reader, entry 1.9); PR #652
+  (recovery on the grid, entry 8.13).
+- Status: in force, off by default. Of the five measurements owed before it can become the
+  default, one is complete: a tile's score does not depend on how the cadence is scored
+  (entry 1.8). Two are partial. Recovery on the grid by S/N is measured on two C-band
+  cadences (5,067 to 5,251 and 6,190 to 6,376 MHz) and on two cadences covering 160 MHz of
+  the L receiver's range (#643); it is still owed for the rest of the C and L bands (entry
+  8.14) and for the S and X bands. Candidates per cadence:
+  the tiles above each cutoff from 0.5 to 0.99 are counted on 30 L-band and 25 C-band
+  validation units (#632); candidate and event counts per cadence under the production rule
+  are still owed. Two are not made: wall time and peak memory against the existing path, and
+  the encoder's steady-state rate inside the pipeline. The comparison with the cascade on
+  the same held-out trials is in progress (Open measurements).
 
 **1.4 The default decision rule is the deterministic score: a stamp is a candidate when the
 forest's probability on the posterior-mean features exceeds 0.99**
@@ -253,9 +263,13 @@ not `energy_detection`, whatever the default becomes.**
   release container).
 - Where: #451, PR #641; [`INFERENCE_PIPELINE.md`](INFERENCE_PIPELINE.md), section "The
   tile-grid proposal (experimental)".
-- Status: pending (in review as PR #641). It is not merged before a real cadence has been
-  scored end to end, twice and against the location probe. Decision 1.9 covers pooled reading
-  and normalization. The remaining limits are listed in `KNOWN_ISSUES.md`.
+- Status: in force, off by default (merged as PR #641). Before the merge one validation
+  cadence per band (L and C; v2 pilot model; threshold 0.5 so that there are rows to compare)
+  was scored end to end twice: 1,996 and 767 candidate rows, none differing between the two
+  runs. Every candidate and 2,000 other tiles per band were then cut and scored one at a time
+  with the location probe's library: 3,996 and 2,767 tiles, no score mismatch and no
+  membership mismatch (PR #641). Decision 1.9 covers pooled reading and normalization. The
+  remaining limits are listed in `KNOWN_ISSUES.md`.
 
 **1.9 Tile pool workers read and normalize blocks into shared memory owned by the main
 process. Two blocks can be in flight within a cadence, and a tile cadence writes one row
@@ -280,8 +294,8 @@ per stage.**
   worker was running one at all. At the default tile geometry a read task peaks at 0.79 GB for
   a float32 file and 1.56 GB for a float64 file (measured in the release container), so twelve
   concurrent readers hold about 9.5 GB or 19 GB beside 4.03 GB of shared memory.
-- Where: #451, this pull request.
-- Status: pending.
+- Where: #451, PR #651.
+- Status: in force, off by default with the tile proposal (merged as PR #651).
 
 **1.10 Receiver-region skipping uses one setting for both proposals and stays off until
 measured. A tile is skipped only when its whole extent lies outside the receiver range or
@@ -387,9 +401,22 @@ applies the same whole-extent test to coarse channels, detection windows and sta
   tile-grid configuration (until now the probe accepted one and analysed it as a cascade); not
   scoring skipped tiles (the probe has always scored where the search does not look, and says
   so); one CSV layout for both modes (one row per frequency cannot hold two covering tiles).
-- Status: implemented for both proposals behind the setting, off by default. The
-  measurements and the default remain pending. The location probe applies the setting
-  in both modes.
+- Measured (2027-01-01; #632, PR #656): in paired recovery runs with the setting on and off
+  (tile grid at L and C, cascade at L) no placement's score changes and every trial's outcome
+  is that of its searched placements. On the tile grid with the setting off and every tile
+  above 0.5 listed, 30 L-band node units, one per validation cadence, hold 72.9% of their
+  983,010 tiles where the setting would not search, and 63% to 79% (v2 pilot) or 69% to 73%
+  (stage 1) of the tiles listed at cutoffs from 0.5 to 0.95 lie there; for 25 C-band units
+  the figures are 14.7% of 819,175 tiles and 13% to 15% of the tiles listed up to 0.8. The
+  share of listed tiles the setting removes is close to the share of scored tiles it
+  removes, so it does not remove a dirtier part of the spectrum. How large that share is
+  depends on the catalogue's units: 13 of the 30 L-band node units lie wholly outside the
+  receiver's range.
+- Status: in force for both proposals behind the setting, off by default (PR #653, PR #655).
+  The injection-recovery tool (PR #656), the per-band report (PR #657) and the location probe
+  in both modes (PR #658) apply it. Of what the decision of entry 1.2 asked to be measured
+  first, the part above is done; the rest is listed under Open measurements. The default
+  remains with the maintainer.
 
 ## 2. Training data and normalisation
 
@@ -469,7 +496,10 @@ test-session cadences of the pilot comparison (entry 8.3) do not steer the recip
   GPUs at a median 66% utilisation. Two declared measurements come first: throughput by
   per-replica batch (entry 2.7) and signals next to interference (entry 8.7).
 - Where: #460.
-- Status: in force; stage 1 started 2026-12-30.
+- Status: in force. Stage 1 ran from 2026-12-30 to 2027-01-01 and ended with status 0 after
+  41 h 37 min. Its evaluation (point 4 of the plan on #460) is in progress, and stage 2 has
+  not been decided. The leakage measurement of entry 8.17 is context for that decision and
+  does not enter the rule above.
 
 **2.7 The per-replica batch size stays at 128.**
 - Decided: 2026-12-30, assistant.
@@ -1055,8 +1085,99 @@ same injections as a cascade run of the same seed.**
   with the overlays and once on clean data. Each tile's own candidate flag and reference
   offset measure the response by position inside a tile. Grid recovery counts one outcome
   per trial.
-- Where: #451, this pull request.
-- Status: pending.
+- Where: #451, PR #652.
+- Status: in force.
+
+**8.14 Recovery and candidate-load figures are reported by receiver region: inside the
+receiver's range and outside its notch ("searchable"), in the notch, and outside the range. A
+figure quoted for a band counts the searchable trials only and says how many there are.**
+- Decided: 2027-01-01, assistant.
+- Instead of: one figure per catalogue band label.
+- Why: a catalogue unit is one backend node (187.5 MHz) or a splice of several, and it
+  records frequencies the receiver does not deliver: the L-band nodes run from 751.5 to
+  2,251.5 MHz, the receiver from 1,100 to 1,900 MHz less its notch (entry 4.4). The two
+  L-band validation cadences used by every recovery run up to then span 751.6 to 938.6 MHz
+  and 1,127.1 to 1,312.8 MHz: 505 of their 630 ON-only trials lie outside the range or in the
+  notch, so the "L band" figures reported from them were not figures for the L band. This was
+  found when the first recovery run with `--skip-receiver-regions` left 80% of its L trials
+  unsearched, and the earlier statements were corrected on the issues that held them.
+- Where: #460 (the correction, and the region-restricted tables declared for the stage
+  evaluation before any stage-1 result existed), #643, #632.
+- Status: in force.
+
+**8.15 A comparison between groups of observing sessions carries its uncertainty by session:
+whole sessions are redrawn with replacement within band and partition, every row of a drawn
+session goes with it, and the estimator is recomputed. Intervals that count rows are not used
+for such comparisons.**
+- Decided: 2027-01-01, assistant; declared on #460 before the rows of the measurement it was
+  first applied to existed.
+- Instead of: binomial intervals and tests on rows, which the first reports of point 4.3 of
+  #460 used and which were then corrected; redrawing cadences (the partition and the
+  interference environment are by session); a mixed-effects model.
+- Why: rows of one session are not independent. In the data of entry 8.17, stage 1 accepts
+  between 22% and 58% of the true rows of a test session under the production rule (37
+  sessions), and 46% of the test-session rows come from 6 X-band sessions. In a simulation
+  with those session counts and a true gap of 10 points, the row-counting 95% interval held
+  the truth in 193, 126 and 83 of 200 cases at a session spread of 0, 4 and 8 points, the
+  session interval in 188, 182 and 178 (the third addendum on the issue, from an earlier
+  version of the code, has 179 for the last). Recomputed by session, the intervals of entry 8.17
+  are 1.5 to 2 times as wide as first posted. Known limit: a band with few sessions in a
+  partition gives the redraw little to work with (the test partition of the v2 background
+  set holds two C-band sessions), so such an interval is itself too narrow.
+- Also decided: the bands of an estimate are fixed by the data, a redraw that leaves one side
+  without rows in one of them is not used, and when more than 5% of the redraws are unusable
+  no interval is given. Two tests of agreement between two datasets, both built on
+  per-session differences, failed independent review before any result was read (the tail
+  of a percentile bootstrap is not a test of the null; a sign-change test is invalid when
+  the two sides have unequal rows and acceptance is rare). That comparison is reported as a
+  description, with the rule for its use fixed in advance.
+- Where: #460 (point 4.3: the second, third and fourth addendum of the third part, and the
+  correction of the second part).
+- Status: in force.
+
+**8.16 A comparison at a cutoff chosen from the data re-estimates the cutoff inside the
+resampling.**
+- Decided: 2027-01-01, assistant.
+- Instead of: treating the matched cutoff as known.
+- Why: the cutoff that accepts at most 1% of the false rows is fixed by the 60 to 75 false
+  rows above it. With the cutoff treated as known, the first report gave the difference
+  between stage 1 and the v2 pilot at their matched cutoffs as -3.34 points with the interval
+  [-4.85, -1.82]. With each cutoff re-estimated in every replicate the interval is
+  [-6.06, -0.01], and on fresh rows scored by both models the difference is +1.10
+  [-0.89, +3.90] (sessions redrawn as well, entry 8.15). The first statement was withdrawn on
+  the issue.
+- Where: #460 (point 4.3, the corrections to its first and second part).
+- Status: in force.
+
+**8.17 The leakage of training backgrounds into evaluation is measured on generated rows that
+no model has seen. One fresh dataset, scored by both v2 models, is split by the partition the
+models were trained under. A second background set, compiled from the same catalogue with
+another seed, has every plate classified against the first set, which separates the plates
+from the sessions.**
+- Decided: 2027-01-01, assistant; each method was posted on #460 before its rows were
+  generated, the second with four addenda.
+- Instead of: a retrain with held-out plates (days of GPU time); the training runs' own saved
+  evaluation rows (the two runs' rows are different draws, and the saved rows carry no
+  session labels).
+- Why: the measurement needs rows drawn the same way for both models, and the two background
+  sets must mean the same by a cadence and by a plate. They were compiled at different
+  commits, so this was checked: the 1,625 cadences set aside at planning are the same, the
+  167 cadences both sets hold agree in every per-cadence column, and the 22 plates both sets
+  hold are identical bit for bit.
+- Result: under the production rule the v2 pilot accepts 50.4% of the true rows on
+  training-session backgrounds and 40.4% on test-session backgrounds, stage 1 62.8% and 44.8%.
+  Stratified by band, the gaps are +10.19 [+7.78, +12.52] and +18.35 [+15.39, +20.94] points
+  (intervals by session, entry 8.15). Validation sessions sit with test sessions (-0.16
+  [-2.50, +2.00] and -1.23 [-4.22, +1.35]). On the second set, new plates from cadences the
+  first set holds, in training sessions, are accepted +3.90 [+1.49, +6.07] and +3.20
+  [+0.35, +5.63] points more often than plates of test sessions. That difference comes from
+  the C band, where the test partition is two sessions: without that band it is +1.27
+  [-1.38, +3.53] and +0.02 [-3.39, +2.77] (a look made after the result was read, and
+  labelled so on the issue). The advantage therefore belongs mostly, and possibly wholly, to
+  the individual plates, and the partition by session (entry 2.3) does what it was made for.
+- Where: #460 (point 4.3: the method notes, the results and the corrections), #450.
+- Status: in force as the measurement of record for the v2 models. It does not enter the
+  stage-2 rule of entry 2.6.
 
 ## 9. Tooling, reports and dependencies
 
@@ -1173,15 +1294,24 @@ Measurements still owed:
   recipe, so the transform's own contribution has not been separated from the generator's. It
   should be stated as such wherever the v2 result is reported (entry 2.2).
 - **Every-tile path against the threshold path.** Option C becomes the default only after it
-  has been measured against the cascade on validation cadences (entries 1.1 and 1.3).
-- **Receiver-band skipping.** The setting is available for both proposals and off by default
-  (entries 1.2 and 1.10). Measurements remain pending.
-- **Generator v2 as default.** This waits for a full-size training run and for recovery and
-  leakage measurements (entry 2.5). Stage 2 at the production budget runs only if stage 1 beats
-  the v2 pilot by at least five points (entry 2.6).
-- **Background leakage.** Leakage of training backgrounds into evaluation is established by
-  construction (#450; audit report section 1.6), but its effect size has not been isolated.
-  Isolating it needs a retrain with held-out plates of the same targets.
+  has been measured against the cascade on the same held-out trials (entries 1.1 and 1.3).
+  The runs are in progress (#460, point 4).
+- **Receiver-band skipping.** Before the setting becomes the default, #632 asks for stamps,
+  candidates and events per cadence before and after on the validation cadences of each
+  band, and for the assurance that no injected signal inside the receiver's range is lost;
+  its design note adds the wall time with and without the setting, per band. Done (entries
+  1.2 and 1.10): the paired recovery runs (tile grid at L and C, cascade at L), and the
+  tiles the grid lists at L and C. Still owed: the cascade's paired run at C; the S and X
+  bands (the draw of one unit per validation cadence on #632 gave L and C units only); the
+  cascade's stamps, candidates and events per cadence with the setting on against off; wall
+  time with and without, per band.
+- **Generator v2 as default.** Stage 1 has run and leakage has been measured for the v2 models
+  (entries 2.6 and 8.17). Recovery on held-out cadences is in progress (#460, point 4). Stage
+  2 at the production budget runs only if stage 1 beats the v2 pilot by at least five points
+  (entry 2.6).
+- **Background leakage of the legacy model.** The effect is measured for the v2 models (entry
+  8.17). The legacy model's own overstatement has not been measured: its evaluation rows were
+  not kept by session (#450).
 - **Max-pool or two-channel input.** Averaging 8 fine channels lowers the per-pixel S/N of a
   one-channel tone by up to sqrt(8). A max-pool or two-channel (mean, max) input is to be
   tested as a training arm, not assumed. No issue has been filed yet.
