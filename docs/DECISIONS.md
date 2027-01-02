@@ -75,10 +75,11 @@ report setting (option D).**
   normalise, score, and drop, without writing stamp files of everything it scores (only
   candidates are kept, entry 1.3).
 - Where: #451.
-- Status: C is implemented and off by default (entries 1.3, 1.8 and 1.9). The location probe
-  and the injection-recovery tool follow the configured proposal (entries 1.10 and 8.13). D is
-  not built. The default does not move to C before C has been measured against the cascade on
-  the same held-out trials; that comparison is in progress (see Open measurements).
+- Status: C is in force, off by default (entries 1.3, 1.8 and 1.9). The location probe and
+  the injection-recovery tool follow the configured proposal (entries 1.10 and 8.13). D is
+  pending: it is not built. The default does not move to C before C has been measured against
+  the cascade on the same held-out trials; that comparison is in progress (see Open
+  measurements).
 
 **1.2 Energy detection skips frequencies outside the receiver's range and inside its notch,
 using the same receiver-band table as the report-time flags (entry 4.4).**
@@ -88,9 +89,9 @@ using the same receiver-band table as the report-time flags (entry 4.4).**
   0.5), 2,576 of 5,796 events (44%) lie entirely outside 1100–1900 MHz and 553 (10%) lie in
   the notch. Ma et al. also skipped these frequencies.
 - Where: #632, #451.
-- Status: implemented for both proposals behind `--skip-receiver-regions`, off by default,
-  and measured on validation units (entry 1.10). The decision to enable it by default
-  remains with the maintainer.
+- Status: in force for both proposals behind `--skip-receiver-regions`, off by default.
+  Measured in part (entry 1.10); what is still owed before the default can be decided is
+  listed under Open measurements. That decision remains with the maintainer.
 
 **1.3 The every-tile path (option C of entry 1.1) is designed as follows: tiles on a regular
 grid whose stride is the proposal stage's existing flank offset (half the stamp width with the
@@ -125,15 +126,18 @@ overlap: the stride is then the stamp width.**
 - Where: #451 (the design, the cost model and the amendment, comments of 2026-12-31); PR #638
   (the tile grid and its reader, whose tiles are bit-identical to the proposal stage's stamps
   at the same start: 5,872 tiles compared in review, no mismatch); PR #641 (the path itself,
-  entry 1.8).
-- Status: implemented, off by default: the grid and its reader (PR #638), the path (PR #641,
-  entry 1.8), events made of tiles (PR #650), the pooled reader (PR #651, entry 1.9) and
-  recovery on the grid (PR #652, entry 8.13). Measured so far: a tile's score does not depend
-  on how the cadence is scored (entry 1.8); recovery on the grid by S/N at C band and on one
-  piece of the L receiver's range (#643, #445); tiles listed per cadence unit on 30 L-band
-  and 25 C-band validation units (#632). Still to be measured before it can become the
-  default: the comparison with the cascade on the same held-out trials, wall time and peak
-  memory against the existing path, and the encoder's steady-state rate inside the pipeline.
+  entry 1.8); PR #650 (events made of tiles); PR #651 (the pooled reader, entry 1.9); PR #652
+  (recovery on the grid, entry 8.13).
+- Status: in force, off by default. Of the five measurements owed before it can become the
+  default, one is complete: a tile's score does not depend on how the cadence is scored
+  (entry 1.8). Two are partial. Recovery on the grid by S/N is measured at C band and on two
+  cadences covering 160 MHz of the L receiver's range (#643); it is still owed for the rest
+  of the searchable L band (entry 8.14) and for the S and X bands. Candidates per cadence:
+  the tiles above each cutoff from 0.5 to 0.99 are counted on 30 L-band and 25 C-band
+  validation units (#632); candidate and event counts per cadence under the production rule
+  are still owed. Two are not made: wall time and peak memory against the existing path, and
+  the encoder's steady-state rate inside the pipeline. The comparison with the cascade on
+  the same held-out trials is in progress (Open measurements).
 
 **1.4 The default decision rule is the deterministic score: a stamp is a candidate when the
 forest's probability on the posterior-mean features exceeds 0.99**
@@ -407,9 +411,11 @@ applies the same whole-extent test to coarse channels, detection windows and sta
   removes, so it does not remove a dirtier part of the spectrum. How large that share is
   depends on the catalogue's units: 13 of the 30 L-band node units lie wholly outside the
   receiver's range.
-- Status: implemented for both proposals behind the setting, off by default (PR #653,
-  PR #655). The injection-recovery tool (PR #656), the per-band report (PR #657) and the
-  location probe in both modes (PR #658) apply it. The default remains with the maintainer.
+- Status: in force for both proposals behind the setting, off by default (PR #653, PR #655).
+  The injection-recovery tool (PR #656), the per-band report (PR #657) and the location probe
+  in both modes (PR #658) apply it. Of what the decision of entry 1.2 asked to be measured
+  first, the part above is done; the rest is listed under Open measurements. The default
+  remains with the maintainer.
 
 ## 2. Training data and normalisation
 
@@ -1112,7 +1118,8 @@ for such comparisons.**
   sessions), and 46% of the test-session rows come from 6 X-band sessions. In a simulation
   with those session counts and a true gap of 10 points, the row-counting 95% interval held
   the truth in 193, 126 and 83 of 200 cases at a session spread of 0, 4 and 8 points, the
-  session interval in 188, 182 and 178. Recomputed by session, the intervals of entry 8.17
+  session interval in 188, 182 and 178 (the second addendum on the issue, from the first
+  version of the code, has 179 for the last). Recomputed by session, the intervals of entry 8.17
   are 1.5 to 2 times as wide as first posted. Known limit: a band with few sessions in a
   partition gives the redraw little to work with (the test partition of the v2 background
   set holds two C-band sessions), so such an interval is itself too narrow.
@@ -1288,6 +1295,14 @@ Measurements still owed:
 - **Every-tile path against the threshold path.** Option C becomes the default only after it
   has been measured against the cascade on the same held-out trials (entries 1.1 and 1.3).
   The runs are in progress (#460, point 4).
+- **Receiver-band skipping.** Before the setting becomes the default, #632 asks for stamps,
+  candidates and events per cadence before and after on the validation cadences of each
+  band, and for the assurance that no injected signal inside the receiver's range is lost;
+  its design note adds the wall time with and without the setting, per band. Done (entry
+  1.10): the paired recovery runs, and the tiles the grid lists at L and C. Still owed: the S
+  and X bands (the validation catalogue in use holds C and L units only); the cascade's
+  stamps, candidates and events per cadence with the setting on against off; wall time with
+  and without, per band.
 - **Generator v2 as default.** Stage 1 has run and leakage has been measured for the v2 models
   (entries 2.6 and 8.17). Recovery on held-out cadences is in progress (#460, point 4). Stage
   2 at the production budget runs only if stage 1 beats the v2 pilot by at least five points
