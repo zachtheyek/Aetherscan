@@ -299,6 +299,7 @@ def test_native_worker_and_joint_k2_parity(arrays_context, tmp_path):
             config.detection_step_size,
             config.stat_threshold,
             False,
+            (),
         )
     )
     replay, _ = recovery._channel_hits(joint_context, (path, 0, None, True))
@@ -1044,6 +1045,7 @@ def test_physical_cadence_parity(arrays_context, tmp_path, dtype, step, method):
                         32,
                         settings.stat_threshold,
                         False,
+                        (),
                     )
                 )
                 hits.extend(found)

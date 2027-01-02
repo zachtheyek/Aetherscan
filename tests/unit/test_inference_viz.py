@@ -275,6 +275,28 @@ class TestSelectTopStamps:
 
 
 class TestFigureSmoke:
+    @pytest.mark.parametrize("plot", [plot_ed_stat_distributions, plot_ed_hit_spectrum])
+    def test_ed_titles_show_receiver_filter_only_when_enabled(
+        self, collector, summaries, monkeypatch, plot
+    ):
+        titles = []
+
+        def capture(fig, filename, slack_title):
+            titles.append(fig.axes[0].get_title())
+            return filename
+
+        monkeypatch.setattr("aetherscan.inference_viz._save_and_upload", capture)
+        for enabled in (False, True):
+            get_config().inference.skip_receiver_regions = enabled
+            assert plot(collector.records, summaries) is not None
+        before, after = titles
+        assert len(before.splitlines()) == 2
+        assert after.splitlines() == [
+            *before.splitlines(),
+            "Receiver-region skipping on: frequencies outside a known receiver's range "
+            "and inside its notch filter are not searched",
+        ]
+
     def test_ed_stat_distributions(self, collector, summaries):
         _assert_figure(plot_ed_stat_distributions(collector.records, summaries))
 

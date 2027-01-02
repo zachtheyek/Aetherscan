@@ -989,8 +989,9 @@ def _add_inference_flags_to(parser):
         action=argparse.BooleanOptionalAction,
         default=None,
         help=(
-            "Skip tiles entirely outside the receiver range or inside a notch "
-            "(tile grid only, off by default)"
+            "Skip coarse channels, detection windows and stamps in energy detection, "
+            "or tiles in the tile grid, when entirely outside the receiver range "
+            "or inside a notch (off by default)"
         ),
     )
     parser.add_argument(
@@ -3137,14 +3138,18 @@ def collect_validation_errors(
                     fix_kind="format",
                 )
             )
-        elif skip_receiver_regions and proposal != "tile_grid":
+        elif skip_receiver_regions and inf_files is None:
+            # The --test-files path scores stamp files that exist: it has no band label and
+            # applies nothing, so the setting would be ignored and still change the
+            # fingerprints.
             errors.append(
                 ValidationError(
                     field="inference.skip_receiver_regions",
                     current=skip_receiver_regions,
                     message=(
-                        "--skip-receiver-regions requires --proposal tile_grid. "
-                        "Energy detection follows in a later part of #632."
+                        "--skip-receiver-regions needs --inference-files: the receiver band "
+                        "comes from a catalogue, and --test-files scores stamp files that "
+                        "already exist"
                     ),
                     fix_kind="cross_param",
                 )

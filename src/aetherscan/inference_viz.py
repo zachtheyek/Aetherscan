@@ -586,6 +586,12 @@ def _key_label(key: tuple, max_len: int = 28) -> str:
 # ---------------------------------------------------------------------------
 
 
+_ED_SEARCHED_BAND_NOTE = (
+    "\nReceiver-region skipping on: frequencies outside a known receiver's range "
+    "and inside its notch filter are not searched"
+)
+
+
 def plot_ed_stat_distributions(
     records: list[CadenceVizRecord], summaries: dict[str, CadenceVizSummary]
 ) -> str | None:
@@ -650,11 +656,14 @@ def plot_ed_stat_distributions(
     ax.set_yscale("log")
     ax.set_xlabel("D'Agostino-Pearson $k^2$ statistic")
     ax.set_ylabel("window count")
-    ax.set_title(
+    title = (
         f"Energy-detection statistic distribution ({display_tag(tag, get_machine_name())})\n"
         f"{total:,} finite windows, {above:,} above threshold "
         f"({len(contributing)} cadence(s))"
     )
+    if config.inference.skip_receiver_regions:
+        title += _ED_SEARCHED_BAND_NOTE
+    ax.set_title(title)
     ax.legend(fontsize=8)
     ax.grid(True, which="both", alpha=0.2)
 
@@ -687,7 +696,8 @@ def plot_ed_hit_spectrum(
     the figure bins are never finer than the stored fine grid — so the result is visually
     faithful to histogramming the raw floats (identical for the wide-span common case)
     while never holding the catalog's hit lists in RAM."""
-    tag = get_config().checkpoint.save_tag
+    config = get_config()
+    tag = config.checkpoint.save_tag
 
     with_hits = [
         summaries[record.npy_path]
@@ -734,10 +744,13 @@ def plot_ed_hit_spectrum(
     ax.set_yscale("log")
     ax.set_xlabel("frequency (MHz)")
     ax.set_ylabel("hit count")
-    ax.set_title(
+    title = (
         f"Energy-detection hit spectrum ({display_tag(tag, get_machine_name())})\n"
         f"{int(raw_total.sum()):,} raw → {int(merged_total.sum()):,} merged hits"
     )
+    if config.inference.skip_receiver_regions:
+        title += _ED_SEARCHED_BAND_NOTE
+    ax.set_title(title)
     ax.legend(fontsize=9)
     ax.grid(True, alpha=0.2)
 

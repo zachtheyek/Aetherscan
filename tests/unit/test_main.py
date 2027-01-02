@@ -75,6 +75,7 @@ from aetherscan.preprocessing import (
     observation_file_identities,
     resolve_cadence_geometry,
 )
+from aetherscan.receiver_bands import region_record
 from aetherscan.run_state import (
     STAGE_HF_UPLOAD,
     STAGE_RF_PLOTS,
@@ -1436,6 +1437,356 @@ def streaming_reference_snapshot(stubbed_streaming, monkeypatch):
     strategy = types.SimpleNamespace(num_replicas_in_sync=1)
     db, make_preprocessor = stubbed_streaming
     return db, make_preprocessor, strategy
+
+
+@pytest.mark.parametrize("skip", [False, True])
+def test_cascade_inferred_summary_and_changed_band(stubbed_streaming, monkeypatch, skip):
+    db, make_preprocessor = stubbed_streaming
+    config = get_config()
+    config.inference.skip_receiver_regions = skip
+    config.inference.cadence_group_by_cols = ["Target", "Band"]
+    preprocessor = make_preprocessor(keys=[("A", " l ")])
+    [unit] = preprocessor.units
+    process = preprocessor.process_pending_cadence
+
+    def write_sidecar(unit):
+        result = process(unit)
+        if skip:
+            path = Path(result.metadata_path)
+            metadata = json.loads(path.read_text())
+            metadata["receiver_regions"] = {
+                "band": "L",
+                "known_band": True,
+                "range_mhz": [1100, 1900],
+                "notches_mhz": [[1200, 1340]],
+                "n_coarse_channels": 6,
+                "n_skipped_coarse_channels": 1,
+            }
+            path.write_text(json.dumps(metadata))
+        return result
+
+    monkeypatch.setattr(preprocessor, "process_pending_cadence", write_sidecar)
+    _run_streaming_csv_inference(preprocessor, None)
+    assert db.flush()
+    [row] = db.query_inference_cadences(tag="test_v1", status="inferred")
+    summary = json.loads(row["confidence_summary"])
+    receiver_fields = {"receiver_band": "L", "n_coarse_channels": 6, "n_skipped_coarse_channels": 1}
+    assert {key: summary[key] for key in receiver_fields.keys() & summary.keys()} == (
+        receiver_fields if skip else {}
+    )
+
+    unit.group.key = ("A", "S")
+    if skip:
+        with pytest.raises(
+            NonRetryableInferenceError, match="was scored under receiver band 'L'.*gives 'S'"
+        ):
+            _run_streaming_csv_inference(preprocessor, None)
+    else:
+        _run_streaming_csv_inference(preprocessor, None)
+    assert preprocessor.processed_keys == [("A", " l ")]
+
+
+@pytest.mark.parametrize(
+    ("changed_path", "changed_fingerprint"),
+    [
+        pytest.param(True, True, id="new-path-and-config"),
+        pytest.param(True, False, id="new-path"),
+        pytest.param(False, True, id="same-path-new-config"),
+    ],
+)
+def test_cascade_changed_band_precedes_resume(stubbed_streaming, changed_path, changed_fingerprint):
+    db, make_preprocessor = stubbed_streaming
+    config = get_config()
+    config.inference.skip_receiver_regions = True
+    config.inference.cadence_group_by_cols = ["Target", "Band"]
+    preprocessor = make_preprocessor(keys=[("A", "S")])
+    [unit] = preprocessor.units
+    paths = unit.group.h5_paths
+    filename = DataPreprocessor._cadence_npy_filename
+    unit.npy_path = str(Path(unit.npy_path).with_name(filename(paths, region_record("S"))))
+    old_path = unit.npy_path
+    if changed_path:
+        old_path = str(Path(unit.npy_path).with_name(filename(paths, region_record("L"))))
+        assert old_path != unit.npy_path
+    old_fingerprint = inference_config_fingerprint(config.to_dict())
+    db.write_inference_cadence(
+        npy_path=old_path,
+        tag=config.checkpoint.save_tag,
+        status="inferred",
+        cadence_identity=DataPreprocessor.cadence_identity(paths),
+        cadence_key=("A", "L"),
+        confidence_summary={"receiver_band": "L"},
+        config_fingerprint=old_fingerprint,
+    )
+    assert db.flush()
+    original_rows = db.query_inference_cadences(tag=config.checkpoint.save_tag)
+    if changed_fingerprint:
+        config.inference.classification_threshold = 0.7
+        assert old_fingerprint != inference_config_fingerprint(config.to_dict())
+
+    with pytest.raises(
+        NonRetryableInferenceError,
+        match="was scored under receiver band 'L'.*gives 'S'.*Use a new --save-tag",
+    ):
+        _run_streaming_csv_inference(preprocessor, None)
+    assert preprocessor.processed_keys == []
+    assert _StubPipeline.instances == []
+    assert db.query_inference_cadences(tag=config.checkpoint.save_tag) == original_rows
+
+
+@pytest.mark.parametrize(
+    ("identity", "summary", "same_fingerprint"),
+    [
+        pytest.param(False, {"receiver_band": "L"}, True, id="no-identity"),
+        pytest.param("72f0b7fd2a1c", {"receiver_band": "L"}, True, id="truncated-identity"),
+        pytest.param(" ", {"receiver_band": "L"}, True, id="blank-identity"),
+        pytest.param(b"\x00" * 32, {"receiver_band": "L"}, True, id="non-text-identity"),
+        pytest.param(True, {}, True, id="no-band"),
+        pytest.param(True, {"receiver_band": 7}, True, id="non-string-band"),
+        pytest.param(True, None, True, id="no-summary"),
+        # Scored under another configuration (for example with the setting off): the row is
+        # not expected to name a band, and the existing refusal for such rows applies.
+        pytest.param(True, {}, False, id="no-band-other-config"),
+    ],
+)
+def test_cascade_resume_refuses_scored_rows_without_band_or_identity(
+    stubbed_streaming, identity, summary, same_fingerprint
+):
+    """With the setting on, a cascade stamp path is keyed by the band, so an earlier row of a
+    cadence is found by its identity. A scored row under the current configuration that
+    lacks either cannot be checked against the one-band-per-cadence rule: refuse the tag."""
+    db, make_preprocessor = stubbed_streaming
+    config = get_config()
+    config.inference.skip_receiver_regions = True
+    config.inference.cadence_group_by_cols = ["Target", "Band"]
+    preprocessor = make_preprocessor(keys=[("A", "S")])
+    [unit] = preprocessor.units
+    paths = unit.group.h5_paths
+    filename = DataPreprocessor._cadence_npy_filename
+    unit.npy_path = str(Path(unit.npy_path).with_name(filename(paths, region_record("S"))))
+    old_path = str(Path(unit.npy_path).with_name(filename(paths, region_record("L"))))
+    db.write_inference_cadence(
+        npy_path=old_path,
+        tag=config.checkpoint.save_tag,
+        status="inferred",
+        cadence_identity=(
+            DataPreprocessor.cadence_identity(paths) if identity is True else (identity or None)
+        ),
+        cadence_key=("A", "L"),
+        confidence_summary=summary,
+        config_fingerprint=(
+            inference_config_fingerprint(config.to_dict()) if same_fingerprint else "other"
+        ),
+    )
+    assert db.flush()
+    original_rows = db.query_inference_cadences(tag=config.checkpoint.save_tag)
+
+    message = (
+        "has no readable receiver band or cadence identity.*Use a new --save-tag"
+        if same_fingerprint
+        else "outside the current catalog scored under a different inference config"
+    )
+    with pytest.raises(NonRetryableInferenceError, match=message) as error:
+        _run_streaming_csv_inference(preprocessor, None)
+    assert old_path in str(error.value)
+    assert preprocessor.processed_keys == []
+    assert _StubPipeline.instances == []
+    assert db.query_inference_cadences(tag=config.checkpoint.save_tag) == original_rows
+
+
+@pytest.mark.parametrize(
+    ("skip", "mixed"),
+    [
+        pytest.param(True, None, id="skipping"),
+        pytest.param(False, None, id="off"),
+        pytest.param(True, "scored", id="path-also-holds-a-scored-row"),
+        pytest.param(True, "scored-same-cadence", id="path-also-holds-its-own-scored-row"),
+        pytest.param(True, "unscored", id="path-also-holds-another-cadence"),
+    ],
+)
+def test_cascade_resume_retires_a_refusal_recorded_under_another_band(
+    stubbed_streaming, monkeypatch, skip, mixed
+):
+    """A cadence refused or failed under one band label is planned again under the corrected
+    label's stamp path. Rows are superseded by path, so the old state is retired at resume;
+    scored rows, other cadences and other directories are left alone, and so is a path that
+    also holds a scored row or a row of another cadence."""
+    db, make_preprocessor = stubbed_streaming
+    config = get_config()
+    config.inference.skip_receiver_regions = skip
+    config.inference.cadence_group_by_cols = ["Target", "Band"]
+    preprocessor = make_preprocessor(keys=[("A", "S")])
+    [unit] = preprocessor.units
+    paths = unit.group.h5_paths
+    filename = DataPreprocessor._cadence_npy_filename
+    unit.npy_path = str(Path(unit.npy_path).with_name(filename(paths, region_record("S"))))
+    old_path = str(Path(unit.npy_path).with_name(filename(paths, region_record("L"))))
+    identity = DataPreprocessor.cadence_identity(paths)
+    tag = config.checkpoint.save_tag
+    fingerprint = inference_config_fingerprint(config.to_dict())
+    elsewhere = str(Path(unit.npy_path).parent.parent / "other_dir" / Path(old_path).name)
+    other_cadence = str(Path(unit.npy_path).with_name("0123456789ab.npy"))
+    stale = [("skipped_no_searchable_channels", old_path), ("failed", old_path)]
+    kept = [
+        ("skipped_no_hits", elsewhere, identity),
+        ("skipped_no_hits", other_cadence, "f" * 64),
+    ]
+    for status, path in stale:
+        db.write_inference_cadence(
+            npy_path=path,
+            tag=tag,
+            status=status,
+            cadence_identity=identity,
+            cadence_key=("A", "L"),
+            config_fingerprint=fingerprint,
+        )
+    for status, path, row_identity in kept:
+        db.write_inference_cadence(
+            npy_path=path,
+            tag=tag,
+            status=status,
+            cadence_identity=row_identity,
+            cadence_key=("B", "L"),
+            config_fingerprint=fingerprint,
+        )
+    if mixed is not None:
+        # An inconsistent manifest: the stale path also holds a row that must survive.
+        db.write_inference_cadence(
+            npy_path=old_path,
+            tag=tag,
+            status="skipped_no_hits" if mixed == "unscored" else "inferred",
+            cadence_identity=identity if mixed == "scored-same-cadence" else "e" * 64,
+            cadence_key=("C", "L"),
+            confidence_summary=None if mixed == "unscored" else {"receiver_band": "S"},
+            config_fingerprint=fingerprint,
+        )
+    assert db.flush()
+    retired = skip and mixed is None
+    # An earlier attempt of the same command failed for good under the other label.
+    failures = {old_path: "PermanentCadenceInferenceError: earlier attempt"} if retired else {}
+    process = preprocessor.process_pending_cadence
+
+    def write_sidecar(unit):
+        # The stub's sidecar gets the receiver record the scoring side requires.
+        result = process(unit)
+        if skip:
+            path = Path(result.metadata_path)
+            metadata = json.loads(path.read_text())
+            metadata["receiver_regions"] = {
+                **region_record("S"),
+                "n_coarse_channels": 6,
+                "n_skipped_coarse_channels": 1,
+            }
+            path.write_text(json.dumps(metadata))
+        return result
+
+    monkeypatch.setattr(preprocessor, "process_pending_cadence", write_sidecar)
+    _run_streaming_csv_inference(preprocessor, None, permanent_failures=failures)
+    assert failures == {}
+    assert preprocessor.processed_keys == [("A", "S")]
+    assert db.flush()
+    live = {(row["status"], row["npy_path"]) for row in db.query_inference_cadences(tag=tag)}
+    assert {(status, path) for status, path, _ in kept} <= live
+    assert ("inferred", unit.npy_path) in live
+    # Off, names do not depend on the band and nothing is retired by this rule.
+    assert ({(status, path) for status, path in stale} <= live) is (not retired)
+    every = db.query_inference_cadences(tag=tag, npy_path=old_path, include_superseded=True)
+    assert {row["superseded"] for row in every} == ({1} if retired else {0})
+    assert len(every) == (2 if mixed is None else 3)
+
+
+def test_cascade_resume_keeps_a_refusal_at_the_planned_path(
+    stubbed_streaming, tmp_path, monkeypatch
+):
+    """The retirement of stale rows never touches a cadence's rows under its present path:
+    a resumable input refusal recorded there stays live and is resumed."""
+    db, make_preprocessor = stubbed_streaming
+    config = get_config()
+    config.inference.skip_receiver_regions = True
+    config.inference.cadence_group_by_cols = ["Target", "Band"]
+    preprocessor = make_preprocessor(keys=[("A", "S"), ("B", "S")])
+    refused, _ = preprocessor.units
+    paths = [str(tmp_path / f"observation_{i}.h5") for i in range(6)]
+    for path in paths:
+        Path(path).write_bytes(b"observation")
+    refused.group.h5_paths = paths
+    filename = DataPreprocessor._cadence_npy_filename
+    refused.npy_path = str(Path(refused.npy_path).with_name(filename(paths, region_record("S"))))
+    tag = config.checkpoint.save_tag
+    db.write_inference_cadence(
+        npy_path=refused.npy_path,
+        tag=tag,
+        status="skipped_invalid_observation",
+        cadence_identity=DataPreprocessor.cadence_identity(paths),
+        cadence_key=("A", "S"),
+        confidence_summary={"h5_paths": paths, "h5_file_stats": _observation_file_stats(paths)},
+        config_fingerprint=inference_config_fingerprint(config.to_dict()),
+    )
+    assert db.flush()
+    process = preprocessor.process_pending_cadence
+
+    def write_sidecar(unit):
+        # The stub's sidecar gets the receiver record the scoring side requires.
+        result = process(unit)
+        path = Path(result.metadata_path)
+        metadata = json.loads(path.read_text())
+        metadata["receiver_regions"] = {
+            **region_record("S"),
+            "n_coarse_channels": 6,
+            "n_skipped_coarse_channels": 1,
+        }
+        path.write_text(json.dumps(metadata))
+        return result
+
+    monkeypatch.setattr(preprocessor, "process_pending_cadence", write_sidecar)
+    totals = _run_streaming_csv_inference(preprocessor, None)
+    assert totals["n_resumed_refusals"] == 1
+    assert preprocessor.processed_keys == [("B", "S")]
+    assert db.flush()
+    [row] = db.query_inference_cadences(tag=tag, npy_path=refused.npy_path, include_superseded=True)
+    assert (row["status"], row["superseded"]) == ("skipped_invalid_observation", 0)
+
+
+@pytest.mark.parametrize(
+    ("skip", "field", "value", "error"),
+    [
+        (True, None, None, None),
+        (True, "band", "S", "does not match"),
+        (True, "known_band", 1, "does not match"),
+        (True, "range_mhz", [1100, 1899], "does not match"),
+        (True, "notches_mhz", [], "does not match"),
+        (True, "n_skipped_coarse_channels", 6, "invalid coarse channel counts"),
+        (False, None, None, "requires receiver-region skipping"),
+    ],
+)
+def test_cascade_load_receiver_provenance(stubbed_streaming, skip, field, value, error):
+    _, make_preprocessor = stubbed_streaming
+    config = get_config()
+    config.inference.skip_receiver_regions = skip
+    config.inference.cadence_group_by_cols = ["Target", "Band"]
+    preprocessor = make_preprocessor(keys=[("A", " l ")])
+    [unit] = preprocessor.units
+    result = preprocessor.process_pending_cadence(unit)
+    path = Path(result.metadata_path)
+    metadata = json.loads(path.read_text())
+    receiver = {
+        "band": "L",
+        "known_band": True,
+        "range_mhz": [1100, 1900],
+        "notches_mhz": [[1200, 1340]],
+        "n_coarse_channels": 6,
+        "n_skipped_coarse_channels": 1,
+    }
+    if field is not None:
+        receiver[field] = value
+    metadata["receiver_regions"] = receiver
+    path.write_text(json.dumps(metadata))
+    if error is None:
+        *_, recorded = main._load_cadence_provenance(result, result.n_hits, config)
+        assert recorded == receiver
+    else:
+        with pytest.raises(main.PermanentCadenceInferenceError, match=f"stamp sidecar.*{error}"):
+            main._load_cadence_provenance(result, result.n_hits, config)
 
 
 def test_reference_snapshot_precedes_manifest_commit(streaming_reference_snapshot, monkeypatch):

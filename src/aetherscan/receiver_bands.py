@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
+from collections.abc import Sequence
 from typing import Any, TypedDict
 
 
@@ -53,3 +55,65 @@ def receiver_status(band: str, low: float, high: float) -> tuple[str, dict[str, 
 def is_skipped(band: str, low: float, high: float) -> bool:
     """Return whether the whole closed extent falls in a skipped region."""
     return receiver_status(band, low, high)[0] in {"outside", "notch"}
+
+
+def skipped_index_intervals(
+    band: str, fch1: float, foff: float, nchans: int
+) -> tuple[tuple[int, int], ...]:
+    """Find the inclusive fine-index interval for each skipped receiver region."""
+    receiver = RECEIVER_BANDS.get(band)
+    if receiver is None:
+        return ()
+
+    indices = range(nchans) if foff >= 0 else range(nchans - 1, -1, -1)
+
+    def frequency(index: int) -> float:
+        return fch1 + foff * index
+
+    range_low, range_high = receiver["range_mhz"]
+    spans = [
+        (0, bisect_left(indices, range_low, key=frequency)),
+        (bisect_right(indices, range_high, key=frequency), nchans),
+    ]
+    spans.extend(
+        (
+            bisect_left(indices, notch_low, key=frequency),
+            bisect_right(indices, notch_high, key=frequency),
+        )
+        for notch_low, notch_high in receiver["notches_mhz"]
+    )
+    # NOTE: even adjacent spans must stay separate, since one region must contain the extent.
+    return tuple(
+        (min(indices[start], indices[stop - 1]), max(indices[start], indices[stop - 1]))
+        for start, stop in spans
+        if start < stop
+    )
+
+
+def extent_skipped(intervals: Sequence[tuple[int, int]], first: int, last: int) -> bool:
+    """Return whether one skipped receiver region contains the entire extent."""
+    return any(low <= first <= last <= high for low, high in intervals)
+
+
+def region_record(band: str) -> dict:
+    """Describe the applied receiver table entry in sidecar JSON types."""
+    receiver = RECEIVER_BANDS.get(band)
+    return {
+        "band": band,
+        "known_band": receiver is not None,
+        "range_mhz": list(receiver["range_mhz"]) if receiver is not None else None,
+        "notches_mhz": (
+            [list(notch) for notch in receiver["notches_mhz"]] if receiver is not None else []
+        ),
+    }
+
+
+def region_record_matches(record: object, band: str) -> bool:
+    """Check the shared receiver provenance independently of proposal-specific counts."""
+    return (
+        isinstance(record, dict)
+        and type(record.get("known_band")) is bool
+        and all(
+            key in record and record[key] == value for key, value in region_record(band).items()
+        )
+    )

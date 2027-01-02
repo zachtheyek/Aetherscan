@@ -21,7 +21,7 @@ import re
 import signal
 import time
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from multiprocessing.pool import Pool
 from multiprocessing.shared_memory import SharedMemory
@@ -52,7 +52,13 @@ from aetherscan.pfb import (
     equalize_passband,
     gen_coarse_channel_response,
 )
-from aetherscan.receiver_bands import band_label
+from aetherscan.receiver_bands import (
+    band_label,
+    extent_skipped,
+    region_record,
+    region_record_matches,
+    skipped_index_intervals,
+)
 from aetherscan.run_state import inference_config_fingerprint, preprocessing_config_fingerprint
 
 logger = logging.getLogger(__name__)
@@ -691,8 +697,11 @@ def _energy_detect_channel_worker(args: tuple) -> tuple[list[tuple], np.ndarray,
     the worker, so no shared memory or per-block parent arrays are needed.
 
     args is (h5_path, channel_index, coarse_channel_width, time_bins, bandpass_flatten,
-    window_size, step_size, stat_threshold, want_spectrum). bandpass_flatten is a picklable
-    callable (channel) -> residuals (see _spline_flatten_bandpass). Each worker opens its own
+    window_size, step_size, stat_threshold, want_spectrum, skipped_intervals).
+    bandpass_flatten is a picklable callable (channel) -> residuals (see
+    _spline_flatten_bandpass). skipped_intervals holds the inclusive fine-channel index runs
+    of the receiver's skipped regions (empty: nothing is left out); a window that lies wholly
+    inside one run is neither a hit nor counted in stat_hist. Each worker opens its own
     h5py.File since h5py file handles are fork-unsafe to share.
     """
     (
@@ -705,6 +714,7 @@ def _energy_detect_channel_worker(args: tuple) -> tuple[list[tuple], np.ndarray,
         step_size,
         stat_threshold,
         want_spectrum,
+        skipped_intervals,
     ) = args
 
     start = channel_index * coarse_channel_width
@@ -730,6 +740,12 @@ def _energy_detect_channel_worker(args: tuple) -> tuple[list[tuple], np.ndarray,
     residuals = bandpass_flatten(channel)
 
     k2 = _sliding_normality_k2(residuals, window_size, step_size)
+    for low, high in skipped_intervals:
+        first = max(0, -((start - low) // step_size))
+        stop = (high - start - window_size + 1) // step_size + 1
+        if first < stop:
+            # NOTE: retain window indices for hit frequencies and mask the histogram too.
+            k2[first:stop] = np.nan
 
     # Summary histogram over all finite window statistics — a handful of numpy ops on ~1e4
     # values, negligible next to the k2 computation itself. Out-of-range values are clipped
@@ -1193,6 +1209,17 @@ def catalog_stamp_starts(metadata: dict, n_file_rows: int) -> list[int]:
             f"stamp_starts has length {len(starts)}; the stamp file's row count is {n_file_rows}"
         )
     return starts
+
+
+def cascade_receiver_record_error(record: object, band: str) -> str | None:
+    """Return the reason a cascade receiver record cannot be reused or scored."""
+    if not region_record_matches(record, band):
+        return "receiver_regions does not match the configured receiver band"
+    total = record.get("n_coarse_channels")
+    skipped = record.get("n_skipped_coarse_channels")
+    if type(total) is not int or type(skipped) is not int or not 0 <= skipped < total:
+        return "receiver_regions has invalid coarse channel counts"
+    return None
 
 
 def _cadence_key_values(key: tuple, group_by_cols: list[str]) -> dict:
@@ -2041,17 +2068,14 @@ class DataPreprocessor:
         # Output directory resolution (#298 I3, content-addressed by #412): an explicit
         # --preprocess-output-dir is used as-is (shared across CSVs); otherwise every CSV
         # shares the ED-FINGERPRINT-scoped default {data_path}/cache/stamps/ed_<hash12>/.
-        # A cadence's stamps are a pure function of (ordered h5 path list, ED config), and
-        # the cache key encodes exactly that: the directory carries the ED fingerprint (a
-        # fail-safe denylist — see run_state.preprocessing_config_fingerprint) and the
-        # filename hashes the ordered h5 paths (_cadence_npy_filename). The catalog's name
-        # appears nowhere in the key, so renamed/subset/superset catalogs over the same
-        # files hit the same entries, and any ED-config change lands in a different
-        # directory by construction. Staleness is impossible for a published .npy (atomic
-        # tmp -> os.replace publication + per-run-unique tmp names); the resume guard
-        # additionally verifies each sidecar's h5_paths, fingerprint, and per-file
-        # (size, mtime). Scores stay tag-scoped in the DB — only the deterministic
-        # preprocessing artifacts are shared.
+        # The directory carries the ED fingerprint (a fail-safe denylist — see
+        # run_state.preprocessing_config_fingerprint). The filename hashes the ordered h5
+        # paths and, when receiver-region skipping is enabled, also the label and its
+        # receiver table entry. Renamed/subset/superset catalogs with the same inputs hit
+        # the same entries. Separating receiver variants keeps their stamp files and sidecars
+        # from replacing each other. The resume guard verifies the sidecar's inputs and
+        # per-file (size, mtime), so re-staged files can be re-extracted at the same path.
+        # Scores stay tag-scoped in the DB.
         explicit_output_dir = self.config.inference.preprocess_output_dir
         tile_proposal = self.config.inference.proposal == "tile_grid"
         if tile_proposal:
@@ -2099,6 +2123,8 @@ class DataPreprocessor:
 
         units: list[PendingCadence] = []
         planned_npy_paths: dict[str, CadenceGroup] = {}
+        planned_bands: dict[str, tuple[str, CadenceGroup]] = {}
+        skip_receiver_regions = self.config.inference.skip_receiver_regions
 
         for csv_filename in inference_files:
             csv_path = self.config.get_inference_file_path(csv_filename)
@@ -2121,7 +2147,26 @@ class DataPreprocessor:
             )
 
             for group in valid_groups:
-                npy_path = os.path.join(output_dir, self._cadence_npy_filename(group.h5_paths))
+                band = (
+                    band_label(_cadence_key_values(group.key, group_by_cols).get("band"))
+                    if skip_receiver_regions
+                    else None
+                )
+                receiver_record = (
+                    region_record(band) if band is not None and not tile_proposal else None
+                )
+                npy_path = os.path.join(
+                    output_dir, self._cadence_npy_filename(group.h5_paths, receiver_record)
+                )
+                if band is not None:
+                    identity = self.cadence_identity(group.h5_paths)
+                    first_band, first_group = planned_bands.setdefault(identity, (band, group))
+                    if band != first_band:
+                        raise ValueError(
+                            f"Duplicate cadence {group.key} at {npy_path} has conflicting "
+                            f"receiver bands {first_band!r} in {first_group.csv_path} "
+                            f"and {band!r} in {group.csv_path}"
+                        )
                 if tile_proposal and os.path.lexists(npy_path):
                     raise ValueError(
                         f"Tile path {npy_path} already exists. The directory holds stamp "
@@ -2130,26 +2175,12 @@ class DataPreprocessor:
                 # Dedupe by content identity (#412): overlapping catalogs in one run can
                 # list the SAME cadence (same ordered h5 files) more than once. Letting two
                 # units share one npy_path would double the work and let pruning race the
-                # duplicate's prefetch — plan the first occurrence only, and refuse a later
-                # one whose band label would keep other tiles. Compare the h5 lists, not just
-                # the 48-bit digest: a truncated-hash collision between two DIFFERENT
+                # duplicate's prefetch — plan the first occurrence only. Compare the h5 lists,
+                # not just the 48-bit digest: a truncated-hash collision between two DIFFERENT
                 # cadences must never silently drop one of them.
                 planned = planned_npy_paths.get(npy_path)
                 if planned is not None:
                     if list(planned.h5_paths) == list(group.h5_paths):
-                        if self.config.inference.skip_receiver_regions:
-                            planned_band = band_label(
-                                _cadence_key_values(planned.key, group_by_cols).get("band")
-                            )
-                            band = band_label(
-                                _cadence_key_values(group.key, group_by_cols).get("band")
-                            )
-                            if band != planned_band:
-                                raise ValueError(
-                                    f"Duplicate cadence {group.key} at {npy_path} has conflicting "
-                                    f"receiver bands {planned_band!r} in {planned.csv_path} "
-                                    f"and {band!r} in {group.csv_path}"
-                                )
                         logger.info(
                             f"Skipping duplicate cadence {group.key} from {csv_filename}: an "
                             f"identical cadence (same ordered h5 files) is already planned "
@@ -2249,7 +2280,13 @@ class DataPreprocessor:
                 reason = skip.reason
                 log = (
                     logger.info
-                    if reason in {"no_hits", "no_in_bounds_stamps", "no_searchable_tiles"}
+                    if reason
+                    in {
+                        "no_hits",
+                        "no_in_bounds_stamps",
+                        "no_searchable_tiles",
+                        "no_searchable_channels",
+                    }
                     else logger.warning
                 )
                 log(f"Cadence {group.key}: skipping ({reason}): {skip}")
@@ -2329,6 +2366,20 @@ class DataPreprocessor:
                 logger.warning(
                     f"Cadence {group.key}: existing stamps at {npy_path} were written under "
                     f"a DIFFERENT energy-detection config; reprocessing instead of reusing"
+                )
+                return False
+
+        settings = self.config.inference
+        if settings.skip_receiver_regions:
+            band = band_label(
+                _cadence_key_values(group.key, settings.cadence_group_by_cols).get("band")
+            )
+            receiver_error = cascade_receiver_record_error(metadata.get("receiver_regions"), band)
+            if receiver_error is not None:
+                logger.warning(
+                    f"Cadence {group.key}: existing stamps at {npy_path} have unusable receiver "
+                    f"provenance for band {band!r} ({receiver_error}); "
+                    f"reprocessing instead of reusing"
                 )
                 return False
 
@@ -2435,9 +2486,13 @@ class DataPreprocessor:
         return hashlib.sha256(json.dumps(list(h5_paths)).encode()).hexdigest()
 
     @staticmethod
-    def _cadence_npy_filename(h5_paths: list[str]) -> str:
-        """Content-addressed stamp filename using the first 12 hex digits of the identity."""
-        return f"{DataPreprocessor.cadence_identity(h5_paths)[:12]}.npy"
+    def _cadence_npy_filename(h5_paths: list[str], receiver_record: dict | None = None) -> str:
+        """Name stamps by cadence identity and, when supplied, applied receiver provenance."""
+        identity = DataPreprocessor.cadence_identity(h5_paths)
+        if receiver_record is not None:
+            key = json.dumps([identity, receiver_record], sort_keys=True)
+            identity = hashlib.sha256(key.encode()).hexdigest()
+        return f"{identity[:12]}.npy"
 
     @staticmethod
     def cadence_metadata_path(npy_path: str) -> str:
@@ -2466,6 +2521,12 @@ class DataPreprocessor:
         if isinstance(obj, (np.integer, np.floating, np.bool_)):
             return obj.item()
         return obj
+
+    def _warn_unknown_receiver_band(self, band: str) -> None:
+        with self._unknown_receiver_bands_lock:
+            if band not in self._unknown_receiver_bands:
+                self._unknown_receiver_bands.add(band)
+                logger.warning(f"Unknown receiver band {band!r}; no receiver regions skipped")
 
     def _plan_tile_cadence(
         self,
@@ -2511,12 +2572,7 @@ class DataPreprocessor:
             n_skipped_tiles = n_grid_tiles - n_tiles
             receiver_regions = tile_grid.receiver_region_record(band, n_grid_tiles, n_skipped_tiles)
             if not receiver_regions["known_band"]:
-                with self._unknown_receiver_bands_lock:
-                    if band not in self._unknown_receiver_bands:
-                        self._unknown_receiver_bands.add(band)
-                        logger.warning(
-                            f"Unknown receiver band {band!r}; no receiver regions skipped"
-                        )
+                self._warn_unknown_receiver_band(band)
             logger.info(
                 f"Cadence {group.key}: skipped {n_skipped_tiles} of {n_grid_tiles} grid tiles "
                 f"for receiver band {band!r}"
@@ -2639,6 +2695,40 @@ class DataPreprocessor:
         n_chans, fch1, foff = geometry.nchans, geometry.fch1, geometry.foff
         coarse_channel_width = geometry.coarse_channel_width
         n_coarse_total = geometry.n_coarse_channels
+        kept_channels: Sequence[int] = range(n_coarse_total)
+        skipped_intervals: tuple[tuple[int, int], ...] = ()
+        receiver_regions = None
+        settings = self.config.inference
+        if settings.skip_receiver_regions:
+            band = band_label(
+                _cadence_key_values(group.key, settings.cadence_group_by_cols).get("band")
+            )
+            receiver_regions = region_record(band)
+            if not receiver_regions["known_band"]:
+                self._warn_unknown_receiver_band(band)
+            skipped_intervals = skipped_index_intervals(band, fch1, foff, n_chans)
+            kept_channels = [
+                ch
+                for ch in kept_channels
+                if not extent_skipped(
+                    skipped_intervals,
+                    ch * coarse_channel_width,
+                    (ch + 1) * coarse_channel_width - 1,
+                )
+            ]
+            n_skipped = n_coarse_total - len(kept_channels)
+            receiver_regions.update(
+                n_coarse_channels=n_coarse_total, n_skipped_coarse_channels=n_skipped
+            )
+            logger.info(
+                f"Cadence {group.key}: skipped {n_skipped} of {n_coarse_total} coarse channels "
+                f"for receiver band {band!r}"
+            )
+            if not kept_channels:
+                raise CadenceSkipError(
+                    "no_searchable_channels", "no coarse channels remain to search"
+                )
+        n_kept = len(kept_channels)
 
         logger.info(
             f"Cadence {group.key}: n_chans={n_chans}, coarse channels={n_coarse_total}, "
@@ -2653,7 +2743,11 @@ class DataPreprocessor:
         if self.config.inference.bandpass_debug_plot:
             try:
                 self._plot_bandpass_overlay(
-                    primary_h5, n_coarse_total, coarse_channel_width, bandpass_flatten
+                    primary_h5,
+                    n_coarse_total,
+                    coarse_channel_width,
+                    bandpass_flatten,
+                    channels=kept_channels,
                 )
             except Exception as e:
                 logger.error(f"Cadence {group.key}: bandpass overlay plot failed: {e}")
@@ -2673,7 +2767,7 @@ class DataPreprocessor:
         # The per-file read_ed_on{1..3} spans collapse into one read_ed span.
         logger.info(
             f"Cadence {group.key}: running energy detection on "
-            f"{len(on_source_paths)} ON-source files x {n_coarse_total} coarse channels"
+            f"{len(on_source_paths)} ON-source files x {n_kept} coarse channels"
         )
         # Progress-log points per ON file (#301): an explicit coarse_channel_log_interval
         # keeps the historical every-N-channels cadence; the None default logs at ~25%
@@ -2682,9 +2776,9 @@ class DataPreprocessor:
         # (~594k lines over a full catalog).
         if log_interval is not None:
             step = max(1, log_interval)
-            progress_points = set(range(step, n_coarse_total + 1, step)) | {n_coarse_total}
+            progress_points = set(range(step, n_kept + 1, step)) | {n_kept}
         else:
-            progress_points = {max(1, (n_coarse_total * q) // 4) for q in (1, 2, 3, 4)}
+            progress_points = {max(1, (n_kept * q) // 4) for q in (1, 2, 3, 4)}
         with stage_timer("read_ed"):
             # Residual-flatness sanity check — primary ON file only (the static response is
             # a property of the backend, shared by every file). Runs ON THE POOL alongside
@@ -2693,7 +2787,11 @@ class DataPreprocessor:
             # cadence, after the ED drain below.
             pfb_check = (
                 self._start_pfb_response_check(
-                    primary_h5, n_coarse_total, coarse_channel_width, bandpass_flatten
+                    primary_h5,
+                    n_coarse_total,
+                    coarse_channel_width,
+                    bandpass_flatten,
+                    channels=kept_channels,
                 )
                 if pfb_active
                 else None
@@ -2703,7 +2801,9 @@ class DataPreprocessor:
             # bandpass envelopes (#301) — primary ON file only, same sampling as the
             # figure this replaces; the spectra ride back with the ED results, so no
             # extra h5 reads happen at all
-            envelope_channels = set(self._sample_channel_indices(n_coarse_total))
+            envelope_channels = set(
+                self._sample_channel_indices(n_coarse_total, channels=kept_channels)
+            )
             tasks = [
                 (
                     on_h5,
@@ -2715,9 +2815,10 @@ class DataPreprocessor:
                     step_size,
                     stat_threshold,
                     on_h5 == primary_h5 and ch in envelope_channels,
+                    skipped_intervals,
                 )
                 for on_h5 in on_source_paths
-                for ch in range(n_coarse_total)
+                for ch in kept_channels
             ]
 
             if self._ed_pool is not None:
@@ -2734,15 +2835,15 @@ class DataPreprocessor:
 
             integrated_by_channel: dict[int, np.ndarray] = {}
             for done, (channel_hits, channel_hist, integrated) in enumerate(channel_hits_iter):
-                on_source_idx = done // n_coarse_total
-                file_done = done % n_coarse_total + 1
+                on_source_idx, channel_position = divmod(done, n_kept)
+                file_done = channel_position + 1
                 all_hits.extend(channel_hits)
                 stat_hists[on_source_idx] += channel_hist
                 if integrated is not None:
-                    integrated_by_channel[done % n_coarse_total] = integrated
+                    integrated_by_channel[kept_channels[channel_position]] = integrated
                 if file_done in progress_points:
                     logger.info(
-                        f"  Coarse channel {file_done}/{n_coarse_total} of ON-source "
+                        f"  Coarse channel {file_done}/{n_kept} of ON-source "
                         f"{on_source_idx + 1}/{len(on_source_paths)}"
                     )
 
@@ -2777,6 +2878,12 @@ class DataPreprocessor:
         stamp_centers = stamp_starts_from_hits(
             merged_hits, stamp_width, overlap_search, overlap_fraction, n_chans
         )
+        if skipped_intervals:
+            stamp_centers = [
+                stamp
+                for stamp in stamp_centers
+                if not extent_skipped(skipped_intervals, stamp[0], stamp[0] + stamp_width - 1)
+            ]
         if not stamp_centers:
             raise CadenceSkipError("no_in_bounds_stamps", "no valid in-bounds stamps")
 
@@ -2937,6 +3044,8 @@ class DataPreprocessor:
             # resume guard before an existing .npy is reused
             "ed_config_fingerprint": preprocessing_config_fingerprint(self.config.to_dict()),
         }
+        if receiver_regions is not None:
+            metadata["receiver_regions"] = receiver_regions
         # Per-run-unique tmp + compact separators (#298 I3 + rider): the metadata sidecar
         # shares the cross-run cache directory (same clobber race as the .npy tmp), and
         # indent=2 over the 1e4-1e5-float hit lists cost ~0.5-1.5 s per cadence ON THE
@@ -3041,11 +3150,16 @@ class DataPreprocessor:
 
     @staticmethod
     def _sample_channel_indices(
-        n_coarse_total: int, num: int = _BANDPASS_SAMPLE_CHANNELS
+        n_coarse_total: int,
+        num: int = _BANDPASS_SAMPLE_CHANNELS,
+        *,
+        channels: Sequence[int] | None = None,
     ) -> list[int]:
         """Pick up to `num` coarse-channel indices evenly across the band."""
-        num = min(num, n_coarse_total)
-        return sorted({int(i) for i in np.linspace(0, n_coarse_total - 1, num=num)})
+        if channels is None:
+            channels = range(n_coarse_total)
+        num = min(num, len(channels))
+        return sorted({channels[int(i)] for i in np.linspace(0, len(channels) - 1, num=num)})
 
     def _read_despiked_channel(self, h5_path: str, channel_index: int, width: int) -> np.ndarray:
         """Read one coarse channel as float64 with the DC spike interpolated away — the same
@@ -3111,7 +3225,14 @@ class DataPreprocessor:
             envelopes.append(entry)
         return envelopes
 
-    def _warn_on_pfb_response_mismatch(self, h5_path: str, n_coarse_total: int, width: int) -> None:
+    def _warn_on_pfb_response_mismatch(
+        self,
+        h5_path: str,
+        n_coarse_total: int,
+        width: int,
+        *,
+        channels: Sequence[int] | None = None,
+    ) -> None:
         """
         Residual-flatness sanity check of the static PFB response against the recording (after
         the bliss `validate` flag): flatten several coarse channels — sampled evenly across the
@@ -3140,7 +3261,7 @@ class DataPreprocessor:
             ratios = [
                 self._flattened_edge_mid_ratio(h5_path, ch, response, open_kwargs)
                 for ch in self._sample_channel_indices(
-                    n_coarse_total, _PFB_MISMATCH_SAMPLE_CHANNELS
+                    n_coarse_total, _PFB_MISMATCH_SAMPLE_CHANNELS, channels=channels
                 )
             ]
         except Exception as e:
@@ -3150,7 +3271,13 @@ class DataPreprocessor:
         self._log_pfb_ratio_verdict(ratios, h5_path)
 
     def _start_pfb_response_check(
-        self, h5_path: str, n_coarse_total: int, width: int, bandpass_flatten: functools.partial
+        self,
+        h5_path: str,
+        n_coarse_total: int,
+        width: int,
+        bandpass_flatten: functools.partial,
+        *,
+        channels: Sequence[int] | None = None,
     ):
         """
         Run the residual-flatness check on the worker pool instead of the parent (#298 I6):
@@ -3163,7 +3290,7 @@ class DataPreprocessor:
         informational and must never fail the cadence.
         """
         if self._ed_pool is None:
-            self._warn_on_pfb_response_mismatch(h5_path, n_coarse_total, width)
+            self._warn_on_pfb_response_mismatch(h5_path, n_coarse_total, width, channels=channels)
             return None
         try:
             time_bins = self.config.data.time_bins
@@ -3172,7 +3299,7 @@ class DataPreprocessor:
             tasks = [
                 (h5_path, ch, width, time_bins, response_path, open_kwargs)
                 for ch in self._sample_channel_indices(
-                    n_coarse_total, _PFB_MISMATCH_SAMPLE_CHANNELS
+                    n_coarse_total, _PFB_MISMATCH_SAMPLE_CHANNELS, channels=channels
                 )
             ]
             return self._ed_pool.map_async(_pfb_ratio_worker, tasks)
@@ -3216,6 +3343,8 @@ class DataPreprocessor:
         n_coarse_total: int,
         width: int,
         bandpass_flatten: Callable[[np.ndarray], np.ndarray],
+        *,
+        channels: Sequence[int] | None = None,
     ) -> None:
         """
         Opt-in debug artifact (--bandpass-debug-plot): for a few coarse channels sampled evenly
@@ -3231,7 +3360,7 @@ class DataPreprocessor:
         from matplotlib.figure import Figure  # noqa: PLC0415
 
         pfb_active = bandpass_flatten.func is _pfb_flatten_bandpass
-        sampled = self._sample_channel_indices(n_coarse_total)
+        sampled = self._sample_channel_indices(n_coarse_total, channels=channels)
 
         fig = Figure(figsize=(14, 3.2 * len(sampled)))
         axes = fig.subplots(len(sampled), 2, squeeze=False)

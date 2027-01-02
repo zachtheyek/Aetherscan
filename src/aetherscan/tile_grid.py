@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 
-from aetherscan.receiver_bands import RECEIVER_BANDS, is_skipped
+from aetherscan.receiver_bands import is_skipped, region_record
 
 if TYPE_CHECKING:
     import numpy as np
@@ -108,14 +108,8 @@ def searchable_starts(
 
 def receiver_region_record(band: str, n_grid_tiles: int, n_skipped_tiles: int) -> dict:
     """Describe the receiver filter and its tile counts in sidecar JSON types."""
-    receiver = RECEIVER_BANDS.get(band)
     return {
-        "band": band,
-        "known_band": receiver is not None,
-        "range_mhz": list(receiver["range_mhz"]) if receiver is not None else None,
-        "notches_mhz": (
-            [list(notch) for notch in receiver["notches_mhz"]] if receiver is not None else []
-        ),
+        **region_record(band),
         "n_grid_tiles": n_grid_tiles,
         "n_skipped_tiles": n_skipped_tiles,
     }

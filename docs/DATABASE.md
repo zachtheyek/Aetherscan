@@ -368,6 +368,17 @@ above-threshold count, mean, minimum, maximum, quantiles p01–p99, and the coun
 by the validity filter (`n_load_rejected`, #461). For tile-grid runs with receiver-region
 skipping enabled, it also records the applied normalized label (`receiver_band`), the
 original grid count (`n_grid_tiles`), and the skipped tile count (`n_skipped_tiles`).
+Inferred cascade rows with skipping enabled record `receiver_band`, `n_coarse_channels`, and
+`n_skipped_coarse_channels`. Coarse-channel counts are per ON observation.
+With skipping enabled, inference checks the bands of earlier inferred rows under the tag
+by `cadence_identity` before the path and fingerprint checks. A changed label requires a new
+tag even if the stamp path or inference fingerprint also changed. An inferred row under the
+current fingerprint without a readable `receiver_band` or `cadence_identity` also ends the
+command, since the rule cannot be checked for it. Rows are superseded by `npy_path`, and a
+cascade stamp path depends on the label, so at resume the non-inferred rows of a planned
+cadence under another stamp name in the same directory are marked superseded, unless that
+path also holds an inferred row or a row of another cadence. The identity must be the full
+64-digit digest; any other value counts as unreadable.
 Inferred tile-grid rows with validity rejections also record `rejected_tile_ranges`, the
 maximal inclusive `[first, last]` runs of consecutive indices into the sidecar's kept
 tile list. They cover exactly `n_load_rejected` tiles. The list is not capped: its worst
@@ -383,7 +394,8 @@ the existing TEXT column. The input refusal statuses are `skipped_grid_mismatch`
 `skipped_unresolved_channelisation`, `skipped_short_observation`, and
 `skipped_invalid_observation`. Resume verifies their config fingerprint and file
 provenance. Other skips use `skipped_no_hits`, `skipped_no_in_bounds_stamps`,
-`skipped_no_searchable_tiles`, or `skipped_preprocessing_error`.
+`skipped_no_searchable_tiles`, `skipped_no_searchable_channels`, or
+`skipped_preprocessing_error`.
 Count the newest live row per `(tag, npy_path)` grouped
 by `status` for catalog accounting. Historical runs may have skipped cadences with no row.
 
@@ -394,7 +406,11 @@ by `status` for catalog accounting. Historical runs may have skipped cadences wi
 | `catalog_cadence_id` | Catalogue identifier as stripped text. |
 | `cadence_id` | Compatibility integer for new canonical non-negative decimal identifiers such as `0` and `24777`. |
 | `cadence_key` | Catalogue group key as JSON. This label depends on the grouping columns and their values. |
-| `cadence_identity` | Full SHA-256 of the ordered h5 path list encoded with Python's default `json.dumps`. The first 12 hex characters name the stamp file. |
+| `cadence_identity` | Full SHA-256 of the ordered h5 paths encoded with `json.dumps`. |
+
+The first 12 hex digits normally name the stamp or tile file. With receiver-region skipping
+enabled, the cascade instead names the stamp file with the first 12 hex digits of a hash of
+the full identity and the receiver record. This leaves the stored cadence identity unchanged.
 
 For a per-node stream, `catalog_cadence_id` holds the qualified text identifier, for example
 `44740-blc46`. This identifier is noncanonical, so the INTEGER `cadence_id` is NULL.

@@ -104,7 +104,7 @@ tests/
 │   ├── test_location_probe.py       # reader parity, dtype validation, lazy imports, CLI diagnostics, model geometry rules
 │   ├── test_tile_grid.py            # tile coverage, block sizing, coalesced reads, and bitwise probe parity
 │   │                                # receiver tile selection and block boundaries at grid gaps
-│   ├── test_receiver_bands.py       # stdlib-only import, labels, and interval edges
+│   ├── test_receiver_bands.py       # stdlib import, labels, and index interval parity
 │   ├── test_tile_reader.py          # pooled tile parity, read-ahead, and shared-buffer cleanup
 │   │                                # lost workers (a fake pool; a real worker killed in a
 │   │                                # task), failed startup, worker and wait timings
