@@ -421,13 +421,15 @@ prefetch/callback threads used to make round-2+ generation far slower than round
   A pidfile without a record (written by a version before the record, or when
   the record could not be written) names a PID and nothing else, and no
   process is signalled on that. If the process holding the PID could be the
-  producer by the kill script's conditions (this user's, not a zombie, started
+  producer by the kill script's conditions (this user's, not exited, started
   no later than a minute after the pidfile's modification time in whole
   seconds, a multiprocessing spawn child, or with a command line that cannot
   be seen), the start is refused and the message gives the kill-script
   command, which stops an orphaned producer by its own rules. Otherwise the
   pidfile is stale and is removed, as is one that holds no positive 32-bit
-  PID.
+  PID. One state differs from the script for now: a process reported as
+  `dead` counts as exited here (#649), where the script tests for the zombie
+  state only (#659).
 
   The start is also refused whenever the answer could not be established: a
   file that cannot be read, a process that cannot be inspected, or part of an

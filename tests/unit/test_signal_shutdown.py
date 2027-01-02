@@ -899,7 +899,7 @@ def _stress_signal_redelivery(manager, mode):
 def _is_alive(pid):
     # A process that has exited can be reported as a zombie or as "dead" before it
     # disappears. Read as alive, the second state failed a lane after the first had ended
-    # the wait below (#649).
+    # the wait below (#649). Keep in step with round_data._EXITED_STATUSES.
     with contextlib.suppress(psutil.NoSuchProcess):
         return psutil.Process(pid).status() not in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD)
     return False

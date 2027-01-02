@@ -483,9 +483,9 @@ def _exact_process(pid: int, start: int) -> psutil.Process | None:
     """
     A handle on the process `pid` that started at `start`, or None if that process is not
     running (it is gone, it has exited and is reported as a zombie or as dead, or the PID
-    belongs to another process now). The handle is
-    taken before the start time is compared, so it is that process's: psutil refuses to list
-    children or send a signal through it once the PID has been reused.
+    belongs to another process now). The handle is taken before the start time is compared,
+    so it is that process's: psutil refuses to list children or send a signal through it once
+    the PID has been reused.
     """
     try:
         proc = psutil.Process(pid)

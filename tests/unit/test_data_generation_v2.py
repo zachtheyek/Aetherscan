@@ -678,8 +678,9 @@ def test_sigterm_to_the_producer_removes_the_spool_and_its_workers(
         assert list(spool_dir.glob("aetherscan_background_pool_*")) == []
 
         def still_running(worker):
-            # Exited is not running, whether reported as a zombie or as dead (#649); and a
-            # worker may vanish between the two looks.
+            # Exited is not running, whether reported as a zombie or as dead (#649; keep in
+            # step with round_data._EXITED_STATUSES); and a worker may vanish between the
+            # two looks.
             try:
                 return worker.is_running() and worker.status() not in (
                     psutil.STATUS_ZOMBIE,

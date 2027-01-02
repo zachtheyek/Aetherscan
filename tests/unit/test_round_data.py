@@ -1348,6 +1348,7 @@ class _FakeProcessTable:
                 TimeoutExpired=psutil.TimeoutExpired,
                 AccessDenied=psutil.AccessDenied,
                 STATUS_ZOMBIE=psutil.STATUS_ZOMBIE,
+                STATUS_DEAD=psutil.STATUS_DEAD,
             ),
         )
         monkeypatch.setattr("aetherscan.round_data.owner_scope", lambda: scope)
@@ -1492,7 +1493,7 @@ class TestReapRecordedProducer:
     @pytest.mark.parametrize(
         "status", [psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD], ids=["zombie", "dead"]
     )
-    def test_a_zombie_producer_counts_as_stopped(self, tmp_path, monkeypatch, status):
+    def test_an_exited_producer_counts_as_stopped(self, tmp_path, monkeypatch, status):
         # A process that has exited can be reported as a zombie or as "dead" before it
         # disappears (#649). Neither is running, and neither is sent a signal.
         table = _FakeProcessTable(monkeypatch)
@@ -2326,6 +2327,7 @@ if __name__ == "__main__":
 
 
 def _running(proc):
+    # Keep in step with round_data._EXITED_STATUSES (#649).
     try:
         return proc.is_running() and proc.status() not in (
             psutil.STATUS_ZOMBIE,
@@ -2333,6 +2335,26 @@ def _running(proc):
         )
     except psutil.NoSuchProcess:
         return False
+
+
+def _gone_process(*_):
+    raise psutil.NoSuchProcess(1)
+
+
+@pytest.mark.parametrize(
+    ("proc", "running"),
+    [
+        (SimpleNamespace(is_running=lambda: True, status=lambda: psutil.STATUS_SLEEPING), True),
+        (SimpleNamespace(is_running=lambda: True, status=lambda: psutil.STATUS_ZOMBIE), False),
+        (SimpleNamespace(is_running=lambda: True, status=lambda: psutil.STATUS_DEAD), False),
+        (SimpleNamespace(is_running=lambda: False, status=lambda: psutil.STATUS_SLEEPING), False),
+        (SimpleNamespace(is_running=_gone_process, status=lambda: psutil.STATUS_SLEEPING), False),
+        (SimpleNamespace(is_running=lambda: True, status=_gone_process), False),
+    ],
+    ids=["sleeping", "zombie", "dead", "not-running", "gone-at-first-look", "gone-at-status"],
+)
+def test_running_counts_an_exited_process_as_gone(proc, running):
+    assert _running(proc) is running
 
 
 class TestReapStaleProducerWithRealProcesses:
