@@ -5,9 +5,11 @@ from __future__ import annotations
 import functools
 import math
 import os
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
+
+from aetherscan.receiver_bands import extent_skipped
 
 if TYPE_CHECKING:
     from numpy import dtype
@@ -122,11 +124,21 @@ class ProbeContext:
     data_dtypes: Mapping[str, dtype[Any]]
     reader: LocationReader = field(default_factory=HDF5LocationReader)
     energy_cache: dict[tuple[str, int], NDArray[Any]] = field(default_factory=dict)
+    # NOTE: the cache holds statistics already masked for these intervals, and
+    # dataclasses.replace shares it: a context derived with other intervals needs its own.
+    skipped_intervals: tuple[tuple[int, int], ...] = ()
+    band: str = ""
 
     def __post_init__(self) -> None:
         missing = [path for path in self.h5_paths if path not in self.data_dtypes]
         if missing:
             raise ValueError(f"data_dtypes is missing an entry for observation(s): {missing}")
+
+    def searches_coarse_channel(self, channel: int) -> bool:
+        width = self.axis.coarse_channel_width
+        return not extent_skipped(
+            self.skipped_intervals, channel * width, (channel + 1) * width - 1
+        )
 
 
 def model_geometry_errors(
@@ -339,6 +351,7 @@ def energy_k2(context: ProbeContext, h5_path: str, coarse_channel: int) -> NDArr
     from aetherscan.preprocessing import (  # noqa: PLC0415
         _remove_dc_spike,
         _sliding_normality_k2,
+        mask_skipped_windows,
     )
 
     if h5_path not in context.data_dtypes:
@@ -363,7 +376,7 @@ def energy_k2(context: ProbeContext, h5_path: str, coarse_channel: int) -> NDArr
             f"expected {context.data_dtypes[h5_path]}"
         )
 
-    # NOTE: mirrors preprocessing.py:732-754: read, in-place DC removal, configured
+    # NOTE: mirrors _energy_detect_channel_worker: read, in-place DC removal, configured
     # bandpass flattening, then the vectorized sliding normality statistic. Copy the
     # channel so DC removal leaves reader-owned arrays intact.
     channel = channel.copy()
@@ -374,6 +387,14 @@ def energy_k2(context: ProbeContext, h5_path: str, coarse_channel: int) -> NDArr
         config.inference.detection_window_size,
         config.inference.detection_step_size,
     )
+    if context.skipped_intervals:
+        mask_skipped_windows(
+            k2,
+            coarse_channel * width,
+            config.inference.detection_window_size,
+            config.inference.detection_step_size,
+            context.skipped_intervals,
+        )
     k2.setflags(write=False)
     context.energy_cache[cache_key] = k2
     return k2
@@ -425,6 +446,7 @@ def _max_k2_for_proposal(
     stamp_width: int,
     offsets: list[int],
     nchans: int,
+    skipped_intervals: Sequence[tuple[int, int]] = (),
 ) -> float:
     """Max k² over hit positions with at least one IN-BOUNDS production placement covering L.
 
@@ -432,7 +454,8 @@ def _max_k2_for_proposal(
     placement failing ``start >= 0 and end <= nchans`` (mirrors preprocessing's placement +
     bounds test). A hit proposes the location iff SOME offset both covers L and stays in
     bounds — modelling the bounds here removes the out-of-bounds term from the YES caveat at
-    every config, and can only strengthen the NO.
+    every config, and can only strengthen the NO. With receiver-region skipping, production
+    also drops a placement that lies wholly inside one skipped run, so it is left out here.
     """
     import numpy as np  # noqa: PLC0415
 
@@ -447,6 +470,9 @@ def _max_k2_for_proposal(
             window_starts <= absolute_bin + half - offset
         )
         in_bounds = (window_starts >= half - offset) & (window_starts <= nchans - half - offset)
+        start = window_starts + offset - half
+        for low, high in skipped_intervals:
+            in_bounds &= ~((start >= low) & (start + stamp_width - 1 <= high))
         covering |= covers & in_bounds
     covering &= np.isfinite(k2)
     if not np.any(covering):
@@ -569,7 +595,7 @@ def prepare_location(
             max(min(scan_lo + 1, stamp_start), 0) // coarse_width,
             max(scan_hi, stamp_end - 1) // coarse_width + 1,
         )
-        if 0 <= channel < complete_coarse_channels
+        if 0 <= channel < complete_coarse_channels and context.searches_coarse_channel(channel)
     ]
     on_max_k2 = []
     proposal_maxima = []
@@ -597,6 +623,7 @@ def prepare_location(
                     config.inference.stamp_width,
                     placement_offsets,
                     context.axis.nchans,
+                    context.skipped_intervals,
                 )
             )
         finite = [value for value in stamp_maxima if math.isfinite(value)]

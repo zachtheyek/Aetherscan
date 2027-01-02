@@ -308,11 +308,6 @@ def configure_inference(args):
         raise ValueError("--inference-seed must be a non-negative integer")
     config.reproducibility.seed = inference_seed
     probe.validate_config(config)
-    if config.inference.skip_receiver_regions is not False:
-        raise ValueError(
-            "inference.skip_receiver_regions must be false for this tool: it does not apply the "
-            "setting yet (#632) and would look at frequencies the search leaves out."
-        )
     # NOTE: a string raises TypeError in the shared validator's range comparison (#648). It
     # skips None, which raises TypeError in stride calculation. Check type, finiteness
     # and range before both so invalid fractions get one message.
@@ -334,6 +329,7 @@ def configure_inference(args):
         for error in errors
         if error.field in validation_fields
         or (error.field == "inference.proposal" and error.fix_kind == "enum")
+        or (error.field == "inference.skip_receiver_regions" and error.fix_kind == "format")
     ]
     if messages:
         raise ValueError("\n".join(messages))
@@ -357,6 +353,11 @@ def run(args):
     from aetherscan import location_probe as probe  # noqa: PLC0415
     from aetherscan.backgrounds import _git_commit, _sha256  # noqa: PLC0415
     from aetherscan.preprocessing import CadenceSkipError  # noqa: PLC0415
+    from aetherscan.receiver_bands import (  # noqa: PLC0415
+        band_label,
+        region_record,
+        unknown_band_message,
+    )
     from aetherscan.signal_model import InjectionSpec  # noqa: PLC0415
 
     config = configure_inference(args)
@@ -412,6 +413,16 @@ def run(args):
         "inputs": source_stats(cadences),
         "selection_skips": list(skips),
     }
+    if config.inference.skip_receiver_regions:
+        # What the setting applies per band of the cadences that are measured (`bands` also
+        # holds the labels of cadences the selection left out). A label the table does not
+        # know leaves nothing out: the artifacts and the console must say so, or a mistyped
+        # --band reads as "the setting changes nothing".
+        labels = sorted({band_label(cadence.band) for cadence in cadences})
+        provenance["receiver_regions"] = {label: region_record(label) for label in labels}
+        for label in labels:
+            if not provenance["receiver_regions"][label]["known_band"]:
+                print(unknown_band_message(label), file=sys.stderr)
 
     assets = None
 

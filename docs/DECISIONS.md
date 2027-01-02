@@ -345,9 +345,19 @@ applies the same whole-extent test to coarse channels, detection windows and sta
   preserves the selection.
 - Where: #632, [the tile-grid proposal](INFERENCE_PIPELINE.md#the-tile-grid-proposal-experimental),
   [receiver-region skipping in preprocessing](PREPROCESSING.md#receiver-region-skipping).
+- Measurement protocol (2027-01-01, assistant): the injection-recovery tool keeps its
+  placements independent of the setting, so a run with it on is paired, trial for trial,
+  with a run with it off. A trial whose reference bin lies in a skipped region and that no
+  kept stamp or tile covers is attributed `skipped_region`, unless a stamp the pipeline
+  would place covers the bin and merging removed its hit (`absorbed`: it was searched).
+  The rate read off the run with the setting on is `candidate_given_searched`: injected
+  candidates over the measured trials whose attribution is not `skipped_region`. Instead
+  of: placing injections only where the search looks, which would use another random
+  stream and show nothing about the skipped regions. See
+  [injection recovery](INJECTION_RECOVERY.md#receiver-region-skipping).
 - Status: implemented for both proposals behind the setting, off by default. The
-  measurements and the default remain pending. The injection-recovery tool and the location
-  probe do not apply the setting yet and refuse a configuration that has it on.
+  measurements and the default remain pending. The location probe still refuses a
+  configuration that has the setting on.
 
 ## 2. Training data and normalisation
 
