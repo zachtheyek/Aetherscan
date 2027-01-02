@@ -78,7 +78,7 @@ from aetherscan.preprocessing import (
     observation_file_identities,
     refusal_provenance_matches,
 )
-from aetherscan.receiver_bands import band_label
+from aetherscan.receiver_bands import band_label, summarize_receiver_skips
 from aetherscan.run_state import inference_config_fingerprint, run_state_path
 from aetherscan.seeding import (
     cadence_content_key,
@@ -1284,12 +1284,17 @@ def _recorded_receiver_band(row: dict) -> str | None:
     return recorded if isinstance(recorded, str) else None
 
 
+# Preprocessing's two refusals for lack of searchable frequency (tile grid, cascade).
+_RECEIVER_SKIP_REASONS = frozenset({"no_searchable_tiles", "no_searchable_channels"})
+
+
 def _run_streaming_csv_inference(
     preprocessor: DataPreprocessor,
     strategy: tf.distribute.Strategy,
     gallery_pool: list | None = None,
     *,
     permanent_failures: dict[str, str] | None = None,
+    receiver_plan: list[PendingCadence] | None = None,
 ) -> dict:
     """
     Per-cadence streaming inference over the configured CSV catalogs, with stage-aware
@@ -1319,6 +1324,9 @@ def _run_streaming_csv_inference(
     retries transient failures and skips the entries in permanent_failures. An empty
     catalog or a catalog yielding no stamp files raises NonRetryableInferenceError.
 
+    receiver_plan is emptied when the attempt starts. With receiver skipping enabled it
+    receives the attempt's units once the resume checks have passed.
+
     Returns aggregate {n_cadence_snippets, n_processed, n_candidates, n_cadences,
     n_skipped, n_resumed_refusals}. Resumed inferred cadences contribute their aggregates.
     Resumed refusals are counted separately.
@@ -1332,6 +1340,10 @@ def _run_streaming_csv_inference(
     tag = config.checkpoint.save_tag
     if permanent_failures is None:
         permanent_failures = {}
+    if receiver_plan is not None:
+        # An attempt changes the manifest before it has a plan of its own (stale rows are
+        # retired at resume), so the previous attempt's plan no longer describes the tag.
+        receiver_plan.clear()
 
     tile_proposal = config.inference.proposal == "tile_grid"
     if tile_proposal:
@@ -1387,6 +1399,10 @@ def _run_streaming_csv_inference(
     if not db.flush():
         db.raise_if_failed()
         raise RuntimeError("Database flush failed before reading the inference manifest")
+    # NOTE: the band report (_log_receiver_skip_summary) relies on the two refusals for lack
+    # of searchable frequency NOT being in this list: every attempt examines such a cadence
+    # again, and preprocessing then marks its unit. Adding one of them here means marking the
+    # unit where the pass adopts the row, or the report undercounts.
     manifest_rows = db.query_inference_cadences(
         tag=tag,
         status=[
@@ -1624,6 +1640,11 @@ def _run_streaming_csv_inference(
             f"(a reused --save-tag with a changed threshold/model/geometry is not resumed). Use a "
             f"fresh --save-tag to keep separate configs' results separate."
         )
+
+    if receiver_plan is not None and config.inference.skip_receiver_regions:
+        # The end-of-command receiver report covers this attempt: its units, each of which
+        # preprocessing marks when it refuses it (PendingCadence.skip_reason).
+        receiver_plan.extend(units)
 
     logger.info(
         f"Streaming inference over {len(pending)} cadence(s) "
@@ -2082,6 +2103,64 @@ def _run_legacy_test_files_inference(
     return totals
 
 
+def _log_receiver_skip_summary(config: Config, receiver_plan: list[PendingCadence]) -> None:
+    """Report receiver-region outcomes per band label for the cadences of the latest
+    attempt's plan: the ones that attempt itself refused for lack of searchable frequency,
+    and the skipped share of each score the manifest holds under the current configuration
+    and the planned label. Refusals are not read from the manifest: a row there does not
+    say which attempt, or which label, it belongs to."""
+    if not receiver_plan:
+        return
+    try:
+        db = get_db()
+        tag = config.checkpoint.save_tag
+        if db is None or not tag:
+            raise RuntimeError("Inference manifest is unavailable")
+        if not db.flush():
+            raise RuntimeError("the inference manifest could not be flushed")
+        rows = db.query_inference_cadences(
+            tag=tag,
+            status="inferred",
+            columns=["id", "npy_path", "confidence_summary", "config_fingerprint"],
+        )
+        fingerprint = inference_config_fingerprint(config.to_dict())
+        scores: dict[str, str | None] = {}
+        for row in sorted(rows, key=lambda row: row["id"]):
+            if row["config_fingerprint"] == fingerprint:
+                scores[row["npy_path"]] = row["confidence_summary"]
+        columns = config.inference.cadence_group_by_cols
+        summaries = summarize_receiver_skips(
+            (
+                _cadence_key_values(unit.group.key, columns).get("band"),
+                unit.skip_reason in _RECEIVER_SKIP_REASONS,
+                scores.get(unit.npy_path),
+            )
+            for unit in receiver_plan
+        )
+        for label, summary in sorted(summaries.items()):
+            cadences, left_out, scored = summary["cadences"], summary["left_out"], summary["scored"]
+            prefix = (
+                f"Receiver regions, band {label!r}: {cadences} cadence(s), "
+                f"{left_out} left out entirely"
+            )
+            if scored:
+                logger.info(
+                    f"{prefix}, skipped share of the {scored} scored: "
+                    f"min {summary['min_share']:.3f} / median {summary['median_share']:.3f} / "
+                    f"max {summary['max_share']:.3f}"
+                )
+            else:
+                logger.info(f"{prefix}, no cadence scored")
+            if left_out == cadences:
+                logger.warning(
+                    f"Receiver regions, band {label!r}: all {cadences} cadence(s) have no "
+                    f"searchable frequency under this label. Check the catalogue's band column."
+                )
+    except Exception as e:
+        raise_if_shutdown_requested(e)
+        logger.warning(f"Receiver regions summary could not be made ({e})")
+
+
 def _log_report_exclusion_summary(config) -> None:
     """Report-time frequency exclusion tally (#395): with ranges configured, append the
     excluded/reported split under the final candidate count, sourced from the whole tag's
@@ -2173,6 +2252,9 @@ def inference_command():
     # Track permanent input failures for this invocation, so a fresh run can retry
     # a file that the operator has repaired on disk.
     permanent_failures: dict[str, str] = {}
+    # The latest attempt's planned units, for the closing receiver report: keys and paths,
+    # no data, one per cadence, held until the command ends.
+    receiver_plan: list[PendingCadence] = []
 
     for attempt in range(max_retries):
         try:
@@ -2187,7 +2269,11 @@ def inference_command():
                 # flight (see _run_streaming_csv_inference). Memory stays independent of
                 # catalog size.
                 results = _run_streaming_csv_inference(
-                    preprocessor, strategy, gallery_pool, permanent_failures=permanent_failures
+                    preprocessor,
+                    strategy,
+                    gallery_pool,
+                    permanent_failures=permanent_failures,
+                    receiver_plan=receiver_plan,
                 )
             else:
                 if not config.data.test_files:
@@ -2211,6 +2297,11 @@ def inference_command():
             raise_if_shutdown_requested(e)
             # No work remains, or a database failure makes further attempts unsafe.
             logger.error(f"Inference failed permanently: {e}")
+            if isinstance(e, NonRetryableInferenceError) and config.inference.skip_receiver_regions:
+                # A catalogue whose band labels leave out every cadence ends here ("No
+                # cadence results produced by preprocessing"): the report says why. Not
+                # after a database write failure: the report reads the database.
+                _log_receiver_skip_summary(config, receiver_plan)
             sys.exit(1)
 
         except (PermanentCadenceInferenceError, InvalidInferenceDataError) as e:
@@ -2269,6 +2360,10 @@ def inference_command():
         logger.info(f"  Total cadence snippets: {results['n_cadence_snippets']}")
         logger.info(f"    Processed: {results['n_processed']}")
         logger.info(f"    Candidates found: {results['n_candidates']}")
+    if config.inference.skip_receiver_regions:
+        # Also when attempts failed. (A permanent failure exits in its handler above,
+        # which makes the report itself.)
+        _log_receiver_skip_summary(config, receiver_plan)
     _log_report_exclusion_summary(config)
     logger.info("=" * 60)
 

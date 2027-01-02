@@ -542,6 +542,22 @@ The band is read from the cadence group key, so validation refuses the setting u
 `--cadence-group-by-cols` has exactly one band column.
 The planner does not check that label against the files' frequencies, so a wrong label can
 skip real data without an error, and the sidecar's `receiver_regions` records the applied label.
+When skipping is enabled, the command's closing summary reports each band's cadence count, how
+many had no searchable tiles or coarse channels, and the minimum, median, and maximum skipped
+share among scored cadences. It warns once for each band with no searchable frequency in any
+cadence: check the catalogue's band column then. The report covers the cadences planned by the
+command's latest attempt, and only if that attempt passed its resume checks. A cadence counts
+as left out when that attempt itself refused it for lack of searchable frequency. Such a
+refusal is never resumed from the manifest: the cadence is examined again by every attempt and
+relaunch that reaches it, and the warning repeats when the new attempt reaches and refuses
+every planned cadence of the band. The report takes refusals from the attempt, not from the
+manifest, whose rows do not say which attempt or label they belong to. A score counts when the
+manifest holds it under the current configuration and the planned label. After an attempt that
+failed part-way, the cadences counted as left out are the ones that attempt reached. The report
+is also made when every attempt failed, and before the exit after a permanent failure such as
+"No cadence results produced by preprocessing". It is not made when the command ends before its
+summary: after a database write failure, an interrupt, or a failure to save the configuration
+file.
 A tile spans the closed interval from its first channel's frequency to its last channel's
 frequency, ordered low to high. The planner skips a tile entirely outside the receiver's
 range or entirely inside one notch. Tiles that straddle an edge are kept. An unknown or
@@ -554,8 +570,9 @@ for the cascade's sidecar, manifest counts, and `skipped_no_searchable_channels`
 The event list's report-time flags take an extent one channel further (their last channel is
 exclusive), so at an edge the two rules can differ by that channel: a tile the planner keeps is
 never flagged, and a tile it skips would have been flagged unless only that one channel reaches
-past the edge. The location probe and the injection-recovery tool do not apply the setting and
-refuse a config that has it on.
+past the edge. The injection-recovery tool applies the setting for both proposals
+([INJECTION_RECOVERY.md](INJECTION_RECOVERY.md)). The location probe does not yet, and refuses
+a config that has it on.
 
 The default artifact directory is `{data_path}/cache/tiles/<tag>/run_<fingerprint>/`, where
 `<tag>` is the run's display tag (the save tag with the machine's name in it, as in the

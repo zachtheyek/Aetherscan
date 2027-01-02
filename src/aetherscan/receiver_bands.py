@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
 from bisect import bisect_left, bisect_right
-from collections.abc import Sequence
+from collections import defaultdict
+from collections.abc import Iterable, Sequence
+from statistics import median
 from typing import Any, TypedDict
 
 
@@ -32,6 +35,66 @@ RECEIVER_BANDS_SOURCE = (
 def band_label(value: str | None) -> str:
     """Normalize a catalogue band label for the receiver table."""
     return (value or "").strip().upper()
+
+
+class BandSkipSummary(TypedDict):
+    cadences: int
+    left_out: int
+    scored: int
+    min_share: float | None
+    median_share: float | None
+    max_share: float | None
+
+
+def summarize_receiver_skips(
+    facts: Iterable[tuple[str | None, bool, str | None]],
+) -> dict[str, BandSkipSummary]:
+    """Summarize planned cadences per normalized band label. A fact is (label, whether the
+    cadence was refused for lack of searchable frequency, the confidence-summary JSON of
+    its score or None).
+
+    A refused cadence counts as left out. A score adds its skipped share only when its
+    summary names that label and holds valid counts.
+    """
+    bands: dict[str, BandSkipSummary] = {}
+    shares: dict[str, list[float]] = defaultdict(list)
+    for raw_label, refused, score_json in facts:
+        label = band_label(raw_label)
+        band = bands.setdefault(
+            label,
+            BandSkipSummary(
+                cadences=0, left_out=0, scored=0, min_share=None, median_share=None, max_share=None
+            ),
+        )
+        band["cadences"] += 1
+        if refused:
+            band["left_out"] += 1
+            continue
+        if score_json is None:
+            continue
+        try:
+            summary = json.loads(score_json)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(summary, dict) or summary.get("receiver_band") != label:
+            continue
+        if "n_grid_tiles" in summary:
+            total, skipped = summary["n_grid_tiles"], summary.get("n_skipped_tiles")
+        else:
+            total = summary.get("n_coarse_channels")
+            skipped = summary.get("n_skipped_coarse_channels")
+        # A scored cadence kept something to search, so its share is below one.
+        if type(total) is int and type(skipped) is int and 0 <= skipped < total:
+            shares[label].append(skipped / total)
+
+    for label, values in shares.items():
+        bands[label].update(
+            scored=len(values),
+            min_share=min(values),
+            median_share=median(values),
+            max_share=max(values),
+        )
+    return bands
 
 
 def receiver_status(band: str, low: float, high: float) -> tuple[str, dict[str, Any] | None]:

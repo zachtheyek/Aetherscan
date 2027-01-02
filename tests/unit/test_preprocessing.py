@@ -1105,8 +1105,10 @@ class TestProcessCadenceEndToEnd:
             f.write(b"a live concurrent run's in-progress write")
 
         preprocessor = DataPreprocessor()
-        result = preprocessor.process_pending_cadence(PendingCadence(group, npy_path))
+        unit = PendingCadence(group, npy_path)
+        result = preprocessor.process_pending_cadence(unit)
 
+        assert result is not None and unit.skip_reason is None
         assert os.path.exists(legacy_tmp)  # untouched: the legacy sweep entry is gone
         os.remove(legacy_tmp)
         assert not os.path.exists(stale_unique_tmp)
@@ -1200,12 +1202,22 @@ class TestProcessCadenceEndToEnd:
         def refuse(*args, **kwargs):
             raise preprocessing.CadenceSkipError("no_hits", "no hits")
 
-        monkeypatch.setattr(preprocessor, "_process_cadence", refuse)
-        assert preprocessor.process_pending_cadence(PendingCadence(group, str(npy_path))) is None
+        unit = PendingCadence(group, str(npy_path))
+        with monkeypatch.context() as patch:
+            patch.setattr(preprocessor, "_process_cadence", refuse)
+            assert preprocessor.process_pending_cadence(unit) is None
+        assert unit.skip_reason == "no_hits"
         assert preprocessor.db.flush(timeout=10)
         [row] = preprocessor.db.query_inference_cadences(npy_path=str(npy_path))
         assert row["status"] == "skipped_no_hits"
         assert row["cadence_identity"] == DataPreprocessor.cadence_identity(group.h5_paths)
+        # A later call that succeeds on the same unit clears the earlier reason.
+        assert preprocessor.process_pending_cadence(unit) is not None
+        assert unit.skip_reason is None
+        # So does a call that only finds the stamp file written by the call before it.
+        unit.skip_reason = "no_hits"
+        assert preprocessor.process_pending_cadence(unit) is not None
+        assert unit.skip_reason is None
 
     def test_full_width_stamps_when_disabled(self, tmp_path, initialized_runtime):
         from aetherscan.preprocessing import CadenceGroup  # noqa: PLC0415
@@ -3087,8 +3099,10 @@ def test_cascade_no_searchable_channels(receiver_cascade, monkeypatch, caplog):
     with pytest.raises(CadenceSkipError) as exc:
         preprocessor._process_cadence(unit.group, unit.npy_path)
     assert exc.value.reason == "no_searchable_channels"
+    assert unit.skip_reason is None
     with caplog.at_level(logging.INFO, logger=preprocessing.__name__):
         assert preprocessor.process_pending_cadence(unit) is None
+    assert unit.skip_reason == "no_searchable_channels"
     assert preprocessor.db.flush()
     [row] = preprocessor.db.query_inference_cadences(npy_path=unit.npy_path)
     assert row["status"] == "skipped_no_searchable_channels"
@@ -3727,6 +3741,7 @@ def test_plan_tile_refuses_no_searchable_tiles(receiver_region_planner, caplog):
     assert error.value.reason == "no_searchable_tiles"
     with caplog.at_level(logging.INFO, logger=preprocessing.__name__):
         assert preprocessor.process_pending_cadence(unit) is None
+    assert unit.skip_reason == "no_searchable_tiles"
     [record] = [r for r in caplog.records if "skipping (no_searchable_tiles)" in r.message]
     assert record.levelno == logging.INFO
     assert db.flush()

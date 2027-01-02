@@ -331,6 +331,28 @@ applies the same whole-extent test to coarse channels, detection windows and sta
   scored under the earlier table is refused and needs a new `--save-tag`.
   A run made with the setting on before the table entered the fingerprints (the tile grid
   of part 1, which has not been in a release) cannot be resumed and needs a new tag.
+- Band-label report (2027-01-01, assistant): in the closing summary of an inference command
+  with skipping enabled, log each band's cadence count, count left out entirely, and minimum,
+  median, and maximum skipped share among scored cadences. Warn once for each label whose
+  cadences all had no searchable frequency. The report covers the cadences planned by the
+  command's latest attempt, if that attempt passed its resume checks. A cadence counts as left
+  out when that attempt itself refused it for lack of searchable frequency (preprocessing marks
+  the planned unit). A score counts when the manifest holds it under the current configuration
+  and the planned label. It is reported after failed attempts too, and before the exit after a
+  permanent failure: a catalogue whose labels leave out every cadence ends with "No cadence
+  results produced by preprocessing", and the report says why. It is not made when the command
+  ends before its summary (a database write failure, an interrupt, a configuration file that
+  cannot be saved). Instead of: (a) reading refusals from the manifest. Three versions did, and
+  the senior review failed each on 2027-01-01. By the cadence key of every live row: rows left
+  by an earlier catalogue, grouping or stamp directory were counted, and a changed grouping
+  order read another column as the label. By configuration fingerprint: preprocessed and failed
+  rows carry none and do not supersede, so a refusal left by an earlier attempt decided for a
+  cadence whose files had been replaced. By row id above the attempt's start: an extra manifest
+  read that could fail a run, and an id orders rows without saying who wrote them. (b) A check
+  of each file's frequencies against its label. The census of 5,587 production sidecars on
+  2027-01-01 found 310 units with no usable frequency under their label. All 310 were
+  legitimate single compute-node slices at the edges of the recorded band. A wrong label on one
+  slice looks the same, so a per-file check would flag legitimate slices.
 - Decided: 2026-12-31, assistant. The rule for energy detection: 2027-01-01, assistant.
   The cache key and identity-based guard: 2027-01-01, assistant, on the senior review.
 - Instead of: separate settings per proposal, skipping tiles that merely touch a skipped

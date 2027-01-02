@@ -1220,6 +1220,10 @@ class PendingCadence:
     # 1-based position in plan_cadences() output (CSV order, so stable across resumed
     # attempts) — the short label used in this cadence's pipeline_stages span names
     index: int = 0
+    # Why the latest process_pending_cadence call produced nothing for this unit (a skip
+    # reason such as "no_searchable_tiles"), None otherwise. Units are planned afresh for
+    # every attempt, so this is that attempt's own outcome, not a manifest row's.
+    skip_reason: str | None = None
 
 
 def catalog_stamp_starts(metadata: dict, n_file_rows: int) -> list[int]:
@@ -2243,6 +2247,7 @@ class DataPreprocessor:
         propagate to the inference command.
         """
         group, npy_path = unit.group, unit.npy_path
+        unit.skip_reason = None
         config = get_config()
         if config is None:
             raise ValueError("get_config() returned None")
@@ -2324,6 +2329,7 @@ class DataPreprocessor:
                 status="failed" if reason == "preprocessing_error" else "skipped", reason=reason
             )
 
+        unit.skip_reason = reason
         tag = self.config.checkpoint.save_tag
         if tag:
             self.db.mark_superseded("inference_results", tag, npy_path=npy_path)
