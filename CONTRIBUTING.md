@@ -242,7 +242,7 @@ Aetherscan/
 │   ├── kill_pipeline.sh             # Stop a running pipeline (main + workers)
 │   ├── perband_report.py            # Render the per-band inference-performance plot
 │   ├── compile_backgrounds.py       # Compile backgrounds from an inference catalog
-│   ├── probe_candidate_location.py  # Trace a (cadence, frequency) location through the scoring cascade
+│   ├── probe_candidate_location.py  # Probe a cadence frequency with the configured search
 │   ├── injection_recovery.py        # Measure recovery curves on held-out cadences
 │   ├── print_cli_help.py            # Standalone CLI help printer
 │   ├── run_container.sh             # Apptainer/SingularityCE wrapper
@@ -283,7 +283,7 @@ Aetherscan/
 | `round_data.py`           | Disk-backed round datasets, `.done` manifests, background producer     |
 | `run_state.py`            | Persisted training-run manifest driving stage-aware resume             |
 | `inference.py`            | Model inference, candidate detection                                   |
-| `location_probe.py`       | Preprocessing and scoring at one cadence frequency. `utils/probe_candidate_location.py` is its command line. |
+| `location_probe.py`       | Score stamps at a cadence frequency. `utils/probe_candidate_location.py` is its command line. |
 | `injection_recovery.py`   | Physical injections and isolated/joint cascade replay                  |
 | `inference_viz.py`        | End-of-run inference visualization suite                               |
 | `candidate_figures.py`    | TF-free candidate and event figure rendering with a forkserver and empty preload |

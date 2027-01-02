@@ -57,6 +57,7 @@ from aetherscan.preprocessing import (
     _sliding_normality_k2,
     _spline_flatten_bandpass,
     derive_cadence_provenance,
+    detection_window_count,
     group_observations_from_csv,
 )
 from aetherscan.receiver_bands import is_skipped
@@ -2643,6 +2644,24 @@ class TestSlidingNormalityK2:
 
     def test_empty_when_window_exceeds_width(self):
         assert _sliding_normality_k2(np.zeros((16, 128)), 256, 128).size == 0
+
+
+@pytest.mark.parametrize(
+    ("width", "window_size", "step_size", "count"),
+    [
+        # Starts 0, 128, ..., 640. A window at 768 would end exactly at the channel's last
+        # bin, and the historical loop does not make it.
+        (1024, 256, 128, 6),
+        # One more bin and the window at 768 exists.
+        (1025, 256, 128, 7),
+        # A window as wide as the channel, or wider: none.
+        (512, 512, 128, 0),
+        (128, 256, 128, 0),
+    ],
+)
+def test_detection_window_count(width, window_size, step_size, count):
+    assert detection_window_count(width, window_size, step_size) == count
+    assert _sliding_normality_k2(np.ones((16, width)), window_size, step_size).size == count
 
 
 class TestSlidingNormalityK2AffineInvariance:

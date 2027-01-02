@@ -482,8 +482,8 @@ PYTHONPATH=src python -m aetherscan.main inference \
 #### Inference diagnostics
 
 - [`utils/probe_candidate_location.py`](utils/probe_candidate_location.py) is the command line
-  for `aetherscan.location_probe`. It traces a cadence frequency through energy detection, stamp
-  preprocessing, and scoring. [Location probe documentation](docs/BENCHMARKING.md#the-cascade-location-probe-utilsprobe_candidate_locationpy).
+  for `aetherscan.location_probe`. It traces a cadence frequency through the configured proposal
+  and model. [Location probe documentation](docs/BENCHMARKING.md#the-location-probe).
 - [`utils/injection_recovery.py`](utils/injection_recovery.py) measures recovery of injected
   signals on held-out cadences through the inference cascade.
   [Injection recovery documentation](docs/INJECTION_RECOVERY.md).
